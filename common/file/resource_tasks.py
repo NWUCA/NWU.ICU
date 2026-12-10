@@ -4,7 +4,7 @@ from datetime import timedelta
 from hashlib import sha256
 
 from django.conf import settings
-from django.core.mail import send_mail
+from django.core.mail import get_connection, send_mail
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -33,6 +33,8 @@ from .resource_publish import (
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 5
 RETRY_DELAYS = (1, 5, 15, 60, 360)
+# Bound ORM objects, rendered messages and locks when one recipient has a large backlog.
+NOTIFICATION_BATCH_SIZE = 50
 
 
 def _next_retry(attempts):
@@ -166,7 +168,9 @@ def claim_notification():
                 claimable,
                 pk=notification.pk,
             )
-        notification_ids = tuple(claimed.order_by('pk').values_list('pk', flat=True))
+        notification_ids = tuple(
+            claimed.order_by('pk').values_list('pk', flat=True)[:NOTIFICATION_BATCH_SIZE]
+        )
         if not notification_ids:
             return None
         ResourceNotificationOutbox.objects.filter(pk__in=notification_ids).update(
@@ -215,6 +219,7 @@ def _deliver(notifications):
             [recipient],
             fail_silently=False,
             html_message=html_body,
+            connection=get_connection(timeout=settings.EMAIL_TIMEOUT or 15),
             alert_context=f'资料投稿审核结果邮件（通知 {notification.pk}）',
             alert_on_failure=notification.attempts == 0,
         )

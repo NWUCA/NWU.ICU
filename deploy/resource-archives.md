@@ -20,7 +20,7 @@
 
 多个用户共享一个物理 ZIP，但领取记录、取消动作、短时凭证独立，所有人均需具有包内全部文件的权限。一人取消不影响其他等待者；最后一人取消后才停止执行。管理员收紧 ACL 后，旧包不能绕过权限。
 
-ZIP 使用 `ZIP_STORED`，分块读取，保留从资料根目录开始的相对目录结构。默认 1 个执行、100 个等待，等待最长 10 分钟，执行最长 120 秒。数据库单例行锁串行化准入、空间预留和淘汰；文件 flock 跨 web/worker/cleaner 保护活动下载及正在写入的文件。
+ZIP 使用 `ZIP_STORED`，分块读取，保留从资料根目录开始的相对目录结构。默认 1 个执行、100 个等待，等待最长 10 分钟，执行最长 120 秒。数据库单例行锁串行化准入、空间预留和淘汰；文件 flock 跨 web、archive-worker 和 zip-transfer 保护活动下载及正在写入的文件。
 
 已就绪 ZIP 的下载 GET 在两个公网域名和两种下载 URL 之间合计最多 2 个，满额返回 HTTP 429，响应结束后名额释放。Range 续传也占用一个名额。普通资料、HEAD、打包创建和进度查询不占用 ZIP 下载名额。部署与验收见[资料下载网关](production-runbook.md#首次启用资料下载网关)。
 
@@ -28,22 +28,17 @@ ZIP 使用 `ZIP_STORED`，分块读取，保留从资料根目录开始的相对
 
 ## 配置和运行
 
-配置集中在 `settings/settings.py` 的 `RESOURCE_ARCHIVE`，完整环境变量示例见 `.env.production.example`。修改后重启 web、archive-worker、archive-cleaner 生效。`queue_limit` 只计等待任务，`concurrency` 控制执行数上限；提高并发还需启动相应数量的 archive-worker 副本，每个进程一次处理一个任务。默认缓存目录为 `/app/archive-cache`；改变路径时必须同步修改所有相关服务的挂载。
+配置集中在 `settings/settings.py` 的 `RESOURCE_ARCHIVE`，环境变量示例见 `.env.production.example`。按生产 runbook 切换 web 和 archive-worker 后，应用使用新配置。`queue_limit` 只计等待任务，`concurrency` 控制执行数上限。每个 archive-worker 同时执行一个打包任务。
 
-新增迁移 `0047_resource_archives`。部署遵循生产 runbook，先备份并迁移，然后切换 web/gateway，之后启动新增服务：
+`archive-worker` 运行 `python manage.py process_resource_archives`，负责生成 ZIP 和维护磁盘缓存。缓存位于 `/app/archive-cache`，源资料对该服务只读。worker 的默认上限为 256 MiB、0.5 CPU，可通过 `RESOURCE_ARCHIVE_MEMORY_LIMIT` 和 `RESOURCE_ARCHIVE_CPU_LIMIT` 调整。这些上限不限制磁盘 I/O。web、archive-worker 和生产 zip-transfer 使用同一缓存卷，zip-transfer 只读挂载。初次部署需运行已有迁移 `0047_resource_archives`。合并清理进程本身没有新增迁移。
 
-- `archive-worker`：`python manage.py process_resource_archives`
-- `archive-cleaner`：`python manage.py clean_resource_archives --watch`
+空队列只查询是否存在待打包任务，探测间隔从 1 秒退避到最多 5 秒。worker 在每个任务之间检查维护时间，默认每 60 秒启动一次。若正在打包，当前任务完成或超时后进入维护。清理过期文件、陈旧执行记录、历史与孤儿文件时分批处理，每类每批最多 32 条。有积压时约 1 秒后可处理下一批，两批之间允许领取打包任务。文件锁保护正在传输的过期包，下一次扫描再尝试删除。历史记录至少保留 24 小时及完整的验证码滚动窗口。人工补扫可在 archive-worker 的环境中运行 `python manage.py clean_resource_archives`。
 
-两者默认各限制 256 MiB 内存、0.5 CPU，可通过 `RESOURCE_ARCHIVE_MEMORY_LIMIT`、`RESOURCE_ARCHIVE_CPU_LIMIT` 调整。本地加载完整 Django 项目的进程常驻约 145 MiB，不能用独立 ZIP 脚本约 12 MiB 的测量代替项目运行开销。CPU/内存限制不限制磁盘 I/O。三个服务共享专用命名卷 `archive-cache`，源资料对新服务只读。镜像预建缓存目录并授予 UID 10001 所有权。生产所有 Compose 命令仍须显式 ENV_FILE 并加载生产与服务器覆盖文件；不要直接照开发命令操作生产。现有外部覆盖文件若重写服务 volumes，需要保留新缓存挂载。
-
-开发环境在标准迁移后启动 `archive-worker` 和 `archive-cleaner`；测试使用独立 Compose 项目，不在默认开发栈运行测试覆盖文件。
-
-Cleaner 每分钟清理过期、失败、取消和崩溃遗留文件。正在下载的过期文件在传输结束后再删除；到期后新建连接或续传需重新领取/打包。历史记录至少保留 24 小时及完整的验证码滚动窗口，回访用户可以重新提交原来的路径。
+生产网关将 Django 已核验凭证、领取人、清单版本和权限的下载交给内部 Go 服务 zip-transfer。该服务获取文件共享锁，再在锁内核对文件身份并发送。若交接时文件已被淘汰则返回 410。已开始的传输持锁直至完成或断开。兼容旧网关和本地直连时，ZIP 仍由 Django 持锁发送。生产升级包括新服务和网关的切换及旧 archive-cleaner 的退役，步骤见生产 runbook。
 
 ## Telegram
 
-沿用 `TELEGRAM_BOT_API_TOKEN` 和 `TELEGRAM_CHAT_ID`。容量/磁盘门槛触发的清理发送汇总，包含原因、数量、释放空间、预算和当前占用；普通到期清理不通知。短时间事件合并，独立 cleaner 发送，不阻塞打包；发送失败在数据库保留并指数退避重试。文件系统错误和无法释放空间也会通知，不包含用户 IP、文件路径或下载凭证。
+沿用 `TELEGRAM_BOT_API_TOKEN` 和 `TELEGRAM_CHAT_ID`。容量/磁盘门槛触发的清理发送汇总，包含原因、数量、释放空间、预算和当前占用；普通到期清理不通知。短时间事件合并。worker 只在有到期通知时启动一个发送线程，同一缓存卷的发送由文件锁协调。网络等待不占用打包线程或清理锁，发送失败在数据库保留并指数退避重试。文件系统错误和无法释放空间也会通知，不包含用户 IP、文件路径或下载凭证。
 
 配置未提供 Telegram 凭据时不会发送，待发送事件合并保留。通知的端到端验收需在配置好接收方的环境中进行。
 

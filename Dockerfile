@@ -1,3 +1,8 @@
+FROM golang:1.26.9-alpine AS transfer-build
+WORKDIR /src
+COPY deploy/zip-transfer/ ./
+RUN go test ./... && CGO_ENABLED=0 go build -trimpath -o /zip-transfer .
+
 FROM python:3.11-slim
 
 WORKDIR /app
@@ -40,6 +45,7 @@ RUN python -c "import hashlib, ssl; import certifi; \
     assert all(certs and not certs.intersection(blocked) for certs in roots.values()), {name: sorted(certs.intersection(blocked)) for name, certs in roots.items()}; \
     print('CA trust verified: emSign G3 and AAA roots absent from system and certifi stores')"
 
+COPY --from=transfer-build /zip-transfer /zip-transfer
 COPY . .
 
 ARG UPLOAD_UID=10001

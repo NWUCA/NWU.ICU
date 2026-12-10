@@ -41,6 +41,11 @@ def site_config(request):
 
 @require_safe
 def site_config_bootstrap(request):
-    response = HttpResponse(json_script(public_site_config(), 'site-config-bootstrap'))
+    response = HttpResponse(render_site_config_bootstrap())
     response['Cache-Control'] = 'no-store'
     return response
+
+
+def render_site_config_bootstrap():
+    """Render the same inert JSON for both the SSI fallback and release file."""
+    return json_script(public_site_config(), 'site-config-bootstrap')

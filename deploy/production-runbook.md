@@ -25,8 +25,8 @@ Internet
 - `nwuicu-gateway-1`：生产前端与内部反向代理；
 - `nwuicu-resource-worker-1`：资源投稿发布队列；
 - `nwuicu-cron-1`：定时更新和临时投稿清理；
-- `nwuicu-archive-worker-1`：资源 ZIP 打包队列；
-- `nwuicu-archive-cleaner-1`：归档缓存、任务记录清理与通知；
+- `nwuicu-archive-worker-1`：ZIP 打包、定期清理与通知；
+- `nwuicu-zip-transfer-1`：持共享锁发送已获授权的 ZIP；
 - `pgsql`：PostgreSQL，使用既有卷 `nwuicu_pgdata`。
 
 重要路径：
@@ -144,7 +144,7 @@ services:
   archive-worker:
     image: nwuicu-web:<backend-short-sha>
 
-  archive-cleaner:
+  zip-transfer:
     image: nwuicu-web:<backend-short-sha>
 
   gateway:
@@ -233,7 +233,7 @@ Umami 全量快照应包含完整结构与数据，包括账号、网站配置�
 2. 停止旧 web 和 cron。确认已开始的请求、上传和 cron 子任务退出；检查
    [发布验收说明](release-validation.md) 中的任务统计。现有 worker 没有暂停领取/优雅排空
    开关：必须让可执行队列和活动任务排空，或事先确定中止与重试方案，不能把 SIGTERM 当作排空。
-3. 停止 `resource-worker`、`archive-worker`、`archive-cleaner`，再次检查全部五个写入服务
+3. 停止 `resource-worker` 和 `archive-worker`，若旧发布包含独立 `archive-cleaner` 也停止它，再次检查全部写入服务
    已停止且没有遗留写入进程。检查未完成任务和文件状态；存在中断任务时先处置，不继续迁移。
    不为了清空统计而删除任务或改状态。其他临时管理命令/外部写入者也必须结束。
 4. 保持 `pgsql` 运行，确认停写后再制作下面的双库快照。若升级 Umami 并迁移其数据库，
@@ -256,7 +256,8 @@ old_dc() {
 # OLD 必须事先根据运行中容器的 Compose 标签核对，不能拿历史发布记录代替。
 old_dc stop web cron
 # 按上述第 2 步确认队列、请求和子任务已排空后再执行：
-old_dc stop resource-worker archive-worker archive-cleaner
+old_dc stop resource-worker archive-worker
+if old_dc config --services | grep -Fxq archive-cleaner; then old_dc stop archive-cleaner; fi
 old_dc ps -a
 ```
 
@@ -328,6 +329,7 @@ docker compose --env-file /etc/nwuicu/production.env \
 docker compose --env-file /etc/nwuicu/production.env \
   -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
   run --rm --no-deps web python manage.py collectstatic --noinput
+bash deploy/prepare-site-bootstrap && source ../site-bootstrap.env || exit 1
 ```
 
 `create_super_user`、`create_init_avatar`、`createcachetable`、`init_school` 和
@@ -341,6 +343,7 @@ docker compose --env-file /etc/nwuicu/production.env \
 ```bash
 CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 export CUTOVER_STARTED_AT
+dc up -d --no-deps --no-build --pull never --wait --wait-timeout 120 zip-transfer
 docker compose --env-file /etc/nwuicu/production.env \
   -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
   up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web gateway
@@ -478,7 +481,7 @@ curl -I https://api.nwu.icu/api/user/csrf/
 
 ### 首次启用资料下载网关
 
-完成第 7 节双库备份和第 8 节的一次性准备后，使用同一发布目录的前后端配置。生产 Compose 已为 web 启用 `RESOURCE_DOWNLOAD_X_ACCEL=true`。普通文件通过 gateway 的内部路径发送，归档 ZIP 由 Django 传输并持有文件锁。
+完成第 7 节双库备份和第 8 节的一次性准备后，使用同一发布目录的前后端配置。生产 Compose 已为 web 启用 `RESOURCE_DOWNLOAD_X_ACCEL=true`。普通文件通过 gateway 的内部路径发送，归档 ZIP 由 Django 验证领取记录和权限，内部 Go 服务持锁传输。
 
 1. 用 `docker exec 1Panel-openresty-lzym openresty -T` 核对宿主机挂载源、`http` 的 include 目录及两个站点的 `server`。把 `$RELEASE/new_nwu_icu_frontend/nginx/zip-download-limit.conf` 作为一份独立配置装入 `http` 上下文，只加载一次。两个站点共用其中的 `zip_downloads`。
 2. 在两个站点的代理配置中，用[下载路由配置](openresty-downloads.locations.conf)替换原文件下载 location。当前 1Panel 配置的通用 API 使用 `location ^~ /api/`，会跳过下载正则。在两个站点将该声明改为 `location /api/`，保留块内指令和各自的上游。核对同一 server 里其他正则、上传专用前缀和管理入口仍按预期匹配。普通文件、旧版文件入口和两个归档下载入口都应转发至 `127.0.0.1:18080`。按上面的步骤检查并重载外层配置。在线切换时，先通过两个域名确认旧 web 仍能提供已知文件的 206 响应。
@@ -487,6 +490,7 @@ curl -I https://api.nwu.icu/api/user/csrf/
 
 ```bash
 export CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+dc up -d --no-deps --no-build --pull never --wait --wait-timeout 120 zip-transfer
 dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 gateway
 docker inspect nwuicu-gateway-1 --format '{{range .Mounts}}{{if eq .Destination "/srv/resources"}}{{.Source}} rw={{.RW}}{{end}}{{end}}'
 dc exec -T --user resource-reader gateway test -r "/srv/resources${RESOURCE_TEST_PATH:?请设置测试资料路径}"
@@ -505,13 +509,17 @@ dc exec -T gateway nginx -t && dc exec -T gateway nginx -s reload
 
 ## 10. 分阶段启动后台服务
 
-按 [发布验收说明](release-validation.md) 保存队列基线；确认核心接口通过后启动三个后台服务。
+首次从独立 cleaner 升级时，不要把旧 override 的 `archive-cleaner` 段复制到新配置。确认新归档 worker 能定期维护后，通过旧发布的 Compose 配置仅停止旧 cleaner，保留其容器与卷；回滚旧版本时恢复它。不要使用 `--remove-orphans`。新版本的传输服务只接入与 gateway 共享的独立内部网络，只读挂载归档卷，不加载生产环境文件。临时退回 Django 传输时将 `RESOURCE_ARCHIVE_X_ACCEL=false` 传给新发布的 Compose，重建 web 后让 gateway 重新解析 web 地址。
+
+生成站点配置片段后，后续创建 gateway 或回滚时须先加载目标发布的 `site-bootstrap.env`。不含该机制的旧版先 unset SITE_BOOTSTRAP_SHA256。修改公开站点配置后重新生成并重建 gateway，确认首页内嵌配置正确且没有逐页回源。
+
+按 [发布验收说明](release-validation.md) 保存队列基线；确认核心接口通过后启动投稿和归档 worker。
 维护发布先保持公网 503，验证后台恢复和待处理任务，再恢复入口配置；验证失败继续维护。
 
 ```bash
 docker compose --env-file /etc/nwuicu/production.env \
   -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  up -d --no-deps --no-build --pull never resource-worker archive-worker archive-cleaner
+  up -d --no-deps --no-build --pull never resource-worker archive-worker
 ```
 
 cron 使用镜像内版本化的 `/app/deploy/nwuicu.crontab`，生产时区为 `Asia/Shanghai`：
@@ -591,10 +599,10 @@ docker compose --env-file /etc/nwuicu/production.env \
 
 docker compose --env-file /etc/nwuicu/production.env \
   -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  logs --since "$CUTOVER_STARTED_AT" web gateway resource-worker cron archive-worker archive-cleaner
+  logs --since "$CUTOVER_STARTED_AT" web gateway resource-worker cron archive-worker zip-transfer
 
 docker inspect nwuicu-web-1 nwuicu-gateway-1 nwuicu-resource-worker-1 nwuicu-cron-1 \
-  nwuicu-archive-worker-1 nwuicu-archive-cleaner-1 \
+  nwuicu-archive-worker-1 nwuicu-zip-transfer-1 \
   --format '{{.Name}} restarts={{.RestartCount}} image={{.Config.Image}}'
 
 docker exec nwuicu-gateway-1 sh -lc \

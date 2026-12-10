@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Run from the new release's backend root with its pinned images exported.
+set -euo pipefail
+: "${ENV_FILE:?set ENV_FILE to the production configuration}"
+digest=$(docker compose --env-file "$ENV_FILE" -f docker-compose.production.yaml \
+  -f ../docker-compose.server.yaml run --rm -T --no-deps web python manage.py publish_site_bootstrap)
+[[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid site bootstrap digest" >&2; exit 1; }
+manifest=$(mktemp ../.site-bootstrap.XXXXXXXX)
+trap 'rm -f -- "$manifest"' EXIT
+printf 'export SITE_BOOTSTRAP_SHA256=%s\n' "$digest" > "$manifest"
+mv -- "$manifest" ../site-bootstrap.env

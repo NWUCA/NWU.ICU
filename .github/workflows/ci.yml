@@ -116,6 +116,8 @@ jobs:
         run: uv run --frozen python manage.py makemigrations --check --dry-run
       - name: Run all tests
         run: uv run --frozen pytest
+      - name: Test and compile the Linux ZIP transfer service
+        run: docker build --target build deploy/zip-transfer
 
   publish:
     name: Publish backend image

@@ -1,6 +1,11 @@
+import hashlib
 import json
+import tempfile
+from io import StringIO
+from pathlib import Path
 
 from bs4 import BeautifulSoup
+from django.core.management import call_command
 from django.test import SimpleTestCase, override_settings
 
 
@@ -15,6 +20,25 @@ from django.test import SimpleTestCase, override_settings
     SECRET_KEY='must-never-be-public',
 )
 class SiteConfigTests(SimpleTestCase):
+    def test_release_fragments_match_live_endpoint_and_survive_config_changes(self):
+        with tempfile.TemporaryDirectory() as root, override_settings(STATIC_ROOT=root):
+            artifacts = []
+            for name in ('Campus </script>&', 'Another Campus', 'Campus </script>&'):
+                with override_settings(WEBSITE_NAME=name):
+                    output = StringIO()
+                    call_command('publish_site_bootstrap', stdout=output)
+                    expected = self.client.get('/api/site-config/bootstrap/').content
+                    digest = hashlib.sha256(expected).hexdigest()
+                    self.assertEqual(output.getvalue(), digest + '\n')
+                    path = Path(root) / '.site-bootstrap' / f'{digest}.html'
+                    artifacts.append((path, expected))
+            self.assertEqual(artifacts[0], artifacts[2])
+            self.assertNotEqual(artifacts[0][0], artifacts[1][0])
+            for path, expected in artifacts:
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertNotIn(b'must-never-be-public', expected)
+            self.assertEqual(len(list(path.parent.iterdir())), 2)
+
     @override_settings(WEBSITE_NAME='Campus </script><script>alert(1)</script> & <')
     def test_document_bootstrap_contains_only_escaped_public_configuration(self):
         response = self.client.get('/api/site-config/bootstrap/')

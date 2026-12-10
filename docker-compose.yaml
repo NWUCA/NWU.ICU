@@ -97,7 +97,7 @@ services:
     restart: unless-stopped
     env_file:
       - ${ENV_FILE:-.env}
-    command: python manage.py process_resource_upload_tasks --poll-seconds 5
+    command: python scripts/run_resource_worker.py
     volumes:
       - ${MEDIA_STORAGE_HOST_PATH:-./media}:/app/media
       - ${RESOURCE_INDEX_HOST_PATH:-./data}:/app/data
@@ -118,7 +118,7 @@ services:
     networks:
       - app-network
 
-  archive-worker: &archive-worker
+  archive-worker:
     build: .
     restart: unless-stopped
     env_file:
@@ -140,10 +140,6 @@ services:
         condition: service_healthy
     networks:
       - app-network
-
-  archive-cleaner:
-    <<: *archive-worker
-    command: python manage.py clean_resource_archives --watch
 
 volumes:
   archive-cache:

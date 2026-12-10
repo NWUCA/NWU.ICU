@@ -6,7 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import unquote, urlsplit
 
 from django.conf import settings
@@ -18,12 +18,19 @@ from django.http import Http404
 from django.test import TransactionTestCase, override_settings
 from django.urls import resolve
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError, NotAuthenticated
+from rest_framework.exceptions import NotAuthenticated, ValidationError
 from rest_framework.test import APIClient, APIRequestFactory
 
+from common.archive_models import ResourceArchive as Archive
+from common.archive_models import ResourceArchiveNotice as Notice
+from common.archive_models import ResourceArchiveReceipt as Receipt
 from common.file import resource_archives as s
-from common.file.archive_views import ArchiveAuthorizeView, ArchiveDownloadView, ArchiveListView
-from common.archive_models import ResourceArchive as Archive, ResourceArchiveReceipt as Receipt, ResourceArchiveNotice as Notice
+from common.file.archive_views import (
+    ArchiveAuthorizeView,
+    ArchiveDownloadView,
+    ArchiveListView,
+)
+from common.management.commands import process_resource_archives as worker
 from common.models import ResourceAccessRule
 from user.models import User
 from utils.throttle import CaptchaRequired, InvalidCaptchaProof, issue_captcha_proof
@@ -37,8 +44,13 @@ class ArchiveSetup:
         self.addCleanup(self.temp.cleanup)
         self.source = Path(self.temp.name) / 'source'
         self.source.mkdir()
-        self.cfg = {**settings.RESOURCE_ARCHIVE, 'cache_root': str(Path(self.temp.name) / 'cache'),
-                    'min_free': 0, 'ip_captcha': 1000, 'telegram': True}
+        self.cfg = {
+            **settings.RESOURCE_ARCHIVE,
+            'cache_root': str(Path(self.temp.name) / 'cache'),
+            'min_free': 0,
+            'ip_captcha': 1000,
+            'telegram': True,
+        }
         self.override = override_settings(RESOURCE_STORAGE_ROOT=self.source, RESOURCE_ARCHIVE=self.cfg)
         self.override.enable()
         self.addCleanup(self.override.disable)
@@ -49,8 +61,12 @@ class ArchiveSetup:
         self.b = self.request('b')
 
     def request(self, browser, user=None):
-        return SimpleNamespace(user=user or AnonymousUser(), nwu_browser_id=browser,
-            headers={}, META={'REMOTE_ADDR': '192.0.2.1'})
+        return SimpleNamespace(
+            user=user or AnonymousUser(),
+            nwu_browser_id=browser,
+            headers={},
+            META={'REMOTE_ADDR': '192.0.2.1'},
+        )
 
     def submit(self, request=None, paths=None, key=None):
         return s.submit(request or self.a, paths or ['/a.pdf', '/b.pdf'], key or uuid.uuid4())[0]
@@ -70,6 +86,123 @@ class ArchiveSetup:
 
 
 class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
+    @override_settings(RESOURCE_ARCHIVE_X_ACCEL=True)
+    def test_transfer_handoff_requires_authorization_and_paired_gateway(self):
+        receipt = self.finish()
+        url = self.view(ArchiveAuthorizeView, receipt, 'post').data['contents']['url']
+        header = {'HTTP_X_NWU_ARCHIVE_TRANSFER': '1'}
+        direct = self.view(ArchiveDownloadView, receipt, url=url)
+        self.assertTrue(direct.streaming)
+        direct.close()
+        with patch('common.file.archive_views.record_download') as record:
+            response = self.view(
+                ArchiveDownloadView, receipt, url=url, HTTP_RANGE='bytes=1-4', **header
+            )
+            self.assertFalse(response.streaming)
+            self.assertEqual(response.content, b'')
+            location = urlsplit(response['X-Accel-Redirect'])
+            self.assertEqual(location.path, f'/_protected/archives/{receipt.archive.pk}.zip')
+            self.assertIn('disposition=attachment', location.query)
+            self.assertNotIn('access=', location.query)
+            record.assert_not_called()
+            self.assertEqual(
+                self.view(
+                    ArchiveDownloadView, receipt, url=url, HTTP_RANGE='bytes=0-1,2-3', **header
+                ).status_code,
+                416,
+            )
+            self.view(ArchiveDownloadView, receipt, url=url, method='head', **header)
+            record.assert_not_called()
+            self.view(ArchiveDownloadView, receipt, url=url, **header)
+            self.assertEqual(record.call_count, 2)
+        denied = self.view(ArchiveDownloadView, receipt, browser='other', url=url, **header)
+        self.assertEqual(denied.status_code, 404)
+        self.assertFalse(denied.has_header('X-Accel-Redirect'))
+
+    def test_idle_poll_only_checks_for_queued_jobs(self):
+        with self.assertNumQueries(1), patch.object(s, 'gate', side_effect=AssertionError):
+            self.assertFalse(s.process_one())
+
+    def test_once_recovers_abandoned_slot_before_claiming_next_job(self):
+        abandoned = self.submit()
+        s.claim()
+        Archive.objects.filter(pk=abandoned.archive_id).update(
+            heartbeat_at=timezone.now() - timedelta(hours=1)
+        )
+        waiting = self.submit(self.b, ['/c.pdf'])
+        call_command('process_resource_archives', '--once')
+        abandoned.archive.refresh_from_db()
+        waiting.archive.refresh_from_db()
+        self.assertEqual(abandoned.archive.status, 'failed')
+        self.assertEqual(abandoned.archive.reserved_bytes, 0)
+        self.assertEqual(waiting.archive.status, 'ready')
+
+    def test_expired_queue_cannot_run_between_maintenance_passes(self):
+        receipt = self.submit()
+        Archive.objects.update(created_at=timezone.now() - timedelta(seconds=self.cfg['max_wait'] + 1))
+        self.assertFalse(s.process_one())
+        receipt.archive.refresh_from_db()
+        self.assertEqual(receipt.archive.status, 'failed')
+        self.assertEqual(receipt.archive.reserved_bytes, 0)
+
+    def test_bounded_passes_advance_past_pinned_archives_and_remove_orphans(self):
+        first = self.finish()
+        second = self.finish(self.b, ['/c.pdf'])
+        old, other = sorted((first.archive, second.archive), key=lambda a: a.pk)
+        Archive.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
+        orphans = [s.root() / f'{uuid.uuid4()}.part' for _ in range(4)]
+        for path in orphans:
+            path.touch()
+        cursor = s.MaintenanceCursor()
+        self.addCleanup(cursor.close)
+        with s.archive_path(old).open('rb') as stream, patch.object(s, 'MAINTENANCE_BATCH', 1):
+            self.assertTrue(s.file_lock(stream))
+            self.assertTrue(s.maintenance(cursor, send_notices=False))
+            self.assertTrue(s.archive_path(other).exists())
+            for _ in range(20):
+                if not s.maintenance(cursor, send_notices=False):
+                    break
+            else:
+                self.fail('maintenance did not finish a bounded sweep')
+            self.assertTrue(s.archive_path(old).is_file())
+            self.assertFalse(s.archive_path(other).exists())
+            self.assertFalse(any(p.exists() for p in orphans))
+        s.maintenance(cursor, send_notices=False)
+        self.assertFalse(s.archive_path(old).exists())
+
+    def test_worker_checks_maintenance_under_continuous_load(self):
+        clock = [0]
+
+        class StopWorker(Exception):
+            pass
+
+        def process():
+            clock[0] += 30
+            if clock[0] > 150:
+                raise StopWorker
+            return True
+
+        with patch.object(worker.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(
+            s, 'process_one', side_effect=process
+        ), patch.object(s, 'maintenance', return_value=False) as maintain, patch.object(
+            worker.NoticeSender, 'start_if_due'
+        ) as notify, patch.object(
+            worker.time, 'sleep', side_effect=AssertionError
+        ):
+            with self.assertRaises(StopWorker):
+                worker.Command().handle(once=False)
+        self.assertEqual(maintain.call_count, 3)
+        self.assertEqual(notify.call_count, 3)
+
+    def test_slow_notification_has_no_backlog_of_sender_threads(self):
+        sender = worker.NoticeSender()
+        sender.thread = Mock()
+        sender.thread.is_alive.return_value = True
+        with self.assertNumQueries(0), patch.object(
+            worker.threading, 'Thread', side_effect=AssertionError
+        ):
+            sender.start_if_due()
+
     def test_zip_name_uses_folder_in_task_and_actual_download_header(self):
         folder = self.source / '计算机网络'
         folder.mkdir()
@@ -80,7 +213,9 @@ class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
         url = self.view(ArchiveAuthorizeView, receipt, 'post').data['contents']['url']
         response = self.view(ArchiveDownloadView, receipt, url=url)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(unquote(response['Content-Disposition']), "attachment; filename*=utf-8''计算机网络.zip")
+        self.assertEqual(
+            unquote(response['Content-Disposition']), "attachment; filename*=utf-8''计算机网络.zip"
+        )
         response.close()
 
     def test_zip_names_handle_common_parent_root_and_unsafe_names(self):
@@ -92,8 +227,9 @@ class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
         ]
         for paths, name in cases:
             with self.subTest(paths=paths):
-                a = SimpleNamespace(manifest=[{'path': p} for p in paths],
-                    created_at=timezone.datetime(2026, 9, 28))
+                a = SimpleNamespace(
+                    manifest=[{'path': p} for p in paths], created_at=timezone.datetime(2026, 9, 28)
+                )
                 self.assertEqual(s.archive_filename(a), name)
 
     def test_stored_zip_has_all_files_and_no_source_changes(self):
@@ -196,7 +332,7 @@ class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
 
     def test_queue_limit_and_position(self):
         self.cfg['queue_limit'] = 2
-        first = self.submit()
+        self.submit()
         s.claim()
         second = self.submit(self.b, ['/c.pdf'])
         third = self.submit(self.request('c'), ['/d.pdf'])
@@ -354,7 +490,8 @@ class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
             s.touch(oldest.archive)
             self.cfg['cache_max'] = s.used_bytes() + 99
             self.assertTrue(s.reserve_space(100))
-        oldest.archive.refresh_from_db(); cold.archive.refresh_from_db()
+        oldest.archive.refresh_from_db()
+        cold.archive.refresh_from_db()
         self.assertEqual(oldest.archive.status, 'ready')
         self.assertEqual(cold.archive.status, 'evicted')
         self.assertEqual(Notice.objects.get().count, 1)
@@ -370,7 +507,9 @@ class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
         response = route.func(request, **route.kwargs)
         self.assertEqual(response.status_code, 206)
         self.assertEqual(response['Content-Length'], '10')
-        Archive.objects.filter(pk=receipt.archive_id).update(expires_at=timezone.now() - timedelta(seconds=1))
+        Archive.objects.filter(pk=receipt.archive_id).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
         s.maintenance()
         self.assertTrue(s.archive_path(receipt.archive).exists())
         self.assertEqual(self.view(ArchiveDownloadView, receipt, url=url).status_code, 410)
@@ -383,14 +522,18 @@ class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
         receipt = self.finish()
         url = self.view(ArchiveAuthorizeView, receipt, 'post').data['contents']['url']
         self.assertEqual(self.view(ArchiveDownloadView, receipt, browser='b', url=url).status_code, 404)
-        self.assertEqual(self.view(ArchiveDownloadView, receipt, url=url, HTTP_RANGE='bytes=9999999-').status_code, 416)
+        self.assertEqual(
+            self.view(ArchiveDownloadView, receipt, url=url, HTTP_RANGE='bytes=9999999-').status_code,
+            416,
+        )
         with s.gate():
             self.assertTrue(s.remove_artifact(receipt.archive))
 
     def test_download_does_not_renew_poll_or_range(self):
         receipt = self.finish()
         url = self.view(ArchiveAuthorizeView, receipt, 'post').data['contents']['url']
-        receipt.archive.refresh_from_db(); expiry = receipt.archive.expires_at
+        receipt.archive.refresh_from_db()
+        expiry = receipt.archive.expires_at
         response = self.view(ArchiveDownloadView, receipt, url=url)
         response.close()
         receipt.archive.refresh_from_db()
@@ -440,12 +583,16 @@ class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
         s.claim()
         receipt.archive.refresh_from_db()
         reserved = receipt.archive.reserved_bytes
-        with s.gate(), patch.object(s.shutil, 'disk_usage', return_value=SimpleNamespace(free=reserved + 99)):
+        with s.gate(), patch.object(
+            s.shutil, 'disk_usage', return_value=SimpleNamespace(free=reserved + 99)
+        ):
             self.assertFalse(s.reserve_space(100))
 
     def test_no_absolute_lifetime_hot_archive_can_renew(self):
         receipt = self.finish()
-        Archive.objects.filter(pk=receipt.archive_id).update(created_at=timezone.now() - timedelta(days=30))
+        Archive.objects.filter(pk=receipt.archive_id).update(
+            created_at=timezone.now() - timedelta(days=30)
+        )
         again = self.submit(self.b)
         self.assertEqual(again.archive_id, receipt.archive_id)
 
@@ -470,8 +617,12 @@ class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
         data = {'paths': ['/a.pdf'], 'request_key': str(uuid.uuid4())}
         self.assertEqual(client.post('/api/resources/archives/', data, format='json').status_code, 403)
         client.get('/api/user/csrf/')
-        response = client.post('/api/resources/archives/', data, format='json',
-            HTTP_X_CSRFTOKEN=client.cookies['csrftoken'].value)
+        response = client.post(
+            '/api/resources/archives/',
+            data,
+            format='json',
+            HTTP_X_CSRFTOKEN=client.cookies['csrftoken'].value,
+        )
         self.assertEqual(response.status_code, 200, response.data)
         recovered = client.get('/api/resources/archives/').data['contents']['tasks']
         self.assertEqual(recovered[0]['id'], response.data['contents']['task']['id'])
@@ -487,6 +638,7 @@ class ResourceArchiveConcurrencyTests(ArchiveSetup, TransactionTestCase):
                 return self.submit().pk
             finally:
                 close_old_connections()
+
         with ThreadPoolExecutor(max_workers=4) as pool:
             ids = list(pool.map(submit_one, range(4)))
         self.assertEqual(len(set(ids)), 1)
@@ -500,6 +652,7 @@ class ResourceArchiveConcurrencyTests(ArchiveSetup, TransactionTestCase):
                 return self.submit(self.request(str(number))).archive_id
             finally:
                 close_old_connections()
+
         with ThreadPoolExecutor(max_workers=4) as pool:
             ids = list(pool.map(submit_one, range(4)))
         self.assertEqual(len(set(ids)), 1)
@@ -510,10 +663,13 @@ class ResourceArchiveDatabaseCacheTests(ArchiveSetup, TransactionTestCase):
     def test_http_captcha_challenge_survives_transaction_and_proof_is_bound_and_single_use(self):
         # Production uses a DB cache. LocMemCache cannot reproduce a cache write
         # being rolled back when CaptchaRequired escapes the archive transaction.
-        database_caches = {**settings.CACHES, 'archive_captcha_test': {
-            'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
-            'LOCATION': 'test_archive_captcha_cache',
-        }}
+        database_caches = {
+            **settings.CACHES,
+            'archive_captcha_test': {
+                'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
+                'LOCATION': 'test_archive_captcha_cache',
+            },
+        }
         limits = {**settings.API_RATE_LIMITS, 'cache_alias': 'archive_captcha_test'}
         with override_settings(CACHES=database_caches, API_RATE_LIMITS=limits):
             call_command('createcachetable', 'test_archive_captcha_cache', verbosity=0)
@@ -533,14 +689,25 @@ class ResourceArchiveDatabaseCacheTests(ArchiveSetup, TransactionTestCase):
                             headers = {'HTTP_X_CSRFTOKEN': csrf}
                             if proof:
                                 headers['HTTP_X_CAPTCHA_PROOF'] = proof
-                            return client.post('/api/resources/archives/', body, format='json', **headers)
+                            return client.post(
+                                '/api/resources/archives/', body, format='json', **headers
+                            )
 
                         challenge = submit(data)
                         self.assertEqual(challenge.status_code, 429)
-                        self.assertEqual(challenge.data['contents']['captcha_scope'], 'resource_archive')
-                        verified = client.post('/api/captcha/', {
-                            'captcha_key': 'test-key', 'captcha_value': 'PASSED', 'scope': 'resource_archive',
-                        }, format='json', HTTP_X_CSRFTOKEN=csrf)
+                        self.assertEqual(
+                            challenge.data['contents']['captcha_scope'], 'resource_archive'
+                        )
+                        verified = client.post(
+                            '/api/captcha/',
+                            {
+                                'captcha_key': 'test-key',
+                                'captcha_value': 'PASSED',
+                                'scope': 'resource_archive',
+                            },
+                            format='json',
+                            HTTP_X_CSRFTOKEN=csrf,
+                        )
                         self.assertEqual(verified.status_code, 200, verified.data)
                         proof = verified.data['contents']['captcha_proof']
                         # A different selection must not consume this proof.
@@ -549,11 +716,17 @@ class ResourceArchiveDatabaseCacheTests(ArchiveSetup, TransactionTestCase):
                         accepted = submit(data, proof)
                         self.assertEqual(accepted.status_code, 200, accepted.data)
                         task_id = accepted.data['contents']['task']['id']
-                        cancelled = client.post(f'/api/resources/archives/{task_id}/cancel/', {},
-                            format='json', HTTP_X_CSRFTOKEN=csrf)
+                        cancelled = client.post(
+                            f'/api/resources/archives/{task_id}/cancel/',
+                            {},
+                            format='json',
+                            HTTP_X_CSRFTOKEN=csrf,
+                        )
                         self.assertEqual(cancelled.status_code, 200)
                         replay = submit({**data, 'request_key': str(uuid.uuid4())}, proof)
                         self.assertEqual(replay.status_code, 400)
-                        self.assertEqual(submit({**data, 'request_key': str(uuid.uuid4())}).status_code, 429)
+                        self.assertEqual(
+                            submit({**data, 'request_key': str(uuid.uuid4())}).status_code, 429
+                        )
             finally:
                 s.throttle_cache().clear()

@@ -111,7 +111,7 @@ install -d -o "$UPLOAD_UID" -g "$UPLOAD_GID" -m 0750 \
 | `UPLOAD_UID`、`UPLOAD_GID` | 应用镜像中的用户与资料目录权限 |
 | `POSTGRES_VOLUME_NAME`、`BACKEND_PORT`、`GATEWAY_PORT` | 使用 registry 覆盖模板时的既有数据库卷及回环端口 |
 
-公开配置随页面返回。修改站点名称、导航或统计设置后，重新创建后端服务并刷新页面即可，无需重建前端。配置中不包含数据库密码、邮件密码或服务端密钥。浏览器使用最新版 Chrome、Firefox 或 Safari。
+公开配置随页面返回。修改站点名称、导航或统计设置后，使用目标配置重新生成[公开配置片段](deploy/site-bootstrap.md)，加载其摘要并重建 gateway。配置中不包含数据库密码、邮件密码或服务端密钥。
 
 更改 UID/GID 后需重建后端镜像并调整已有目录权限。使用 GitHub Actions 构建时，在后端仓库的 `.env.production.example` 中同步这两个公开构建值；前端仓库同名模板中的镜像仓库和后端仓库地址用于 CI 配对构建，不应放入任何服务器密钥。
 
@@ -143,22 +143,25 @@ dc config --quiet
 BACKEND_COMMIT=$(git rev-parse HEAD)
 FRONTEND_COMMIT=$(git -C ../new_nwu_icu_frontend rev-parse HEAD)
 
-dc build web cron resource-worker archive-worker archive-cleaner
+dc build web cron resource-worker archive-worker zip-transfer
 dc build \
   --build-arg FRONTEND_COMMIT="$FRONTEND_COMMIT" \
   --build-arg BACKEND_COMMIT="$BACKEND_COMMIT" \
   gateway
 
-dc up -d --no-build --wait --wait-timeout 180 db web gateway
+dc up -d --no-build --wait --wait-timeout 180 db web zip-transfer
+SITE_BOOTSTRAP_SHA256=$(dc run --rm -T --no-deps web python manage.py publish_site_bootstrap) || exit 1
+export SITE_BOOTSTRAP_SHA256
+dc up -d --no-build --wait --wait-timeout 180 gateway
 dc exec -T web python manage.py check --deploy --fail-level ERROR
-dc up -d --no-build resource-worker cron archive-worker archive-cleaner
+dc up -d --no-build resource-worker cron archive-worker
 dc ps
 ```
 
 首次启动会建立数据库表、管理员账号和初始数据。若启动失败，先检查日志：
 
 ```bash
-dc logs --tail 100 web gateway resource-worker archive-worker archive-cleaner
+dc logs --tail 100 web gateway resource-worker archive-worker zip-transfer
 ```
 
 服务器构建内存不足时，可改用 [GitHub Actions 构建与镜像发布](deploy/registry-images.md)。该文档中的既有服务器路径和数据卷配置需按自己的部署调整。

@@ -9,7 +9,7 @@ x-backend-service: &backend-service
   restart: unless-stopped
   env_file:
     - ${ENV_FILE:-.env.production}
-  environment:
+  environment: &backend-environment
     DJANGO_SETTINGS_MODULE: settings.settings
     TZ: ${TZ:-Asia/Shanghai}
     DB_HOST: db
@@ -47,6 +47,9 @@ services:
 
   web:
     <<: *backend-service
+    environment:
+      <<: *backend-environment
+      RESOURCE_ARCHIVE_X_ACCEL: "${RESOURCE_ARCHIVE_X_ACCEL:-true}"
     command: >-
       bash -c "python manage.py migrate &&
       python manage.py create_super_user &&
@@ -77,9 +80,9 @@ services:
 
   resource-worker:
     <<: *backend-service
-    command: python manage.py process_resource_upload_tasks --poll-seconds 5
+    command: python scripts/run_resource_worker.py
 
-  archive-worker: &archive-worker
+  archive-worker:
     <<: *backend-service
     command: python manage.py process_resource_archives
     cpus: "${RESOURCE_ARCHIVE_CPU_LIMIT:-0.5}"
@@ -88,11 +91,31 @@ services:
       - archive-cache:/app/archive-cache
       - ${RESOURCE_STORAGE_HOST_PATH:?set RESOURCE_STORAGE_HOST_PATH}:/resource-storage:ro
 
-  archive-cleaner:
-    <<: *archive-worker
-    command: python manage.py clean_resource_archives --watch
+  zip-transfer:
+    build:
+      context: .
+      args:
+        UPLOAD_UID: ${UPLOAD_UID:-10001}
+        UPLOAD_GID: ${UPLOAD_GID:-10001}
+    command: ["/zip-transfer"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 64m
+    volumes:
+      - archive-cache:/app/archive-cache:ro
+    networks: [archive-transfer]
+    healthcheck:
+      test: ["CMD", "/zip-transfer", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
   gateway:
+    environment:
+      SITE_BOOTSTRAP_SHA256: ${SITE_BOOTSTRAP_SHA256:-}
     build:
       context: ../new_nwu_icu_frontend
       dockerfile: Dockerfile
@@ -114,6 +137,7 @@ services:
       timeout: 5s
       retries: 5
     networks:
+      archive-transfer:
       app-network:
       proxy-network:
         aliases:
@@ -124,6 +148,8 @@ volumes:
   pgdata:
 
 networks:
+  archive-transfer:
+    internal: true
   app-network:
   proxy-network:
     external: true

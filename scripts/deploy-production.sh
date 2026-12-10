@@ -98,11 +98,18 @@ fi
 export ENV_FILE="$(realpath --relative-to="${backend_root}" "${env_file}")"
 cd "${backend_root}"
 
-docker compose -p "$project_name" --env-file "${env_file}" -f "${compose_file}" up -d --build
-docker compose -p "$project_name" --env-file "${env_file}" -f "${compose_file}" exec -T web \
+install_compose() {
+  docker compose -p "$project_name" --env-file "${env_file}" -f "${compose_file}" "$@"
+}
+install_compose up -d --build --wait db web zip-transfer
+install_compose exec -T web \
   python manage.py check --deploy --fail-level ERROR
-docker compose -p "$project_name" --env-file "${env_file}" -f "${compose_file}" exec -T resource-worker \
+SITE_BOOTSTRAP_SHA256=$(install_compose exec -T web python manage.py publish_site_bootstrap)
+[[ "$SITE_BOOTSTRAP_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid site bootstrap digest.' >&2; exit 1; }
+export SITE_BOOTSTRAP_SHA256
+install_compose up -d --build --wait gateway cron resource-worker archive-worker
+install_compose exec -T resource-worker \
   test -w /resource-storage
 
-docker compose -p "$project_name" --env-file "${env_file}" -f "${compose_file}" ps
+install_compose ps
 echo "Application containers are ready. Configure/reload OpenResty as described in deploy/openresty.md."

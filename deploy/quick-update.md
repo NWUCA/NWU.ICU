@@ -126,16 +126,18 @@ done
 ```bash
 dc run --rm --no-deps web python manage.py migrate --noinput
 dc run --rm --no-deps web python manage.py collectstatic --noinput
+bash deploy/prepare-site-bootstrap && source ../site-bootstrap.env || exit 1
 
 CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 export CUTOVER_STARTED_AT
+dc up -d --no-deps --no-build --pull never --wait --wait-timeout 120 zip-transfer
 dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web gateway
 dc ps
 python3 deploy/verify-release-http.py
 
 # 先按 release-validation.md 的“后台任务”记录队列基线并检查活动任务。
 # 有活动发布/打包/清理任务时，不直接重建 worker；按 Runbook 排空或采用已确认的中止策略。
-dc up -d --no-deps --no-build --pull never resource-worker cron archive-worker archive-cleaner
+dc up -d --no-deps --no-build --pull never resource-worker cron archive-worker
 ```
 
 管理员、头像、缓存表、学院和学期初始化仅在首次安装或独立维护时执行，普通发布不运行。
@@ -143,6 +145,10 @@ dc up -d --no-deps --no-build --pull never resource-worker cron archive-worker a
 不要执行 `docker compose down`，不要重启 `pgsql`，不要删除 `nwuicu_pgdata`。
 
 ## 6. 验收固定版本
+
+首次升级时，新 override 不再包含旧的 `archive-cleaner`。确认新归档 worker 的定时维护正常后，用旧发布的 Compose 配置仅停止旧 cleaner，保留容器与卷。回滚到旧版本时恢复该服务。不要用 `--remove-orphans`。
+
+重新登录或回滚时加载目标发布的 `site-bootstrap.env`。旧版没有该文件时 unset SITE_BOOTSTRAP_SHA256。站点配置变化后重新生成片段并重建 gateway。核对首页内嵌配置与预期一致，并确认新的页面访问没有触发 Django bootstrap 请求。
 
 完整执行 [发布验收说明](release-validation.md)。HTTP 脚本拒绝重定向，验证响应结构、
 首页引用的 JS/CSS 和只读业务接口；还须核对下载 Range、队列进展与浏览器功能。
@@ -155,9 +161,9 @@ python3 deploy/verify-release-http.py
 
 dc ps
 docker inspect nwuicu-web-1 nwuicu-gateway-1 nwuicu-resource-worker-1 nwuicu-cron-1 \
-  nwuicu-archive-worker-1 nwuicu-archive-cleaner-1 \
+  nwuicu-archive-worker-1 nwuicu-zip-transfer-1 \
   --format '{{.Name}} restarts={{.RestartCount}} health={{if .State.Health}}{{.State.Health.Status}}{{end}} image={{.Config.Image}}'
-dc logs --since "$CUTOVER_STARTED_AT" web gateway resource-worker cron archive-worker archive-cleaner
+dc logs --since "$CUTOVER_STARTED_AT" web gateway resource-worker cron archive-worker zip-transfer
 
 docker exec nwuicu-gateway-1 sh -lc \
   "grep -R -q '$FRONTEND_COMMIT' /usr/share/nginx/html/assets && \

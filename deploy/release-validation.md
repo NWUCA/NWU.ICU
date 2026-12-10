@@ -97,7 +97,7 @@ done
 ```bash
 export BACKEND_IMAGE GATEWAY_IMAGE
 docker inspect nwuicu-web-1 nwuicu-gateway-1 nwuicu-resource-worker-1 nwuicu-cron-1 \
-  nwuicu-archive-worker-1 nwuicu-archive-cleaner-1 | python3 -c '
+  nwuicu-archive-worker-1 nwuicu-zip-transfer-1 | python3 -c '
 import json, os, sys
 containers = json.load(sys.stdin)
 assert len(containers) == 6
@@ -107,7 +107,7 @@ for c in containers:
     assert c["Config"]["Image"] == expected, service + ": wrong image"
     assert c["State"]["Running"], service + ": not running"
     assert not c["State"].get("OOMKilled"), service + ": OOM"
-    if service in ("web", "gateway"):
+    if service in ("web", "gateway", "zip-transfer"):
         assert c["State"]["Health"]["Status"] == "healthy", service
     print(service, c["Id"], "restarts=" + str(c["RestartCount"]))
 '
@@ -148,6 +148,12 @@ PY
 
 ## 下载与持续观察
 
+### 空闲内存与混合负载
+
+比较同一台机器在更新前后相近流量下的数据。记录主机的 `MemAvailable`、`vmstat 1` 的换入换出和 `/proc/pressure/memory`，同时记录 web、投稿 worker、归档 worker 和 ZIP 传输服务的匿名内存与 Swap。文件缓存和进程匿名内存要分开，旧 cleaner 的容器上限也不等于节省量。
+
+投稿队列空闲超过 15 秒后，确认 Django 子进程退出；连续作业期间应复用同一子进程。用隔离测试环境测第一项投稿从入队到领取的时间、两条慢 ZIP 下载时普通 API 的 p95 延迟、第三条 ZIP 的 429 和客户端下载断开后的恢复。生产观察使用已有流量。单次内存采样或单个 200 响应不能用于推算高峰容量。
+
 ### 资料下载验收
 
 使用已知内容且超过 1024 字节的小型测试资料。维护期间通过 `127.0.0.1:18080` 验证本机 gateway，分别传入两个域名的 `Host` 和 `X-Forwarded-Proto: https`。公网恢复后分别通过 `nwu.icu` 和 `api.nwu.icu` 检查。直连 `127.0.0.1:8000` 时，授权成功的普通文件 GET 返回 `X-Accel-Redirect` 头和空正文。
@@ -173,7 +179,7 @@ while :; do
   if (( SECONDS >= OBSERVE_END )); then break; fi
   sleep 30
 done
-dc logs --since "$CUTOVER_STARTED_AT" web gateway resource-worker cron archive-worker archive-cleaner
+dc logs --since "$CUTOVER_STARTED_AT" web gateway resource-worker cron archive-worker zip-transfer
 ```
 
 观察期间出现非预期状态、OOM、重启增长、迁移错误或持续 5xx，判定未通过；保留现场，

@@ -45,7 +45,7 @@ class RegistryComposeTests(unittest.TestCase):
             )
         self.assertEqual(merged['name'], 'nwuicu')
         services = merged['services']
-        for name in ['web', 'cron', 'resource-worker', 'archive-worker', 'archive-cleaner', 'gateway']:
+        for name in ['web', 'cron', 'resource-worker', 'archive-worker', 'zip-transfer', 'gateway']:
             with self.subTest(service=name):
                 self.assertNotIn('build', services[name])
                 self.assertEqual(services[name]['pull_policy'], 'never')
@@ -56,6 +56,16 @@ class RegistryComposeTests(unittest.TestCase):
                 self.assertEqual(services[name]['volumes'], base['services'][name]['volumes'])
                 self.assertEqual(services[name]['networks'], base['services'][name]['networks'])
         self.assertEqual(services['db'], base['services']['db'])
+        transfer = services['zip-transfer']
+        self.assertNotIn('archive-cleaner', services)
+        self.assertEqual(transfer['command'], ['/zip-transfer'])
+        self.assertFalse(transfer.get('ports'))
+        self.assertFalse(transfer.get('environment'))
+        self.assertEqual(set(transfer['networks']), {'archive-transfer'})
+        self.assertTrue(merged['networks']['archive-transfer']['internal'])
+        self.assertTrue(transfer['read_only'])
+        self.assertEqual(len(transfer['volumes']), 1)
+        self.assertTrue(transfer['volumes'][0]['read_only'])
         self.assertEqual(merged['volumes']['pgdata'], {'name': 'nwuicu_pgdata', 'external': True})
         self.assertEqual(merged['volumes']['archive-cache'], base['volumes']['archive-cache'])
         for name, port in [('web', '8000'), ('gateway', '18080')]:

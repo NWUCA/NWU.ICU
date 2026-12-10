@@ -24,7 +24,7 @@ services:
     image: ${BACKEND_IMAGE:?source release-images.env before running Compose}
     pull_policy: never
     build: !reset null
-  archive-cleaner:
+  zip-transfer:
     image: ${BACKEND_IMAGE:?source release-images.env before running Compose}
     pull_policy: never
     build: !reset null

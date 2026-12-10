@@ -1,6 +1,7 @@
 import re
 from urllib.parse import urlencode
 
+from django.conf import settings
 from django.core import signing
 from django.db.models import Q
 from django.http import FileResponse, Http404, HttpResponse, StreamingHttpResponse
@@ -12,6 +13,7 @@ from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
 from utils.utils import return_response
+
 from . import resource_archives as service
 from .resource_browser import stream_range
 from .resource_statistics import record_download
@@ -54,16 +56,23 @@ class ArchiveView(APIView):
 class ArchiveConfigView(ArchiveView):
     def get(self, request):
         c = service.config()
-        return return_response(contents={
-            'max_files': c['max_files'], 'max_bytes': c['max_bytes'],
-            'idle_ttl': c['idle_ttl'], 'queue_limit': c['queue_limit'],
-            'anonymous': not request.user.is_authenticated,
-        })
+        return return_response(
+            contents={
+                'max_files': c['max_files'],
+                'max_bytes': c['max_bytes'],
+                'idle_ttl': c['idle_ttl'],
+                'queue_limit': c['queue_limit'],
+                'anonymous': not request.user.is_authenticated,
+            }
+        )
 
 
 class CreateSerializer(serializers.Serializer):
-    paths = serializers.ListField(child=serializers.CharField(max_length=4096, trim_whitespace=False),
-                                  allow_empty=False, max_length=1000)
+    paths = serializers.ListField(
+        child=serializers.CharField(max_length=4096, trim_whitespace=False),
+        allow_empty=False,
+        max_length=1000,
+    )
     request_key = serializers.UUIDField()
 
 
@@ -73,9 +82,12 @@ class ArchiveListView(ArchiveView):
         # history; short-lived job rows still enforce admission and idempotency.
         raw = request.query_params.get('current', '')
         current = serializers.ListField(child=serializers.UUIDField(), max_length=30).run_validation(
-            raw.split(',') if raw else [])
+            raw.split(',') if raw else []
+        )
         with service.gate():
-            transient = Q(archive__status='failed', archive__message__in=service.SOURCE_CHANGED_MESSAGES)
+            transient = Q(
+                archive__status='failed', archive__message__in=service.SOURCE_CHANGED_MESSAGES
+            )
             receipts = service.owned(request).filter(~transient | Q(pk__in=current))
             receipts = receipts.select_related('archive').order_by('-created_at')[:30]
             return return_response(contents={'tasks': [service.serialize(r) for r in receipts]})
@@ -98,11 +110,15 @@ class ArchiveDetailView(ArchiveView):
 
 class ArchiveCancelView(ArchiveView):
     def post(self, request, receipt_id):
-        return return_response(contents={'task': service.serialize(service.cancel(request, receipt_id))})
+        return return_response(
+            contents={'task': service.serialize(service.cancel(request, receipt_id))}
+        )
 
 
 def ready_receipt(request, receipt_id):
-    receipt = service.owned(request).select_related('archive').filter(pk=receipt_id, cancelled=False).first()
+    receipt = (
+        service.owned(request).select_related('archive').filter(pk=receipt_id, cancelled=False).first()
+    )
     if not receipt:
         raise Http404
     a = receipt.archive
@@ -119,8 +135,9 @@ class ArchiveAuthorizeView(ArchiveView):
             if not service.archive_path(receipt.archive).is_file():
                 raise service.ArchiveError('资料包已被清理，请重新打包。', 'archive_expired', 410)
             service.touch(receipt.archive)
-            token = signing.dumps({'receipt': str(receipt.pk), 'actor': service.identities(request)[0]},
-                                  salt=TICKET_SALT)
+            token = signing.dumps(
+                {'receipt': str(receipt.pk), 'actor': service.identities(request)[0]}, salt=TICKET_SALT
+            )
             # Reuse the unbuffered, uncached file-download proxy location. The
             # generic API proxy may otherwise strip Range when caching is enabled.
             url = f'/api/resources/file/archives/{receipt.pk}/?' + urlencode({'access': token})
@@ -130,8 +147,11 @@ class ArchiveAuthorizeView(ArchiveView):
 class ArchiveDownloadView(ArchiveView):
     def get(self, request, receipt_id):
         try:
-            payload = signing.loads(request.query_params.get('access', ''), salt=TICKET_SALT,
-                                    max_age=service.config()['ticket_ttl'])
+            payload = signing.loads(
+                request.query_params.get('access', ''),
+                salt=TICKET_SALT,
+                max_age=service.config()['ticket_ttl'],
+            )
         except signing.BadSignature as error:
             raise service.ArchiveError('下载链接已失效，请重新选择文件并点击打包下载。', status=403) from error
         if payload != {'receipt': str(receipt_id), 'actor': service.identities(request)[0]}:
@@ -168,8 +188,25 @@ class ArchiveDownloadView(ArchiveView):
                     response = HttpResponse(status=416)
                     response['Content-Range'] = f'bytes */{size}'
                     return response
-                response = StreamingHttpResponse(stream_range(source, start, end - start + 1),
-                                                 status=206, content_type='application/zip')
+            disposition = content_disposition_header(True, service.serialize(receipt)['filename'])
+            # Only a paired gateway advertises this internal handoff. Older gateways
+            # and direct clients keep the existing file-locked streaming path.
+            if (
+                settings.RESOURCE_ARCHIVE_X_ACCEL
+                and request.headers.get('X-NWU-Archive-Transfer') == '1'
+            ):
+                query = urlencode(
+                    {'mtime': int(a.completed_at.timestamp()), 'disposition': disposition}
+                )
+                response = HttpResponse()
+                response['X-Accel-Redirect'] = f'/_protected/archives/{a.pk}.zip?{query}'
+                source.close()
+            elif range_header:
+                response = StreamingHttpResponse(
+                    stream_range(source, start, end - start + 1),
+                    status=206,
+                    content_type='application/zip',
+                )
                 response['Content-Length'] = str(end - start + 1)
                 response['Content-Range'] = f'bytes {start}-{end}/{size}'
                 response._resource_closers.append(source.close)
@@ -177,11 +214,12 @@ class ArchiveDownloadView(ArchiveView):
                 response = FileResponse(source, content_type='application/zip')
             # TTL renewal happens only on explicit authorize/submit, never on HEAD,
             # Range chunks, retries, polling, or replaying a signed download URL.
-            response['Content-Disposition'] = content_disposition_header(True, service.serialize(receipt)['filename'])
-            response['Accept-Ranges'] = 'bytes'
-            response['ETag'] = etag
-            response['Last-Modified'] = modified
-            response['X-Content-Type-Options'] = 'nosniff'
+            if not response.has_header('X-Accel-Redirect'):
+                response['Content-Disposition'] = disposition
+                response['Accept-Ranges'] = 'bytes'
+                response['ETag'] = etag
+                response['Last-Modified'] = modified
+                response['X-Content-Type-Options'] = 'nosniff'
             if request.method == 'GET' and (not range_header or start == 0):
                 for entry in a.manifest:
                     record_download(request, entry['path'])
