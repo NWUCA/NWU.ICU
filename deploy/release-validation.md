@@ -171,6 +171,8 @@ docker logs --since 5m nwuicu-gateway-1 2>/dev/null | grep '^{"event":"resource_
 - 下载位置的结构化访问日志替代该位置的通用访问日志，不记录 URL、路径、票据、原始请求头、IP、UA 或 Referer。Gunicorn 默认脱敏下载访问记录。Nginx 的原生 `error_log` 仍可能含有请求信息，预期限流消息使用 info 级别；不要为日常观察开启 info/debug 或导出原始错误日志。
 - gateway 的 Docker 日志采用 `json-file` 轮转（10 MiB × 3）。外层沿用 1Panel 管理的容器日志驱动。启用前用 `docker inspect --format '{{json .HostConfig.LogConfig}}' 1Panel-openresty-lzym` 检查已有容量上限，若无上限，单独安排变更配置轮转。只统计近期样本，避免在根盘落一份长期全量副本。
 
+对于同时承载多个站点、容器标准输出未配置轮转的 1Panel 实例，可将两个下载 location 的 `access_log` 指向同一个专用 JSONL 文件。文件放在站点可访问目录之外，权限设为 `0600`，只替换日志目的地，保留 `nwu_download` 格式。安装并验证只针对该文件的轮转规则后再启用下载日志。发布记录须列出宿主机文件位置、轮转频率和保留数量。此时从该文件读取外层记录，gateway 继续使用容器日志。
+
 需要统计下载是否发全时，可在后端发布目录运行下面的只读命令。筛选外层日志可以避免把同一响应统计两遍。
 
 ```bash
