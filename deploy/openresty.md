@@ -73,7 +73,12 @@ docker network connect web-proxy <openresty-container-name>
 终止，只保留对应的监听方式即可。若另设直连 Django 的 API 域名，也要在它的公网 `server` 中
 加入相同的 `/admin` 规则。主站日常管理使用 `/manage` 和 `/api/management/`。
 
-将配套前端的 `nginx/zip-download-limit.conf` 挂载到 OpenResty 容器内可读的位置，在 `http` 上下文加载一次。每个提供下载的 HTTPS 域名都使用下面的下载 location 并指向同一个 gateway。这样各域名和两种 ZIP 下载 URL 共用两个并发名额。
+将配套前端的 `nginx/zip-download-limit.conf` 和 `nginx/snippets/download-observation-http.conf` 挂载到 OpenResty 容器内可读的位置，在 `http` 上下文各加载一次。为每个提供资料下载的站点加载同一份[下载 location 模板](openresty-downloads.locations.conf)。模板使用[公网 HSTS 策略](production-runbook.md#公网-hsts)定义的 `$nwuicu_edge_hsts`。当前生产保留模板内的回环上游。下例使用共享 Docker 网络，需在挂载的模板中将 `proxy_pass http://127.0.0.1:18080;` 替换为以下两行。
+
+```nginx
+set $nwuicu_upstream http://nwuicu-gateway:80;
+proxy_pass $nwuicu_upstream;
+```
 
 ```nginx
 server {
@@ -111,20 +116,7 @@ server {
     # 使用 Docker 内置 DNS，gateway 重建并更换 IP 后无需重启 OpenResty。
     resolver 127.0.0.11 valid=30s ipv6=off;
 
-    location ~ ^/api/resources/(file/|archives/[^/]+/download/$) {
-        limit_conn zip_downloads 2;
-        limit_conn_status 429;
-        set $nwuicu_upstream http://nwuicu-gateway:80;
-        proxy_pass $nwuicu_upstream;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_cache off;
-        proxy_buffering off;
-        proxy_read_timeout 300s;
-    }
+    include /etc/openresty/nwuicu/downloads.locations.conf;
 
     location = /api/upload/ {
         client_max_body_size 26m;

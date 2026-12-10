@@ -1,7 +1,9 @@
 from urllib.parse import urlencode
+from uuid import uuid4
 
 from django.conf import settings
 from django.core import signing
+from rest_framework.exceptions import APIException
 
 from utils.throttle import (
     CaptchaRequired,
@@ -14,8 +16,14 @@ from utils.throttle import (
     throttle_cache,
 )
 
-
 TICKET_SALT = 'nwuicu.resource-ticket.v1'
+
+
+class ResourceTicketExpired(APIException):
+    status_code = 403
+    field = 'download'
+    err_code = 'download_ticket_expired'
+    default_detail = '下载链接已过期。请回到资料页，再次点击下载或预览。'
 
 
 def download_gate_enabled():
@@ -24,16 +32,23 @@ def download_gate_enabled():
 
 def _ticket(request, path, inline):
     config = settings.API_RATE_LIMITS['resource_download']
-    return signing.dumps({
-        'actor': actor_identity(request),
-        'path': path,
-        'inline': bool(inline),
-    }, salt=TICKET_SALT, compress=True), config['ticket_ttl']
+    return (
+        signing.dumps(
+            {
+                'actor': actor_identity(request),
+                'path': path,
+                'inline': bool(inline),
+            },
+            salt=TICKET_SALT,
+            compress=True,
+        ),
+        config['ticket_ttl'],
+    )
 
 
 def authorize_resource(request, path, inline=False):
     config = settings.API_RATE_LIMITS['resource_download']
-    query = {'path': path}
+    query = {'path': path, 'dl': uuid4().hex}
     if inline:
         query['inline'] = '1'
     if not config['enabled']:
@@ -66,17 +81,21 @@ def require_resource_ticket(request, path, inline=False):
     config = settings.API_RATE_LIMITS['resource_download']
     if not config['enabled']:
         return
+    token = request.query_params.get('access', '')
+    expected = {'actor': actor_identity(request), 'path': path, 'inline': bool(inline)}
     try:
         payload = signing.loads(
-            request.query_params.get('access', ''),
+            token,
             salt=TICKET_SALT,
             max_age=config['ticket_ttl'],
         )
+    except signing.SignatureExpired as error:
+        # Only distinguish expiry for the owner and original file/mode.
+        # Both branches reject the request; an expired claim can never authorize a Range.
+        if signing.loads(token, salt=TICKET_SALT) == expected:
+            raise ResourceTicketExpired() from error
+        raise CaptchaRequired('resource_download') from error
     except signing.BadSignature as error:
         raise CaptchaRequired('resource_download') from error
-    if (
-        payload.get('actor') != actor_identity(request)
-        or payload.get('path') != path
-        or payload.get('inline') != bool(inline)
-    ):
+    if payload != expected:
         raise CaptchaRequired('resource_download')

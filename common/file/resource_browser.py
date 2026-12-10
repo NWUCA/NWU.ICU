@@ -16,6 +16,7 @@ from rest_framework.views import APIView
 
 from utils.utils import return_response
 
+from .download_trace import TRACE_HEADER, download_trace
 from .resource_access import ResourceAccess
 from .resource_directories import (
     ResourceDirectoryCacheError,
@@ -373,6 +374,9 @@ class ResourceFileView(APIView):
         )
         modified = http_date(stat.st_mtime)
         etag = f'"{stat.st_mtime_ns:x}-{size:x}"'
+        trace = download_trace(
+            request, kind='preview' if inline else 'attachment', resource=path, version=etag
+        )
         range_header = request.headers.get('Range', '')
         if request.headers.get('If-Range', etag) not in {etag, modified}:
             range_header = ''
@@ -390,10 +394,13 @@ class ResourceFileView(APIView):
             except ValueError:
                 response = HttpResponse(status=416)
                 response['Content-Range'] = f'bytes */{size}'
+                response[TRACE_HEADER] = trace
                 return response
         if settings.RESOURCE_DOWNLOAD_X_ACCEL:
             response = HttpResponse(content_type=content_type)
-            response['X-Accel-Redirect'] = '/_protected/resources' + quote(path, safe='/')
+            response[
+                'X-Accel-Redirect'
+            ] = f'/_protected/resources{quote(path, safe="/")}?nwu_trace={trace}'
         else:
             try:
                 source = target.open('rb')
@@ -410,6 +417,8 @@ class ResourceFileView(APIView):
             else:
                 response = FileResponse(source, content_type=content_type)
         response['Content-Disposition'] = content_disposition_header(not inline, target.name)
+        if not response.has_header('X-Accel-Redirect'):
+            response[TRACE_HEADER] = trace
         response['Accept-Ranges'] = 'bytes'
         response['Last-Modified'] = modified
         response['ETag'] = etag

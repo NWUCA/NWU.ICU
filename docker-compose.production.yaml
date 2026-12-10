@@ -114,6 +114,11 @@ services:
       retries: 3
 
   gateway:
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       SITE_BOOTSTRAP_SHA256: ${SITE_BOOTSTRAP_SHA256:-}
     build:

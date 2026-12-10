@@ -103,6 +103,7 @@ class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
             location = urlsplit(response['X-Accel-Redirect'])
             self.assertEqual(location.path, f'/_protected/archives/{receipt.archive.pk}.zip')
             self.assertIn('disposition=attachment', location.query)
+            self.assertRegex(location.query, r'(?:^|&)nwu_trace=1[0-9a-f]{31}(?:&|$)')
             self.assertNotIn('access=', location.query)
             record.assert_not_called()
             self.assertEqual(
@@ -118,6 +119,7 @@ class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
         denied = self.view(ArchiveDownloadView, receipt, browser='other', url=url, **header)
         self.assertEqual(denied.status_code, 404)
         self.assertFalse(denied.has_header('X-Accel-Redirect'))
+        self.assertFalse(denied.has_header('X-NWU-Download-Trace'))
 
     def test_idle_poll_only_checks_for_queued_jobs(self):
         with self.assertNumQueries(1), patch.object(s, 'gate', side_effect=AssertionError):

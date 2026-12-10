@@ -154,6 +154,33 @@ PY
 
 投稿队列空闲超过 15 秒后，确认 Django 子进程退出；连续作业期间应复用同一子进程。用隔离测试环境测第一项投稿从入队到领取的时间、两条慢 ZIP 下载时普通 API 的 p95 延迟、第三条 ZIP 的 429 和客户端下载断开后的恢复。生产观察使用已有流量。单次内存采样或单个 200 响应不能用于推算高峰容量。
 
+### 下载记录与轮转
+
+内外层下载位置使用 JSON 访问日志，输出到各自容器的标准输出。两层都安装[下载网关配置](openresty.md)后再核对。外层变更按首次配置或专项变更执行，先备份两份站点配置，检查 `openresty -t` 后再受控重载。日常应用发布仍保持 OpenResty 不变。回滚外层配置时一并恢复站点模板和 `http` 级 include。
+
+在授权的测试下载后，可只查看已脱敏的记录。下面的命令在服务器运行，错误流不进入管道。
+
+```bash
+docker logs --since 5m 1Panel-openresty-lzym 2>/dev/null | grep '^{"event":"resource_download"' | tail -5
+docker logs --since 5m nwuicu-gateway-1 2>/dev/null | grep '^{"event":"resource_download"' | tail -5
+```
+
+- 外层记录的 `layer=edge` 表示已向客户端发送的数据。内层记录 `layer=gateway` 用于定位差异。内层为每条请求生成独立的 `request_id`，外层从上游响应取得相同标识，并在公网响应中去掉两个内部观测头。外层直接拒绝请求或未收到响应头时使用自己的标识，可能没有配对记录。不要把两层字节数相加。
+- 用 `mode` 区分预览、附件与 ZIP。观察 206 时，将 `body_bytes_sent` 与**该段**的 `content_length` 对照，并检查 `response_range` 的起止与文件总长。HEAD 不传正文，响应缺少声明长度、分块编码或版本不确定时，不推断文件完整。两层下载代理关闭动态 gzip。`completion=OK` 是 Nginx 的请求完成标记，不能证明用户保存成功。
+- 短期 `trace` 与授权分离。由浏览器点击或 ZIP 领取记录产生的关联标识才适合做跨段观察。合并同一文件版本的区间时去除重叠部分。缺少可靠标识的旧链接、超出关联时间窗口的后续请求和无法确认版本的响应均保留为未知。
+- 下载位置的结构化访问日志替代该位置的通用访问日志，不记录 URL、路径、票据、原始请求头、IP、UA 或 Referer。Gunicorn 默认脱敏下载访问记录。Nginx 的原生 `error_log` 仍可能含有请求信息，预期限流消息使用 info 级别；不要为日常观察开启 info/debug 或导出原始错误日志。
+- gateway 的 Docker 日志采用 `json-file` 轮转（10 MiB × 3）。外层沿用 1Panel 管理的容器日志驱动。启用前用 `docker inspect --format '{{json .HostConfig.LogConfig}}' 1Panel-openresty-lzym` 检查已有容量上限，若无上限，单独安排变更配置轮转。只统计近期样本，避免在根盘落一份长期全量副本。
+
+需要统计下载是否发全时，可在后端发布目录运行下面的只读命令。筛选外层日志可以避免把同一响应统计两遍。
+
+```bash
+docker logs --since 6h 1Panel-openresty-lzym 2>/dev/null | python3 deploy/download_report.py
+```
+
+`whole_response` 表示单个响应按声明长度发全。`complete_segment` 只表示一段发全。对于带点击标识的附件、预览或同一领取记录的 ZIP，脚本按版本与总长合并区间。连接中断时只计该响应实际发出的前缀，再与后续 206 的范围核对。覆盖从首字节到末字节才计入 `full_byte_coverage_*`。这仍然不能证明浏览器已保存文件。授权前的 429 可以计数，但不能凭时间猜测它和某个后续成功请求属于同一个人。
+
+关联标识每 6 小时更换，跨窗口时留为未知。旧链接没有点击标识时，`trace` 以 0 开头，只能帮助对照同一浏览器、文件版本和用途在窗口内的多次请求，不参与跨段完整判断。脚本不启动常驻进程；超过 `--max-groups`（默认 8192）或单组 256 个不连续区间时，会报告未能汇总的记录。可在运维工作站缩短时间窗分批核查。
+
 ### 资料下载验收
 
 使用已知内容且超过 1024 字节的小型测试资料。维护期间通过 `127.0.0.1:18080` 验证本机 gateway，分别传入两个域名的 `Host` 和 `X-Forwarded-Proto: https`。公网恢复后分别通过 `nwu.icu` 和 `api.nwu.icu` 检查。直连 `127.0.0.1:8000` 时，授权成功的普通文件 GET 返回 `X-Accel-Redirect` 头和空正文。

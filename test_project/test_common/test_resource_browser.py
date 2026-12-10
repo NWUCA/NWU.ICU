@@ -255,6 +255,7 @@ class ResourceBrowserTests(TestCase):
             self.assertEqual(authorize.status_code, 200)
             parsed = urlparse(authorize.data['contents']['url'])
             query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+            self.assertRegex(query['dl'], r'^[0-9a-f]{32}$')
 
             response = ResourceFileView.as_view()(
                 self.factory.get(
@@ -280,6 +281,26 @@ class ResourceBrowserTests(TestCase):
                 )
             )
             self.assertEqual(repeated.status_code, 200)
+
+    def test_expired_ticket_gives_reauthorization_hint_without_serving_the_range(self):
+        config = deepcopy(settings.API_RATE_LIMITS)
+        config['resource_download'].update(enabled=True, ticket_ttl=1)
+        path = '/课程.2026/试卷 #1%.pdf'
+        with override_settings(API_RATE_LIMITS=config, RESOURCE_DOWNLOAD_X_ACCEL=True):
+            with patch('django.core.signing.TimestampSigner.timestamp', return_value='1'):
+                auth = ResourceFileAuthorizeView.as_view()(
+                    self.factory.post('/api/resources/file/authorize/', {'path': path}, format='json')
+                )
+            url = auth.data['contents']['url']
+            response = ResourceFileView.as_view()(self.factory.get(url, HTTP_RANGE='bytes=1-'))
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.data['errors'][0]['err_code'], 'download_ticket_expired')
+            self.assertNotIn('Retry-After', response)
+            self.assertNotIn('X-Accel-Redirect', response)
+            self.assertNotIn('X-NWU-Download-Trace', response)
+            wrong_browser = self.factory.get(url, HTTP_RANGE='bytes=1-')
+            wrong_browser.nwu_browser_id = 'another-browser'
+            self.assertEqual(ResourceFileView.as_view()(wrong_browser).status_code, 429)
 
     def test_enabled_download_gate_requires_captcha_for_extra_allowance(self):
         (self.root / '第二份资料.txt').write_text('second', encoding='utf-8')
@@ -422,7 +443,9 @@ class ResourceBrowserTests(TestCase):
             response = self.download(path, inline='1', HTTP_RANGE='bytes=2-5')
         self.assertFalse(response.streaming)
         self.assertEqual(response.content, b'')
-        self.assertEqual(response['X-Accel-Redirect'], '/_protected/resources' + quote(path))
+        redirect = urlparse(response['X-Accel-Redirect'])
+        self.assertEqual(redirect.path, '/_protected/resources' + quote(path))
+        self.assertRegex(redirect.query, r'^nwu_trace=0[0-9a-f]{31}$')
         self.assertTrue(response['Content-Disposition'].startswith('inline'))
         invalid = self.download(path, HTTP_RANGE='bytes=10-')
         self.assertEqual(invalid.status_code, 416)

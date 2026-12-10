@@ -15,6 +15,7 @@ from rest_framework.views import APIView
 from utils.utils import return_response
 
 from . import resource_archives as service
+from .download_trace import TRACE_HEADER, download_trace
 from .resource_browser import stream_range
 from .resource_statistics import record_download
 
@@ -153,7 +154,7 @@ class ArchiveDownloadView(ArchiveView):
                 max_age=service.config()['ticket_ttl'],
             )
         except signing.BadSignature as error:
-            raise service.ArchiveError('下载链接已失效，请重新选择文件并点击打包下载。', status=403) from error
+            raise service.ArchiveError('下载链接已失效，请回到资料包列表再次点击“下载 ZIP”。', status=403) from error
         if payload != {'receipt': str(receipt_id), 'actor': service.identities(request)[0]}:
             raise Http404
         with service.gate():
@@ -169,6 +170,9 @@ class ArchiveDownloadView(ArchiveView):
         try:
             size = a.zip_bytes
             etag = f'"{a.pk}"'
+            trace = download_trace(
+                request, kind='zip', resource=str(receipt.pk), version=etag, receipt=True
+            )
             modified = http_date(a.completed_at.timestamp())
             range_header = request.headers.get('Range', '')
             if request.headers.get('If-Range', etag) not in (etag, modified):
@@ -187,6 +191,7 @@ class ArchiveDownloadView(ArchiveView):
                     source.close()
                     response = HttpResponse(status=416)
                     response['Content-Range'] = f'bytes */{size}'
+                    response[TRACE_HEADER] = trace
                     return response
             disposition = content_disposition_header(True, service.serialize(receipt)['filename'])
             # Only a paired gateway advertises this internal handoff. Older gateways
@@ -196,7 +201,11 @@ class ArchiveDownloadView(ArchiveView):
                 and request.headers.get('X-NWU-Archive-Transfer') == '1'
             ):
                 query = urlencode(
-                    {'mtime': int(a.completed_at.timestamp()), 'disposition': disposition}
+                    {
+                        'mtime': int(a.completed_at.timestamp()),
+                        'disposition': disposition,
+                        'nwu_trace': trace,
+                    }
                 )
                 response = HttpResponse()
                 response['X-Accel-Redirect'] = f'/_protected/archives/{a.pk}.zip?{query}'
@@ -215,6 +224,7 @@ class ArchiveDownloadView(ArchiveView):
             # TTL renewal happens only on explicit authorize/submit, never on HEAD,
             # Range chunks, retries, polling, or replaying a signed download URL.
             if not response.has_header('X-Accel-Redirect'):
+                response[TRACE_HEADER] = trace
                 response['Content-Disposition'] = disposition
                 response['Accept-Ranges'] = 'bytes'
                 response['ETag'] = etag
