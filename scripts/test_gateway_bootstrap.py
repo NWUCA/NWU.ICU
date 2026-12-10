@@ -2,6 +2,7 @@
 
 Run after pnpm build, using Python and Docker inside WSL/Linux.
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -28,6 +29,17 @@ class GatewayBootstrapTests(unittest.TestCase):
         directory = Path(self.temp.name)
         self.state = directory / 'state.json'
         self.set_state('ok', 'Campus A')
+        static = directory / 'static'
+        self.fragments = static / '.site-bootstrap'
+        self.fragments.mkdir(parents=True)
+        fragment = b'<script id="site-config-bootstrap" type="application/json">{"site_name":"Static Campus"}</script>'
+        self.digest = hashlib.sha256(fragment).hexdigest()
+        self.published = self.fragments / (self.digest + '.html')
+        self.published.write_bytes(fragment)
+        # Docker executes executable scripts from this directory during startup.
+        entrypoint = directory / '40-site-bootstrap.sh'
+        entrypoint.write_bytes((ROOT / 'nginx/40-site-bootstrap.sh').read_bytes())
+        entrypoint.chmod(0o755)
         resources = directory / 'resources'
         resources.mkdir(mode=0o755)
         (resources / 'example.txt').write_bytes(b'0123456789')
@@ -81,6 +93,10 @@ ThreadingHTTPServer(('0.0.0.0', 8000), Handler).serve_forever()
                     'python:3.11-slim', 'python', '/fixture/server.py')
         self.docker('run', '-d', '--name', self.gateway, '--network', self.network,
                     '--network-alias', 'gateway',
+                    '-e', 'SITE_BOOTSTRAP_SHA256=' + (
+                        self.digest if self._testMethodName == 'test_static_release_fragment' else ''),
+                    '-v', f'{static}:/srv/django-static:ro',
+                    '-v', f'{entrypoint}:/docker-entrypoint.d/40-site-bootstrap.sh:ro',
                     '-v', f'{ROOT / "dist"}:/usr/share/nginx/html:ro',
                     '-v', f'{ROOT / "nginx/default.conf"}:/etc/nginx/conf.d/default.conf:ro',
                     '-v', f'{ROOT / "nginx/snippets"}:/etc/nginx/snippets:ro',
@@ -125,6 +141,28 @@ print(json.dumps({'status': response.status, 'headers': headers, 'body': respons
         self.assertEqual(headers.get('X-Content-Type-Options'), ['nosniff'])
         self.assertEqual(headers.get('X-Frame-Options'), [frame_options])
         self.assertEqual(headers.get('Referrer-Policy'), ['no-referrer'])
+
+    def test_static_release_fragment(self):
+        self.set_state('error')
+        for url in ('/', '/review/course', '/manage', '/manage/files'):
+            response = self.request(url)
+            self.assertEqual(response['status'], 200)
+            self.assertIn('Static Campus', response['body'])
+            self.assertEqual(response['body'].count('id="site-config-bootstrap"'), 1)
+            self.assertIn('no-store', response['headers']['Cache-Control'])
+        self.assertNotIn('bootstrap-request', self.docker('logs', self.web))
+        self.assertEqual(self.request('/static/.site-bootstrap/' + self.published.name)['status'], 404)
+        self.assertNotIn('Static Campus', self.request('/_site/bootstrap')['body'])
+        self.set_state('ok', 'Live Fallback')
+        # Simulate starts with a stale configuration, a missing file and a bad key.
+        self.published.write_text('SHOULD_NEVER_BE_INSERTED')
+        for digest in (self.digest, '0' * 64, '../not-a-digest'):
+            self.docker('exec', '-e', 'SITE_BOOTSTRAP_SHA256=' + digest, self.gateway,
+                        '/docker-entrypoint.d/40-site-bootstrap.sh')
+            body = self.request('/')['body']
+            self.assertIn('Live Fallback', body)
+            self.assertNotIn('Static Campus', body)
+            self.assertNotIn('SHOULD_NEVER_BE_INSERTED', body)
 
     def test_security_headers_on_static_proxied_and_error_responses(self):
         asset = next((ROOT / 'dist/assets').glob('*.css'))

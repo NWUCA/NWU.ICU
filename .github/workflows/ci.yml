@@ -92,6 +92,19 @@ jobs:
           repository="ghcr.io/${GITHUB_REPOSITORY,,}"
           image="$repository:sha-$FRONTEND_COMMIT-backend-$BACKEND_COMMIT"
           printf 'backend_image=%s\nimage=%s\n' "$backend_image" "$image" >> "$GITHUB_OUTPUT"
+      - name: Verify ZIP transfers with the paired backend
+        env:
+          ZIP_TRANSFER_TEST_IMAGE: ${{ steps.release.outputs.backend_image }}
+        run: |
+          set -euo pipefail
+          helper=$(docker run --rm --entrypoint sh "$ZIP_TRANSFER_TEST_IMAGE" -c 'if test -x /zip-transfer; then echo present; else echo legacy; fi')
+          if [ "$helper" = present ]; then
+            python3 scripts/zip-transfer/gateway_integration.py
+          elif [ "$helper" = legacy ]; then
+            echo 'This backend predates the ZIP transfer helper and streams downloads in Django.'
+          else
+            exit 1
+          fi
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build and publish gateway
