@@ -126,6 +126,7 @@ class TestObservation(unittest.TestCase):
                     if status==206:
                         self.assertEqual((data,row["content_length"],row["response_range"]), (b"cdef","4","bytes 2-5/10"))
                     if target==self.edge:
+                        self.assertEqual(h.get_all("Strict-Transport-Security"), ["max-age=31536000"])
                         pair=[r for r in self.records(self.gateway) if r["request_id"]==row["request_id"]]
                         self.assertEqual(len(pair),1)
                         self.assertEqual((row['layer'],pair[0]['layer'],pair[0]['trace']),("edge","gateway",expected_trace))

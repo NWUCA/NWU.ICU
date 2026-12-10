@@ -39,6 +39,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             elif "compat=1" in uri.query:
                 self.send_response(200)
+                self.send_header("Strict-Transport-Security", "max-age=60")
                 self.send_header("X-NWU-Download-Trace", TRACE)
                 self.send_header("Content-Disposition", 'attachment; filename="private-fixture.pdf"')
                 self.send_header("Content-Length", "10")
