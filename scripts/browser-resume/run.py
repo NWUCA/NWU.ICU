@@ -62,7 +62,9 @@ def run(backend, legacy_expiry=False):
                             + ("    image: " + json.dumps(os.environ["RESUME_TEST_BACKEND_IMAGE"]) + "\n"
                                if os.getenv("RESUME_TEST_BACKEND_IMAGE") else "")
                             + "    environment: " + json.dumps(settings) + "\n"
-                            + "    volumes: " + json.dumps([str(resources) + ":/fixture:ro"]) + "\n"
+                            # The test service normally mounts the host checkout over /app.
+                            # Use the image's own code and its app-owned log/data directories.
+                            + "    volumes: !override " + json.dumps([str(resources) + ":/fixture:ro"]) + "\n"
                             + "    networks:\n      app-network:\n        aliases: [web]\n")
         env = {**os.environ, "ENV_FILE": ".env.test", "RESOURCE_STORAGE_HOST_PATH": str(resources)}
         dc = ["docker", "compose", "--env-file", ".env.test", "-p", suite, "-f", "docker-compose.yaml",
@@ -83,15 +85,20 @@ def run(backend, legacy_expiry=False):
                     "-v", f"{NGINX}/snippets:/etc/nginx/snippets:ro",
                     os.getenv("GATEWAY_TEST_IMAGE", "nginx:1.30.7-alpine"))
             port = command("docker", "port", gateway, "80/tcp").rsplit(":", 1)[1]
+            last = "no response"
             for _ in range(180):
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/user/csrf/", timeout=2) as res:
                         if json.load(res)["contents"]["csrf_token"]:
                             break
-                except (OSError, ValueError):
+                except (OSError, ValueError) as error:
+                    last = str(getattr(error, "code", type(error).__name__))
+                    if subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", web],
+                                      capture_output=True, text=True).stdout.strip() != "true":
+                        raise RuntimeError("Isolated Django exited before its first CSRF response.") from None
                     time.sleep(.5)
             else:
-                raise RuntimeError("Isolated backend did not become ready; check fixture settings.")
+                raise RuntimeError(f"Isolated backend did not become ready (last probe: {last}).")
             subprocess.run([node, "--experimental-websocket", driver, port, expected, str(SIZE), str(TTL),
                             "legacy" if legacy_expiry else "current"], check=True)
         finally:

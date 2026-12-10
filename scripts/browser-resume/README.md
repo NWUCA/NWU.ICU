@@ -20,7 +20,7 @@ python3 scripts/browser-resume/run.py
 RESUME_TEST_NODE='/mnt/c/Program Files/nodejs/node.exe' python3 scripts/browser-resume/run.py
 ```
 
-可用 `CHROME_BIN` 指定浏览器可执行文件。如果本地已经有包含项目依赖的测试后端镜像，可通过 `RESUME_TEST_BACKEND_IMAGE` 复用。测试使用唯一 Compose 项目名和 `.env.test`，不发布数据库端口。结束时停止本次测试的数据库，保留测试卷；默认开发栈不参与测试。
+可用 `CHROME_BIN` 指定浏览器可执行文件。如果本地已有包含目标后端代码的镜像，可通过 `RESUME_TEST_BACKEND_IMAGE` 复用。Django 直接使用镜像内的代码和日志目录，合成附件以只读方式挂载。测试使用唯一 Compose 项目名和 `.env.test`，不发布数据库端口。结束时停止本次测试的数据库，保留测试卷；默认开发栈不参与测试。
 
 配对旧版后端时，`--legacy-expiry` 将过期响应的断言切换为旧接口的 429 和 `captcha_required`。新后端保持默认的严格检查。
 

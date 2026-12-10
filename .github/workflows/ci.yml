@@ -119,7 +119,7 @@ jobs:
           RESUME_TEST_BACKEND_IMAGE: ${{ steps.release.outputs.backend_image }}
         run: |
           set -euo pipefail
-          # Match the real Django code mounted by its isolated test Compose service to the image.
+          # Match the Compose definitions to the image. Django runs from the paired image.
           fixture_backend="$RUNNER_TEMP/attachment-resume-backend"
           git init -q "$fixture_backend"
           git -C "$fixture_backend" fetch -q --depth=1 "$BACKEND_SOURCE" "$BACKEND_COMMIT"
