@@ -123,7 +123,7 @@ import AppPageLayout from '@/components/layout/AppPageLayout.vue'
 import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import ResourceArchivePanel from '@/components/disk/ResourceArchivePanel.vue'
 import { useResourceArchives } from '@/lib/useResourceArchives'
-import { formatResourceSize, renderResourceReadme, resourceFileUrl, resourcePageUrl, resourceMetadata, takeResourceBootstrap, type ResourceContents, type ResourceEntry } from '@/lib/resourceBrowser'
+import { formatResourceSize, newResourceTransferUrl, renderResourceReadme, resourcePageUrl, resourceMetadata, takeResourceBootstrap, type ResourceContents, type ResourceEntry } from '@/lib/resourceBrowser'
 import { setPageMetadata } from '@/lib/pageMetadata'
 import { api } from '@/lib/requests'
 import { useShadcnToast } from '@/lib/useShadcnToast'
@@ -264,7 +264,7 @@ async function loadContents() {
       try {
         const previewUrl = data.download_gate_enabled
           ? await authorizedResourceUrl(data.path, true)
-          : resourceFileUrl(data.path, true)
+          : newResourceTransferUrl(data.path, true)
         if (version !== loadVersion) return
         imagePreviewUrl.value = previewUrl
       } catch {
@@ -342,7 +342,7 @@ async function openResource(path: string, inline: boolean) {
   try {
     const url = contents.value?.download_gate_enabled
       ? await authorizedResourceUrl(path, inline)
-      : resourceFileUrl(path, inline)
+      : newResourceTransferUrl(path, inline)
     if (previewWindow) previewWindow.location.href = url
     else window.location.assign(url)
   } catch (cause) {

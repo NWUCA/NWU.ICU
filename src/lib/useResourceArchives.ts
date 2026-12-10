@@ -116,16 +116,16 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
   }
   async function download(task: ArchiveTask) {
     if (state.busy) return
-    state.busy = true; state.error = ''
+    state.busy = true; state.error = ''; state.message = ''
     try {
       const response = await api.post({ url: '/api/resources/archives/:id/authorize/', params: { id: task.id } })
-      if (response.status !== 200) throw new Error(response.errors?.[0]?.err_msg || '下载授权失败，请重新打包。')
+      if (response.status !== 200) throw new Error(response.errors?.[0]?.err_msg || '下载授权失败，请刷新资料包状态后重试。')
       revision++
       const link = document.createElement('a')
       link.href = response.content.url; link.download = task.filename
       document.body.appendChild(link); link.click(); link.remove()
       state.tasks = state.tasks.map(t => t.id === task.id ? response.content.task : t)
-      state.message = '已发起下载，请查看浏览器下载记录。'
+      state.message = '已发起下载，请查看浏览器下载记录。若提示下载名额已满，15 秒后再点“下载 ZIP”，无需重新打包。'
     } catch (error) { fail(error) }
     finally { state.busy = false }
   }

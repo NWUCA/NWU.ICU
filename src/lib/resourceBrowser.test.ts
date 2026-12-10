@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { renderResourceReadme, resourceFileUrl, resourcePageUrl } from './resourceBrowser'
+import { newResourceTransferUrl, renderResourceReadme, resourceFileUrl, resourcePageUrl } from './resourceBrowser'
 
 describe('resource URLs and Markdown', () => {
+  it('keeps each native download action separate without changing the shared resource URL', () => {
+    const path = '/课程/A #1.pdf'
+    const first = new URL(newResourceTransferUrl(path), 'https://nwu.icu')
+    const second = new URL(newResourceTransferUrl(path), first)
+    expect(first.searchParams.get('path')).toBe(path)
+    expect(first.searchParams.get('dl')).toMatch(/^[a-f0-9]{32}$/)
+    expect(second.searchParams.get('dl')).not.toBe(first.searchParams.get('dl'))
+    expect(resourceFileUrl(path)).not.toContain('&dl=')
+  })
   it('round-trips Chinese filenames with hashes, percent signs and ampersands', () => {
     const path = '/课程.2026/试卷 #1% &答案.pdf'
     expect(decodeURIComponent(resourcePageUrl(path).slice(5))).toBe(path)

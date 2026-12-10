@@ -37,6 +37,12 @@ export function takeResourceBootstrap(path: string): ResourceContents | undefine
 }
 export const resourceFileUrl = (path: string, inline = false) =>
   `/api/resources/file/?${new URLSearchParams({ path, ...(inline ? { inline: '1' } : {}) })}`
+// Generate once when handing the URL to the browser. Native Range requests reuse it.
+export function newResourceTransferUrl(path: string, inline = false) {
+  const url = resourceFileUrl(path, inline)
+  const nonce = globalThis.crypto?.randomUUID?.().replaceAll('-', '')
+  return nonce ? `${url}&dl=${nonce}` : url
+}
 export const formatResourceSize = (size: number | null) => {
   if (size === null) return '—'
   if (size === 0) return '0 B'

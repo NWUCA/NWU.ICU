@@ -177,16 +177,34 @@ describe('mobile archive flow', () => {
     await refresh
     expect(control.state.tasks.some(t => t.transient)).toBe(false)
   })
-  it('hands a signed URL to the browser without allocating a ZIP Blob', async () => {
-    mount()
-    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+  it('lets the browser download and manually retry the same ready archive with a fresh ticket', async () => {
+    mount(true)
+    const handoffs: string[] = []
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      handoffs.push(this.href)
+    })
     const ready = task('ready')
     control.state.tasks = [ready]
-    mocks.post.mockResolvedValue(ok({ url: '/api/resources/archives/receipt/download/?access=secret', task: ready }))
-    await control.download(ready)
+    control.state.panel = true
+    await flush()
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+    const retry = Array.from(dialog.querySelectorAll('button')).find(button => button.textContent?.includes('下载 ZIP'))!
+    mocks.post.mockResolvedValueOnce(ok({ url: '/api/resources/archives/receipt/download/?access=first', task: ready }))
+      .mockResolvedValueOnce(ok({ url: '/api/resources/archives/receipt/download/?access=second', task: ready }))
+    retry.click(); await flush()
     expect(click).toHaveBeenCalledOnce()
     expect(control.state.message).toContain('已发起下载')
+    expect(dialog.textContent).toContain('无需重新打包')
     expect(control.state.message).not.toContain('下载完成')
+    await vi.advanceTimersByTimeAsync(15000)
+    expect(mocks.post).toHaveBeenCalledTimes(1)
+    retry.click(); await flush()
+    expect(mocks.post.mock.calls.map(([args]) => args)).toEqual(Array(2).fill({
+      url: '/api/resources/archives/:id/authorize/', params: { id: ready.id },
+    }))
+    expect(handoffs).toEqual([
+      expect.stringContaining('access=first'), expect.stringContaining('access=second'),
+    ])
   })
   it('retains selected files when a queued task is cancelled', async () => {
     mount(); await control.startSelection(); control.toggle(file('a'))

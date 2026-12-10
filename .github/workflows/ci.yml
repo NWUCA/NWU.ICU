@@ -45,6 +45,8 @@ jobs:
         run: pnpm build
       - name: Verify gateway configuration bootstrap
         run: python3 scripts/test_gateway_bootstrap.py
+      - name: Verify download access records in the gateway
+        run: python3 scripts/test_download_observation.py
 
   publish:
     name: Publish gateway image for a fixed backend
@@ -100,11 +102,34 @@ jobs:
           helper=$(docker run --rm --entrypoint sh "$ZIP_TRANSFER_TEST_IMAGE" -c 'if test -x /zip-transfer; then echo present; else echo legacy; fi')
           if [ "$helper" = present ]; then
             python3 scripts/zip-transfer/gateway_integration.py
+            if docker run --rm --entrypoint test "$ZIP_TRANSFER_TEST_IMAGE" -f /app/common/file/download_trace.py; then
+              export NWU_EDGE_DOWNLOAD_CONF="$RUNNER_TEMP/openresty-downloads.locations.conf"
+              docker run --rm --entrypoint cat "$ZIP_TRANSFER_TEST_IMAGE" /app/deploy/openresty-downloads.locations.conf > "$NWU_EDGE_DOWNLOAD_CONF"
+              python3 scripts/test_download_observation.py
+            fi
           elif [ "$helper" = legacy ]; then
             echo 'This backend predates the ZIP transfer helper and streams downloads in Django.'
           else
             exit 1
           fi
+      - name: Resume an interrupted attachment in real Chromium
+        env:
+          BACKEND_COMMIT: ${{ inputs.backend_commit }}
+          BACKEND_SOURCE: ${{ steps.release.outputs.backend_source }}
+          RESUME_TEST_BACKEND_IMAGE: ${{ steps.release.outputs.backend_image }}
+        run: |
+          set -euo pipefail
+          # Match the real Django code mounted by its isolated test Compose service to the image.
+          fixture_backend="$RUNNER_TEMP/attachment-resume-backend"
+          git init -q "$fixture_backend"
+          git -C "$fixture_backend" fetch -q --depth=1 "$BACKEND_SOURCE" "$BACKEND_COMMIT"
+          git -C "$fixture_backend" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$fixture_backend" rev-parse HEAD)" = "$BACKEND_COMMIT"
+          args=(--backend "$fixture_backend")
+          if ! grep -Fq 'class ResourceTicketExpired(' "$fixture_backend/common/file/resource_limits.py"; then
+            args+=(--legacy-expiry)
+          fi
+          python3 scripts/browser-resume/run.py "${args[@]}"
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build and publish gateway

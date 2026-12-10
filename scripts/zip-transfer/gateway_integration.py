@@ -99,6 +99,7 @@ class GatewayTest(unittest.TestCase):
             with self.subTest(method=method, request=request):
                 actual, headers, body = self.fetch(method, path + '?access=valid', **request)
                 self.assertEqual((actual, body), (status, expected))
+                self.assertIsNone(headers.get('Retry-After'))
                 for field, value in [('Cache-Control', 'private, no-store'), ('X-Content-Type-Options', 'nosniff'),
                                      ('Referrer-Policy', 'no-referrer'), ('Content-Range', span)]:
                     self.assertEqual(headers.get_all(field), [value] if value else None, field)
@@ -127,7 +128,26 @@ class GatewayTest(unittest.TestCase):
             with self.archive.open('rb') as source:
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(source, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertEqual(self.fetch('GET', PUBLIC + '?access=valid', Range='bytes=0-0')[0], 429)
+            status, headers, body = self.fetch('GET', PUBLIC + '?access=valid', Range='bytes=0-0')
+            self.assertEqual(status, 429)
+            self.assertEqual(headers.get_all('Retry-After'), ['15'])
+            self.assertEqual(headers.get_all('Cache-Control'), ['private, no-store'])
+            self.assertEqual(headers.get_content_type(), 'text/plain')
+            self.assertEqual(headers.get_content_charset(), 'utf-8')
+            self.assertIsNone(headers.get('Content-Disposition'))
+            self.assertIsNone(headers.get('Location'))
+            self.assertEqual(headers.get_all('X-Content-Type-Options'), ['nosniff'])
+            self.assertEqual(headers.get_all('Referrer-Policy'), ['no-referrer'])
+            self.assertIn('无需重新打包', body.decode())
+            self.assertNotIn(b'access=', body)
+            # HEAD does not claim/reserve a slot, even while all GET slots are occupied.
+            self.assertEqual(self.fetch('HEAD', ALIAS + '?access=valid')[0], 200)
+            # A business rate limit in the same regex location retains its challenge and delay.
+            status, headers, body = self.fetch('GET', '/api/resources/file/legacy/?path=/fixture.pdf')
+            self.assertEqual(status, 429)
+            self.assertEqual(headers.get_all('Retry-After'), ['37'])
+            self.assertEqual(headers.get_content_type(), 'application/json')
+            self.assertEqual(body, b'{"error":"captcha_required"}')
             self.assertEqual(self.fetch('GET', '/api/user/csrf/')[::2], (200, b'ok'))
         finally:
             for sock in clients:
@@ -143,6 +163,9 @@ class GatewayTest(unittest.TestCase):
                 self.fail('Go retained the shared lock after client disconnect')
             status, _, body = self.fetch('GET', PUBLIC + '?access=valid', Range='bytes=0-0')
             self.assertEqual((status, body), (410, b''))
+        status, headers, body = self.fetch('GET', ALIAS + '?access=valid', Range='bytes=0-0')
+        self.assertEqual((status, body), (206, b'a'))
+        self.assertIsNone(headers.get('Retry-After'))
 
 
 if __name__ == '__main__':

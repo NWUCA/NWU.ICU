@@ -14,6 +14,13 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'ok')
             return
+        if url.path == '/api/resources/file/legacy/':
+            self.send_response(429)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Retry-After', '37')
+            self.end_headers()
+            self.wfile.write(b'{"error":"captcha_required"}')
+            return
         if url.query != 'access=valid' or self.headers.get('X-NWU-Archive-Transfer') != '1':
             self.send_response(403)
         else:
