@@ -257,7 +257,7 @@ old_dc() {
 old_dc stop web cron
 # 按上述第 2 步确认队列、请求和子任务已排空后再执行：
 old_dc stop resource-worker archive-worker
-if old_dc config --services | grep -Fxq archive-cleaner; then old_dc stop archive-cleaner; fi
+# 若旧发布仍在运行独立 cleaner，先执行第 10 节的“交接旧 cleaner”，再继续。
 old_dc ps -a
 ```
 
@@ -509,7 +509,40 @@ dc exec -T gateway nginx -t && dc exec -T gateway nginx -s reload
 
 ## 10. 分阶段启动后台服务
 
-首次从独立 cleaner 升级时，不要把旧 override 的 `archive-cleaner` 段复制到新配置。确认新归档 worker 能定期维护后，通过旧发布的 Compose 配置仅停止旧 cleaner，保留其容器与卷；回滚旧版本时恢复它。不要使用 `--remove-orphans`。新版本的传输服务只接入与 gateway 共享的独立内部网络，只读挂载归档卷，不加载生产环境文件。临时退回 Django 传输时将 `RESOURCE_ARCHIVE_X_ACCEL=false` 传给新发布的 Compose，重建 web 后让 gateway 重新解析 web 地址。
+### 交接旧 cleaner
+
+首次升级不要复制旧 override 的 `archive-cleaner` 段。**先停止旧 cleaner，再启动负责维护的新 archive-worker。** 两版的通知发送锁不同，同时运行可能重复投递。使用第 7 节的 `old_dc` 函数，在旧发布确认项目和容器身份。若旧发布没有该服务，或已在本次维护中确认停止，可跳过此交接。
+
+旧 cleaner 休眠时不持有 `.maintenance.lock`。下例立即尝试独占锁，以确认没有正在执行的清理或投递；在同一把锁下只读检查到期通知，并持锁至定向停止容器。无需等待完整的 60 秒休眠周期。若锁忙、数据库检查失败或存在到期通知，命令失败，保留旧服务，查明状态后再试。未来才到期的通知留在数据库中。
+
+```bash
+set -o pipefail
+{ old_dc exec -T archive-cleaner python -u -c '
+import fcntl, os, pathlib, sys, time
+import psycopg2
+root = pathlib.Path(os.environ.get("RESOURCE_ARCHIVE_CACHE_ROOT", "/app/archive-cache"))
+with (root / ".maintenance.lock").open("a+b") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    env = os.environ
+    with psycopg2.connect(dbname=env["DB_NAME"], user=env["DB_USER"], password=env["DB_PASSWORD"],
+            host=env["DB_HOST"], port=env["DB_PORT"], connect_timeout=5,
+            options="-c statement_timeout=5000") as db, db.cursor() as cur:
+        cur.execute("SELECT EXISTS (SELECT FROM common_resourcearchivenotice WHERE available_at <= CURRENT_TIMESTAMP)")
+        if cur.fetchone()[0]:
+            sys.exit("Archive notices are due")
+    print("cleaner-idle")
+    time.sleep(90)  # The targeted stop also terminates this lock holder.
+' || :; } | (
+  IFS= read -r state && [ "$state" = cleaner-idle ] || exit 1
+  old_dc stop archive-cleaner
+) || exit 1
+```
+
+确认旧 cleaner 已停止后再切换新 worker。若新 worker 启动或维护验证失败，先确认它已停止，再用 `old_dc start archive-cleaner` 恢复旧清理进程；回滚旧版 archive-worker 时也采用这个顺序。保留旧容器和卷，不使用 `--remove-orphans`。
+
+### 启动新后台服务
+
+新版本的传输服务只接入与 gateway 共享的独立内部网络，只读挂载归档卷，不加载生产环境文件。临时退回 Django 传输时将 `RESOURCE_ARCHIVE_X_ACCEL=false` 传给新发布的 Compose，重建 web 后让 gateway 重新解析 web 地址。
 
 生成站点配置片段后，后续创建 gateway 或回滚时须先加载目标发布的 `site-bootstrap.env`。不含该机制的旧版先 unset SITE_BOOTSTRAP_SHA256。修改公开站点配置后重新生成并重建 gateway，确认首页内嵌配置正确且没有逐页回源。
 

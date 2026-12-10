@@ -137,6 +137,7 @@ python3 deploy/verify-release-http.py
 
 # 先按 release-validation.md 的“后台任务”记录队列基线并检查活动任务。
 # 有活动发布/打包/清理任务时，不直接重建 worker；按 Runbook 排空或采用已确认的中止策略。
+# 若旧发布仍运行独立 cleaner，先按 Runbook“交接旧 cleaner”确认并持锁停止，再执行下一行。
 dc up -d --no-deps --no-build --pull never resource-worker cron archive-worker
 ```
 
@@ -146,7 +147,7 @@ dc up -d --no-deps --no-build --pull never resource-worker cron archive-worker
 
 ## 6. 验收固定版本
 
-首次升级时，新 override 不再包含旧的 `archive-cleaner`。确认新归档 worker 的定时维护正常后，用旧发布的 Compose 配置仅停止旧 cleaner，保留容器与卷。回滚到旧版本时恢复该服务。不要用 `--remove-orphans`。
+首次升级时，新 override 不包含 `archive-cleaner`。按[交接旧 cleaner](production-runbook.md#交接旧-cleaner)先定向停止旧 cleaner，再启动新归档 worker，避免重复投递通知。验证失败或回滚时，先停止新归档 worker，再从旧发布执行 `old_dc start archive-cleaner`。保留容器与卷，不使用 `--remove-orphans`。
 
 重新登录或回滚时加载目标发布的 `site-bootstrap.env`。旧版没有该文件时 unset SITE_BOOTSTRAP_SHA256。站点配置变化后重新生成片段并重建 gateway。核对首页内嵌配置与预期一致，并确认新的页面访问没有触发 Django bootstrap 请求。
 
