@@ -10,6 +10,7 @@
           class="flex min-w-0 items-center gap-3 px-5 py-4 transition-colors hover:bg-zinc-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-zinc-400 sm:px-6"
         >
           <ShadcnAvatar
+            :key="teacher.avatar_uuid ?? ''"
             :size="40"
             round
             :src="teacher.avatar_uuid ? `/api/download/${teacher.avatar_uuid}/` : undefined"
