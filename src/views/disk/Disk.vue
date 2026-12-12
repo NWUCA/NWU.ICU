@@ -52,7 +52,7 @@
             <ChevronDown aria-hidden="true" class="h-4 w-4 transition-transform" :class="{ 'rotate-180': !readmeCollapsed }" />
           </button>
         </div>
-        <div v-show="!readmeCollapsed" id="resource-readme-content" class="resource-readme prose prose-sm prose-zinc mt-4 max-w-none prose-headings:font-semibold prose-a:text-zinc-900 prose-a:underline-offset-4" v-html="readmeHtml" @click="followReadmeLink" />
+        <div v-show="!readmeCollapsed" id="resource-readme-content" ref="readmeContent" class="resource-readme prose prose-sm prose-zinc mt-4 max-w-none prose-headings:font-semibold prose-a:text-zinc-900 prose-a:underline-offset-4" v-html="readmeHtml" @click="followReadmeLink" />
       </section>
       <p v-if="contents.readme_warning" role="status" class="mb-4 rounded-md border border-amber-200 bg-amber-50/50 px-4 py-3 text-sm text-amber-700">{{ contents.readme_warning }}</p>
       <section v-if="contents.type === 'directory'" aria-label="文件列表" class="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm">
@@ -95,7 +95,7 @@
               <span class="min-w-0 break-all">{{ entry.name }}<span v-if="searching" class="mt-1 block text-xs text-zinc-500">{{ entryParent(entry.path) === currentPath ? '当前目录' : entryParent(entry.path) }}</span></span>
             </RouterLink>
             <div class="resource-entry-meta" :class="{ 'resource-selection-meta': archives.state.selecting && entry.type === 'file' }">
-              <time :datetime="entry.modified_at" class="text-xs text-zinc-500">{{ formatDate(entry.modified_at) }}</time>
+              <time :datetime="entry.modified_at || undefined" class="text-xs text-zinc-500">{{ formatDate(entry.modified_at) }}</time>
               <span class="text-right text-xs tabular-nums text-zinc-500">{{ formatResourceSize(entry.size) }}</span>
             </div>
             <button v-if="entry.type === 'file'" type="button" :aria-label="`下载 ${entry.name}`" class="resource-entry-action inline-flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="openResource(entry.path, false)"><Download class="h-4 w-4" aria-hidden="true" /></button>
@@ -103,7 +103,7 @@
           </li>
         </ul>
         <div v-if="!totalEntries && !searchLoading && !searchError" role="status" class="flex flex-col items-center justify-center px-5 py-14 text-sm text-zinc-500">
-          <FolderOpen class="mb-3 h-6 w-6 text-zinc-400" aria-hidden="true" />{{ filter ? '没有找到匹配的资料，试试其他关键词。' : '这个目录还没有资料。' }}
+          <FolderOpen class="mb-3 h-6 w-6 text-zinc-400" aria-hidden="true" />{{ searching ? '没有找到匹配的资料，试试其他关键词。' : '这个目录还没有资料。' }}
         </div>
         <div class="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200 px-5 py-4 text-xs text-zinc-500">
           <span>{{ searching ? (searchLoading ? '搜索中…' : searchError ? '搜索未完成' : `全局找到 ${totalEntries} 项`) : '资料仅供学习交流，请勿用于商业用途。' }}</span>
@@ -123,7 +123,10 @@ import AppPageLayout from '@/components/layout/AppPageLayout.vue'
 import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import ResourceArchivePanel from '@/components/disk/ResourceArchivePanel.vue'
 import { useResourceArchives } from '@/lib/useResourceArchives'
-import { formatResourceSize, newResourceTransferUrl, renderResourceReadme, resourcePageUrl, resourceMetadata, takeResourceBootstrap, type ResourceContents, type ResourceEntry } from '@/lib/resourceBrowser'
+import {
+  formatResourceSize, newResourceTransferUrl, renderResourceReadme, resourcePageUrl, resourceMetadata,
+  takeResourceBootstrap, takeResourceSearchBootstrap, type ResourceContents, type ResourceEntry, type ResourceSearchPage,
+} from '@/lib/resourceBrowser'
 import { setPageMetadata } from '@/lib/pageMetadata'
 import { readReadmePreference, resourceDocumentKey, saveReadmePreference } from '@/lib/resourceDocument'
 import { api } from '@/lib/requests'
@@ -143,6 +146,7 @@ const breadcrumbs = computed(() => {
 })
 const contents = ref<ResourceContents | null>(null)
 const readmeHtml = ref('')
+const readmeContent = ref<HTMLElement>()
 const initialDocument = inject(resourceDocumentKey, undefined)
 const readmeCollapsed = ref(readReadmePreference())
 function toggleReadme() {
@@ -189,7 +193,6 @@ function changePage(value: number) {
 const previewError = ref('')
 const imagePreviewUrl = ref('')
 let controller: AbortController | undefined
-let loadVersion = 0
 const searching = computed(() => !!filter.value.trim())
 const searchEntries = ref<ResourceEntry[]>([])
 const searchTotal = ref(0)
@@ -200,6 +203,14 @@ let searchVersion = 0
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 const entryParent = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/'
 
+function searchParams() {
+  return { q: filter.value.trim(), path: currentPath.value, page: String(page.value), sort: sort.value, direction: sortDirection.value }
+}
+function showSearchResults(data: ResourceSearchPage) {
+  searchEntries.value = data.entries
+  searchTotal.value = data.total_count
+  searchLoading.value = false
+}
 function resetSearch() {
   clearTimeout(searchTimer)
   searchController?.abort()
@@ -214,12 +225,12 @@ function queueSearch(delay = 600) {
   searchTimer = setTimeout(async () => {
     const active = new AbortController(); searchController = active
     try {
-      const params = new URLSearchParams({ q: filter.value.trim(), path: currentPath.value, page: String(page.value), sort: sort.value, direction: sortDirection.value })
+      const params = new URLSearchParams({ ...searchParams(), clamp_page: '1' })
       const response = await fetch(`/api/resources/search/?${params}`, { signal: active.signal })
       if (!response.ok) throw new Error(response.status === 401 ? '请登录后重新搜索。' : response.status === 404 ? '当前目录不存在或无权访问，请刷新目录。' : '搜索暂时不可用，请稍后重试。')
-      const data = (await response.json()).contents as { entries: ResourceEntry[]; total_count: number }
+      const data = (await response.json()).contents as ResourceSearchPage
       if (version !== searchVersion) return
-      searchEntries.value = data.entries; searchTotal.value = data.total_count
+      showSearchResults(data)
     } catch (cause) {
       if (version === searchVersion && !active.signal.aborted) searchError.value = cause instanceof Error ? cause.message : '搜索失败。'
     } finally { if (version === searchVersion) searchLoading.value = false }
@@ -227,13 +238,14 @@ function queueSearch(delay = 600) {
 }
 
 async function loadContents() {
-  const version = ++loadVersion
+  resetSearch()
   const bootstrap = takeResourceBootstrap(currentPath.value)
   const firstView = bootstrap && initialDocument
   if (firstView) readmeCollapsed.value = firstView.readmeCollapsed
   let noindex = false
   controller?.abort()
   controller = new AbortController()
+  const { signal } = controller
   loading.value = true
   error.value = ''
   loginRequired.value = false
@@ -245,7 +257,8 @@ async function loadContents() {
   try {
     let data = bootstrap
     if (!data) {
-      const response = await fetch(`/api/resources/browse/?${new URLSearchParams({ path: currentPath.value })}`, { signal: controller.signal })
+      const response = await fetch(`/api/resources/browse/?${new URLSearchParams({ path: currentPath.value })}`, { signal })
+      if (signal.aborted) return
       if (!response.ok) {
         noindex = [400, 401, 403, 404, 410].includes(response.status)
         loginRequired.value = response.status === 401
@@ -253,36 +266,33 @@ async function loadContents() {
       }
       data = (await response.json()).contents as ResourceContents
     }
-    let html = await renderResourceReadme(data.readme || '', data.type === 'directory' ? data.path : parentPath.value)
-    if (data.download_gate_enabled) html = await authorizeReadmeImages(html)
-    if (version !== loadVersion) return
+    const html = await renderResourceReadme(data.readme || '', data.type === 'directory' ? data.path : parentPath.value, data.download_gate_enabled)
+    if (signal.aborted) return
     contents.value = data
     setPageMetadata(resourceMetadata(data))
     readmeHtml.value = html
-    if (data.type === 'file' && /\.(png|jpe?g|gif|webp|avif)$/i.test(data.name)) {
-      try {
-        const previewUrl = data.download_gate_enabled
-          ? await authorizedResourceUrl(data.path, true)
-          : newResourceTransferUrl(data.path, true)
-        if (version !== loadVersion) return
-        imagePreviewUrl.value = previewUrl
-      } catch {
-        if (version !== loadVersion) return
-        previewError.value = '图片预览暂不可用，可点击打开预览重试。'
-      }
+    const search = takeResourceSearchBootstrap(searchParams())
+    if (data.type === 'directory' && searching.value) {
+      if (bootstrap && search) showSearchResults(search)
+      else queueSearch(0)
     }
-    if (searching.value) queueSearch(0)
+    if (data.type === 'file' && isImage.value) {
+      if (data.download_gate_enabled) void authorizeImagePreview(data.path, signal)
+      else imagePreviewUrl.value = newResourceTransferUrl(data.path, true)
+    }
   } catch (reason) {
-    if (version === loadVersion && !controller.signal.aborted) {
+    if (!signal.aborted) {
       error.value = reason instanceof Error ? reason.message : '加载资料失败。'
       setPageMetadata({ title: loginRequired.value ? '资料需要登录' : '资料暂不可用', noindex })
     }
   } finally {
-    if (version === loadVersion) loading.value = false
-    if (firstView?.scrollTop && version === loadVersion) {
-      await nextTick()
-      if (version === loadVersion) window.scrollTo(0, firstView.scrollTop)
-    }
+    if (!signal.aborted) loading.value = false
+  }
+  await nextTick()
+  if (signal.aborted) return
+  if (firstView?.scrollTop) window.scrollTo(0, firstView.scrollTop)
+  if (contents.value?.download_gate_enabled && readmeContent.value) {
+    void authorizeReadmeImages(readmeContent.value, signal)
   }
 }
 
@@ -301,7 +311,10 @@ const filteredEntries = computed(() => {
   if (sort.value === 'name' && direction === -1) ordered.reverse()
   return ordered.sort((a, b) => {
     if (a.type !== b.type) return a.type === 'directory' ? -1 : 1
-    if (sort.value === 'modified') return direction * (a.modified_at < b.modified_at ? -1 : a.modified_at > b.modified_at ? 1 : 0)
+    if (sort.value === 'modified') {
+      const left = a.modified_at || '', right = b.modified_at || ''
+      return direction * (left < right ? -1 : left > right ? 1 : 0)
+    }
     if (sort.value === 'size') return direction * ((a.size ?? 0) - (b.size ?? 0))
     return 0
   })
@@ -328,29 +341,34 @@ function toggleArchiveFile(event: Event, entry: ResourceEntry) {
 }
 const canPreview = computed(() => /\.(pdf|png|jpe?g|gif|webp|avif|txt)$/i.test(contents.value?.name || ''))
 const isImage = computed(() => /\.(png|jpe?g|gif|webp|avif)$/i.test(contents.value?.name || ''))
-const formatDate = (date: string) => new Date(date).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+function formatDate(date: string | null) {
+  if (!date || Number.isNaN(Date.parse(date))) return '—'
+  return new Date(date).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+}
 
-async function authorizedResourceUrl(path: string, inline: boolean) {
-  const response = await api.post({ url: '/api/resources/file/authorize/', query: { path, inline } })
+async function authorizedResourceUrl(path: string, inline: boolean, signal?: AbortSignal) {
+  const response = await api.post({ url: '/api/resources/file/authorize/', query: { path, inline }, options: { signal } })
   if (response.status !== 200) throw new Error(response.errors?.[0]?.err_msg || '资料授权失败，请稍后重试')
   return response.content.url
 }
 
-async function authorizeReadmeImages(html: string) {
-  const doc = new DOMParser().parseFromString(html, 'text/html')
-  for (const image of doc.querySelectorAll('img')) {
-    const source = image.getAttribute('src') || ''
-    const url = new URL(source, window.location.origin)
-    if (url.pathname !== '/api/resources/file/') continue
-    const path = url.searchParams.get('path')
-    if (path) {
-      try { image.setAttribute('src', await authorizedResourceUrl(path, true)) } catch {
-        // Optional images must not hide the directory or change its indexing status.
-        image.removeAttribute('src')
-      }
-    }
+async function authorizeImagePreview(path: string, signal: AbortSignal) {
+  try {
+    const url = await authorizedResourceUrl(path, true, signal)
+    if (!signal.aborted) imagePreviewUrl.value = url
+  } catch {
+    if (!signal.aborted) previewError.value = '图片预览暂不可用，可点击打开预览重试。'
   }
-  return doc.body.innerHTML
+}
+
+async function authorizeReadmeImages(root: HTMLElement, signal: AbortSignal) {
+  for (const image of root.querySelectorAll<HTMLImageElement>('img[data-resource-path]')) {
+    if (signal.aborted) return
+    try {
+      const url = await authorizedResourceUrl(image.dataset.resourcePath!, true, signal)
+      if (!signal.aborted) image.src = url
+    } catch { /* Keep the alt text and continue with the remaining images. */ }
+  }
 }
 
 async function openResource(path: string, inline: boolean) {
@@ -384,7 +402,7 @@ function followReadmeLink(event: MouseEvent) {
 }
 watch(() => route.fullPath, (_fullPath, previous) => {
   const queryText = (key: string) => typeof route.query[key] === 'string' ? route.query[key] as string : ''
-  filter.value = queryText('q').slice(0, 200)
+  filter.value = Array.from(queryText('q')).slice(0, 200).join('')
   const key = queryText('sort')
   sort.value = key === 'size' || key === 'modified' ? key : 'name'
   const direction = queryText('direction')
@@ -393,13 +411,12 @@ watch(() => route.fullPath, (_fullPath, previous) => {
   const requestedPage = /^[0-9]{1,16}$/.test(rawPage) ? Number(rawPage) : 1
   page.value = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1
   if (previous === undefined || router.resolve(previous).path !== route.path) {
-    resetSearch()
     void loadContents()
   } else {
     queueSearch(queryText('page') ? 0 : 600)
   }
 }, { immediate: true })
-onBeforeUnmount(() => { loadVersion++; controller?.abort(); searchVersion++; searchController?.abort(); clearTimeout(searchTimer) })
+onBeforeUnmount(() => { controller?.abort(); searchVersion++; searchController?.abort(); clearTimeout(searchTimer) })
 </script>
 
 <style scoped>

@@ -23,6 +23,24 @@ let host: HTMLDivElement
 let router: Router
 const fetchMock = vi.fn()
 
+function addBootstrap(id: string, data: unknown) {
+  const script = document.createElement('script')
+  script.id = id
+  script.type = 'application/json'
+  script.textContent = JSON.stringify(data)
+  document.body.appendChild(script)
+}
+
+function holdAuthorization() {
+  document.cookie = 'csrftoken=test-token; path=/'
+  let release!: (response: unknown) => void
+  fetchMock.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+  return (url: string) => release({
+    status: 200, statusText: 'OK',
+    text: async () => JSON.stringify({ errors: [], contents: { url } }),
+  })
+}
+
 beforeEach(() => {
   Object.values(toast).forEach(mock => mock.mockReset())
   localStorage.removeItem('nwuicu:resource-readme-collapsed')
@@ -142,6 +160,7 @@ describe('resource browser page', () => {
     expect(params.get('page')).toBe('1')
     expect(params.get('sort')).toBe('name')
     expect(params.get('direction')).toBe('desc')
+    expect(params.get('clamp_page')).toBe('1')
   })
   it('shows select-all left of the name heading only in batch mode and tracks partial selection', async () => {
     const data = folder()
@@ -214,14 +233,54 @@ describe('resource browser page', () => {
     expect(document.head.querySelector('meta[name="description"]')?.getAttribute('content')).not.toContain('试卷')
   })
   it('uses the server bootstrap once and still refreshes through the API', async () => {
-    const script = document.createElement('script')
-    script.id = 'resource-bootstrap'; script.type = 'application/json'; script.textContent = JSON.stringify(folder())
-    document.body.appendChild(script)
+    addBootstrap('resource-bootstrap', folder())
     await mount()
     expect(fetchMock).not.toHaveBeenCalled()
     expect(document.getElementById('resource-bootstrap')).toBeNull()
     host.querySelector<HTMLButtonElement>('[aria-label="刷新目录"]')!.click(); await flush()
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+  it('keeps the initial search page without a second request and restores the full directory on clear', async () => {
+    vi.useFakeTimers()
+    const query = { path: '/', q: '试卷', page: 2, sort: 'size', direction: 'asc' }
+    const target = { name: '试卷101.pdf', path: '/其他/试卷101.pdf', type: 'file', size: 3, modified_at: null }
+    addBootstrap('resource-bootstrap', folder())
+    addBootstrap('resource-search-bootstrap', { query, contents: { entries: [target], total_count: 101, page: 2, page_size: 100 } })
+    await mount('/disk?q=试卷&page=2&sort=size&direction=asc')
+    await vi.advanceTimersByTimeAsync(1000); await flush()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(document.getElementById('resource-search-bootstrap')).toBeNull()
+    expect(host.textContent).not.toContain('正在搜索')
+    expect(host.textContent).toContain('全局找到 101 项')
+    expect(host.querySelectorAll('.resource-entry')).toHaveLength(1)
+    expect(host.querySelector('.resource-entry-name')?.textContent).toBe('试卷101.pdf/其他')
+    expect(host.querySelector('.resource-entry time')?.textContent).toBe('—')
+    expect(host.querySelector('[aria-label="分页"] [aria-current="page"]')?.getAttribute('aria-label')).toBe('第 2 页')
+    const input = host.querySelector<HTMLInputElement>('input[type="search"]')!
+    input.value = ''; input.dispatchEvent(new Event('input')); await flush()
+    expect(host.querySelectorAll('.resource-entry')).toHaveLength(2)
+    expect(host.textContent).toContain('试卷 #1%.pdf')
+    expect(host.textContent).not.toContain('试卷101.pdf')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+  it('ignores stale search data and refreshes the active query, including empty results', async () => {
+    vi.useFakeTimers()
+    const query = { path: '/', q: '课程', page: 1, sort: 'name', direction: 'desc' }
+    addBootstrap('resource-bootstrap', folder())
+    addBootstrap('resource-search-bootstrap', { query, contents: { entries: folder().entries, total_count: 3, page: 1, page_size: 100 } })
+    const empty = { ok: true, json: async () => ({ contents: { entries: [], total_count: 0 } }) }
+    fetchMock.mockResolvedValueOnce(empty)
+    await mount('/disk?q=课程')
+    await vi.advanceTimersByTimeAsync(1); await flush()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toContain('/api/resources/search/')
+    expect(host.textContent).toContain('没有找到匹配的资料')
+    expect(document.getElementById('resource-search-bootstrap')).toBeNull()
+    fetchMock.mockResolvedValueOnce(response(folder())).mockResolvedValueOnce(empty)
+    host.querySelector<HTMLButtonElement>('[aria-label="刷新目录"]')!.click(); await flush()
+    await vi.advanceTimersByTimeAsync(1); await flush()
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock.mock.calls[2][0]).toBe(fetchMock.mock.calls[0][0])
   })
   it.each([true, false])('keeps an early README toggle and scroll when initially collapsed=%s', async (collapsed) => {
     const data = { ...folder('/doc/notes.txt'), type: 'file', name: 'notes.txt', size: 20 }
@@ -229,11 +288,7 @@ describe('resource browser page', () => {
     host.innerHTML = `<div class="resource-document">
       <details class="doc-readme" ${collapsed ? 'data-collapsed' : 'open'}><summary>目录说明</summary></details>
     </div>`
-    const bootstrap = document.createElement('script')
-    bootstrap.id = 'resource-bootstrap'
-    bootstrap.type = 'application/json'
-    bootstrap.textContent = JSON.stringify(data)
-    document.body.appendChild(bootstrap)
+    addBootstrap('resource-bootstrap', data)
     const scrollTo = vi.fn()
     vi.stubGlobal('scrollTo', scrollTo)
     vi.stubGlobal('scrollY', 450)
@@ -288,6 +343,54 @@ describe('resource browser page', () => {
     expect(host.querySelector('[role="alert"]')).toBeNull()
     expect(document.title).toBe('图片.png - 课程 - NWU.ICU')
     expect(document.head.querySelector('meta[name="robots"]')?.getAttribute('content') || null).toBe(indexable ? null : 'noindex, follow')
+  })
+  it('shows a gated directory and README during authorization, then loads only the signed image', async () => {
+    addBootstrap('resource-bootstrap', { ...folder('/课程', '说明文字\n\n![插图](image.png)'), download_gate_enabled: true })
+    const release = holdAuthorization()
+    await mount(resourcePageUrl('/课程'))
+    const image = host.querySelector<HTMLImageElement>('.resource-readme img')!
+    expect(host.textContent).toContain('说明文字')
+    expect(host.textContent).not.toContain('正在加载资料')
+    expect(host.querySelectorAll('.resource-entry')).toHaveLength(2)
+    expect(image.hasAttribute('src')).toBe(false)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/resources/file/authorize/')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ path: '/课程/image.png', inline: true })
+    release('/api/resources/file/?access=readme')
+    await flush()
+    expect(image.getAttribute('src')).toBe('/api/resources/file/?access=readme')
+    expect(host.querySelector('.resource-readme img')).toBe(image)
+  })
+  it('shows file details and controls while the automatic image preview is waiting for its ticket', async () => {
+    addBootstrap('resource-bootstrap', { ...folder('/图.png', ''), name: '图.png', type: 'file', download_gate_enabled: true })
+    const release = holdAuthorization()
+    await mount(resourcePageUrl('/图.png'))
+    const detail = host.querySelector('[aria-label="文件详情"]')!
+    expect(detail.textContent).toContain('下载文件')
+    expect(detail.textContent).toContain('打开预览')
+    expect(detail.querySelector('img')).toBeNull()
+    expect(host.textContent).not.toContain('正在加载资料')
+    release('/api/resources/file/?access=preview')
+    await flush()
+    expect(detail.querySelector('img')?.getAttribute('src')).toBe('/api/resources/file/?access=preview')
+  })
+  it('aborts old page authorizations and ignores late tickets after navigating to another image', async () => {
+    addBootstrap('resource-bootstrap', {
+      ...folder('/old.png', '![A](a.png) ![B](b.png)'), name: 'old.png', type: 'file', download_gate_enabled: true,
+    })
+    const preview = holdAuthorization()
+    const readme = holdAuthorization()
+    await mount('/disk/old.png')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    fetchMock.mockResolvedValueOnce(response({ ...folder('/new.png', ''), name: 'new.png', type: 'file' }))
+    await router.push('/disk/new.png'); await flush()
+    const image = host.querySelector<HTMLImageElement>('[aria-label="文件详情"] img')!
+    expect(image.src).toContain('new.png')
+    for (const [, options] of fetchMock.mock.calls.slice(0, 2)) expect(options.signal.aborted).toBe(true)
+    preview('/api/resources/file/?access=old')
+    readme('/api/resources/file/?access=old-readme')
+    await flush()
+    expect(image.src).toContain('new.png')
+    expect(fetchMock).toHaveBeenCalledTimes(3)
   })
   it('keeps the directory and README text when a README image cannot be authorized', async () => {
     fetchMock.mockResolvedValueOnce(response({ ...folder('/课程', '说明文字\n\n![插图](image.png)'), download_gate_enabled: true }))

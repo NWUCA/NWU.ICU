@@ -7,7 +7,7 @@ export type ResourceEntry = {
   path: string
   type: 'directory' | 'file'
   size: number | null
-  modified_at: string
+  modified_at: string | null
 }
 export type ResourceContents = ResourceEntry & {
   entries?: ResourceEntry[]
@@ -36,6 +36,21 @@ export function takeResourceBootstrap(path: string): ResourceContents | undefine
     if (data.path === path && ['file', 'directory'].includes(data.type)) return data
   } catch { /* Fetch fresh data if the initial document is incomplete. */ }
 }
+
+export type ResourceSearchPage = { entries: ResourceEntry[]; total_count: number; page: number; page_size: number }
+export function takeResourceSearchBootstrap(params: Record<string, string>): ResourceSearchPage | undefined {
+  const element = document.getElementById('resource-search-bootstrap')
+  if (!element) return
+  element.remove()
+  try {
+    const { query, contents } = JSON.parse(element.textContent || '')
+    if (!Object.entries(params).every(([key, value]) => query[key]?.toString() === value)) return
+    if (!Array.isArray(contents.entries) || !Number.isSafeInteger(contents.total_count) || contents.total_count < 0) return
+    if (![contents.page, contents.page_size].every(n => Number.isSafeInteger(n) && n > 0)) return
+    return contents
+  } catch { /* Fall back to the search API for an incomplete document. */ }
+}
+
 export const resourceFileUrl = (path: string, inline = false) =>
   `/api/resources/file/?${new URLSearchParams({ path, ...(inline ? { inline: '1' } : {}) })}`
 // Generate once when handing the URL to the browser. Native Range requests reuse it.
@@ -51,15 +66,15 @@ export const formatResourceSize = (size: number | null) => {
   return `${Number((size / 1024 ** unit).toFixed(2))} ${['B', 'KB', 'MB', 'GB', 'TB'][unit]}`
 }
 
-export async function renderResourceReadme(markdown: string, directory: string) {
-  const html = DOMPurify.sanitize(await marked.parse(markdown), {
+export async function renderResourceReadme(markdown: string, directory: string, deferImages = false) {
+  const body = DOMPurify.sanitize(await marked.parse(markdown), {
+    RETURN_DOM: true,
     USE_PROFILES: { html: true },
     FORBID_TAGS: ['button', 'embed', 'form', 'iframe', 'input', 'object', 'style', 'template'],
-    FORBID_ATTR: ['style', 'srcset'],
-  })
-  const doc = new DOMParser().parseFromString(html, 'text/html')
+    FORBID_ATTR: ['style', 'srcset', 'data-resource-path'],
+  }) as HTMLElement
   const base = new URL(directory.replace(/\/?$/, '/').split('/').map(encodeURIComponent).join('/'), 'https://resource.invalid')
-  for (const element of doc.querySelectorAll('a, img')) {
+  for (const element of body.querySelectorAll('a, img')) {
     const attribute = element.tagName === 'IMG' ? 'src' : 'href'
     const value = element.getAttribute(attribute)
     if (!value) continue
@@ -85,10 +100,19 @@ export async function renderResourceReadme(markdown: string, directory: string) 
       if (attribute === 'src') {
         element.setAttribute('loading', 'lazy')
         element.setAttribute('referrerpolicy', 'no-referrer')
+        // Publish only the alt text until the current page obtains an inline ticket.
+        if (deferImages && element.hasAttribute('src')) {
+          const source = new URL(element.getAttribute('src')!, window.location.origin)
+          if (source.origin === window.location.origin && source.pathname === '/api/resources/file/') {
+            element.removeAttribute('src')
+            const path = source.searchParams.get('path')
+            if (path) element.setAttribute('data-resource-path', path)
+          }
+        }
       }
     } catch {
       element.removeAttribute(attribute)
     }
   }
-  return doc.body.innerHTML
+  return body.innerHTML
 }

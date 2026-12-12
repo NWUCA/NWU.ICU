@@ -29,6 +29,18 @@ describe('resource URLs and Markdown', () => {
     expect(doc.querySelectorAll('a')[1].getAttribute('href')).toBe(resourcePageUrl('/英语/'))
     expect(doc.querySelector('img')?.getAttribute('src')).toBe(resourceFileUrl('/课程/图片.png', true))
   })
+  it('defers only local images and discards authorization hints supplied by Markdown', async () => {
+    const html = await renderResourceReadme(
+      '![local](图.png) ![external](https://example.org/p.png) <img data-resource-path="/forged.png" srcset="/other.png 2x">',
+      '/课程', true,
+    )
+    const images = new DOMParser().parseFromString(html, 'text/html').querySelectorAll('img')
+    expect(images[0].getAttribute('data-resource-path')).toBe('/课程/图.png')
+    expect(images[0].hasAttribute('src')).toBe(false)
+    expect(images[1].getAttribute('src')).toBe('https://example.org/p.png')
+    expect(images[2].hasAttribute('data-resource-path')).toBe(false)
+    expect(images[2].hasAttribute('srcset')).toBe(false)
+  })
   it('keeps external links safe and prevents exposing README as a file', async () => {
     const html = await renderResourceReadme('[外链](https://example.com) [隐藏](README.md)', '/')
     const links = new DOMParser().parseFromString(html, 'text/html').querySelectorAll('a')

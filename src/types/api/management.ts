@@ -10,7 +10,7 @@ import type { GuestbookEntry } from './guestbook'
 import type { APIResourceDirectories, ResourceUploadRequest } from './resourceUpload'
 import type { ResourceEntry } from '@/lib/resourceBrowser'
 
-export type ManagedResourceFile = ResourceEntry & { version: string }
+export type ManagedResourceFile = ResourceEntry & { version: string; modified_at: string }
 export type ResourceTrashEntry = { id: string; path: string; name: string; size: number; deleted_at: string; deleted_by: number }
 export type APIManagementResourceFiles = {
   endpoint: '/api/management/resources/'
