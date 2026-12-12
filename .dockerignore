@@ -5,8 +5,13 @@ coverage
 .github
 .idea
 .vscode
-.env
-.env.*
+**/.env
+**/.env.*
+**/*.env
 !.env.*.example
 *.log
 design-qa.md
+**/*.local.md
+**/*.dump
+deployment-records
+server-backups

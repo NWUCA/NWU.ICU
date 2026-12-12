@@ -39,7 +39,7 @@ FRONTEND_GITHUB_URL=https://github.com/MooWantFree/new_nwu_icu_frontend
 BACKEND_GITHUB_URL=https://github.com/NWUCA/NWU.ICU
 ```
 
-站点名称、域名、学校名称、校邮规则、导航和统计设置也在后端 `.env.production` 中配置，完整字段见[配置说明](https://github.com/NWUCA/NWU.ICU/blob/master/README.md#3-填写配置)。公开配置随页面返回，修改后重新创建后端服务并刷新页面即可，无需重建前端。浏览器使用最新版 Chrome、Firefox 或 Safari。
+站点名称、域名、学校名称、校邮规则、导航和统计设置也在后端 `.env.production` 中配置，完整字段见[配置说明](https://github.com/NWUCA/NWU.ICU/blob/master/README.md#3-填写配置)。公开配置随页面返回，修改后按[首屏配置说明](https://github.com/NWUCA/NWU.ICU/blob/master/deploy/site-bootstrap.md)生成新配置并重新创建网关容器。浏览器使用最新版 Chrome、Firefox 或 Safari。
 
 使用自己的仓库时，替换这两个地址。前端通过同源 `/api/` 访问后端，无需另设前端 API 域名。使用 GitHub Actions 发布时，同时修改本仓库 `.env.production.example` 中的 `BACKEND_IMAGE_REPOSITORY` 和 `BACKEND_GITHUB_URL`，让 CI 使用自己的后端镜像。
 
@@ -72,7 +72,7 @@ gateway 用 `resource-reader` 从只读挂载 `/srv/resources` 发送已授权�
 
 每次更新都要保留配套的前后端提交号，备份数据库和配置，再部署新镜像。服务器资源有限时，可使用 [GitHub Actions 镜像发布](https://github.com/NWUCA/NWU.ICU/blob/master/deploy/registry-images.md)，由服务器拉取构建好的镜像。
 
-现有 `nwu.icu` 的更新步骤见[日常更新速查](https://github.com/NWUCA/NWU.ICU/blob/master/deploy/quick-update.md)。自建站点应保留自己的域名、存储路径和代理配置，不直接套用该站点专用配置。
+已有站点的更新步骤见[日常更新速查](https://github.com/NWUCA/NWU.ICU/blob/master/deploy/quick-update.md)。升级时沿用站点的域名、存储路径和代理配置。
 
 ## 反馈与贡献
 
