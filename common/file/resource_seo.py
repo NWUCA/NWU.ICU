@@ -22,6 +22,7 @@ from .resource_browser import (
     browse_resource,
     normalize_resource_path,
     resource_root,
+    search_resource_page,
 )
 from .resource_directories import (
     ResourceDirectoryCacheError,
@@ -56,18 +57,29 @@ def resource_metadata(contents):
     }
 
 
+def resource_timestamp(modified):
+    # Older directory indexes may not carry modification times.
+    try:
+        return parse_datetime(modified) if isinstance(modified, str) else None
+    except ValueError:
+        return None
+
+
 def document_entry(entry):
     """Format the initial HTML without changing the data Vue receives."""
+    timestamp = resource_timestamp(entry['modified_at'])
+    if timestamp and timezone.is_aware(timestamp):
+        timestamp = timezone.localtime(timestamp)
     return {
         **entry,
         'url': resource_page_url(entry['path']),
-        'date': timezone.localtime(parse_datetime(entry['modified_at'])).strftime('%Y/%m/%d'),
-        'size_label': format_file_size(entry['size']) if entry['type'] == 'file' else '—',
+        'date': timestamp.strftime('%Y/%m/%d') if timestamp else '—',
+        'size_label': format_file_size(entry['size']) if entry['size'] is not None else '—',
     }
 
 
-def directory_listing(contents, query):
-    """Page the HTML only. The bootstrap keeps every entry in ascending name order."""
+def directory_listing(contents, query, user):
+    """Keep the full browse bootstrap available when the search is cleared."""
 
     def parameter(key):
         values = query.getlist(key)
@@ -80,17 +92,58 @@ def directory_listing(contents, query):
     if direction not in ('asc', 'desc'):
         direction = 'asc' if sort == 'name' else 'desc'
 
-    entries = contents['entries']
-    folders = sum(item['type'] == 'directory' for item in entries)
-    size = contents['page_size']
-    pages = max(1, math.ceil(len(entries) / size))
     raw_page = parameter('page')
     page = 1
     if raw_page.isascii() and raw_page.isdecimal() and len(raw_page) <= 16:
         requested = int(raw_page)
         if 0 < requested <= 2**53 - 1:
-            page = min(requested, pages)
+            page = requested
 
+    entries = contents['entries']
+    folders = sum(item['type'] == 'directory' for item in entries)
+    listing = {'folders': folders, 'files': len(entries) - folders}
+    url = resource_page_url(contents['path'])
+    params = {'sort': sort, 'direction': direction}
+    keyword = parameter('q')[:200].strip()
+    if keyword:
+        listing.update(keyword=keyword, clear_url=url + '?' + urlencode(params))
+        params['q'] = keyword
+        search_query = {**params, 'path': contents['path'], 'page': page}
+        try:
+            result = search_resource_page({**search_query, 'clamp_page': True}, user)
+        except (ResourceUnavailable, Http404, NotAuthenticated, ValidationError):
+            # A missing or stale index must not make a readable directory unavailable.
+            listing['search_error'] = '搜索暂时不可用，请稍后重试。'
+            return listing
+        listing['search_bootstrap'] = {'query': search_query, 'contents': result}
+        page = result['page']
+        pages = max(1, math.ceil(result['total_count'] / result['page_size']))
+        rows = [document_entry(entry) for entry in result['entries']]
+        for row in rows:
+            parent = posixpath.dirname(row['path'])
+            row['parent'] = '当前目录' if parent == contents['path'] else parent
+    else:
+        size = contents['page_size']
+        pages = max(1, math.ceil(len(entries) / size))
+        page = min(page, pages)
+        start = (page - 1) * size
+        ordered = sorted_directory_entries(entries, sort, direction)
+        rows = [document_entry(entry) for entry in ordered[start : start + size]]
+
+    def page_url(number):
+        return url + '?' + urlencode({**params, 'page': number})
+
+    return {
+        **listing,
+        'entries': rows,
+        'page': page,
+        'pages': pages,
+        'previous_url': page_url(page - 1) if page > 1 else None,
+        'next_url': page_url(page + 1) if page < pages else None,
+    }
+
+
+def sorted_directory_entries(entries, sort, direction):
     # Both sorts are stable. Size/date ties retain the original name order.
     if sort != 'name' or direction == 'desc':
         entries = entries.copy()
@@ -101,20 +154,7 @@ def directory_listing(contents, query):
             entries.sort(key=lambda item: item[field] or 0, reverse=direction == 'desc')
         entries.sort(key=lambda item: item['type'] != 'directory')
 
-    def page_url(number):
-        params = {'sort': sort, 'direction': direction, 'page': number}
-        return resource_page_url(contents['path']) + '?' + urlencode(params)
-
-    start = (page - 1) * size
-    return {
-        'entries': [document_entry(entry) for entry in entries[start : start + size]],
-        'folders': folders,
-        'files': len(entries) - folders,
-        'page': page,
-        'pages': pages,
-        'previous_url': page_url(page - 1) if page > 1 else None,
-        'next_url': page_url(page + 1) if page < pages else None,
-    }
+    return entries
 
 
 @require_safe
@@ -128,6 +168,8 @@ def resource_page(request, path=''):
         contents = browse_resource(requested_path, request.user)
         canonical_path = resource_page_url(contents['path'])
         if raw_path != requested_path or request.path == '/disk/':
+            if request.GET:
+                canonical_path += '?' + request.GET.urlencode()
             return HttpResponsePermanentRedirect(canonical_path)
         context.update(resource_metadata(contents))
         context.update(contents=contents, noindex=not contents['indexable'])
@@ -142,7 +184,7 @@ def resource_page(request, path=''):
         if contents['type'] == 'directory':
             if contents['path'] != '/':
                 context['parent_url'] = context['breadcrumbs'][-2]['url']
-            context.update(directory_listing(contents, request.GET))
+            context.update(directory_listing(contents, request.GET, request.user))
         else:
             context['file'] = document_entry(contents)
             if not contents['download_gate_enabled']:
@@ -200,11 +242,7 @@ def public_sitemap_entries():
             continue
         if not access.allowed(path):
             continue
-        modified = entry.get('modified_at')
-        try:
-            timestamp = parse_datetime(modified) if isinstance(modified, str) else None
-        except ValueError:
-            timestamp = None
+        timestamp = resource_timestamp(entry.get('modified_at'))
         public[path] = timestamp.isoformat() if timestamp else None
     return sorted(public.items())
 

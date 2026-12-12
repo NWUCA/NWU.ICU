@@ -142,6 +142,96 @@ class ResourceSEOTests(TestCase):
                     [resource_page_url('/课程(一)')] + [resource_page_url(f'/第{i}讲.txt') for i in order],
                 )
 
+    def test_search_document_and_api_share_natural_order_pagination_and_current_folder_priority(self):
+        keyword = '章节 & #'
+        for number in range(101, 0, -1):
+            (self.folder / f'{keyword}{number}.txt').write_bytes(b'x')
+        (self.root / f'{keyword}1').mkdir()
+        self.reindex()
+        path = '/课程(一)'
+        query = {'q': keyword, 'sort': 'name', 'direction': 'asc'}
+        response = self.client.get(resource_page_url(path) + '/', query)
+        self.assertEqual(response.status_code, 301)
+        response = self.client.get(response.url)
+        links = []
+        for page in (1, 2):
+            self.assertEqual(response.status_code, 200)
+            self.assertIn('private', response['Cache-Control'])
+            document = BeautifulSoup(response.content, 'html.parser')
+            bootstrap = json.loads(document.find(id='resource-search-bootstrap').string)
+            params = {**query, 'path': path, 'page': page}
+            api = self.client.get('/api/resources/search/', params).json()['contents']
+            self.assertEqual(bootstrap, {'query': params, 'contents': api})
+            rows = [a['href'] for a in document.select('a.doc-row')]
+            self.assertEqual(rows, [resource_page_url(item['path']) for item in api['entries']])
+            links.extend(rows)
+            self.assertIn('全局找到 102 项', document.main.text)
+            self.assertIn('当前目录', document.main.text)
+            self.assertNotIn(self.filename, document.main.text)
+            browse = json.loads(document.find(id='resource-bootstrap').string)
+            self.assertEqual(len(browse['entries']), 102)
+            self.assertNotIn('q', parse_qs(urlsplit(document.select_one('.doc-query a')['href']).query))
+            link = document.select_one('a[rel="next"]' if page == 1 else 'a[rel="prev"]')['href']
+            self.assertEqual(
+                parse_qs(urlsplit(link).query),
+                {key: [value] for key, value in {**query, 'page': str(3 - page)}.items()},
+            )
+            if page == 1:
+                response = self.client.get(link)
+        self.assertEqual(
+            links,
+            [resource_page_url(f'{path}/{keyword}{i}.txt') for i in range(1, 102)]
+            + [resource_page_url(f'/{keyword}1')],
+        )
+
+    def test_stale_search_links_clamp_the_page_without_repeating_infinite_scroll_results(self):
+        query = {'q': '试卷', 'page': 999}
+        response = self.client.get('/disk', query)
+        document = BeautifulSoup(response.content, 'html.parser')
+        self.assertIn(self.filename, document.select_one('a.doc-row').text)
+        bootstrap = json.loads(document.find(id='resource-search-bootstrap').string)
+        self.assertEqual(bootstrap['query']['page'], 999)
+        self.assertEqual(bootstrap['contents']['page'], 1)
+        url = '/api/resources/search/'
+        api = self.client.get(url, {**query, 'clamp_page': '1'}).json()['contents']
+        self.assertEqual(api, bootstrap['contents'])
+        self.assertEqual(self.client.get(url, query).json()['contents']['entries'], [])
+
+    def test_search_document_filters_private_results_and_handles_a_missing_index(self):
+        ResourceAccessRule.objects.create(path='/课程(一)', mode='login')
+        url = '/disk?q=试卷'
+        denied = self.client.get(url)
+        self.assertNotIn(self.filename, denied.content.decode())
+        document = BeautifulSoup(denied.content, 'html.parser')
+        self.assertIn('没有找到匹配的资料', document.main.text)
+        self.assertEqual(document.select('a.doc-row'), [])
+        bootstrap = json.loads(document.find(id='resource-search-bootstrap').string)
+        self.assertEqual(bootstrap['contents']['total_count'], 0)
+        user = get_user_model().objects.create_user(username='search-reader')
+        self.client.force_login(user)
+        document = BeautifulSoup(self.client.get(url).content, 'html.parser')
+        self.assertIn(self.filename, document.main.text)
+        self.assertEqual(document.select_one('.doc-name small').text, '/课程(一)')
+        with override_settings(RESOURCE_DIRECTORY_CACHE_FILE=Path(self.temp.name) / 'missing.json'):
+            response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        document = BeautifulSoup(response.content, 'html.parser')
+        self.assertIn('搜索暂时不可用', document.main.text)
+        self.assertIsNotNone(document.find(id='resource-bootstrap'))
+        self.assertIsNone(document.find(id='resource-search-bootstrap'))
+        self.assertEqual(document.select('a.doc-row'), [])
+
+    def test_search_document_handles_missing_dates_and_escapes_the_query(self):
+        write_resource_directory_cache(['/课程(一)'])
+        result = BeautifulSoup(self.client.get('/disk?q=课程').content, 'html.parser')
+        self.assertEqual(result.select_one('a.doc-row time').text, '—')
+        keyword = '</script><script>alert(1)</script>'
+        result = BeautifulSoup(self.client.get('/disk', {'q': keyword}).content, 'html.parser')
+        self.assertIn(keyword, result.main.text)
+        self.assertIsNone(result.main.script)
+        bootstrap = json.loads(result.find(id='resource-search-bootstrap').string)
+        self.assertEqual(bootstrap['query']['q'], keyword)
+
     def test_initial_preview_uses_the_file_endpoint_and_respects_the_download_gate(self):
         (self.folder / '笔记 & 例题.txt').write_text('内容', encoding='utf-8')
         path = '/课程(一)/笔记 & 例题.txt'

@@ -108,7 +108,14 @@
               <div class="doc-toolbar">
                 <p>{{ folders }} 个文件夹 · {{ files }} 个文件</p>
                 <span class="doc-slot" aria-hidden="true"></span>
-                <span class="doc-slot doc-search" aria-hidden="true"></span>
+                {% if keyword %}
+                  <div class="doc-search doc-query">
+                    <span>搜索 “{{ keyword }}”</span>
+                    <a href="{{ clear_url }}">清空搜索</a>
+                  </div>
+                {% else %}
+                  <span class="doc-slot doc-search" aria-hidden="true"></span>
+                {% endif %}
               </div>
               <div class="doc-row doc-columns" aria-hidden="true"><span>名称</span><span>修改时间</span><span>大小</span></div>
               {% if parent_url %}
@@ -123,18 +130,27 @@
                       <a class="doc-row" href="{{ entry.url }}">
                         <span class="doc-name">
                           <span class="doc-icon"><svg aria-hidden="true"><use href="#doc-{{ entry.type }}"/></svg></span>
-                          {{ entry.name }}
+                          <span>{{ entry.name }}{% if entry.parent %}<small>{{ entry.parent }}</small>{% endif %}</span>
                         </span>
-                        <time datetime="{{ entry.modified_at }}">{{ entry.date }}</time>
+                        <time{% if entry.modified_at %} datetime="{{ entry.modified_at }}"{% endif %}>{{ entry.date }}</time>
                         <span>{{ entry.size_label }}</span>
                       </a>
                     </li>
                   {% empty %}
-                    <li class="doc-empty">这个目录还没有资料。</li>
+                    <li class="doc-empty">
+                      <svg aria-hidden="true"><use href="#doc-directory"/></svg>
+                      {% if search_error %}{{ search_error }}
+                      {% elif keyword %}没有找到匹配的资料，试试其他关键词。
+                      {% else %}这个目录还没有资料。{% endif %}
+                    </li>
                   {% endfor %}
                 </ul>
               </section>
-              <p class="doc-notice">资料仅供学习交流，请勿用于商业用途。</p>
+              <p class="doc-notice">
+                {% if search_error %}搜索未完成
+                {% elif keyword %}全局找到 {{ search_bootstrap.contents.total_count }} 项
+                {% else %}资料仅供学习交流，请勿用于商业用途。{% endif %}
+              </p>
             </div>
             {% if pages > 1 %}
               <nav class="doc-pages" aria-label="分页">
@@ -149,6 +165,7 @@
     </div>
   </div>
   {% if contents %}{{ contents|json_script:"resource-bootstrap" }}{% endif %}
+  {% if search_bootstrap %}{{ search_bootstrap|json_script:"resource-search-bootstrap" }}{% endif %}
   {{ site_config|json_script:"site-config-bootstrap" }}
 </body>
 </html>

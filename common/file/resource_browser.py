@@ -254,6 +254,7 @@ class ResourceSearchSerializer(serializers.Serializer):
     q = serializers.CharField(max_length=200)
     path = serializers.CharField(max_length=4096, default='/', trim_whitespace=False)
     page = serializers.IntegerField(min_value=1, default=1)
+    clamp_page = serializers.BooleanField(default=False)
     sort = serializers.ChoiceField(choices=['name', 'modified', 'size'], default='name')
     direction = serializers.ChoiceField(choices=['asc', 'desc'], required=False)
     type = serializers.ChoiceField(choices=['all', 'file', 'directory'], default='all')
@@ -285,49 +286,56 @@ class ResourceFileAuthorizeView(APIView):
         )
 
 
+def search_resource_page(params, user):
+    """Use the same search, visibility rules and pagination for HTML and JSON."""
+    serializer = ResourceSearchSerializer(data=params)
+    serializer.is_valid(raise_exception=True)
+    query = serializer.validated_data
+    path = normalize_resource_path(query['path'])
+    access = ResourceAccess(user)
+    access.require(path)
+    entries = resource_search_entries()
+    if path != '/':
+        current = next((entry for entry in entries if entry.get('path') == path), None)
+        if not current or current.get('type') not in {'file', 'directory'}:
+            raise Http404
+        if current['type'] == 'file':
+            path = posixpath.dirname(path)
+    matches = matching_resources(query['q'], entries=entries, access=access)
+    if query['type'] != 'all':
+        matches = [item for item in matches if item['type'] == query['type']]
+    # Stable ties keep paginated results deterministic. Apply locality before
+    # slicing, so current-folder files cannot fall behind remote folders.
+    matches.sort(key=lambda item: (resource_name_key(item), item['path']))
+    descending = query.get('direction', 'asc' if query['sort'] == 'name' else 'desc') == 'desc'
+    if query['sort'] == 'modified':
+        matches.sort(key=lambda item: item['modified_at'] or '', reverse=descending)
+    elif query['sort'] == 'size':
+        matches.sort(key=lambda item: item['size'] or 0, reverse=descending)
+    elif descending:
+        matches.reverse()
+    matches.sort(
+        key=lambda item: (posixpath.dirname(item['path']) != path, item['type'] != 'directory')
+    )
+    page_size = RESOURCE_PAGE_SIZE
+    page = query['page']
+    # Saved disk links can outlive results. Infinite-scroll callers still need
+    # an empty page after the end, so never append the last page twice.
+    if query['clamp_page']:
+        page = min(page, max(1, (len(matches) + page_size - 1) // page_size))
+    return {
+        'entries': matches[(page - 1) * page_size : page * page_size],
+        'total_count': len(matches),
+        'page': page,
+        'page_size': page_size,
+    }
+
+
 class ResourceSearchView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        serializer = ResourceSearchSerializer(data=request.query_params)
-        serializer.is_valid(raise_exception=True)
-        query = serializer.validated_data
-        path = normalize_resource_path(query['path'])
-        access = ResourceAccess(request.user)
-        access.require(path)
-        entries = resource_search_entries()
-        if path != '/':
-            current = next((entry for entry in entries if entry.get('path') == path), None)
-            if not current or current.get('type') not in {'file', 'directory'}:
-                raise Http404
-            if current['type'] == 'file':
-                path = posixpath.dirname(path)
-        matches = matching_resources(query['q'], entries=entries, access=access)
-        if query['type'] != 'all':
-            matches = [item for item in matches if item['type'] == query['type']]
-        # Stable ties keep paginated results deterministic. Apply locality before
-        # slicing, so current-folder files cannot fall behind remote folders.
-        matches.sort(key=lambda item: (item['name'].casefold(), item['path']))
-        descending = query.get('direction', 'asc' if query['sort'] == 'name' else 'desc') == 'desc'
-        if query['sort'] == 'modified':
-            matches.sort(key=lambda item: item['modified_at'] or '', reverse=descending)
-        elif query['sort'] == 'size':
-            matches.sort(key=lambda item: item['size'] or 0, reverse=descending)
-        elif descending:
-            matches.reverse()
-        matches.sort(
-            key=lambda item: (posixpath.dirname(item['path']) != path, item['type'] != 'directory')
-        )
-        page_size = RESOURCE_PAGE_SIZE
-        page = query['page']
-        response = return_response(
-            contents={
-                'entries': matches[(page - 1) * page_size : page * page_size],
-                'total_count': len(matches),
-                'page': page,
-                'page_size': page_size,
-            }
-        )
+        response = return_response(contents=search_resource_page(request.query_params, request.user))
         response['Cache-Control'] = 'private, no-store'
         return response
 
