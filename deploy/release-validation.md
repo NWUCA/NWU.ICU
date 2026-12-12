@@ -1,6 +1,6 @@
 # 发布验收与观察
 
-在目标发布的后端目录执行。沿用[发布手册](production-runbook.md#6-加载镜像和运行配置)的 `dc` 函数、`ENV_FILE`、`BACKEND_PORT`、`GATEWAY_PORT` 和前后端提交号。使用预构建镜像时加载 `release-images.env`，本地构建则将 `BACKEND_IMAGE` 和 `GATEWAY_IMAGE` 设为实际的镜像标签。
+在目标发布的后端目录执行。沿用[发布手册](production-runbook.md#6-加载镜像和运行配置)的 `dc` 函数、`ENV_FILE`、`GATEWAY_PORT` 和前后端提交号。使用预构建镜像时加载 `release-images.env`，本地构建则将 `BACKEND_IMAGE` 和 `GATEWAY_IMAGE` 设为实际的镜像标签。
 
 ```bash
 set -euo pipefail
@@ -10,31 +10,34 @@ test -n "$SITE_HOST"
 
 ## HTTP 与实际静态资源
 
-如使用独立 API 域名，将 `API_URL` 设为其 HTTPS 源地址。核心切换后、后台切换后各执行一次：
+核心切换后、后台切换后各执行一次：
 
 ```bash
-python3 deploy/verify-release-http.py --site "$FRONTEND_URL" --api "${API_URL:-$FRONTEND_URL}"
+python3 deploy/verify-release-http.py --site "$FRONTEND_URL"
 ```
 
-脚本只读访问主站和指定的 API 入口，检查各自的 CSRF 接口。首页、主要 HTML 路由、同源 CSRF 和学院接口须为 200，`/media/` 须为 404。
+脚本只读访问主站。首页、主要 HTML 路由、同源 CSRF 和学院接口须为 200，`/media/` 须为 404。
 校验 JSON 结构、CSRF token 和学院列表，读取首页引用的实际 JS/CSS 并检查状态、类型和非空内容。
 主站 3xx、以 HTML 代替 JS/CSS、返回错误 JSON 都会失败。
 
-启用旧资料域名时，另按[资料下载验收](#资料下载验收)核对跳转与实际文件。
+仅当主站地址为 `https://nwu.icu` 时，脚本还会检查 `resour.nwu.icu`、`resource.nwu.icu` 和 `r.nwu.icu` 的 HTTP 与 HTTPS。
+用合成的目录、下载和预览地址断言第一跳为 301 且 Location 精确指向主站，覆盖学院别名、中文编码和废弃签名过滤。
+这些请求不跟随跳转，不消耗真实资料下载额度。实际文件验收见[资料下载验收](#资料下载验收)。
 在浏览器中另行打开登录、课程详情、`/manage` 和资料浏览页面，检查渲染、控制台及网络请求。投稿和管理员操作使用专用的测试账号和数据。
 
 维护期间公网必须保持 503，先绕过外层入口验证本机应用：
 
 ```bash
 python3 deploy/verify-release-http.py \
-  --site "http://127.0.0.1:$GATEWAY_PORT" --api "http://127.0.0.1:$BACKEND_PORT" --host "$SITE_HOST"
+  --site "http://127.0.0.1:$GATEWAY_PORT" --host "$SITE_HOST"
 ```
 
-该命令只访问回环端口。后台恢复检查通过后解除维护，再执行公网检查。
+该命令只访问回环端口。对于 NWU.ICU，脚本还会切换 Host 验证旧资料域名。
+后台恢复检查通过后解除维护，再执行默认公网检查。自建站使用自己的 `--site` 时只检查该站点。
 
 ### 公网 HSTS
 
-如启用独立 API 站点，对该域名也检查 CSRF、管理入口和 HSTS。检查使用 GET，保留重复响应头并停在首个响应，
+从能直接访问主站的机器运行。检查使用 GET，保留重复响应头并停在首个响应，
 以便分别验证 HTTPS 的单个策略值、HTTP 跳转以及入口直接返回的 404。
 
 ```bash
@@ -68,7 +71,7 @@ PY
 
 ### 公网管理入口
 
-从公网检查主站和已启用的独立 API 站点的 HTTP 和 HTTPS。以下路径应直接返回 404，包含不带末尾斜杠的 `/admin` 和登录页。
+从公网检查主站的 HTTP 和 HTTPS。以下路径应直接返回 404，包含不带末尾斜杠的 `/admin` 和登录页。
 
 ```bash
 for scheme in http https; do
@@ -91,7 +94,7 @@ done
 对本次六个应用服务执行以下断言（备用构建的两个 IMAGE 变量须设成 override 中的标签）：
 
 ```bash
-export BACKEND_IMAGE GATEWAY_IMAGE BACKEND_PORT GATEWAY_PORT
+export BACKEND_IMAGE GATEWAY_IMAGE GATEWAY_PORT
 mapfile -t ids < <(dc ps -q web gateway resource-worker cron archive-worker zip-transfer)
 test "${#ids[@]}" -eq 6
 docker inspect "${ids[@]}" | python3 -c '
@@ -101,11 +104,7 @@ assert len(containers) == 6
 for c in containers:
     service = c["Config"]["Labels"]["com.docker.compose.service"]
     ports = c["HostConfig"]["PortBindings"] or {}
-    expected_ports = {}
-    if service == "gateway":
-        expected_ports = {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": os.environ["GATEWAY_PORT"]}]}
-    if service == "web":
-        expected_ports = {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": os.environ["BACKEND_PORT"]}]}
+    expected_ports = {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": os.environ["GATEWAY_PORT"]}]} if service == "gateway" else {}
     assert ports == expected_ports, service + ": unexpected host port"
     expected = os.environ["GATEWAY_IMAGE" if service == "gateway" else "BACKEND_IMAGE"]
     assert c["Config"]["Image"] == expected, service + ": wrong image"
@@ -189,14 +188,14 @@ docker logs --since 6h "$PROXY_CONTAINER" 2>/dev/null | python3 deploy/download_
 
 ### 资料下载验收
 
-使用已知内容且超过 1024 字节的小型测试资料。维护期间通过 `127.0.0.1:$GATEWAY_PORT` 验证本机 gateway，传入目标域名的 `Host` 和 `X-Forwarded-Proto: https`。公网恢复后复验主站和独立 API 入口。启用旧资料兼容时同时检查三个旧域名。
+使用已知内容且超过 1024 字节的小型测试资料。维护期间通过 `127.0.0.1:$GATEWAY_PORT` 验证本机 gateway，传入目标域名的 `Host` 和 `X-Forwarded-Proto: https`。公网恢复后复验主站。启用旧资料兼容时同时检查三个旧域名。
 
 | 项目 | 通过条件 |
 | --- | --- |
 | 旧地址（可选） | 三个旧站的 HTTP、HTTPS 地址均一次 301 到主站。目录和资料页最终返回 200，`/d/[local/]` 与 `/p/[local/]` 最终到 `/api/resources/file/legacy/`，后者含 `inline=1`。核对目标文件、权限和下面的断点续传条件。 |
 | 断点续传 | 普通文件与旧版下载 URL 的 `Range: bytes=0-1023` GET 均返回 206 和 `Content-Range: bytes 0-1023/<总长度>`。响应体恰好 1024 字节，SHA-256 与源文件前 1024 字节一致。携带当前 ETag 的 `If-Range` 可续传，过期 ETag 返回完整样本及 200，越界 Range 返回 416。 |
 | 权限和预览 | 公共样本可下载。仅登录可见的样本对匿名请求返回 401 或 403，普通用户能读取。仅资料管理员可见的样本对普通用户返回 404，有权限的账号能读取。外部请求 gateway 的 `/_protected/resources/` 下的文件返回 404。PDF 预览保留 `inline`，HTML 作为附件，文件响应带有 `private, no-store`。 |
-| ZIP | 在各个下载入口使用有权访问的测试领取记录，确认现行和兼容 ZIP 路径的单段续传返回正确的 206 和字节。在隔离环境检查两种 URL 合计并发上限为 2、满额返回 429、名额在请求结束后释放，并确认清理任务保留活动下载直到文件锁释放。 |
+| ZIP | 使用主站有权访问的测试领取记录，确认现行和兼容 ZIP 路径的单段续传返回正确的 206 和字节。在隔离环境检查两种 URL 合计并发上限为 2、满额返回 429、名额在请求结束后释放，并确认清理任务保留活动下载直到文件锁释放。 |
 
 测试下载可能计入业务统计。发布记录只保存状态码、长度、哈希和验收结果，不收录签名 URL、Cookie 或响应正文。
 
@@ -209,7 +208,7 @@ docker logs --since 6h "$PROXY_CONTAINER" 2>/dev/null | python3 deploy/download_
 OBSERVE_END=$((SECONDS + 900))
 while :; do
   date -u +%Y-%m-%dT%H:%M:%SZ
-  python3 deploy/verify-release-http.py --site "$FRONTEND_URL" --api "${API_URL:-$FRONTEND_URL}"
+  python3 deploy/verify-release-http.py --site "$FRONTEND_URL"
   if (( SECONDS >= OBSERVE_END )); then break; fi
   sleep 30
 done

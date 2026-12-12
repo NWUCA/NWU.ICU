@@ -62,7 +62,13 @@ class LegacyResourceRedirectView(APIView):
     authentication_classes = []
 
     def get(self, request):
-        destination = legacy_destination(request.headers.get('X-Legacy-URI', ''))
+        # WSGI maps header bytes to Latin-1. Some AList clients send literal
+        # UTF-8 alongside % escapes. Recover the text before decoding escapes once.
+        try:
+            raw_uri = request.headers.get('X-Legacy-URI', '').encode('latin-1').decode('utf-8')
+        except UnicodeError as error:
+            raise ValidationError('旧资料地址编码不合法。') from error
+        destination = legacy_destination(raw_uri)
         response = (
             HttpResponsePermanentRedirect(destination) if destination else HttpResponse(status=410)
         )

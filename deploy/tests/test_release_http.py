@@ -7,6 +7,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote, urlencode
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'verify-release-http.py'
 
@@ -38,12 +39,18 @@ class ReleaseHTTPTests(unittest.TestCase):
             ),
         }
         routes = self.routes
+        self.requests = requests = []
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
-                status, content_type, body = routes.get(self.path, (404, 'text/plain', 'missing'))
+                host = self.headers['Host']
+                requests.append((host, self.path))
+                route = routes.get((host, self.path), routes.get(self.path))
+                status, content_type, body = route or (404, 'text/plain', 'missing')
                 self.send_response(status)
                 self.send_header('Content-Type', content_type)
+                if status == 301:
+                    self.send_header('Location', body)
                 if status == 302:
                     self.send_header('Location', '/manage')
                 self.end_headers()
@@ -62,10 +69,10 @@ class ReleaseHTTPTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=5)
 
-    def run_check(self):
+    def run_check(self, *options):
         base = f'http://127.0.0.1:{self.server.server_port}'
         return subprocess.run(
-            [sys.executable, str(SCRIPT), '--site', base, '--api', base],
+            [sys.executable, str(SCRIPT), '--site', base, *options],
             capture_output=True,
             text=True,
             timeout=20,
@@ -75,6 +82,38 @@ class ReleaseHTTPTests(unittest.TestCase):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('test-token', result.stdout)
+        self.assertEqual(sum(path == '/api/user/csrf/' for _, path in self.requests), 1)
+
+    def test_legacy_hosts_use_the_same_port_and_only_redirect_to_canonical_targets(self):
+        old = quote('/【3】学院课程/物理学院/资料 #1%23.pdf')
+        target = 'https://nwu.icu/api/resources/file/legacy/?' + urlencode(
+            {'path': '/【3】学院课程/【112】物理学院/资料 #1%23.pdf'}
+        )
+        expected = {
+            (host, path): (301, 'text/html', location)
+            for host in ('resour.nwu.icu', 'resource.nwu.icu', 'r.nwu.icu')
+            for path, location in (
+                ('/local/', 'https://nwu.icu/disk'),
+                ('/d/local' + old + '?sign=obsolete', target),
+                ('/p' + old + '?access=obsolete', target + '&inline=1'),
+            )
+        }
+        self.routes.update(expected)
+        result = self.run_check('--host', 'nwu.icu')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual([r for r in self.requests if r[0] != 'nwu.icu'], expected.keys())
+        key = ('resour.nwu.icu', '/d/local' + old + '?sign=obsolete')
+        for response in (
+            (200, 'text/html', 'SPA'),
+            (301, 'text/html', 'https://resour.nwu.icu/local/'),
+            (301, 'text/html', target + '&sign=obsolete'),
+        ):
+            with self.subTest(response=response):
+                self.routes[key] = response
+                result = self.run_check('--host', 'nwu.icu')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('resour.nwu.icu', result.stderr)
+                self.assertNotIn('sign=obsolete', result.stderr)
 
     def test_redirect_is_not_accepted_as_success(self):
         self.routes['/'] = (302, 'text/html', 'redirect')

@@ -18,7 +18,9 @@ NWU.ICU 是面向西北大学师生的课程评价与资料分享网站。
 
 ## 服务器部署
 
-以下步骤用于在空白 Debian 服务器上首次安装，采用 Docker Compose 和容器化 OpenResty。已有站点请直接阅读下方“更新与备份”，避免新建数据库或覆盖配置。
+一个 Compose 项目管理前端网关、Django 和后台服务。宿主机 Nginx / OpenResty 只需反代 `127.0.0.1:18080`，网页和 `/api/` 共用主站。旧资料域名继续通过这个端口跳到对应的页面、下载或预览地址。
+
+以下步骤用于在空白 Debian 服务器上首次安装。已有站点请直接阅读下方“更新与备份”，避免新建数据库或覆盖配置。
 
 ### 1. 准备服务器
 
@@ -26,7 +28,7 @@ NWU.ICU 是面向西北大学师生的课程评价与资料分享网站。
 
 - 按 [Docker 官方说明](https://docs.docker.com/engine/install/debian/)安装 Docker Engine、Buildx 和 Compose 插件。
 - 安装 Git、OpenSSL；服务器能够访问 GitHub 和镜像仓库。
-- 将站点域名解析到服务器，准备 HTTPS 证书及负责续期的 OpenResty。
+- 将站点域名解析到服务器，准备 HTTPS 证书和负责续期的 Nginx 或 OpenResty。
 - 开放 HTTP、HTTPS 和所需的 SSH 端口，数据库无需向公网开放。
 - 为数据库、资料和备份预留磁盘空间。
 
@@ -107,9 +109,11 @@ install -d -o "$UPLOAD_UID" -g "$UPLOAD_GID" -m 0750 \
 | `FRONTEND_GITHUB_URL`、`BACKEND_GITHUB_URL` | 版本链接及镜像来源校验 |
 | `BACKEND_IMAGE_REPOSITORY`、`GATEWAY_IMAGE_REPOSITORY` | 拉取预构建镜像的仓库 |
 | `DEPLOY_ROOT` | 前后端仓库所在目录的绝对路径 |
-| `COMPOSE_PROJECT_NAME`、`PROXY_NETWORK_NAME`、`GATEWAY_NETWORK_ALIAS` | Compose 项目、代理网络及网关别名 |
+| `COMPOSE_PROJECT_NAME` | Compose 项目名 |
+| `PROXY_NETWORK_NAME`、`GATEWAY_NETWORK_ALIAS` | 可选的 Docker 共享网络模式使用的代理网络和网关别名 |
 | `UPLOAD_UID`、`UPLOAD_GID` | 应用镜像中的用户与资料目录权限 |
-| `POSTGRES_VOLUME_NAME`、`BACKEND_PORT`、`GATEWAY_PORT` | 使用 registry 覆盖模板时的既有数据库卷及回环端口 |
+| `GATEWAY_PORT` | 应用唯一的宿主机回环端口，默认 `18080` |
+| `POSTGRES_VOLUME_NAME` | 使用 registry 覆盖模板时的既有数据库卷 |
 
 公开配置随页面返回。修改站点名称、导航或统计设置后，使用目标配置重新生成[公开配置片段](deploy/site-bootstrap.md)，加载其摘要并重建 gateway。配置中不包含数据库密码、邮件密码或服务端密钥。
 
@@ -119,7 +123,7 @@ install -d -o "$UPLOAD_UID" -g "$UPLOAD_GID" -m 0750 \
 
 健康检查会读取 `FRONTEND_URL`，无需另外修改检查域名。
 
-在后端目录定义后续使用的 Compose 命令：
+在后端目录定义后续使用的 Compose 命令。仅当外层代理在独立的 Docker 桥接网络中时，先按[共享网络说明](deploy/openresty.md)准备网络并给 `dc` 追加网络覆盖文件。
 
 ```bash
 export ENV_FILE="$(pwd)/.env.production"
@@ -131,7 +135,6 @@ dc() {
   docker compose --env-file "$ENV_FILE" -f docker-compose.production.yaml "$@"
 }
 
-docker network inspect "$PROXY_NETWORK_NAME" >/dev/null 2>&1 || docker network create "$PROXY_NETWORK_NAME"
 dc config --quiet
 ```
 
@@ -168,15 +171,13 @@ dc logs --tail 100 web gateway resource-worker archive-worker zip-transfer
 
 ### 5. 接入域名和 HTTPS
 
-将 OpenResty 容器加入 `PROXY_NETWORK_NAME` 指定的网络，并在它自己的 Compose 配置中持久保存网络设置。站点反向代理目标为：
+在宿主机 Nginx 或使用 host 网络的 OpenResty 上配置 HTTPS。站点反向代理目标为
 
 ```text
-http://<GATEWAY_NETWORK_ALIAS>:80
+http://127.0.0.1:18080
 ```
 
-按 [OpenResty 接入说明](deploy/openresty.md)填写站点域名、证书路径和代理规则，再检查配置并重载。上传接口需要使用文档中的请求大小和超时设置，避免大文件上传失败。
-
-前端与 API 使用同一域名，API 路径为 `/api/`。无需单独开放后端或 PostgreSQL 端口。若 OpenResty 运行在宿主机上，应将 gateway 端口只绑定到宿主机回环地址，再由 OpenResty 转发。
+按[反代配置](deploy/production-runbook.md#站点代理)加载主站和下载规则，保留原始 Host、HTTPS 标识、上传大小、超时与断点续传设置。如果更改 `GATEWAY_PORT`，同步调整外层配置中的端口。使用 NWU 的旧资料域名时，再按[旧资料链接](deploy/production-runbook.md#旧资料链接)配置独立的域名规则。自建站无需配置这些域名。
 
 ### 6. 导入资料与启用管理
 

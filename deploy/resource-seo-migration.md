@@ -16,7 +16,11 @@
 
 ## 旧域名切换
 
-先发布并验收后端兼容接口，再将[旧站代理片段](resour-redirect.locations.conf)合并到旧域名配置。应用发布脚本不会自动加载此片段。配置见[生产手册](production-runbook.md#旧资料链接)。
+单端口版本通过前端仓库的 `nginx/snippets/legacy-resource-server.conf` 接收旧站请求。
+服务器上的 [旧站 location 片段](resour-redirect.locations.conf) 只转发原始路径和 Host。
+已有 OpenResty 直接改写到 `/api/resources/legacy-redirect/` 的方式仍然可用。
+先发布并验收新 gateway 对旧域名的处理，再替换外层片段，回退时先恢复旧片段。
+切换顺序见[生产手册](production-runbook.md#旧资料链接)。
 
 切换前，选取有代表性的公开链接检查以下情况。
 
@@ -49,12 +53,12 @@
 ## 历史链接兼容实现
 
 - 学院别名集中在 `common/file/resource_legacy_aliases.json`，包含 11 个旧名称及“物理学学院”旧拼写。随版本发布，进程启动时读取一次；修改后重新发布，不依赖数据库或后台动态配置。
-- `resource_legacy.py` 仅匹配 `【3】学院课程` 下的完整学院目录段，保留其后文件路径。原始 URI 只解码一次，避免把文件名中的字面 `%23` 误转为 `#`。
-- OpenResty 将 `$request_uri` 写入覆盖后的 `X-Legacy-URI`，内部代理到 `/api/resources/legacy-redirect/`。后端合并 `/local` 前缀处理、学院改名、尾斜杠规范化，只返回一次 301，目标固定为 `https://nwu.icu`。
+- `resource_legacy.py` 仅匹配 `【3】学院课程` 下的完整学院目录段，保留其后文件路径。部分旧客户端会在同一地址中混用原始中文和百分号编码。Django 先从 WSGI 请求头还原 UTF-8，再对路径进行一次百分号解码，保留文件名中的字面 `%23`。
+- gateway 在旧域名的独立 server 中将 `$request_uri` 写入覆盖后的 `X-Legacy-URI`，内部代理到 `/api/resources/legacy-redirect/`。后端合并 `/local` 前缀处理、学院改名、尾斜杠规范化，只返回一次 301，目标固定为 `https://nwu.icu`。
 - `/d/[local/]…` 和 `/p/[local/]…` 直接 301 到稳定的 `/api/resources/file/legacy/?path=…`，预览增加 `inline=1`。该接口复用文件接口的 ACL、真实文件解析、Range、HEAD、安全预览类型与下载统计；每次读取调用新站相同的限额/验证码授权逻辑。不会把临时签名放进永久重定向。
 - 达到限额返回 429，需在新站资料页完成验证再下载；需要登录的文件仍需新站登录。旧站的 Cookie、签名不会作为授权依据。缺失文件返回 404，README 与隐藏文件不暴露，旧 `/api`、`/assets`、`/static` 返回 410。
 - 兼容接口的成功与错误响应都禁止共享缓存。保留旧资料域名的 DNS、证书和验证入口，移除重复的 rewrite 规则。若旧文件服务仍在运行，确认它无法绕过主站权限直接对外提供文件。
 
 ## 回退
 
-恢复原代理规则并验证目录、预览和下载，再按[回滚说明](production-runbook.md#12-回滚边界)切换应用。保留资料目录、数据库和备份。
+若新 gateway 暂时无法处理旧域名，先恢复原代理规则并验证目录、预览和下载，再按[回滚说明](production-runbook.md#12-回滚边界)切换应用。保留资料目录、数据库和备份。

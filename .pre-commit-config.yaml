@@ -8,7 +8,7 @@ repos:
     -   id: end-of-file-fixer
     -   id: check-yaml
         # Compose !reset tags are checked by deploy/tests/test_registry_compose.py.
-        exclude: ^deploy/docker-compose\.server\.registry\.example\.yaml$
+        exclude: ^deploy/docker-compose\.(server\.registry\.example|proxy-network)\.yaml$
     -   id: check-added-large-files
 
 - repo: https://github.com/PyCQA/flake8

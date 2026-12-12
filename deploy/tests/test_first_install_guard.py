@@ -33,7 +33,7 @@ elif args[:2] == ['ps', '-a']:
     print('pgsql' if mode == 'pgsql' else '')
 elif args[:2] == ['volume', 'ls']:
     print('nwuicu_archive-cache' if mode == 'volume' else '')
-elif mode == 'fresh' and args[0] in ('network', 'compose'):
+elif mode == 'fresh' and args[0] == 'compose':
     if args[-1] == 'publish_site_bootstrap':
         print('a' * 64)
 else:

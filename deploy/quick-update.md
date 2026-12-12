@@ -2,7 +2,7 @@
 
 适用于使用预构建镜像、域名和端口保持不变的站点。更新前确认迁移与旧版应用和后台任务兼容。未知兼容性、长时间锁表、批量重写数据或入口调整，按[生产发布手册](production-runbook.md)安排维护窗口。
 
-首次启用资料下载网关时按[下载切换步骤](production-runbook.md#首次启用资料下载网关)发布。普通更新保持外层代理不变。
+第一次从独立 API 入口迁移时先看[单端口切换](production-runbook.md#首次切换单端口)。首次启用资料下载网关时按[下载切换步骤](production-runbook.md#首次启用资料下载网关)发布。普通更新保持外层代理不变。
 
 ## 1. 创建发布目录
 
@@ -51,8 +51,6 @@ dc run --rm --no-deps web python manage.py check --deploy --fail-level ERROR
 
 ## 4. 迁移和切换
 
-如有独立 API 入口，先将 `API_URL` 设为该入口的完整源地址。
-
 ```bash
 dc run --rm --no-deps web python manage.py migrate --noinput
 dc run --rm --no-deps web python manage.py collectstatic --noinput
@@ -63,7 +61,7 @@ export CUTOVER_STARTED_AT
 dc up -d --no-deps --no-build --pull never --wait --wait-timeout 120 zip-transfer
 dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web gateway
 dc ps
-python3 deploy/verify-release-http.py --site "$FRONTEND_URL" --api "${API_URL:-$FRONTEND_URL}"
+python3 deploy/verify-release-http.py --site "$FRONTEND_URL"
 ```
 
 先确认核心服务健康、接口与静态资源正确。按[后台任务检查](release-validation.md#后台任务)确认没有仍在执行的发布、打包或清理任务。旧版有独立清理服务时先[交接旧 cleaner](production-runbook.md#交接旧-cleaner)，再切换后台服务。

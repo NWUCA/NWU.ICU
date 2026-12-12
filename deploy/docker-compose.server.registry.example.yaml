@@ -1,5 +1,6 @@
 # Copy into a NEW release root as docker-compose.server.yaml.
-# Docker Compose >= 2.24.4. Preserve any additional overrides from the previous release.
+# Docker Compose >= 2.24.4. Inherit the sole gateway port from the base file.
+# Do not carry over web.ports or the old, separate API ingress.
 services:
   web:
     image: ${BACKEND_IMAGE:?source release-images.env before running Compose}
@@ -10,8 +11,6 @@ services:
       bash -c "exec gunicorn settings.wsgi:application --bind 0.0.0.0:8000
       --workers $${GUNICORN_WORKERS:-3} --timeout $${GUNICORN_TIMEOUT:-300}
       --access-logfile - --error-logfile -"
-    ports:
-      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
   cron:
     image: ${BACKEND_IMAGE:?source release-images.env before running Compose}
     pull_policy: never
@@ -32,8 +31,6 @@ services:
     image: ${GATEWAY_IMAGE:?source release-images.env before running Compose}
     pull_policy: never
     build: !reset null
-    ports:
-      - "127.0.0.1:${GATEWAY_PORT:-18080}:80"
 volumes:
   pgdata:
     external: true

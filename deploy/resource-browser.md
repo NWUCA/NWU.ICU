@@ -78,7 +78,7 @@ Compose 将该目录挂载为容器内 `/resource-storage`，因此前后端代�
 生产 Compose 启用 `RESOURCE_DOWNLOAD_X_ACCEL`。Django 校验资料目录权限、路径和下载凭证，
 处理下载统计，然后由 gateway 通过内部路径发送文件。gateway 以资料读取用户的 UID/GID
 读取只读挂载，支持中文文件名、预览和断点续传。本地直接访问 Django 时默认由应用发送。
-配对部署时，Django 完成 ZIP 授权后由 Go 传输服务持有共享文件锁并发送正文。旧网关仍可使用 Django 的兼容传输路径。两个域名共用 2 个 ZIP 名额，容量已满返回 429 和 `Retry-After: 15`。领取记录仍就绪时可再次点击下载。
+配对部署时，Django 完成 ZIP 授权后由 Go 传输服务持有共享文件锁并发送正文。旧网关仍可使用 Django 的兼容传输路径。主站的两种 ZIP 下载地址共用 2 个名额，容量已满返回 429 和 `Retry-After: 15`。领取记录仍就绪时可再次点击下载。
 
 ## 管理文件
 

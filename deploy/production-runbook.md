@@ -5,7 +5,7 @@
 ## 1. 部署条件
 
 - Docker Engine 和 Compose 运行在 Linux 服务器上。使用镜像覆盖模板时需要 Compose 2.24.4 或以上版本。
-- 外层 Nginx 或 OpenResty 终止 TLS。主站与同源 `/api/` 通过 gateway 访问应用。按[共享网络说明](openresty.md)准备代理网络。使用宿主机代理时，按第 5 节核对回环端口。
+- 外层 Nginx 或 OpenResty 终止 TLS，转发到 gateway 的单个回环端口，默认 `127.0.0.1:18080`。主站与同源 `/api/` 共用入口。Django 的 `web:8000` 仅在容器网络内使用。
 - PostgreSQL 使用现有实例和持久卷。保留原项目名、网络和卷名。用 `docker compose ps` 和 `docker inspect` 核对运行中的服务与存储，避免连接到新建的空库。
 - 生产配置保存在仓库外，权限设为 `0600`。通过 `ENV_FILE` 传入绝对路径。上传目录、静态文件、资料目录和索引由[环境模板](../.env.production.example)中的存储变量指定，备份独立存放。
 - 使用 NWU.ICU 旧资料链接时，保留相应 DNS、证书和 ACME 验证入口。其他站点可跳过[旧资料链接](#旧资料链接)相关步骤。
@@ -44,11 +44,11 @@ git -C new_nwu_icu_frontend rev-parse HEAD
 ## 5. 服务器 Compose override
 
 仓库的 `docker-compose.production.yaml` 保存通用配置；每个发布目录根部另放
-`docker-compose.server.yaml`，指定镜像和既有数据库卷。在覆盖文件中指定宿主机回环端口。
+`docker-compose.server.yaml`，指定镜像和既有数据库卷。回环端口由基础配置提供。
 
 默认使用 `deploy/docker-compose.server.registry.example.yaml`，先拉取并验证镜像，导入
 `release-images.env` 中的两个固定摘要。模板以 `!reset null` 去掉应用服务的 `build`，
-保留既有数据库卷。逐项合并旧 override 中仍需的挂载与运行参数，核对端口映射并避免重复迁移。
+保留既有数据库卷。逐项合并旧 override 中仍需的挂载与运行参数，排除旧端口和重复迁移。
 
 详细步骤见 [镜像发布说明](registry-images.md)。以下固定本地标签示例只用于备用本地构建：
 
@@ -56,8 +56,6 @@ git -C new_nwu_icu_frontend rev-parse HEAD
 services:
   web:
     image: nwuicu-web:<backend-short-sha>
-    ports:
-      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     # 即使备用构建也不在 web 重启时执行迁移或业务初始化。
     command: >-
       bash -c "exec gunicorn settings.wsgi:application --bind 0.0.0.0:8000
@@ -78,8 +76,6 @@ services:
 
   gateway:
     image: nwuicu-gateway:<backend-short-sha>-<frontend-short-sha>
-    ports:
-      - "127.0.0.1:${GATEWAY_PORT:-18080}:80"
 
 volumes:
   pgdata:
@@ -124,7 +120,7 @@ dc build --build-arg FRONTEND_COMMIT="$FRONTEND_COMMIT" \
 
 维护窗口必须按以下顺序停写，不能只停 web/cron：
 
-1. 备份入口配置，让主站、独立 API 和旧资料等所有业务入口均返回 503；通过
+1. 备份入口配置，让主站和旧资料入口均返回 503；通过
    `openresty -t` 后平滑重载，确认包括 API、投稿和归档入口在内均被阻断。
 2. 停止旧 web 和 cron。确认已开始的请求、上传和 cron 子任务退出；检查
    [发布验收说明](release-validation.md) 中的任务统计。现有 worker 没有暂停领取/优雅排空
@@ -227,6 +223,14 @@ dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web gateway
 
 外层代理使用容器时，将 `PROXY_CONTAINER` 设为实际的代理容器名或 ID。使用 `docker inspect` 和 `openresty -T` 核对挂载源和加载顺序，在宿主机修改持久化配置。原生安装使用对应的服务管理命令。日常更新保持端口不变时无需修改或重载代理。
 
+### 首次切换单端口
+
+1. 在旧版仍可用时，确认主站的页面、API、投稿、普通下载和 ZIP 都已走 gateway。备份生产环境和涉及的站点配置，记录 DNS、证书及回退办法。按第 7 节完成更新前备份。
+2. 仅退役原先直连 Django 的独立 API 站点。移除其 DNS 解析并考虑 TTL 和泛解析，收敛期间可让该 Host 在外层明确返回 410，避免命中默认站点或指向已关闭的端口。确认没有其他站点、健康检查或本机任务依赖宿主机的 8000。不要动三个旧资料域名、共用证书或续期任务。
+3. 核对生产环境的 `ALLOWED_HOSTS`，保留主站和在用主站别名，删除旧 API 域名。`FRONTEND_URL` 指向主站，`SITE_ORIGIN` 默认沿用该值。移除废弃的 `BACKEND_PORT`。只在新发布目录用新模板创建 override，不能沿用旧的 `web.ports`。
+4. 先保留现有旧资料站的 rewrite，按第 8 节发布应用并验收。确认 `docker port "$(dc ps -q web)"` 无输出、`dc port gateway 80` 只显示配置的回环地址和端口。用本机检查验证新 gateway 后，再按[旧资料链接](#旧资料链接)决定是否简化旧站代理。每次入口变更均先执行配置检查，经批准后平滑重载并复验。
+5. 如需回退至不支持旧资料 Host 的 gateway，先恢复旧站原有的 rewrite 和 `X-Legacy-URI` 转发并验证。按第 12 节回退匹配版本。检查旧 override 的端口，避免无意恢复退役的 API 站点。
+
 ### 公网 HSTS
 
 由外层代理统一发送 HSTS。在 `http` 层根据 TLS 状态选择响应头的值。
@@ -238,7 +242,7 @@ map $https $nwuicu_edge_hsts {
 }
 ```
 
-主站和已启用的独立 API 站点在 `server` 层使用以下两行：
+主站配置在 `server` 层使用以下两行：
 
 ```nginx
 proxy_hide_header Strict-Transport-Security;
@@ -253,7 +257,8 @@ add_header Strict-Transport-Security $nwuicu_edge_hsts always;
 ### 公网管理入口
 
 日常管理从主站 `/manage` 进入，Passkey 和业务请求使用 `/api/management/`。
-在主站和独立 API 站点的 `server` 中先处理 Django Admin，再执行 HTTP → HTTPS 跳转。
+在主站 `server` 中先处理 Django Admin，再执行 HTTP → HTTPS 跳转。
+使用[主站代理模板](openresty-site.locations.conf)时确保此规则在跳转前生效，避免重复定义。
 
 ```nginx
 if ($uri ~ ^/admin(/|$)) {
@@ -262,20 +267,19 @@ if ($uri ~ ^/admin(/|$)) {
 ```
 
 这样 HTTP 和 HTTPS 的 `/admin`、`/admin/` 及其子路径都由 OpenResty 直接返回 404。
-重建站点或从旧配置恢复后，按[公网管理入口验收](release-validation.md#公网管理入口)检查所有已启用的入口。
+重建站点或从旧配置恢复后，按[公网管理入口验收](release-validation.md#公网管理入口)检查主站。
 
 ### 站点代理
 
-宿主机 Nginx 和使用 host 网络的 OpenResty 将主站请求代理至 gateway，默认地址为 `127.0.0.1:18080`。在 `http` 层加载前端仓库中的
+宿主机 Nginx 和使用 host 网络的 OpenResty 只需访问同一个上游。在 `http` 层加载前端仓库中的
 `nginx/zip-download-limit.conf`、`nginx/snippets/download-observation-http.conf` 和上面的 HSTS map。
-参照[OpenResty 示例](openresty.md)配置主站。每个提供下载的 HTTPS 站点都要加载[下载模板](openresty-downloads.locations.conf)。
+在主站 HTTPS 的 `server` 内使用[主站代理模板](openresty-site.locations.conf)和[下载模板](openresty-downloads.locations.conf)。
 示例路径指代理进程可读的挂载路径。不要和已有的同名 location 重复加载。
 
 ```nginx
+include /etc/openresty/nwuicu/openresty-site.locations.conf;
 include /etc/openresty/nwuicu/openresty-downloads.locations.conf;
 ```
-
-如另设 API 域名，将它加入 `ALLOWED_HOSTS`，并将 `API_URL` 设为该站点的 HTTPS 源地址。独立 API 站点也通过 gateway 处理资料下载，其他 API 请求转至 web 的回环端口，默认地址为 `127.0.0.1:8000`。所有入口都应拦截 `/media/` 并返回 404。
 
 更新已有代理时保留证书、验证文件、访问日志及轮转配置。主站通过 `Host` 和 `X-Forwarded-Proto` 传递域名与 HTTPS 状态。
 若修改 `GATEWAY_PORT`，同步调整所有代理模板中的 `127.0.0.1:18080`。外层和 gateway 保留以下限制。
@@ -290,12 +294,20 @@ include /etc/openresty/nwuicu/openresty-downloads.locations.conf;
 
 文件代理必须显式关闭继承的全局 `proxy_cache`，即使应用响应包含 `private, no-store`。
 否则外层缓存逻辑可能不向上游发送 `Range`，导致后端和 gateway 返回 206，而公网入口变成整文件 200。
-在每个下载入口用 GET + Range 比对字节，不能只测 HEAD 或首页状态。
+在主站用 GET + Range 比对字节，不能只测 HEAD 或首页状态。
 
 ### 旧资料链接
 
-后端兼容接口验收通过后，将[旧站模板](resour-redirect.locations.conf)合并到旧资料域名的 HTTP 和 HTTPS 站点。保留 DNS、证书、ACME 和站长验证入口。去掉旧站上强制 HTTP 跳转到 HTTPS 的规则。
-外层代理改写请求到 `/api/resources/legacy-redirect/`，并用 `X-Legacy-URI` 传递原始路径和查询串。
+旧站与主站共用同一个回环端口。已有 OpenResty 把请求改写到 `/api/resources/legacy-redirect/` 并传入
+`Host: nwu.icu`、`X-Legacy-URI: $request_uri` 的配置仍可用。新装或简化旧站时先验证新网关。
+
+```bash
+python3 deploy/verify-release-http.py --site http://127.0.0.1:18080 --host nwu.icu
+```
+
+此后可将[旧站模板](resour-redirect.locations.conf)装入 `resour.nwu.icu resource.nwu.icu r.nwu.icu`
+的 HTTP 和 HTTPS 站点，保留原域名、原始编码路径与查询串。完整替换旧 rewrite，保留独立的 ACME 和站长验证规则。
+旧站不要先把 HTTP 跳转到旧站 HTTPS，也不要加载主站的下载 location。gateway 对这些域名只提供跳转和搜索引擎入口。
 Django 统一处理 `/local`、学院别名和旧签名，普通页面跳到 `/disk`，`/d/` 和 `/p/` 跳到主站
 `/api/resources/file/legacy/`，预览附加 `inline=1`。最终文件沿用主站鉴权和 Range。详见[资料迁移](resource-seo-migration.md)。
 
@@ -307,18 +319,18 @@ Django 统一处理 `/local`、学院别名和旧签名，普通页面跳到 `/d
 docker exec "$PROXY_CONTAINER" openresty -t && docker exec "$PROXY_CONTAINER" openresty -s reload
 ```
 
-如果语法检查失败，不要重载。重载后复查首页、CSRF 接口和媒体访问限制。旧资料域名的第一跳和实际字节按[资料下载验收](release-validation.md#资料下载验收)验证。
+如果语法检查失败，不要重载。重载后复查首页、CSRF 接口和媒体访问限制。验收脚本检查默认旧资料域名的第一跳，实际字节按[资料下载验收](release-validation.md#资料下载验收)验证。
 
 ```bash
-python3 deploy/verify-release-http.py --site "$FRONTEND_URL" --api "${API_URL:-$FRONTEND_URL}"
+python3 deploy/verify-release-http.py --site "$FRONTEND_URL"
 ```
 
 ### 首次启用资料下载网关
 
 完成第 7 节备份和第 8 节的一次性准备后，使用同一发布目录的前后端配置。生产 Compose 已为 web 启用 `RESOURCE_DOWNLOAD_X_ACCEL=true`。普通文件通过 gateway 的内部路径发送，归档 ZIP 由 Django 验证领取记录和权限，内部 Go 服务持锁传输。
 
-1. 用 `docker exec "$PROXY_CONTAINER" openresty -T` 核对宿主机挂载源、`http` 的 include 目录及各下载站点的 `server`。按[站点代理](#站点代理)加载同版限流和日志配置，每份只加载一次。
-2. 在每个下载站点使用[下载路由配置](openresty-downloads.locations.conf)替换原下载 location。若已有 `location ^~ /api/`，改为 `location /api/`，避免跳过下载正则。确认普通文件、旧版文件和两种 ZIP 下载路径都走 `127.0.0.1:18080`。配置检查并重载后，在线切换时先确认各入口仍能提供已知文件的 206 响应。
+1. 用 `docker exec "$PROXY_CONTAINER" openresty -T` 核对宿主机挂载源、`http` 的 include 目录及主站 `server`。按[站点代理](#站点代理)加载同版限流和日志配置，每份只加载一次。
+2. 在主站使用[下载路由配置](openresty-downloads.locations.conf)替换原下载 location。若已有 `location ^~ /api/`，改为 `location /api/`，避免跳过下载正则。确认普通文件、旧版文件和两种 ZIP 下载路径都走 `127.0.0.1:18080`。配置检查并重载后，在线切换时先确认主站仍能提供已知文件的 206 响应。
 
 旧 web 仍在线时，执行下面的分步切换。先把 `RESOURCE_TEST_PATH` 设为已有测试资料的逻辑路径，以 `/` 开头。使用第 5 节的 `dc` 和已加载的镜像摘要。
 
@@ -337,9 +349,9 @@ dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web
 dc exec -T gateway nginx -t && dc exec -T gateway nginx -s reload
 ```
 
-若处于第 7 节的停写维护窗口，保持所有业务入口返回 503，按第 8 节的联合启动命令恢复 web 和 gateway，再检查同一挂载与本机 gateway 下载。按第 10 节恢复后台服务和公网入口。两种流程都按[资料下载验收](release-validation.md#资料下载验收)检查字节、权限和旧链接跳转。
+若处于第 7 节的停写维护窗口，保持主站与旧资料入口返回 503，按第 8 节的联合启动命令恢复 web 和 gateway，再检查同一挂载与本机 gateway 下载。按第 10 节恢复后台服务和公网入口。两种流程都按[资料下载验收](release-validation.md#资料下载验收)检查字节、权限和旧链接跳转。
 
-回滚到旧应用前按第 12 节确认数据库兼容性。新 web 已接管时，先从旧发布恢复 web，再恢复旧 gateway。撤销外层规则时，一起还原各入口的下载 location 和全局限额配置，执行 `openresty -t` 并平滑重载，重新验证主站下载与旧资料链接。
+回滚到旧应用前按第 12 节确认数据库兼容性。新 web 已接管时，先从旧发布恢复 web，再恢复旧 gateway。撤销外层规则时，一起还原主站的下载 location 和全局限额配置，执行 `openresty -t` 并平滑重载，重新验证主站下载与旧资料链接。
 
 ## 10. 分阶段启动后台服务
 

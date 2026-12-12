@@ -61,9 +61,9 @@ set +a
 gateway 绑定的那个后端摘要。拉取失败就停止，旧容器继续运行。
 
 将 `deploy/docker-compose.server.registry.example.yaml` 复制到新发布目录根部，命名为
-`docker-compose.server.yaml`。比对上一发布的覆盖文件，保留仍需的健康检查、挂载和运行参数。
-模板移除六个应用服务的 `build`，所有后端服务共用 `$BACKEND_IMAGE`，gateway 使用 `$GATEWAY_IMAGE`。
-覆盖文件将 web 和 gateway 绑定到回环地址，并复用外部数据库卷。
+`docker-compose.server.yaml`。比对上一发布 override，保留仍需的健康检查、挂载和运行参数，
+排除旧的 `web.ports` 和共享代理网络。模板移除六个应用服务的 `build`，所有后端服务共用 `$BACKEND_IMAGE`，
+gateway 使用 `$GATEWAY_IMAGE`。基础文件只发布 gateway 回环端口，覆盖文件复用外部数据库卷。
 
 模板设置 `pull_policy: never`，因此一次性容器和正常服务都只使用事先校验的本地镜像。
 模板要求 Docker Compose >= 2.24.4（`!reset`）。
@@ -85,16 +85,13 @@ db_volume = c["volumes"]["pgdata"]
 assert db_volume["external"] and db_volume["name"] == os.environ["POSTGRES_VOLUME_NAME"]
 bindings = [(name, p["host_ip"], p["published"], p["target"], p["protocol"])
             for name, service in c["services"].items() for p in service.get("ports", [])]
-assert sorted(bindings) == [
-    ("gateway", "127.0.0.1", os.environ["GATEWAY_PORT"], 80, "tcp"),
-    ("web", "127.0.0.1", os.environ["BACKEND_PORT"], 8000, "tcp"),
-], "Unexpected port mapping"
+assert bindings == [("gateway", "127.0.0.1", os.environ["GATEWAY_PORT"], 80, "tcp")], "Unexpected port mapping"
 for name in ("web", "gateway", "resource-worker", "cron", "archive-worker", "zip-transfer"):
     service = c["services"][name]
     assert "build" not in service, name
     assert service["pull_policy"] == "never", name
     assert "@sha256:" in service["image"], name
-print("Loopback ports, fixed images and existing database volume verified.")
+print("Single loopback port, fixed images and existing database volume verified.")
 '
 ```
 
@@ -111,7 +108,7 @@ print("Loopback ports, fixed images and existing database volume verified.")
 `GATEWAY_IMAGE_REPOSITORY`、`BACKEND_GITHUB_URL` 和 `FRONTEND_GITHUB_URL`。
 自定义仓库仍需通过提交号、来源标签和前后端配套摘要校验。
 
-服务器覆盖模板读取 `POSTGRES_VOLUME_NAME`、`BACKEND_PORT` 和 `GATEWAY_PORT`。默认端口分别为 `127.0.0.1:8000` 和 `127.0.0.1:18080`。
+服务器覆盖模板读取 `POSTGRES_VOLUME_NAME`，基础配置使用 `GATEWAY_PORT`，默认绑定 `127.0.0.1:18080`。
 将项目名、卷名和端口与现有容器及宿主机反代逐项比对。升级已有站点时沿用原数据库卷名。
 
 构建自己的镜像时，后端 CI 从 `.env.production.example` 读取 `UPLOAD_UID` 和

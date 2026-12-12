@@ -4,7 +4,7 @@
 
 - 首次安装按[服务器部署指南](../README.md#服务器部署)准备域名、证书、Docker、数据库卷和持久目录。将前后端仓库放在同一父目录中。
 - 更新时可使用 [GitHub Actions 预构建镜像](registry-images.md)，按[日常更新速查](quick-update.md)部署固定版本。涉及维护、入口切换或回滚时使用[生产发布手册](production-runbook.md)。
-- 外层 OpenResty 通过[共享 Docker 网络](openresty.md)访问 gateway。使用镜像覆盖模板时，也可在宿主机通过[回环端口](production-runbook.md#站点代理)反代。
+- 宿主机 Nginx 或 OpenResty 代理到 gateway 的回环端口，默认 `127.0.0.1:18080`。前端与 `/api/` 共用域名。外层代理使用独立的 Docker 桥接网络时，按[共享网络说明](openresty.md)配置。
 - 将真实凭据、服务器路径和发布记录保存在仓库之外。部署前核对数据库、资料和备份目录，避免覆盖已有配置。
 
 ## 开发环境
@@ -32,7 +32,7 @@ sudo bash scripts/deploy-production.sh --fresh-install .env.production
 ## 管理员 Passkey
 
 管理员先在主站登录，再访问 `/manage`，页面通过 `/api/management/` 调用管理接口。
-主站及已启用的独立 API 站点的 OpenResty 对公网 `/admin` 和 `/admin/` 下的所有路径返回 404。
+主站的 OpenResty 对公网 `/admin` 和 `/admin/` 下的所有路径返回 404。
 站点配置见 [生产 Runbook](production-runbook.md#公网管理入口)。
 
 管理操作和 Django Admin 均要求一次
@@ -55,7 +55,7 @@ dc exec web python manage.py admin_passkey_enroll "${ADMIN_USERNAME:?请指定�
 
 生产请求会经过两层代理：
 
-- 外层 Nginx / OpenResty 负责域名、TLS，并将主站请求代理到 gateway。
+- 宿主机 Nginx / OpenResty 负责域名、TLS，并代理到 `127.0.0.1:18080`；
 - `new_nwu_icu_frontend/nginx/default.conf`：内部提供前端并转发 API。
 
 两层都必须保留相同的上传和超时策略，按[站点代理](production-runbook.md#站点代理)

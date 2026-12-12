@@ -71,12 +71,6 @@ set +a
 : "${STATIC_STORAGE_HOST_PATH:?missing STATIC_STORAGE_HOST_PATH}"
 : "${RESOURCE_INDEX_HOST_PATH:?missing RESOURCE_INDEX_HOST_PATH}"
 : "${RESOURCE_STORAGE_HOST_PATH:?missing RESOURCE_STORAGE_HOST_PATH}"
-: "${PROXY_NETWORK_NAME:?missing PROXY_NETWORK_NAME}"
-
-if [[ ! "${PROXY_NETWORK_NAME}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-  echo "PROXY_NETWORK_NAME contains unsupported characters." >&2
-  exit 2
-fi
 
 upload_uid="${UPLOAD_UID:-10001}"
 upload_gid="${UPLOAD_GID:-10001}"
@@ -89,10 +83,6 @@ if [[ ! -d "${RESOURCE_STORAGE_HOST_PATH}" ]]; then
   echo "Resource storage does not exist: ${RESOURCE_STORAGE_HOST_PATH}" >&2
   echo "Create/mount the AList Local storage directory and grant UID ${upload_uid} write access." >&2
   exit 2
-fi
-
-if ! docker network inspect "${PROXY_NETWORK_NAME}" >/dev/null 2>&1; then
-  docker network create "${PROXY_NETWORK_NAME}" >/dev/null
 fi
 
 export ENV_FILE="$(realpath --relative-to="${backend_root}" "${env_file}")"
@@ -112,4 +102,4 @@ install_compose exec -T resource-worker \
   test -w /resource-storage
 
 install_compose ps
-echo "Application containers are ready. Configure/reload OpenResty as described in deploy/openresty.md."
+echo "Application containers are ready. Point the host proxy at http://127.0.0.1:${GATEWAY_PORT:-18080}."

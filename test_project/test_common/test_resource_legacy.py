@@ -82,6 +82,30 @@ class LegacyResourceTests(TestCase):
                 response['Location'], 'https://campus.example.org' + resource_page_url(path)
             )
 
+    def test_legacy_raw_utf8_and_mixed_escapes_match_encoded_links(self):
+        # WSGI transports the original Nginx header bytes in a Latin-1 string.
+        old_path = '/【3】学院课程/物理学院/' + self.filename
+        for prefix in ('/local', '/d/local', '/p/local'):
+            with self.subTest(prefix=prefix):
+                encoded = self.redirect(prefix + old_path)
+                mixed = prefix + '/【3】学院课程/' + quote('物理学院') + '/试卷%20%231%2523%20&+答案(一).pdf'
+                response = self.client.get(
+                    '/api/resources/legacy-redirect/',
+                    HTTP_X_LEGACY_URI=(mixed + '?sign=expired').encode('utf-8').decode('latin-1'),
+                )
+                self.assertEqual(response.status_code, 301)
+                self.assertEqual(response['Location'], encoded['Location'])
+                self.assertNotIn('expired', response['Location'])
+                if prefix != '/local':
+                    final = self.client.get(response['Location'], HTTP_RANGE='bytes=2-5')
+                    self.addCleanup(self.close_response, final)
+                    self.assertEqual(final.status_code, 206)
+                    self.assertEqual(b''.join(final.streaming_content), b'2345')
+
+    def test_invalid_raw_header_encoding_is_rejected(self):
+        response = self.client.get('/api/resources/legacy-redirect/', HTTP_X_LEGACY_URI='/d/\xff')
+        self.assertEqual(response.status_code, 400)
+
     def test_mount_root_queries_head_and_crawler_use_same_destination(self):
         for path in ('/', '/local', '/local/'):
             self.assertEqual(self.redirect(path)['Location'], 'https://campus.example.org/disk')

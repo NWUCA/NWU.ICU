@@ -1,0 +1,13 @@
+# Optional for an edge proxy on a separate Docker bridge, instead of a host port.
+services:
+  gateway:
+    ports: !reset []
+    networks:
+      proxy-network:
+        aliases:
+          - ${GATEWAY_NETWORK_ALIAS:-nwuicu-gateway}
+
+networks:
+  proxy-network:
+    external: true
+    name: ${PROXY_NETWORK_NAME:-web-proxy}

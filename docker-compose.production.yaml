@@ -114,6 +114,9 @@ services:
       retries: 3
 
   gateway:
+    # The host reverse proxy is the only public entry point.
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-18080}:80"
     logging:
       driver: json-file
       options:
@@ -144,9 +147,6 @@ services:
     networks:
       archive-transfer:
       app-network:
-      proxy-network:
-        aliases:
-          - ${GATEWAY_NETWORK_ALIAS:-nwuicu-gateway}
 
 volumes:
   archive-cache:
@@ -156,6 +156,3 @@ networks:
   archive-transfer:
     internal: true
   app-network:
-  proxy-network:
-    external: true
-    name: ${PROXY_NETWORK_NAME:-web-proxy}

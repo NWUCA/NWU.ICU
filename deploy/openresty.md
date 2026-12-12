@@ -1,6 +1,6 @@
 # 使用 Docker OpenResty 接入 NWU.ICU
 
-当 OpenResty 运行在单独的 Docker 桥接网络中时，可通过共享网络连接 gateway。宿主机或使用 host 网络的代理可使用[镜像覆盖模板的回环端口](production-runbook.md#站点代理)。
+当 OpenResty 运行在单独的 Docker 桥接网络中时，可通过共享网络连接 gateway。宿主机或使用 host 网络的代理请直接使用[回环端口方案](production-runbook.md#站点代理)，无需创建共享网络。
 
 生产部署脚本只负责 NWU.ICU 的目录、镜像、容器、迁移和健康检查，不会创建、修改或重载
 OpenResty，也不会申请证书。HTTPS 与域名继续由现有 OpenResty 部署维护。
@@ -25,10 +25,17 @@ OpenResty只需要访问 `nwuicu-gateway`，不需要加入 Django/PostgreSQL �
 PROXY_NETWORK_NAME=web-proxy
 ```
 
-首次启动前创建或复用外层代理的网络。首次安装脚本会在网络不存在时创建它。手动安装时加载配置后执行以下命令。
+仅在桥接网络模式下，首次启动前创建或复用外层代理的网络。加载配置后，在后端目录使用
+Compose 2.24.4 或更新版本，在[首次安装步骤](../README.md#4-构建并启动)的 `dc` 函数中追加网络覆盖文件。
+它会取消回环端口映射，并仅将 gateway 加入代理网络。
 
 ```bash
 docker network inspect "$PROXY_NETWORK_NAME" >/dev/null 2>&1 || docker network create "$PROXY_NETWORK_NAME"
+dc() {
+  docker compose --env-file "$ENV_FILE" -f docker-compose.production.yaml \
+    -f deploy/docker-compose.proxy-network.yaml "$@"
+}
+dc config --quiet
 ```
 
 `gateway` 以 `GATEWAY_NETWORK_ALIAS` 指定的别名加入网络，默认为 `nwuicu-gateway`。后文的 `web-proxy` 和 `nwuicu-gateway` 是示例，按实际配置替换。将 `PROXY_CONTAINER` 设为代理容器名或 ID。

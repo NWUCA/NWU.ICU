@@ -11,6 +11,6 @@
 
 - 首次安装见 [README](README.md#服务器部署)。更新前阅读[生产发布手册](deploy/production-runbook.md)和[日常更新速查](deploy/quick-update.md)。
 - 使用已推送且通过测试的前后端固定提交，每次创建独立发布目录。按[镜像发布说明](deploy/registry-images.md)核对配套摘要。构建 gateway 时注入完整的 `FRONTEND_COMMIT` 和 `BACKEND_COMMIT`。
-- 使用服务器的私有 `ENV_FILE`、生产 Compose 文件与对应覆盖文件。核对项目名、已有数据库卷和挂载。核对网关和后端的端口绑定，确保符合站点的反向代理配置。
+- 使用服务器的私有 `ENV_FILE`、生产 Compose 文件与对应覆盖文件。核对项目名、已有数据库卷和挂载。默认只发布 gateway 的回环端口，主站与同源 `/api/` 共用入口。
 - 每次更新前备份业务库及已启用的统计库，校验归档可读性、对象清单和 SHA-256。通过一次性容器迁移。不要执行 `docker compose down`、重建数据库或删除持久数据与历史发布。
 - 先验证核心服务再切换后台任务。常规更新保持外层反代不变。按[发布验收说明](deploy/release-validation.md)检查路由、下载、容器健康、重启次数、错误日志和前后端版本。启用旧资料域名时一并验证跳转。

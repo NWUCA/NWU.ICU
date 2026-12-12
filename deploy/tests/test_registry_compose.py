@@ -14,6 +14,20 @@ GATEWAY_IMAGE = 'ghcr.io/moowantfree/new_nwu_icu_frontend@sha256:' + 'b' * 64
 
 @unittest.skipUnless(shutil.which('docker'), 'Docker Compose CLI is required for config validation')
 class RegistryComposeTests(unittest.TestCase):
+    def assert_single_gateway(self, config, port):
+        self.assertNotIn('proxy-network', config['networks'])
+        for name, service in config['services'].items():
+            with self.subTest(service=name):
+                if name != 'gateway':
+                    self.assertFalse(service.get('ports'))
+                    continue
+                (binding,) = service['ports']
+                self.assertEqual(binding['host_ip'], '127.0.0.1')
+                self.assertEqual(binding['published'], port)
+                self.assertEqual(binding['target'], 80)
+                self.assertEqual(set(service['networks']), {'app-network', 'archive-transfer'})
+        self.assertIn('app-network', config['services']['web']['networks'])
+
     def test_registry_override_removes_build_and_preserves_persistent_services(self):
         with tempfile.TemporaryDirectory() as directory:
             env_file = Path(directory) / 'compose.env'
@@ -68,9 +82,8 @@ class RegistryComposeTests(unittest.TestCase):
         self.assertTrue(transfer['volumes'][0]['read_only'])
         self.assertEqual(merged['volumes']['pgdata'], {'name': 'nwuicu_pgdata', 'external': True})
         self.assertEqual(merged['volumes']['archive-cache'], base['volumes']['archive-cache'])
-        for name, port in [('web', '8000'), ('gateway', '18080')]:
-            self.assertEqual(services[name]['ports'][0]['host_ip'], '127.0.0.1')
-            self.assertEqual(services[name]['ports'][0]['published'], port)
+        self.assert_single_gateway(base, '18080')
+        self.assert_single_gateway(merged, '18080')
         self.assertIn('exec gunicorn', services['web']['command'][2])
         self.assertNotIn('migrate', services['web']['command'][2])
         self.assertEqual(services['web']['environment']['RESOURCE_DOWNLOAD_X_ACCEL'], 'true')
@@ -107,9 +120,18 @@ class RegistryComposeTests(unittest.TestCase):
         ]
         base = self.config(command, env)
         self.assertEqual(base['name'], 'campus-example')
-        self.assertEqual(base['networks']['proxy-network']['name'], 'campus-proxy')
+        self.assert_single_gateway(base, '19080')
+        bridge = self.config(
+            command + ['-f', str(ROOT / 'deploy/docker-compose.proxy-network.yaml')], env
+        )
+        self.assertEqual(bridge['networks']['proxy-network']['name'], 'campus-proxy')
+        self.assertFalse(any(service.get('ports') for service in bridge['services'].values()))
+        self.assertEqual(
+            set(bridge['services']['gateway']['networks']),
+            {'app-network', 'archive-transfer', 'proxy-network'},
+        )
         self.assertIn(
-            'campus-gateway', base['services']['gateway']['networks']['proxy-network']['aliases']
+            'campus-gateway', bridge['services']['gateway']['networks']['proxy-network']['aliases']
         )
         self.assertEqual(base['services']['web']['build']['args']['UPLOAD_UID'], '12001')
         self.assertEqual(base['services']['web']['build']['args']['UPLOAD_GID'], '12002')
@@ -120,8 +142,8 @@ class RegistryComposeTests(unittest.TestCase):
             command + ['-f', str(ROOT / 'deploy/docker-compose.server.registry.example.yaml')], env
         )
         self.assertEqual(merged['volumes']['pgdata']['name'], 'campus-existing-db')
-        self.assertEqual(merged['services']['web']['ports'][0]['published'], '19000')
-        self.assertEqual(merged['services']['gateway']['ports'][0]['published'], '19080')
+        # A stale BACKEND_PORT in the server environment cannot publish Gunicorn.
+        self.assert_single_gateway(merged, '19080')
 
     def config(self, command, env):
         result = subprocess.run(
