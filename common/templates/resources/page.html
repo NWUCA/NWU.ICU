@@ -10,7 +10,7 @@
   {% if canonical %}<link rel="canonical" href="{{ canonical }}">{% endif %}
   {% if noindex %}<meta name="robots" content="noindex, follow">{% endif %}
   <link rel="icon" href="/favicon.ico">
-  <link rel="stylesheet" href="/resource-entry.css">
+  <link rel="preload" as="style" href="/resource-entry.css" id="resource-styles">
   <style>{% include "resources/document.css" %}</style>
   <script type="module" src="/resource-entry.js"></script>
 </head>
@@ -72,13 +72,6 @@
               <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15-6l3 3m0-6v6h-6m6 3a9 9 0 0 1-15 6l-3-3m0 6v-6h6"/></svg>
             </a>
           </nav>
-          {% if contents.readme %}
-            <details class="doc-card doc-readme" aria-label="目录说明">
-              <summary>目录说明</summary>
-              <pre>{{ contents.readme }}</pre>
-            </details>
-          {% endif %}
-          {% if contents.readme_warning %}<p class="doc-warning" role="status">{{ contents.readme_warning }}</p>{% endif %}
           {% if file %}
             <section aria-label="文件详情" class="doc-card doc-detail">
               <span class="doc-icon"><svg aria-hidden="true"><use href="#doc-file"/></svg></span>
@@ -102,7 +95,15 @@
                 {% endif %}
               </div>
             </section>
-          {% else %}
+          {% endif %}
+          {% if contents.readme %}
+            <details class="doc-card doc-readme" aria-label="目录说明" {% if readme_collapsed %}data-collapsed{% else %}open{% endif %}>
+              <summary>目录说明</summary>
+              <pre>{{ contents.readme }}</pre>
+            </details>
+          {% endif %}
+          {% if contents.readme_warning %}<p class="doc-warning" role="status">{{ contents.readme_warning }}</p>{% endif %}
+          {% if contents.type == 'directory' %}
             <div class="doc-card">
               <div class="doc-toolbar">
                 <p>{{ folders }} 个文件夹 · {{ files }} 个文件</p>
@@ -133,7 +134,15 @@
                   {% endfor %}
                 </ul>
               </section>
+              <p class="doc-notice">资料仅供学习交流，请勿用于商业用途。</p>
             </div>
+            {% if pages > 1 %}
+              <nav class="doc-pages" aria-label="分页">
+                {% if previous_url %}<a class="doc-button doc-secondary" rel="prev" href="{{ previous_url }}">上一页</a>{% endif %}
+                <span aria-current="page">第 {{ page }} / {{ pages }} 页</span>
+                {% if next_url %}<a class="doc-button doc-secondary" rel="next" href="{{ next_url }}">下一页</a>{% endif %}
+              </nav>
+            {% endif %}
           {% endif %}
         {% endif %}
       </main>

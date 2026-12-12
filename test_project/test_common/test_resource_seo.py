@@ -67,10 +67,15 @@ class ResourceSEOTests(TestCase):
         path = '/课程(一)/' + self.filename
         document = BeautifulSoup(self.client.get(resource_page_url(path)).content, 'html.parser')
         self.assertIn('.resource-document', document.head.style.string)
+        styles = document.select_one('link#resource-styles[rel="preload"][as="style"]')
+        self.assertEqual(styles['href'], '/resource-entry.css')
+        self.assertIsNone(document.select_one('link[rel="stylesheet"]'))
         self.assertIsNotNone(document.select_one('script[type="module"][src="/resource-entry.js"]'))
         root = document.select_one('#app .resource-document')
         self.assertEqual(root.select_one('[aria-current="page"]').get_text(strip=True), self.filename)
         self.assertEqual(root.select_one('details pre').text, '说明 </script><script>alert(1)</script>')
+        self.assertTrue(root.details.has_attr('open'))
+        self.assertIsNotNone(root.select_one('section[aria-label="文件详情"] + details'))
         detail = root.select_one('section[aria-label="文件详情"]')
         self.assertEqual(detail.h1.text, self.filename)
         self.assertIn('7 B', detail.text)
@@ -80,6 +85,62 @@ class ResourceSEOTests(TestCase):
         self.assertIsNotNone(download)
         self.assertEqual(parse_qs(urlsplit(download['href']).query), {'path': [path]})
         self.assertEqual(len(detail.select('a')), 1)
+
+    def test_readme_cookie_only_changes_the_initial_disclosure(self):
+        self.client.cookies['resource_readme_collapsed'] = 'true'
+        response = self.client.get(resource_page_url('/课程(一)'))
+        document = BeautifulSoup(response.content, 'html.parser')
+        self.assertFalse(document.details.has_attr('open'))
+        self.assertTrue(document.details.has_attr('data-collapsed'))
+        self.assertIn('说明', document.details.pre.text)
+        self.assertIn('no-store', response['Cache-Control'])
+
+    def test_directory_pages_keep_natural_order_links_and_full_bootstrap(self):
+        folder = self.root / '资料'
+        folder.mkdir()
+        for number in range(105, 0, -1):
+            (folder / f'第{number}章.txt').write_bytes(b'x' * number)
+        path = resource_page_url('/资料')
+        first = BeautifulSoup(self.client.get(path).content, 'html.parser')
+        bootstrap = json.loads(first.find(id='resource-bootstrap').string)
+        api = self.client.get('/api/resources/browse/', {'path': '/资料'}).json()['contents']
+        self.assertEqual(bootstrap, api)
+        self.assertEqual(len(bootstrap['entries']), 105)
+        self.assertEqual(bootstrap['page_size'], 100)
+        self.assertEqual(len(first.select('a.doc-row')), 100)
+        self.assertIsNone(first.select_one('a[rel="prev"]'))
+        self.assertIn('105 个文件', first.main.text)
+        next_url = first.select_one('a[rel="next"]')['href']
+        second = BeautifulSoup(self.client.get(next_url).content, 'html.parser')
+        self.assertIsNotNone(second.select_one('a[rel="prev"]'))
+        self.assertIsNone(second.select_one('a[rel="next"]'))
+        links = [a['href'] for doc in (first, second) for a in doc.select('a.doc-row')]
+        self.assertEqual(links, [resource_page_url(f'/资料/第{i}章.txt') for i in range(1, 106)])
+        self.assertEqual(json.loads(second.find(id='resource-bootstrap').string), bootstrap)
+
+        for query in ('sort=size', 'direction=desc'):
+            result = BeautifulSoup(self.client.get(f'{path}?{query}').content, 'html.parser')
+            last_url = result.select_one('a[rel="next"]')['href']
+            last = BeautifulSoup(self.client.get(last_url).content, 'html.parser')
+            self.assertEqual([a['href'] for a in last.select('a.doc-row')], links[:5][::-1])
+            self.assertEqual(json.loads(last.find(id='resource-bootstrap').string), bootstrap)
+
+    def test_directory_sort_is_stable_and_preserves_directory_priority(self):
+        (self.root / '第10讲.txt').write_bytes(b'x')
+        (self.root / '第2讲.txt').write_bytes(b'x')
+        (self.root / '第1讲.txt').write_bytes(b'xx')
+        for query, order in (
+            ('sort=size&page=9999', [1, 2, 10]),
+            ('sort=size&direction=asc', [2, 10, 1]),
+            ('sort=name&direction=desc', [10, 2, 1]),
+            ('sort=unknown&page=invalid', [1, 2, 10]),
+        ):
+            with self.subTest(query=query):
+                result = BeautifulSoup(self.client.get('/disk?' + query).content, 'html.parser')
+                self.assertEqual(
+                    [a['href'] for a in result.select('a.doc-row')],
+                    [resource_page_url('/课程(一)')] + [resource_page_url(f'/第{i}讲.txt') for i in order],
+                )
 
     def test_initial_preview_uses_the_file_endpoint_and_respects_the_download_gate(self):
         (self.folder / '笔记 & 例题.txt').write_text('内容', encoding='utf-8')

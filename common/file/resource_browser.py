@@ -9,6 +9,7 @@ from urllib.parse import quote
 from django.conf import settings
 from django.http import FileResponse, Http404, HttpResponse, StreamingHttpResponse
 from django.utils.http import content_disposition_header, http_date
+from pypinyin import lazy_pinyin
 from rest_framework import serializers
 from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.permissions import AllowAny
@@ -29,6 +30,16 @@ from .resource_limits import (
     require_resource_ticket,
 )
 from .resource_statistics import record_download
+
+RESOURCE_PAGE_SIZE = 100
+
+
+def resource_name_key(entry):
+    """Give HTML and Vue the same stable, numeric-aware Chinese name order."""
+    name = entry['name']
+    parts = re.split(r'([0-9]+)', ''.join(lazy_pinyin(name)).casefold())
+    natural = tuple(int(part) if i % 2 else part for i, part in enumerate(parts))
+    return entry['type'] != 'directory', natural, name.casefold(), name
 
 
 class ResourceUnavailable(APIException):
@@ -155,10 +166,8 @@ def browse_resource(raw_path, user=None):
                         entries.append(entry_metadata(resolved, child_path))
                 except (Http404, ValidationError, OSError):
                     continue
-            contents['entries'] = sorted(
-                entries,
-                key=lambda item: (item['type'] != 'directory', item['name'].casefold(), item['name']),
-            )
+            contents['entries'] = sorted(entries, key=resource_name_key)
+            contents['page_size'] = RESOURCE_PAGE_SIZE
         elif not target.is_file():
             raise Http404
     except OSError as error:
@@ -309,7 +318,7 @@ class ResourceSearchView(APIView):
         matches.sort(
             key=lambda item: (posixpath.dirname(item['path']) != path, item['type'] != 'directory')
         )
-        page_size = 100
+        page_size = RESOURCE_PAGE_SIZE
         page = query['page']
         response = return_response(
             contents={

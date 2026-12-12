@@ -66,6 +66,57 @@ def document_entry(entry):
     }
 
 
+def directory_listing(contents, query):
+    """Page the HTML only. The bootstrap keeps every entry in ascending name order."""
+
+    def parameter(key):
+        values = query.getlist(key)
+        return values[0] if len(values) == 1 else ''
+
+    sort = parameter('sort')
+    if sort not in ('size', 'modified'):
+        sort = 'name'
+    direction = parameter('direction')
+    if direction not in ('asc', 'desc'):
+        direction = 'asc' if sort == 'name' else 'desc'
+
+    entries = contents['entries']
+    folders = sum(item['type'] == 'directory' for item in entries)
+    size = contents['page_size']
+    pages = max(1, math.ceil(len(entries) / size))
+    raw_page = parameter('page')
+    page = 1
+    if raw_page.isascii() and raw_page.isdecimal() and len(raw_page) <= 16:
+        requested = int(raw_page)
+        if 0 < requested <= 2**53 - 1:
+            page = min(requested, pages)
+
+    # Both sorts are stable. Size/date ties retain the original name order.
+    if sort != 'name' or direction == 'desc':
+        entries = entries.copy()
+        if sort == 'name':
+            entries.reverse()
+        else:
+            field = 'modified_at' if sort == 'modified' else 'size'
+            entries.sort(key=lambda item: item[field] or 0, reverse=direction == 'desc')
+        entries.sort(key=lambda item: item['type'] != 'directory')
+
+    def page_url(number):
+        params = {'sort': sort, 'direction': direction, 'page': number}
+        return resource_page_url(contents['path']) + '?' + urlencode(params)
+
+    start = (page - 1) * size
+    return {
+        'entries': [document_entry(entry) for entry in entries[start : start + size]],
+        'folders': folders,
+        'files': len(entries) - folders,
+        'page': page,
+        'pages': pages,
+        'previous_url': page_url(page - 1) if page > 1 else None,
+        'next_url': page_url(page + 1) if page < pages else None,
+    }
+
+
 @require_safe
 def resource_page(request, path=''):
     raw_path = '/' + path
@@ -80,6 +131,7 @@ def resource_page(request, path=''):
             return HttpResponsePermanentRedirect(canonical_path)
         context.update(resource_metadata(contents))
         context.update(contents=contents, noindex=not contents['indexable'])
+        context['readme_collapsed'] = request.COOKIES.get('resource_readme_collapsed') == 'true'
         context['breadcrumbs'] = [{'name': '全部资料', 'url': '/disk'}]
         parts = contents['path'].split('/')[1:]
         for index, name in enumerate(parts):
@@ -90,9 +142,7 @@ def resource_page(request, path=''):
         if contents['type'] == 'directory':
             if contents['path'] != '/':
                 context['parent_url'] = context['breadcrumbs'][-2]['url']
-            entries = [document_entry(entry) for entry in contents['entries']]
-            folders = sum(entry['type'] == 'directory' for entry in entries)
-            context.update(entries=entries, folders=folders, files=len(entries) - folders)
+            context.update(directory_listing(contents, request.GET))
         else:
             context['file'] = document_entry(contents)
             if not contents['download_gate_enabled']:
