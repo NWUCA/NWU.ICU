@@ -1,99 +1,38 @@
 # NWU.ICU 部署说明
 
-> 当前 `nwu.icu` 生产服务器采用 1Panel OpenResty 代理到宿主机回环端口。日常前后端更新、
-> 数据库迁移、OpenResty 修改和回滚请以
-> [生产发布 Runbook](production-runbook.md) 为准。本文后面的自动化/共享 Docker 网络方案
-> 是通用替代方案，不是当前服务器的实际拓扑。
+## 部署方式
 
-普通代码更新可直接查看 [日常更新速查](quick-update.md)。
+- 首次安装按[服务器部署指南](../README.md#服务器部署)准备域名、证书、Docker、数据库卷和持久目录。将前后端仓库放在同一父目录中。
+- 更新时可使用 [GitHub Actions 预构建镜像](registry-images.md)，按[日常更新速查](quick-update.md)部署固定版本。涉及维护、入口切换或回滚时使用[生产发布手册](production-runbook.md)。
+- 外层 OpenResty 通过[共享 Docker 网络](openresty.md)访问 gateway。使用镜像覆盖模板时，也可在宿主机通过[回环端口](production-runbook.md#站点代理)反代。
+- 将真实凭据、服务器路径和发布记录保存在仓库之外。部署前核对数据库、资料和备份目录，避免覆盖已有配置。
 
-当前生产默认由 GitHub Actions 构建并发布 GHCR 镜像，服务器主动拉取固定摘要，
-不在服务器构建或创建构建用 Swap。首次配置见 [镜像发布说明](registry-images.md)。
+## 开发环境
 
-推荐让前后端仓库保持同级目录；当前服务器使用 registry override 运行预构建镜像，
-后文通用部署脚本仍可在其他环境本地构建两个项目：
+后端按 [.env.sample](../.env.sample) 配置数据库和存储路径，启动方式见[资料目录配置](resource-browser.md#开发环境)。测试使用[隔离测试流程](../docs/testing.md)。
 
-```text
-/opt/nwuicu/
-├── NWU.ICU/
-└── new_nwu_icu_frontend/
-```
-
-配置文件分为两套，真实配置均已加入 `.gitignore`，不要提交密码或密钥：
-
-| 环境 | 后端模板 | 前端模板 | 上传文件权限 |
-| --- | --- | --- | --- |
-| Windows 调试 | `.env.windows.example` → `.env.windows` | `.env.windows.example` → `.env.windows.local` | 不执行 `chmod` |
-| Debian 生产 | `.env.production.example` → `.env.production` | 生产镜像使用同源 `/api`，通常无需运行时 env | 文件 `0640`、目录 `0750` |
-
-## Windows + Docker 调试
-
-Windows bind mount 不完整支持 Linux `chmod(2)`。调试模板设置了
-`DISABLE_FILE_UPLOAD_CHMOD=True`；它只跳过 chmod，实际访问仍由 Windows ACL 和 Docker 挂载控制。
-
-在 PowerShell 中执行：
+Windows 绑定挂载的权限由宿主机文件系统决定。调试时可将 [.env.windows.example](../.env.windows.example) 复制为 `.env.windows`，前端使用相应的 `.env.windows.local`。模板用 `DISABLE_FILE_UPLOAD_CHMOD=True` 跳过 Linux 文件模式设置。若 PowerShell 可直接调用 Docker CLI，可从后端目录执行以下命令。
 
 ```powershell
-cd NWU.ICU
-Copy-Item .env.windows.example .env.windows
-# 按需修改本地管理员账号等配置
-powershell -ExecutionPolicy Bypass -File scripts/start-windows.ps1
+pwsh -File ./scripts/start-windows.ps1
 ```
 
-如果已有 `.env`，脚本会以它为基础生成 `.env.windows`，从而保留现有数据库凭据和挂载路径；
-随后只覆盖 Windows 调试必需的 DEBUG、HTTPS、CSRF 和 chmod 开关。脚本会：
+可加 `-SkipFrontend` 只启动后端。如果 Docker CLI 在 WSL 中，从对应发行版的后端目录运行 Compose，前端在前端仓库执行 `pnpm dev`。
 
-1. 创建缺失的本地环境文件和挂载目录；
-2. 构建并启动 PostgreSQL、Django、定时任务和资源发布 worker；
-3. 安装前端依赖，并在 `http://localhost:5173` 启动 Vite。
+## 可选的首次安装脚本
 
-只启动后端：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/start-windows.ps1 -SkipFrontend
-```
-
-停止后端容器：
-
-```powershell
-$env:ENV_FILE='.env.windows'
-docker compose --env-file .env.windows -f docker-compose.yaml down
-Remove-Item Env:ENV_FILE
-```
-
-## 其他空白主机的首次安装
-
-以下本地构建脚本仅适用于没有 NWU.ICU 容器和持久卷的空白主机，不用于现有生产更新。
-脚本要求显式 `--fresh-install`，发现既有生产配置、发布目录、容器或持久卷即停止，
-Docker 状态无法读取时也停止。不得删除既有数据来绕过检查。
-
-生产结构为：已有的 Docker OpenResty → 共享 Docker 网络 → 前端 gateway → Django。
-PostgreSQL、Django 和 gateway 均不直接暴露到公网。gateway 同时提供 SPA、Django
-`/static/` 并代理 `/api/`；`/media/` 被明确拒绝，待审核投稿只能通过鉴权 API 下载。
-
-前置条件：
-
-- Debian 已安装 Docker Engine 和 Compose plugin；
-- 现有 OpenResty 容器已负责公网域名、TLS 和证书续期；
-- 域名 A/AAAA 记录已指向服务器，防火墙只需开放 22、80、443；
-- 两个仓库按上面的同级目录方式 clone；
-- AList 的 Local 存储物理目录已经存在，并允许容器 UID/GID `10001` 写入。
-
-首次部署：
+[scripts/deploy-production.sh](../scripts/deploy-production.sh) 仅适用于尚未创建应用容器、生产配置或持久卷的空白 Linux 主机。先按首次安装指南填写 `.env.production`，确认资料目录已挂载并授予 `UPLOAD_UID` 和 `UPLOAD_GID` 所需权限。从后端目录以管理员权限运行。
 
 ```bash
-cd /opt/nwuicu/NWU.ICU
-cp .env.production.example .env.production
-chmod 600 .env.production
-openssl rand -base64 48
-# 将输出写入 SECRET_KEY，并替换所有 CHANGE_ME 项及实际宿主机路径
-sudo bash ./scripts/deploy-production.sh --fresh-install .env.production
+sudo bash scripts/deploy-production.sh --fresh-install .env.production
 ```
+
+脚本创建持久目录、构建镜像、启动服务、初始化数据库、生成站点配置并检查服务和目录权限。证书及[外层代理](production-runbook.md#站点代理)需单独配置。脚本拒绝在已部署的环境中运行。安装中断时先核对已完成的步骤，保留已有容器和卷。
 
 ## 管理员 Passkey
 
 管理员先在主站登录，再访问 `/manage`，页面通过 `/api/management/` 调用管理接口。
-`nwu.icu` 和 `api.nwu.icu` 的 OpenResty 均对公网 `/admin` 和 `/admin/` 下的所有路径返回 404。
+主站及已启用的独立 API 站点的 OpenResty 对公网 `/admin` 和 `/admin/` 下的所有路径返回 404。
 站点配置见 [生产 Runbook](production-runbook.md#公网管理入口)。
 
 管理操作和 Django Admin 均要求一次
@@ -101,90 +40,85 @@ Passkey 验证，提权有效期为 10 分钟，每次通过校验的管理请�
 没有管理请求后需重新验证。生产环境需将 `WEBAUTHN_RP_ID` 设为站点域名，
 并在 `WEBAUTHN_EXPECTED_ORIGINS` 中逐项填写精确的 HTTPS origin。
 
-首次绑定或添加设备时，在服务器签发五分钟有效的一次性许可码：
+沿用部署步骤中的 `dc` 函数。首次绑定或添加设备时，将 `ADMIN_USERNAME` 设为目标管理员账号，在服务器签发五分钟有效的许可码。
 
-```console
-docker compose exec web python manage.py admin_passkey_enroll <username>
+```bash
+dc exec web python manage.py admin_passkey_enroll "${ADMIN_USERNAME:?请指定管理员账号}"
 ```
 
-凭据查询与撤销：
-
-```console
-docker compose exec web python manage.py admin_passkey_list <username>
-docker compose exec web python manage.py admin_passkey_revoke <username> --credential-id <id>
-docker compose exec web python manage.py admin_passkey_revoke <username> --all
-```
+用 `dc exec web python manage.py admin_passkey_list "$ADMIN_USERNAME"` 查询凭据。仅在需要撤销时执行 `admin_passkey_revoke`，通过 `--credential-id` 指定凭据，或用 `--all` 撤销该账号的所有凭据。
 
 许可码只显示一次且服务端仅保存摘要。设备全部丢失时，不提供在线降级恢复；通过服务器
 撤销旧凭据后重新签发许可码。建议每位管理员至少绑定两个独立凭据。
-
-脚本会自动：
-
-1. 检查环境变量中是否仍有 `CHANGE_ME`；
-2. 以 UID/GID `10001` 创建 media、static、目录索引持久化目录；
-3. 构建前端 Nginx 镜像和后端镜像；
-4. 启动数据库、迁移、Django、cron、资源 worker 和前端网关；
-5. 执行 `manage.py check --deploy` 并验证资源目录可写；
-6. 创建供 OpenResty 与 gateway 通信的外部 Docker 网络。
-
-脚本不会修改或重载 OpenResty，也不会申请证书。首次上线需要按
-[OpenResty 接入说明](openresty.md) 将现有 OpenResty 容器加入共享网络并添加站点配置。
-
-首次安装完成后的更新应另行制定符合该主机拓扑的发布流程；安装中断留下容器或卷时，
-先检查已完成步骤，不直接重跑安装脚本。当前 `nwu.icu` 的更新使用
-[日常更新速查](quick-update.md)，不使用此脚本，也不运行不限定服务的全栈 `up`。
-单实例 Compose 替换会停止并重建容器，不能承诺滚动更新或零停机。
-
-查看关键日志：
-
-```bash
-docker compose --env-file .env.production -f docker-compose.production.yaml logs -f web gateway resource-worker
-```
 
 ## OpenResty、内部 gateway 与大文件上传
 
 生产请求会经过两层代理：
 
-- 现有 Docker OpenResty：负责域名、TLS，并代理到 `nwuicu-gateway:80`；
+- 外层 Nginx / OpenResty 负责域名、TLS，并将主站请求代理到 gateway。
 - `new_nwu_icu_frontend/nginx/default.conf`：内部提供前端并转发 API。
 
-两层都必须保留相同的上传和超时策略，具体配置、共享网络和检查命令见
-[OpenResty 接入说明](openresty.md)。当前业务允许最多 20 个文件、单文件 100 MiB，示例使用
-`client_max_body_size 2g`、关闭请求缓冲并把代理超时设为 300 秒。如果以后增加“单次投稿总大小”
-限制，应同时降低 Django、前端提示和两层代理的限制，避免形成资源耗尽入口。
+两层都必须保留相同的上传和超时策略，按[站点代理](production-runbook.md#站点代理)
+分路径设置请求体上限，关闭请求缓冲并把上传代理超时设为 300 秒。
 
 不要通过 Nginx 直接暴露 `/media/resource_uploads/`。投稿原件处于待审核状态，必须经过
-Django 的归属与状态检查。审核通过后的文件由资源 worker 发布到独立的 AList 物理目录。
+Django 的归属与状态检查。审核通过后的文件由资源 worker 发布到已配置的资料目录。
 
-## Debian 文件权限
+## 文件权限与数据保护
 
-生产环境保持：
+生产使用 `DISABLE_FILE_UPLOAD_CHMOD=False`，新文件模式为 `0640`，目录为 `0750`。对照 `UPLOAD_UID` 和 `UPLOAD_GID` 检查挂载权限。多个服务共享资料时，通过共享组或 ACL 授予所需权限。
 
-```env
-DISABLE_FILE_UPLOAD_CHMOD=False
+定期备份 PostgreSQL、生产配置、`MEDIA_STORAGE_HOST_PATH` 和 `RESOURCE_STORAGE_HOST_PATH`，包括回收站目录。资料索引可以重建。定期在隔离环境演练恢复。每次更新还须单独执行[更新前备份](production-runbook.md#7-更新前备份与维护)。
+
+## 定时备份和异地副本
+
+### 数据库主机
+
+[备份脚本](nwuicu-db-backup)需要 Bash、Docker CLI、GNU coreutils 和 `flock`。在主机上创建仅管理员可读写的 `/etc/nwuicu/db-backup.env`，替换示例值。为备份使用专用绝对路径，避免写入代码目录或公开目录。
+
+```dotenv
+DB_CONTAINER=example-postgres
+BACKUP_ROOT=/var/backups/example/daily
+UMAMI_DATABASE=umami
 ```
 
-Django 会把新文件设为 `0640`、目录设为 `0750`。不要使用 `chmod 777`。`/srv/nwuicu/media`
-和 `/srv/nwuicu/index` 应归 UID/GID `10001`；AList 资源目录需要让 AList 与资源 worker 通过
-共享组或 ACL 获得最小必要的读写权限。
+脚本从所选容器读取 `POSTGRES_USER` 和 `POSTGRES_DB`。统计库默认叫 `umami`，使用其他名称时设置为实际库名。只有在没有统计库的站点才明确填写 `UMAMI_DATABASE=`。两库中的任一备份或校验失败时，本次目录会保留为 `.incomplete_*`。
 
-## 数据、清理与备份
-
-资源投稿采用“先发布、后通过”：所有文件复制成功且目录缓存更新成功后才标记通过；已有同名
-文件不会被覆盖。cron 每天 03:00 重建资源目录索引，03:15 清理已通过投稿原件，03:30 清理
-过期退回投稿。
-
-至少备份以下内容，并定期实际演练恢复：
-
-- PostgreSQL（使用 `pg_dump`，不要只复制正在运行的数据目录）；
-- `.env.production`（加密保存）；
-- `MEDIA_STORAGE_HOST_PATH` 中仍处于审核流程的文件；
-- AList 的资源存储及其配置；
-- `RESOURCE_INDEX_HOST_PATH` 可重建，不应作为唯一资料来源。
-
-部署前若已有 Course、Teacher 或 Review 数据，需要执行：
+从后端目录安装并验证 systemd 任务。已有任务升级时先准备上述私有配置，保留原来的备份目标和目录。
 
 ```bash
-docker compose --env-file .env.production -f docker-compose.production.yaml exec web \
-  python manage.py update_module_pinyin_name <module>
+install -m 0755 deploy/nwuicu-db-backup /usr/local/sbin/nwuicu-db-backup
+install -m 0644 deploy/systemd/nwuicu-db-backup.{service,timer} /etc/systemd/system/
+systemctl daemon-reload
+systemctl start nwuicu-db-backup.service
+systemctl status --no-pager nwuicu-db-backup.service
+systemctl enable --now nwuicu-db-backup.timer
+systemctl list-timers --all nwuicu-db-backup.timer
 ```
+
+定时器默认每天按主机时间 04:00 运行，错过的任务会补跑。确认新目录中每个库都有快照和对象清单，在该目录执行 `sha256sum -c SHA256SUMS`。脚本不自动删除历史备份，需监控磁盘余量。
+
+[单独导出脚本](../backSql.sh)读取相同的 `DB_CONTAINER` 和 `BACKUP_ROOT` 环境变量，仅导出指定的用户、课程和评价表。导出文件包含用户数据，须私有保存。发布前仍需完整快照。
+
+### 异地备份主机
+
+可选的[下载脚本](nas-download-latest-db-backup)需要 OpenSSH、GNU find、coreutils、`cmp` 和 `flock`。为远端备份目录配置只读 SSH 访问，事先核对并保存主机指纹。在下载主机创建仅管理员可读写的 `/etc/nwuicu/backup-download.env`，使用可信的 Bash 赋值。
+
+```dotenv
+BACKUP_SSH_HOST=reader@backup.example.com
+BACKUP_REMOTE_DIR=/var/backups/example/daily
+BACKUP_LOCAL_DIR=/var/backups/example/replica
+```
+
+`BACKUP_REMOTE_DIR` 应与源端 `BACKUP_ROOT` 一致。远端路径仅使用字母、数字、斜线、点、下划线和连字符。默认使用 SSH 客户端配置，必要时设置 `BACKUP_SSH_IDENTITY` 指定密钥文件路径。私钥和配置均保留在主机上。
+
+```bash
+install -m 0755 deploy/nas-download-latest-db-backup /usr/local/sbin/nas-download-latest-db-backup
+(
+  set -a
+  source /etc/nwuicu/backup-download.env
+  exec /usr/local/sbin/nas-download-latest-db-backup
+)
+```
+
+验证 `BACKUP_LOCAL_DIR/backups/` 下的副本和清单后，按需安装[系统 cron 示例](nas-nwuicu-db-backup.cron)到 `/etc/cron.d/nwuicu-backup-download`，权限 `0644`。示例按下载主机时间 04:30 执行，按源端完成时间和两端时区调整。下载脚本只选择已完成的时间戳目录，支持单库与双库清单，校验失败时不会发布新副本。

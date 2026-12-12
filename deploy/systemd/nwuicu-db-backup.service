@@ -1,10 +1,11 @@
 [Unit]
-Description=Create full NWU.ICU and Umami PostgreSQL backups
+Description=Create verified PostgreSQL backups
 Requires=docker.service
 After=docker.service
 
 [Service]
 Type=oneshot
+EnvironmentFile=/etc/nwuicu/db-backup.env
 ExecStart=/usr/local/sbin/nwuicu-db-backup
 UMask=0077
 Nice=10

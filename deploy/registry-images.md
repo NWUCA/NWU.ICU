@@ -1,24 +1,13 @@
 # GitHub 构建镜像，服务器主动拉取
 
-当前生产发布默认使用此流程。GitHub Actions 不连接服务器，不持有服务器 SSH 密钥，
-不执行数据库迁移或容器切换。服务器只拉取已经构建的镜像，不运行 build，不为构建创建 Swap。
-既有运行时 Swap 不由发布脚本调整。
+GitHub Actions 构建 Linux 镜像。服务器按固定摘要拉取后单独执行迁移和服务切换，CI 无需服务器 SSH 密钥。
 
 ## 1. 首次配置 GitHub
 
 两个仓库启用 Actions，并允许工作流通过 `GITHUB_TOKEN` 写入 Packages。构建 job 已声明
 `contents: read` 与 `packages: write`，不需要另存镜像推送 token。
 
-镜像仓库分别是：
-
-- 后端：`ghcr.io/nwuca/nwu.icu`。
-- gateway：`ghcr.io/moowantfree/new_nwu_icu_frontend`。
-
-第一次发布后在 GitHub Packages 中将这两个包设为 **Public**，与当前公开代码仓库一致。
-GHCR 的新包默认是 Private；源码公开不会自动公开镜像。后端包必须先允许前端工作流读取，
-前端才能发布。若保留 Private，需要给前端仓库授予后端包读取权限；服务器另外使用具有
-`read:packages` 的 PAT classic 通过 `docker login ghcr.io --password-stdin` 登录，不把 token
-写进仓库或命令参数。NWUCA 组织若限制包权限，需要在组织内配置相应访问权限。
+核对后端和 gateway 的仓库地址与 `BACKEND_IMAGE_REPOSITORY`、`GATEWAY_IMAGE_REPOSITORY` 一致。前端工作流需要后端包的读取权限。按项目需要选择包的可见性，私有包需另行授予工作流和服务器只读权限。服务器可通过 `docker login ghcr.io --password-stdin` 登录，凭据保存在仓库之外。
 
 `.dockerignore` 排除真实 `.env`、本地 settings、数据库和上传文件；构建只接收公开提交号、
 仓库 URL 与配套镜像摘要，不接收生产密钥。
@@ -28,8 +17,7 @@ GHCR 的新包默认是 Private；源码公开不会自动公开镜像。后端�
 后端 `Backend CI`：
 
 - push 到 `master` 后，Lint 与测试通过才构建并发布 `linux/amd64` 镜像。
-- 后端有历史格式问题，pre-commit 检查本次 push / PR 修改的文件，手动发布检查所选提交
-  相对父提交的修改；所有 hooks 保留，完整 Django 测试和迁移检查仍检查整个项目。
+- pre-commit 检查变更文件，Django 测试和迁移检查覆盖整个项目。
 - `Run workflow` 可重建所选分支或 tag 的提交；仍先执行同一套检查。
 - 所选分支或 tag 必须包含新版 workflow；旧 ref 没有手动发布入口时先使用包含新版配置的 ref。
 - PR 只检查，不发布镜像。
@@ -46,27 +34,25 @@ GHCR 的新包默认是 Private；源码公开不会自动公开镜像。后端�
   **配套后端镜像的固定摘要**。Summary 给出两个可部署的镜像摘要。
 
 因此后端更新后也要重新发布 gateway，才能准确显示新的后端版本。保留两个工作流的
-成功记录及 Summary；未发布成功的版本不能部署。服务器使用 `linux/amd64`，当前后端
+成功记录及 Summary；未发布成功的版本不能部署。目标平台为 `linux/amd64`，后端
 Dockerfile 的 Supercronic 二进制也只支持该平台。
 
 ## 3. 服务器拉取并固定镜像
 
-先按 [日常更新速查](quick-update.md) 创建一个新的发布目录，检出已 push 的固定提交。
-所有以下命令在服务器 Bash 中执行：
+按[日常更新速查](quick-update.md#1-创建发布目录)准备新版本并设置变量。使用可信的私有环境文件，`deploy/load-config.sh` 会将其作为 Shell 配置加载。不要开启命令跟踪或打印解析后的环境。
 
 ```bash
 set -euo pipefail
 cd "$RELEASE/NWU.ICU"
-# 填入 Summary 中的 gateway 摘要，可避免后续重建相同标签影响本次发布。
-GATEWAY_REF=ghcr.io/moowantfree/new_nwu_icu_frontend@sha256:<Summary中的摘要>
-bash deploy/pull-release-images --env-file /etc/nwuicu/production.env \
-  "$BACKEND_COMMIT" "$FRONTEND_COMMIT" "$GATEWAY_REF" \
+export ENV_FILE="${ENV_FILE:?请指定生产配置文件的绝对路径}"
+source deploy/load-config.sh
+bash deploy/pull-release-images --env-file "$ENV_FILE" \
+  "$BACKEND_COMMIT" "$FRONTEND_COMMIT" "${GATEWAY_REF:?请指定配套镜像摘要}" \
   > ../release-images.env.tmp
 mv ../release-images.env.tmp ../release-images.env
 set -a
 source ../release-images.env
 set +a
-export ENV_FILE=/etc/nwuicu/production.env
 ```
 
 不传第三个参数时，脚本按前后端提交对解析 gateway 标签。已记录摘要的正式发布应传第三个参数。
@@ -75,32 +61,40 @@ export ENV_FILE=/etc/nwuicu/production.env
 gateway 绑定的那个后端摘要。拉取失败就停止，旧容器继续运行。
 
 将 `deploy/docker-compose.server.registry.example.yaml` 复制到新发布目录根部，命名为
-`docker-compose.server.yaml`；比对上一发布 override，保留其额外的健康检查、运行参数、
-挂载和网络修正。模板移除六个应用服务的 `build`，所有后端服务共用 `$BACKEND_IMAGE`，
-gateway 使用 `$GATEWAY_IMAGE`。固定回环端口及外部数据库卷不变。
+`docker-compose.server.yaml`。比对上一发布的覆盖文件，保留仍需的健康检查、挂载和运行参数。
+模板移除六个应用服务的 `build`，所有后端服务共用 `$BACKEND_IMAGE`，gateway 使用 `$GATEWAY_IMAGE`。
+覆盖文件将 web 和 gateway 绑定到回环地址，并复用外部数据库卷。
 
 模板设置 `pull_policy: never`，因此一次性容器和正常服务都只使用事先校验的本地镜像。
-模板要求 Docker Compose >= 2.24.4（`!reset`）；当前服务器 2.27.0 支持。
+模板要求 Docker Compose >= 2.24.4（`!reset`）。
 `web` 直接启动 Gunicorn，初始化和迁移由发布前的一次性容器执行，避免每次重启重复执行。
 
 ```bash
 dc() {
-  docker compose --env-file /etc/nwuicu/production.env \
+  docker compose --env-file "$ENV_FILE" \
     -f docker-compose.production.yaml -f ../docker-compose.server.yaml "$@"
 }
 dc config --quiet
+docker volume inspect "$POSTGRES_VOLUME_NAME" >/dev/null
 # 验证所有应用服务只有固定摘要镜像、没有 build；不输出环境密钥。
 dc config --format json | python3 -c '
-import json, sys
+import json, os, sys
 c = json.load(sys.stdin)
-assert c["name"] == "nwuicu"
-assert c["volumes"]["pgdata"]["external"] and c["volumes"]["pgdata"]["name"] == "nwuicu_pgdata"
+assert c["name"] == os.environ["COMPOSE_PROJECT_NAME"]
+db_volume = c["volumes"]["pgdata"]
+assert db_volume["external"] and db_volume["name"] == os.environ["POSTGRES_VOLUME_NAME"]
+bindings = [(name, p["host_ip"], p["published"], p["target"], p["protocol"])
+            for name, service in c["services"].items() for p in service.get("ports", [])]
+assert sorted(bindings) == [
+    ("gateway", "127.0.0.1", os.environ["GATEWAY_PORT"], 80, "tcp"),
+    ("web", "127.0.0.1", os.environ["BACKEND_PORT"], 8000, "tcp"),
+], "Unexpected port mapping"
 for name in ("web", "gateway", "resource-worker", "cron", "archive-worker", "zip-transfer"):
     service = c["services"][name]
     assert "build" not in service, name
     assert service["pull_policy"] == "never", name
     assert "@sha256:" in service["image"], name
-print("Fixed images and existing database volume verified.")
+print("Loopback ports, fixed images and existing database volume verified.")
 '
 ```
 
@@ -109,27 +103,7 @@ print("Fixed images and existing database volume verified.")
 
 ## 4. 备份、迁移和切换
 
-继续执行 [日常更新速查](quick-update.md) 的双库全量备份、迁移及静态文件收集。在目标发布运行 `bash deploy/prepare-site-bootstrap && source ../site-bootstrap.env` 后再创建 gateway；重新登录时加载同一份摘要。
-一次性容器使用 `dc run --rm --no-deps web <command>`。服务器 Compose 2.27 的 `run`
-不支持 `--no-build` 或 `--pull`；合并配置通过移除 `build` 并设置 `pull_policy: never`
-限制为事先校验的本地镜像。首次启用资料下载网关时，按[首次切换步骤](production-runbook.md#首次启用资料下载网关)配置两个公网入口并分步切换。路由已就绪的日常发布使用以下命令。
-
-```bash
-CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-export CUTOVER_STARTED_AT
-dc up -d --no-deps --no-build --pull never --wait --wait-timeout 120 zip-transfer
-dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web gateway
-# 核心接口、健康状态与提交号验收通过后再切换后台服务。
-dc up -d --no-deps --no-build --pull never resource-worker cron archive-worker
-```
-
-首次启用 archive 服务时按 [资源归档发布说明](resource-archives.md) 先核对挂载与队列。
-现有后台服务切换前也必须检查活动任务；停写迁移须覆盖 web、cron、resource-worker、
-archive-worker 和旧版本可能仍在运行的 archive-cleaner。日常发布不运行首次初始化命令。
-验收按 [发布验收说明](release-validation.md) 执行，全部后台服务切换后持续观察 15 分钟。
-不触碰 PostgreSQL，不修改 OpenResty，不删除旧镜像/发布/备份。任何数据库迁移仍按
-[完整 Runbook](production-runbook.md) 判断维护和回滚边界。服务器主动拉取是一次明确的
-发布操作，不轮询 `latest`，也不自动换掉线上容器。
+返回[日常更新速查第 3 节](quick-update.md#3-检查迁移与备份)继续。维护发布遵循[生产发布手册](production-runbook.md#7-更新前备份与维护)。一次性容器使用 `dc run --rm --no-deps web`，服务切换使用 `dc up -d --no-deps --no-build --pull never`。
 
 ## 自定义仓库和运行配置
 
@@ -137,8 +111,8 @@ archive-worker 和旧版本可能仍在运行的 archive-cleaner。日常发布�
 `GATEWAY_IMAGE_REPOSITORY`、`BACKEND_GITHUB_URL` 和 `FRONTEND_GITHUB_URL`。
 自定义仓库仍需通过提交号、来源标签和前后端配套摘要校验。
 
-服务器覆盖模板读取 `POSTGRES_VOLUME_NAME`、`BACKEND_PORT` 和 `GATEWAY_PORT`，
-端口保持绑定到回环地址。升级已有站点时沿用原数据库卷名。
+服务器覆盖模板读取 `POSTGRES_VOLUME_NAME`、`BACKEND_PORT` 和 `GATEWAY_PORT`。默认端口分别为 `127.0.0.1:8000` 和 `127.0.0.1:18080`。
+将项目名、卷名和端口与现有容器及宿主机反代逐项比对。升级已有站点时沿用原数据库卷名。
 
 构建自己的镜像时，后端 CI 从 `.env.production.example` 读取 `UPLOAD_UID` 和
 `UPLOAD_GID`；前端 CI 从其仓库的同名文件读取 `BACKEND_IMAGE_REPOSITORY` 和

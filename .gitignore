@@ -9,6 +9,7 @@ development.py
 logs/
 *.backup
 .env
+*.env
 .env.*
 !.env.*.example
 *.zip
@@ -17,6 +18,13 @@ logs/
 !deploy/
 !deploy/*.md
 !docs/testing.md
+!/AGENTS.md
+*.local.md
+/deployment-records/
+/server-backups/
+/resource-storage/
+*.dump
+exported_data_user_review_*.sql
 media/uploads/1.webp
 media/uploads/annoymous_avatar_ejQV9py.jpg
 media/uploads/default_avatar_6L9CaNq.jpg

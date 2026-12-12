@@ -5,25 +5,24 @@
 
 资料搜索直接从本地索引读取名称、类型、大小和修改时间，搜索请求不扫描资料目录，也不逐项检查磁盘文件。访问权限每次实时检查，修改限制后下一次搜索即生效。打开文件详情、目录或下载时仍检查实际路径、文件状态和权限。以 Linux 服务器的低延迟搜索为目标，Windows 测试目录使用同一实现。
 
-## 本机 Windows + WSL Docker
+## 开发环境
 
-Windows 资料目录：`D:\Dropbox\nwuicu资源`。
-在 WSL 中对应 `/mnt/d/Dropbox/nwuicu资源`。后端 `.env` 设置：
+在后端仓库根目录创建 `resource-storage/`，或选择已有资料目录。
+在后端 `.env` 中填写 Docker 所在主机可见的路径。相对路径以 Compose 文件所在目录为准。
 
 ```dotenv
-RESOURCE_STORAGE_HOST_PATH=/mnt/d/Dropbox/nwuicu资源
+RESOURCE_STORAGE_HOST_PATH=./resource-storage
 RESOURCE_STORAGE_ROOT=/resource-storage
 ```
 
-在 WSL 中执行：
+从后端仓库根目录执行以下命令。
 
 ```sh
-cd /mnt/e/Code/nwuicu/NWU.ICU
 docker compose up -d --build
 docker compose exec web python manage.py reindex_resources
 ```
 
-前端在 Windows 使用 `pnpm dev`，`.env.local` 中设置
+前端使用 `pnpm dev`，`.env.local` 中设置
 `VITE_BACKEND_API_URL=http://127.0.0.1:8000`。不再需要 `VITE_RESOURCE_SERVICE_URL`。
 
 ## Linux 服务器
@@ -35,7 +34,7 @@ RESOURCE_STORAGE_HOST_PATH=/srv/nwuicu/resources
 RESOURCE_STORAGE_ROOT=/resource-storage
 ```
 
-示例路径必须替换为服务器实际目录，不能使用本机 `D:` 或 `/mnt/d` 路径。
+将示例路径替换为服务器实际目录。
 Compose 将该目录挂载为容器内 `/resource-storage`，因此前后端代码无需按系统修改。
 `web`、`cron` 和 `resource-worker` 必须挂载同一个资料目录；浏览接口只读，
 现有投稿审批流程仍由 worker 写入该目录。目录需允许容器用户 UID 10001 读取和遍历；
@@ -54,7 +53,7 @@ Compose 将该目录挂载为容器内 `/resource-storage`，因此前后端代�
 
 沿用项目的部署 Compose 文件启动；首次接入已有资料时，执行上面的索引重建命令。
 开发和生产环境均不安排定时扫描。管理上传、删除、移动、重命名、新建目录、恢复和审核发布会同步更新索引；日常使用无需全量重建。手动重建与管理操作共用写锁，索引原子替换，重建失败保留旧索引。
-保留管理界面“目录索引”的手动刷新及上述命令，供首次导入或修复索引使用。测试时若直接改动 Dropbox 文件，请手动刷新索引。
+首次导入、修复索引或在站外改动文件后，可在管理界面“目录索引”中手动刷新，也可使用上述命令。
 
 ## 目录说明和下载
 
@@ -110,7 +109,7 @@ docker compose exec web python manage.py migrate
 - 文件管理支持新建文件夹、文件重命名及每批最多 100 个文件的移动/删除。批量操作逐项执行，失败时显示成功数量和失败原因，可重试未完成项。
 - “目录说明”提供 Markdown 编辑和经过清理的实时预览。保存使用文件版本检查，防止旧页面覆盖其他人的更新；新文件以 UTF-8 保存，已有 README 的文件权限保持不变。
 - “目录索引”显示更新时间、目录数、文件数和总大小，并可重新扫描服务器的实际目录；大目录扫描时间受磁盘速度影响。
-- “操作记录”持久化保存操作人、时间、类型、原路径及目标路径，支持按操作类型、路径和操作人查询，每页 50 条。从功能启用后开始记录；服务器或 Dropbox 直接操作文件不会产生本站操作记录。
+- “操作记录”保存操作人、时间、类型、原路径及目标路径，支持按操作类型、路径和操作人查询，每页 50 条。直接在站外修改文件不会产生本站操作记录。
 - 回收站显示总占用和删除时间，支持单个永久删除或清空。需要输入“永久删除”确认；清空只处理确认时的文件 ID 清单，之后新删除的文件保留。永久删除请求和完成分别记录，发生中断时可据此核对。
 - “访问权限”可设置公开/继承上级、仅登录用户、仅资料管理员。管理员指 active staff 且拥有 `common.manage_resource_files` 权限的用户。管理写入仍要求 Passkey 验证。
 - 投稿文件夹黑名单只限制投稿，不隐藏公开资料。需要禁止匿名访问时，在“资料管理”进入对应目录，通过“访问权限”设置；若需对所有普通用户隐藏，选择“仅资料管理员”。

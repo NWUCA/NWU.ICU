@@ -4,20 +4,25 @@ set -Eeuo pipefail
 
 umask 077
 
-readonly container_name="pgsql"
-readonly backup_root="/root/nwuicuBack/daily"
+readonly container_name="${DB_CONTAINER:?Set DB_CONTAINER to the running PostgreSQL container}"
+readonly backup_root="${BACKUP_ROOT:?Set BACKUP_ROOT to a private backup directory}"
+readonly lock_file="${BACKUP_LOCK_FILE:-/run/lock/nwuicu-db-backup.lock}"
+[[ "$backup_root" == /* && "$(realpath -m -- "$backup_root")" != / ]] || {
+    echo "BACKUP_ROOT must be an absolute, dedicated directory." >&2
+    exit 1
+}
 readonly timestamp="$(date +%Y%m%d_%H%M%S)"
 readonly work_dir="${backup_root}/.incomplete_${timestamp}"
 readonly final_dir="${backup_root}/${timestamp}"
-readonly umami_database="umami"
+readonly umami_database="${UMAMI_DATABASE-umami}"
 
-exec 9>/run/lock/nwuicu-db-backup.lock
+exec 9>"$lock_file"
 if ! flock -n 9; then
     echo "Another NWU.ICU database backup is already running; skipping." >&2
     exit 0
 fi
 
-install -d -m 700 "${backup_root}"
+mkdir -p -m 700 -- "${backup_root}"
 test ! -e "${work_dir}"
 test ! -e "${final_dir}"
 mkdir -m 700 -- "${work_dir}"
@@ -27,11 +32,11 @@ db_name="$(docker exec "${container_name}" printenv POSTGRES_DB)"
 test -n "${db_user}"
 test -n "${db_name}"
 if [[ "${db_name}" == "${umami_database}" ]]; then
-    echo "POSTGRES_DB must identify the business database, not umami." >&2
+    echo "The business and analytics databases must be different." >&2
     exit 1
 fi
 
-echo "Starting full PostgreSQL backups for ${db_name} and ${umami_database} at $(date --iso-8601=seconds)."
+echo "Starting PostgreSQL backup at $(date --iso-8601=seconds)."
 
 backup_files=()
 backup_database() {
@@ -57,16 +62,19 @@ backup_database() {
 
 # Either database failing leaves .incomplete_* and fails the systemd service.
 backup_database "${db_name}" nwuicu
-backup_database "${umami_database}" umami
+if [[ -n "$umami_database" ]]; then
+    backup_database "${umami_database}" umami
+fi
 
 cat > "${work_dir}/metadata.txt" <<EOF
 created_at=$(date --iso-8601=seconds)
 container=${container_name}
 database=${db_name}
-umami_database=${umami_database}
-backup_format_version=2
 format=PostgreSQL custom archive
 EOF
+if [[ -n "$umami_database" ]]; then
+    printf 'umami_database=%s\nbackup_format_version=2\n' "$umami_database" >> "${work_dir}/metadata.txt"
+fi
 
 (
     cd "${work_dir}"
@@ -75,4 +83,4 @@ EOF
 )
 
 mv -- "${work_dir}" "${final_dir}"
-echo "Completed full PostgreSQL backups for ${db_name} and ${umami_database} at ${final_dir}."
+echo "Completed PostgreSQL backup at ${final_dir}."

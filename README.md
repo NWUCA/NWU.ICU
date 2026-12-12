@@ -164,7 +164,7 @@ dc ps
 dc logs --tail 100 web gateway resource-worker archive-worker zip-transfer
 ```
 
-服务器构建内存不足时，可改用 [GitHub Actions 构建与镜像发布](deploy/registry-images.md)。该文档中的既有服务器路径和数据卷配置需按自己的部署调整。
+服务器构建内存不足时，可改用 [GitHub Actions 构建与镜像发布](deploy/registry-images.md)。核对所用项目名和数据卷名。
 
 ### 5. 接入域名和 HTTPS
 
@@ -218,7 +218,7 @@ dc ps
 - 保留旧版本与备份；回退代码前确认它兼容当前数据库，恢复数据库会丢失备份之后的写入。
 - 不使用 `docker compose down` 更新，不删除持久卷，也不重复执行首次安装流程。
 
-现有 `nwu.icu` 的发布操作见[日常更新速查](deploy/quick-update.md)，迁移与回滚见[生产发布手册](deploy/production-runbook.md)。这些文档包含该站点专用的目录、数据库和代理配置，自建站点需要按自己的环境调整。
+已有站点更新见[日常更新速查](deploy/quick-update.md)，迁移与回滚见[生产发布手册](deploy/production-runbook.md)。需要自动备份时，参照[定时备份和异地副本](deploy/README.md#定时备份和异地副本)配置。
 
 资料权限、目录说明和管理操作见[资料浏览说明](deploy/resource-browser.md)。
 

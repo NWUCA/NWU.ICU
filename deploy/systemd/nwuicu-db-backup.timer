@@ -1,5 +1,5 @@
 [Unit]
-Description=Create full NWU.ICU and Umami PostgreSQL backups every day at 04:00
+Description=Create verified PostgreSQL backups every day at 04:00
 
 [Timer]
 OnCalendar=*-*-* 04:00:00

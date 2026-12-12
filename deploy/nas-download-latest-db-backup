@@ -4,20 +4,28 @@ set -Eeuo pipefail
 
 umask 077
 
-readonly remote_host="root@resour.nwu.icu"
-readonly remote_root="/root/nwuicuBack/daily"
-readonly local_root="/opt/nwuicu-db-backups"
+readonly remote_host="${BACKUP_SSH_HOST:?Set BACKUP_SSH_HOST to a trusted SSH destination}"
+readonly remote_root="${BACKUP_REMOTE_DIR:?Set BACKUP_REMOTE_DIR to the remote backup directory}"
+readonly local_root="${BACKUP_LOCAL_DIR:?Set BACKUP_LOCAL_DIR to a private local directory}"
 readonly backup_root="${local_root}/backups"
-readonly identity_file="/root/.ssh/id_rsa_nwu"
 
-readonly -a ssh_options=(
-    -i "${identity_file}"
+# SSH runs the remote command through a shell. Accept only plain absolute paths.
+if [[ "$remote_host" == -* || ! "$remote_root" =~ ^/[a-zA-Z0-9._/-]+$ ||
+      "$local_root" != /* || "$(realpath -m -- "$local_root")" == / ]]; then
+    echo "Invalid SSH destination or backup directory." >&2
+    exit 1
+fi
+
+ssh_options=(
     -o BatchMode=yes
     -o ConnectTimeout=20
     -o StrictHostKeyChecking=yes
 )
+if [[ -n "${BACKUP_SSH_IDENTITY:-}" ]]; then
+    ssh_options+=(-i "$BACKUP_SSH_IDENTITY")
+fi
 
-install -d -m 700 "${local_root}" "${backup_root}" "${local_root}/logs"
+mkdir -p -m 700 -- "${local_root}" "${backup_root}"
 
 exec 9>"${local_root}/download.lock"
 if ! flock -n 9; then
@@ -29,7 +37,7 @@ echo "Looking for the latest production database backup at $(date --iso-8601=sec
 
 latest="$({
     ssh "${ssh_options[@]}" "${remote_host}" \
-        'find /root/nwuicuBack/daily -mindepth 1 -maxdepth 1 -type d -printf "%f\n" | grep -v "^\.incomplete_" | sort | tail -n 1'
+        "find '$remote_root' -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | grep -E '^[0-9]{8}_[0-9]{6}$' | sort | tail -n 1"
 } | tr -d '\r')"
 
 if [[ ! "${latest}" =~ ^[0-9]{8}_[0-9]{6}$ ]]; then

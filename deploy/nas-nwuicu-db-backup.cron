@@ -1,4 +1,5 @@
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-30 4 * * * root /opt/nwuicu-db-backups/download-latest.sh >> /opt/nwuicu-db-backups/logs/download-$(date +\%F).log 2>&1
+# Install as a system crontab. Keep the environment file private and root-owned.
+30 4 * * * root set -a && source /etc/nwuicu/backup-download.env && exec /usr/local/sbin/nas-download-latest-db-backup

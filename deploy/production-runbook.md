@@ -1,52 +1,14 @@
-# NWU.ICU 生产发布 Runbook
+# 生产发布手册
 
-本文档是现有 `nwu.icu` 服务器的权威发布说明。它对应当前的“1Panel OpenResty +
-Docker 回环端口”架构，不要求 OpenResty 加入 NWU.ICU 的 Docker 网络。
+本手册适用于已安装的站点。首次安装见[服务器部署](../README.md#服务器部署)，兼容旧结构的常规更新见[日常更新速查](quick-update.md)。涉及停服、数据库恢复或入口切换时，先确定维护窗口和回滚条件。
 
-任何涉及停服、数据库迁移、OpenResty 重载、恢复数据库或删除旧内容的步骤，都应先单独确认。
+## 1. 部署条件
 
-## 1. 当前架构
-
-```text
-Internet
-  -> 1Panel OpenResty（TLS、域名、外层上传限制）
-  -> 127.0.0.1:18080
-  -> nwuicu-gateway（Vue SPA、Django static、内部 API 代理）
-  -> web:8000（Django）
-  -> pgsql / nwuicu_pgdata（PostgreSQL 17）
-```
-
-首次启用资料下载网关后，两个域名的资料下载都经 `127.0.0.1:18080` 的同一 gateway。兼容域名
-`api.nwu.icu` 的其他 API 由 OpenResty 直接代理到 `127.0.0.1:8000`。
-
-生产服务：
-
-- `nwuicu-web-1`：Django/Gunicorn；
-- `nwuicu-gateway-1`：生产前端与内部反向代理；
-- `nwuicu-resource-worker-1`：资源投稿发布队列；
-- `nwuicu-cron-1`：定时更新和临时投稿清理；
-- `nwuicu-archive-worker-1`：ZIP 打包、定期清理与通知；
-- `nwuicu-zip-transfer-1`：持共享锁发送已获授权的 ZIP；
-- `pgsql`：PostgreSQL，使用既有卷 `nwuicu_pgdata`。
-
-重要路径：
-
-```text
-/opt/nwuicu/releases/<timestamp>/       每次发布的独立目录
-/etc/nwuicu/production.env              权限 0600 的生产密钥与配置
-/srv/nwuicu/media                       Django media
-/srv/nwuicu/static                      collectstatic 输出
-/srv/nwuicu/index                       资源目录索引
-/opt/1panel/apps/alist/alist/data/mnt   AList 实际资源目录
-/root/nwuicuBack                        数据库与 OpenResty 备份
-```
-
-Docker 只发布以下回环端口，不要改成 `0.0.0.0`：
-
-```text
-127.0.0.1:18080 -> gateway:80
-127.0.0.1:8000  -> web:8000
-```
+- Docker Engine 和 Compose 运行在 Linux 服务器上。使用镜像覆盖模板时需要 Compose 2.24.4 或以上版本。
+- 外层 Nginx 或 OpenResty 终止 TLS。主站与同源 `/api/` 通过 gateway 访问应用。按[共享网络说明](openresty.md)准备代理网络。使用宿主机代理时，按第 5 节核对回环端口。
+- PostgreSQL 使用现有实例和持久卷。保留原项目名、网络和卷名。用 `docker compose ps` 和 `docker inspect` 核对运行中的服务与存储，避免连接到新建的空库。
+- 生产配置保存在仓库外，权限设为 `0600`。通过 `ENV_FILE` 传入绝对路径。上传目录、静态文件、资料目录和索引由[环境模板](../.env.production.example)中的存储变量指定，备份独立存放。
+- 使用 NWU.ICU 旧资料链接时，保留相应 DNS、证书和 ACME 验证入口。其他站点可跳过[旧资料链接](#旧资料链接)相关步骤。
 
 ## 2. 前端如何发布
 
@@ -56,84 +18,51 @@ GHCR，服务器主动拉取。配置及固定提交发布步骤见 [镜像发�
 1. Node 阶段运行 `pnpm install --frozen-lockfile` 和 `pnpm build`；
 2. `dist/` 被复制到 gateway 镜像的 `/usr/share/nginx/html`；
 3. gateway 内的 Nginx 提供 SPA，并把 `/api/` 转给 `web:8000`；
-4. `/srv/nwuicu/static` 只读挂载到 `/srv/django-static`；
+4. `STATIC_STORAGE_HOST_PATH` 只读挂载到 `/srv/django-static`；
 5. gateway 通过只读挂载 `/srv/resources` 发送 Django 已授权的普通资料，`/media/` 固定返回 404。
 
-因此前端更新需要在 GitHub 重建 gateway 镜像，服务器不运行 build；不要把 `dist/` 手工复制到 1Panel 站点目录。
+更新前端时重新构建 gateway 镜像，静态文件随镜像发布。
 gateway 构建时必须注入本次前后端完整提交号，页脚据此显示实际构建版本。
 Actions 同时注入两个仓库 URL，使提交号链接到对应的 GitHub 提交页。
 下文服务器本地构建是备用流程，默认镜像拉取流程不创建构建用 Swap。
 
-## 3. 每次更新前的本地准备
+## 3. 发布前检查
 
-后端与前端分别完成测试并 push，记录完整提交号：
+按[测试说明](../docs/testing.md)验证前后端。从两个仓库的共同父目录检查 Git 状态。只发布已推送、工作区干净且通过检查的配套提交。
 
-```powershell
-cd E:\Code\nwuicu\NWU.ICU
-git status --short
-git rev-parse HEAD
-
-cd E:\Code\nwuicu\new_nwu_icu_frontend
-git status --short
-git rev-parse HEAD
+```sh
+git -C NWU.ICU status --short
+git -C NWU.ICU rev-parse HEAD
+git -C new_nwu_icu_frontend status --short
+git -C new_nwu_icu_frontend rev-parse HEAD
 ```
-
-后端测试应在 WSL Docker 中运行，前端测试和构建使用 Windows `pnpm`。不要部署未 push 的
-工作区，也不要在服务器旧工作区执行 `git pull` 覆盖其本地修改。
 
 ## 4. 创建不可变发布目录
 
-以下示例变量必须替换为本次真实值：
-
-```bash
-OLD=<根据运行中容器的Compose标签核对的当前发布目录>
-RELEASE_ID=$(date +%Y%m%d_%H%M%S)
-BACKEND_COMMIT=<完整后端提交号>
-FRONTEND_COMMIT=<完整前端提交号>
-BACKEND_TAG=$(printf '%s' "$BACKEND_COMMIT" | cut -c1-8)
-FRONTEND_TAG=$(printf '%s' "$FRONTEND_COMMIT" | cut -c1-8)
-RELEASE=/opt/nwuicu/releases/${RELEASE_ID}_${BACKEND_TAG}_${FRONTEND_TAG}
-```
-
-从现有仓库读取 origin，但把代码检出到新目录：
-
-```bash
-install -d -m 755 "$RELEASE"
-
-git clone --no-checkout "$(git -C /opt/nwuicu/NWU.ICU remote get-url origin)" \
-  "$RELEASE/NWU.ICU"
-git -C "$RELEASE/NWU.ICU" checkout --detach "$BACKEND_COMMIT"
-
-git clone --no-checkout "$(git -C /opt/nwuicu/new_nwu_icu_frontend remote get-url origin)" \
-  "$RELEASE/new_nwu_icu_frontend"
-git -C "$RELEASE/new_nwu_icu_frontend" checkout --detach "$FRONTEND_COMMIT"
-```
-
-核对两个目录均为干净状态，且 `rev-parse HEAD` 与计划提交完全一致。
-
-`/etc/nwuicu/production.env` 和 `/srv/nwuicu/*` 在后续发布中复用，不要从仓库模板覆盖真实密钥。
+使用[日常更新速查第 1 节](quick-update.md#1-创建发布目录)设置变量并检出两个固定提交。选择服务器构建时无需设置 `GATEWAY_REF`。每次都新建目录，不在运行中的发布目录执行 `git pull`。保留旧发布的配置和镜像摘要，供回滚使用。
 
 ## 5. 服务器 Compose override
 
 仓库的 `docker-compose.production.yaml` 保存通用配置；每个发布目录根部另放
-`docker-compose.server.yaml`，只记录这台服务器的镜像标签、回环端口和既有卷。
+`docker-compose.server.yaml`，指定镜像和既有数据库卷。在覆盖文件中指定宿主机回环端口。
 
 默认使用 `deploy/docker-compose.server.registry.example.yaml`，先拉取并验证镜像，导入
 `release-images.env` 中的两个固定摘要。模板以 `!reset null` 去掉应用服务的 `build`，
-保留回环端口和既有数据库卷。保留上一发布的额外 override，且不要让 web 启动命令重复迁移。
+保留既有数据库卷。逐项合并旧 override 中仍需的挂载与运行参数，核对端口映射并避免重复迁移。
+
 详细步骤见 [镜像发布说明](registry-images.md)。以下固定本地标签示例只用于备用本地构建：
 
 ```yaml
 services:
   web:
     image: nwuicu-web:<backend-short-sha>
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     # 即使备用构建也不在 web 重启时执行迁移或业务初始化。
     command: >-
       bash -c "exec gunicorn settings.wsgi:application --bind 0.0.0.0:8000
       --workers $${GUNICORN_WORKERS:-3} --timeout $${GUNICORN_TIMEOUT:-300}
       --access-logfile - --error-logfile -"
-    ports:
-      - "127.0.0.1:8000:8000"
 
   cron:
     image: nwuicu-web:<backend-short-sha>
@@ -150,77 +79,44 @@ services:
   gateway:
     image: nwuicu-gateway:<backend-short-sha>-<frontend-short-sha>
     ports:
-      - "127.0.0.1:18080:80"
+      - "127.0.0.1:${GATEWAY_PORT:-18080}:80"
 
 volumes:
   pgdata:
     external: true
-    name: nwuicu_pgdata
+    name: ${POSTGRES_VOLUME_NAME:?set POSTGRES_VOLUME_NAME}
 ```
 
-如果所部署提交尚未包含修正后的 HTTPS 健康检查或真实 crontab 文件，应继续沿用上一发布的
-server override；不要临时关闭 `SECURE_SSL_REDIRECT`。
+## 6. 加载镜像和运行配置
 
-所有命令都使用同一组 Compose 参数：
+使用预构建镜像时，按[镜像发布说明第 3 节](registry-images.md#3-服务器拉取并固定镜像)加载环境、拉取配套摘要、创建覆盖文件并定义 `dc`。核对项目、外部数据库卷和端口。若出现新卷、额外端口、错误绑定或镜像校验失败，停止发布。
+
+### 可选的服务器构建
+
+只有在使用保留 `build` 的本地构建覆盖文件时才执行以下命令。替换第 5 节中的镜像标签，使其对应目标提交。内存有限时串行构建，资源不足时改用预构建镜像。
 
 ```bash
+set -euo pipefail
 cd "$RELEASE/NWU.ICU"
-export ENV_FILE=/etc/nwuicu/production.env
+export ENV_FILE="${ENV_FILE:?请指定生产配置文件}"
+source deploy/load-config.sh
+export COMPOSE_PARALLEL_LIMIT=1
 dc() {
-  docker compose --env-file /etc/nwuicu/production.env \
+  docker compose --env-file "$ENV_FILE" \
     -f docker-compose.production.yaml -f ../docker-compose.server.yaml "$@"
 }
 dc config --quiet
+docker volume inspect "$POSTGRES_VOLUME_NAME" >/dev/null
+dc build web
+dc build --build-arg FRONTEND_COMMIT="$FRONTEND_COMMIT" \
+  --build-arg BACKEND_COMMIT="$BACKEND_COMMIT" gateway
 ```
 
-解析后的项目名必须是 `nwuicu`，数据库卷名必须是 `nwuicu_pgdata`。如果出现新的数据库卷，
-立即停止，不要启动 Compose。
+所有后端服务使用同一个后端镜像。核对覆盖文件中的镜像标签、端口和存储后再继续。构建失败时保持旧服务运行。
 
-## 6. 拉取固定摘要镜像（默认）或本地构建（备用）
+## 7. 更新前备份与维护
 
-默认按 [镜像发布说明](registry-images.md) 在 GitHub 构建，服务器运行
-`deploy/pull-release-images`，核对完整提交与配套摘要后再进入第 7 节。镜像拉取失败时旧容器
-继续运行，不进入维护状态。此流程不创建、关闭或删除 Swap。
-
-仅明确选择服务器本地构建时，才执行以下备用步骤，不能对 registry override 执行 build：
-
-低内存服务器应串行构建；线上旧容器在此阶段继续运行：
-
-```bash
-export COMPOSE_PARALLEL_LIMIT=1
-
-test ! -e /swapfile
-fallocate -l 4G /swapfile
-chmod 600 /swapfile
-mkswap /swapfile
-swapon /swapfile
-export LOCAL_BUILD_SWAP_CREATED=1
-swapon --show
-
-docker compose --env-file /etc/nwuicu/production.env \
-  -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  build web
-
-docker compose --env-file /etc/nwuicu/production.env \
-  -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  build \
-  --build-arg FRONTEND_COMMIT="$FRONTEND_COMMIT" \
-  --build-arg BACKEND_COMMIT="$BACKEND_COMMIT" \
-  gateway
-```
-
-构建失败时不要进入维护状态。网络下载失败可以只重试失败的镜像。
-
-不要把 Swap 写入 `/etc/fstab`。发布稳定且 `free -h` 显示的 available 内存足以容纳
-`swapon --show` 的 used 数量后，执行 `swapoff /swapfile`，删除 `/swapfile` 并再次确认
-`swapon --show` 为空。
-
-## 7. 每次更新前全量备份；迁移时进入维护
-
-**每次生产更新都必须在切换容器前，全量备份业务库和 `umami` 库。** 仅更新前端、gateway、
-配置或 Umami 镜像，以及没有数据库迁移时，也不能跳过。已有每日备份不能替代本次更新前快照。
-Umami 全量快照应包含完整结构与数据，包括账号、网站配置、访问事件以及已有的回放/热图数据；
-不要只导出事件表或选择性业务表。
+每次更新前都要备份业务库及已启用的统计库，包含完整结构和数据。仅更新前端或配置也需要新的快照。不要用日常备份代替本次快照。
 
 先记录待执行的迁移及第 12 节的回滚方案。只有已确认新结构、数据语义与旧版 web、全部
 后台进程兼容的迁移，才可走日常在线更新；不能仅凭“没有删除字段”判断安全。未知兼容性、
@@ -228,7 +124,7 @@ Umami 全量快照应包含完整结构与数据，包括账号、网站配置�
 
 维护窗口必须按以下顺序停写，不能只停 web/cron：
 
-1. 备份入口配置，让 `nwu.icu` 和 `api.nwu.icu` 的业务入口均返回 503；通过
+1. 备份入口配置，让主站、独立 API 和旧资料等所有业务入口均返回 503；通过
    `openresty -t` 后平滑重载，确认包括 API、投稿和归档入口在内均被阻断。
 2. 停止旧 web 和 cron。确认已开始的请求、上传和 cron 子任务退出；检查
    [发布验收说明](release-validation.md) 中的任务统计。现有 worker 没有暂停领取/优雅排空
@@ -236,7 +132,7 @@ Umami 全量快照应包含完整结构与数据，包括账号、网站配置�
 3. 停止 `resource-worker` 和 `archive-worker`，若旧发布包含独立 `archive-cleaner` 也停止它，再次检查全部写入服务
    已停止且没有遗留写入进程。检查未完成任务和文件状态；存在中断任务时先处置，不继续迁移。
    不为了清空统计而删除任务或改状态。其他临时管理命令/外部写入者也必须结束。
-4. 保持 `pgsql` 运行，确认停写后再制作下面的双库快照。若升级 Umami 并迁移其数据库，
+4. 保持 PostgreSQL 运行，确认停写后再制作快照。若升级 Umami 并迁移其数据库，
    同时暂停 Umami 写入；否则不更换、不停止 Umami。
 
 停止命令必须在旧发布目录中加载旧 manifest 和 override 执行：
@@ -249,8 +145,8 @@ old_dc() {
    if [ -f ../release-images.env ]; then
      set -a; source ../release-images.env; set +a
    fi
-   export ENV_FILE=/etc/nwuicu/production.env
-   docker compose --env-file /etc/nwuicu/production.env \
+   export ENV_FILE="${OLD_ENV_FILE:-$ENV_FILE}"
+   docker compose --env-file "$ENV_FILE" \
      -f docker-compose.production.yaml -f ../docker-compose.server.yaml "$@")
 }
 # OLD 必须事先根据运行中容器的 Compose 标签核对，不能拿历史发布记录代替。
@@ -261,74 +157,52 @@ old_dc stop resource-worker archive-worker
 old_dc ps -a
 ```
 
-以下命令在服务器 Bash 中执行，生成两个 PostgreSQL 自定义格式全量快照、对象清单与校验文件：
+### 创建和校验快照
+
+在新发布的后端目录中，将 `DB_CONTAINER` 设为已核对的数据库容器名或 ID，`SNAPSHOT_ROOT` 设为私有备份目录的绝对路径。若数据库由同一 Compose 项目管理，可用 `dc ps -q db` 查询。确认容器内的 `POSTGRES_DB` 和 `POSTGRES_USER` 指向业务库及有备份权限的角色。
+
+`UMAMI_DATABASE` 默认为 `umami`。使用其他统计库名时显式设置。仅在确认未使用统计库时设置 `export UMAMI_DATABASE=''`。不要因备份出错而跳过已启用的统计库。
 
 ```bash
 set -euo pipefail
 umask 077
-BACKUP_DIR=/root/nwuicuBack/predeploy_$RELEASE_ID
-install -d -m 700 "$BACKUP_DIR"
-
-DB_USER=$(docker exec pgsql printenv POSTGRES_USER)
-DB_NAME=$(docker exec pgsql printenv POSTGRES_DB)
-
-for database in "$DB_NAME" umami; do
-  if [ "$database" = "$DB_NAME" ]; then name=business_full; else name=umami_full; fi
-  docker exec pgsql pg_dump -U "$DB_USER" -d "$database" \
-    -Fc --no-owner --no-privileges > "$BACKUP_DIR/$name.dump"
-  test -s "$BACKUP_DIR/$name.dump"
-  # Read/decompress the entire archive without restoring or modifying a database.
-  docker exec -i pgsql pg_restore --file=/dev/null < "$BACKUP_DIR/$name.dump"
-  docker exec -i pgsql pg_restore --list \
-    < "$BACKUP_DIR/$name.dump" > "$BACKUP_DIR/$name.list"
-  test -s "$BACKUP_DIR/$name.list"
-done
-(
-  cd "$BACKUP_DIR"
-  sha256sum business_full.dump business_full.list umami_full.dump umami_full.list > SHA256SUMS
-  sha256sum -c SHA256SUMS
-)
+export DB_CONTAINER="${DB_CONTAINER:?请指定已核对的数据库容器}"
+export UMAMI_DATABASE="${UMAMI_DATABASE-umami}"
+BACKUP_DIR="${SNAPSHOT_ROOT:?请指定私有备份根目录}/${RELEASE_ID:?}"
+mkdir -m 700 -- "$BACKUP_DIR"
+BACKUP_ROOT="$BACKUP_DIR" bash deploy/nwuicu-db-backup
+snapshots=("$BACKUP_DIR"/*/SHA256SUMS)
+test "${#snapshots[@]}" -eq 1
+test -s "${snapshots[0]}"
+(cd "$(dirname "${snapshots[0]}")" && sha256sum -c SHA256SUMS)
 ```
 
-任一导出、完整读取、对象清单或 SHA-256 校验失败，都必须停止更新，不切换容器、不执行迁移。
-数据库不存在时应核对配置，不能静默跳过 `umami`。记录本次备份目录，保留旧发布和历史备份。
-两个库的快照与清单应在获得对应传输授权后下载到本地，并再次执行 `sha256sum -c SHA256SUMS`。
-Umami 快照包含账号与访问数据，不能发布到仓库或公开目录。
+[备份脚本](nwuicu-db-backup)为每个库生成 `pg_dump -Fc` 快照，通过 `pg_restore --file=/dev/null` 完整读取，生成 `pg_restore --list` 对象清单和 SHA-256。任一步失败都应停止发布，保留失败现场。备份目录不可复用。
 
-`--no-owner --no-privileges` 不省略表结构或数据；恢复时需复用已存在的数据库角色与私有配置，
-并按目标库所有者恢复。数据库角色、凭据及 `/etc/nwuicu/*.env` 不包含在这两个库的快照中。
+另外备份生产配置、数据库角色、上传文件和已发布资料。快照不包含角色和权限，恢复时需指定目标所有者。快照和对象清单仅保存在受控位置，传输后再次校验。切勿将访问数据、密钥或备份提交到仓库。
 
 ## 8. 迁移和核心启动
 
-现有 `pgsql` 已连接 `nwuicu_app-network`，网络别名为 `db`。正常更新不要重建、重启或启动
-第二个 PostgreSQL 容器。
+确认 PostgreSQL 在应用网络中可通过 `db` 访问。不要重启、重建或额外启动数据库容器。
 
 先查看迁移计划和部署检查：
 
 ```bash
-docker compose --env-file /etc/nwuicu/production.env \
-  -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  run --rm --no-deps web python manage.py showmigrations --plan
+dc run --rm --no-deps web python manage.py showmigrations --plan
 
-docker compose --env-file /etc/nwuicu/production.env \
-  -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  run --rm --no-deps web python manage.py check --deploy
+dc run --rm --no-deps web python manage.py check --deploy --fail-level ERROR
 ```
 
 通过一次性容器迁移，避免失败时因 restart policy 循环执行：
 
 ```bash
-docker compose --env-file /etc/nwuicu/production.env \
-  -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  run --rm --no-deps web python manage.py migrate --noinput
+dc run --rm --no-deps web python manage.py migrate --noinput
 ```
 
 日常更新只收集静态文件，不重复创建管理员、初始化学院或改写学期：
 
 ```bash
-docker compose --env-file /etc/nwuicu/production.env \
-  -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  run --rm --no-deps web python manage.py collectstatic --noinput
+dc run --rm --no-deps web python manage.py collectstatic --noinput
 bash deploy/prepare-site-bootstrap && source ../site-bootstrap.env || exit 1
 ```
 
@@ -344,43 +218,18 @@ bash deploy/prepare-site-bootstrap && source ../site-bootstrap.env || exit 1
 CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 export CUTOVER_STARTED_AT
 dc up -d --no-deps --no-build --pull never --wait --wait-timeout 120 zip-transfer
-docker compose --env-file /etc/nwuicu/production.env \
-  -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web gateway
+dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web gateway
 ```
 
-在解除维护前严格检查本机入口的状态与 JSON 内容，命令见
-[发布验收说明](release-validation.md)。以下命令仅用于人工查看，不替代断言：
-
-```bash
-curl -H 'Host: nwu.icu' -H 'X-Forwarded-Proto: https' \
-  http://127.0.0.1:18080/
-curl -H 'Host: nwu.icu' -H 'X-Forwarded-Proto: https' \
-  http://127.0.0.1:18080/api/user/csrf/
-```
+解除维护前先按[发布验收说明](release-validation.md)验证回环入口的响应、静态资源与同源 API。Web 和网关验证通过后再切换后台进程。
 
 ## 9. OpenResty / Nginx 配置
 
-1Panel OpenResty 容器名当前为 `1Panel-openresty-lzym`。应修改宿主机挂载源，不要进入容器
-编辑临时文件。
-
-关键文件：
-
-```text
-/opt/1panel/apps/openresty/openresty/conf/conf.d/nwu.icu.conf
-/opt/1panel/apps/openresty/openresty/www/sites/nwu.icu/proxy/proxy.conf
-/opt/1panel/apps/openresty/openresty/conf/conf.d/api.nwu.icu.conf
-/opt/1panel/apps/openresty/openresty/www/sites/api.nwu.icu/proxy/root.conf
-```
-
-日常前后端更新保持端口不变时，不需要修改 OpenResty，只需重建并替换 Docker 服务。
+外层代理使用容器时，将 `PROXY_CONTAINER` 设为实际的代理容器名或 ID。使用 `docker inspect` 和 `openresty -T` 核对挂载源和加载顺序，在宿主机修改持久化配置。原生安装使用对应的服务管理命令。日常更新保持端口不变时无需修改或重载代理。
 
 ### 公网 HSTS
 
-自 2026-11-23 起，外层 OpenResty 统一为 `nwu.icu` 和 `api.nwu.icu` 发送 HSTS。
-两个站点的同一个 `server` 块同时监听 80 和 443。宿主机
-`/opt/1panel/apps/openresty/openresty/conf/conf.d/00-nwuicu-hsts-map.conf`
-在 `http` 层根据 TLS 状态选择响应头的值：
+由外层代理统一发送 HSTS。在 `http` 层根据 TLS 状态选择响应头的值。
 
 ```nginx
 map $https $nwuicu_edge_hsts {
@@ -389,7 +238,7 @@ map $https $nwuicu_edge_hsts {
 }
 ```
 
-同目录的 `nwu.icu.conf` 和 `api.nwu.icu.conf` 均在 `server` 层使用以下两行：
+主站和已启用的独立 API 站点在 `server` 层使用以下两行：
 
 ```nginx
 proxy_hide_header Strict-Transport-Security;
@@ -397,15 +246,14 @@ add_header Strict-Transport-Security $nwuicu_edge_hsts always;
 ```
 
 `proxy_hide_header` 去掉上游 Django 返回的同名头，`always` 使 HTTPS 错误页也带有策略。
-明文 HTTP 对应空值，OpenResty 会省略该头。当前策略仅作用于各自域名，有效期一年。
-在 1Panel 重建站点、恢复配置或为某个 `location` 单独添加 `add_header` 后，按
+明文 HTTP 对应空值，OpenResty 会省略该头。主站策略有效期一年。
+在重建站点、恢复配置或为某个 `location` 单独添加 `add_header` 后，按
 [公网 HSTS 验收](release-validation.md#公网-hsts) 检查实际响应。
 
 ### 公网管理入口
 
 日常管理从主站 `/manage` 进入，Passkey 和业务请求使用 `/api/management/`。
-公网的 `nwu.icu` 经过 gateway，`api.nwu.icu` 可直接到达 Django。两个站点均在各自的
-`conf.d/*.conf` 的 `server_name` 下一行设置以下规则，先处理 Django Admin，再执行 HTTP → HTTPS 跳转：
+在主站和独立 API 站点的 `server` 中先处理 Django Admin，再执行 HTTP → HTTPS 跳转。
 
 ```nginx
 if ($uri ~ ^/admin(/|$)) {
@@ -414,29 +262,23 @@ if ($uri ~ ^/admin(/|$)) {
 ```
 
 这样 HTTP 和 HTTPS 的 `/admin`、`/admin/` 及其子路径都由 OpenResty 直接返回 404。
-重建站点或从旧配置恢复后，按 [公网管理入口验收](release-validation.md#公网管理入口) 检查两个域名。
+重建站点或从旧配置恢复后，按[公网管理入口验收](release-validation.md#公网管理入口)检查所有已启用的入口。
 
 ### 站点代理
 
-`nwu.icu.conf` 的主路由应代理到 gateway：
+宿主机 Nginx 和使用 host 网络的 OpenResty 将主站请求代理至 gateway，默认地址为 `127.0.0.1:18080`。在 `http` 层加载前端仓库中的
+`nginx/zip-download-limit.conf`、`nginx/snippets/download-observation-http.conf` 和上面的 HSTS map。
+参照[OpenResty 示例](openresty.md)配置主站。每个提供下载的 HTTPS 站点都要加载[下载模板](openresty-downloads.locations.conf)。
+示例路径指代理进程可读的挂载路径。不要和已有的同名 location 重复加载。
 
 ```nginx
-location / {
-    proxy_pass http://127.0.0.1:18080;
-    proxy_http_version 1.1;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto https;
-    proxy_set_header User-Agent $http_user_agent;
-    proxy_connect_timeout 10s;
-    proxy_send_timeout 300s;
-    proxy_read_timeout 300s;
-}
+include /etc/openresty/nwuicu/openresty-downloads.locations.conf;
 ```
 
-`nwu.icu/proxy/proxy.conf` 的 API 上游同样是 `127.0.0.1:18080`。外层和 gateway
-必须同时保留以下限制：
+如另设 API 域名，将它加入 `ALLOWED_HOSTS`，并将 `API_URL` 设为该站点的 HTTPS 源地址。独立 API 站点也通过 gateway 处理资料下载，其他 API 请求转至 web 的回环端口，默认地址为 `127.0.0.1:8000`。所有入口都应拦截 `/media/` 并返回 404。
+
+更新已有代理时保留证书、验证文件、访问日志及轮转配置。主站通过 `Host` 和 `X-Forwarded-Proto` 传递域名与 HTTPS 状态。
+若修改 `GATEWAY_PORT`，同步调整所有代理模板中的 `127.0.0.1:18080`。外层和 gateway 保留以下限制。
 
 | 路径 | `client_max_body_size` | 额外要求 |
 | --- | ---: | --- |
@@ -444,47 +286,39 @@ location / {
 | `/api/upload/` | `26m` | 发送/读取超时 300 秒 |
 | `/api/upload/request/` | `1025m` | 关闭请求缓冲，超时 300 秒 |
 | `/api/management/resources/upload/` | `2g` | 关闭请求缓冲，超时 300 秒 |
-| `/api/resources/file/` 及 `/api/resources/archives/<uuid>/download/` | 不放宽请求体 | 两域名共用 gateway，关闭代理缓存和响应缓冲，读取超时 300 秒 |
+| `/api/resources/file/` 及 `/api/resources/archives/<uuid>/download/` | 不放宽请求体 | 关闭代理缓存和响应缓冲，读取超时 300 秒 |
 
 文件代理必须显式关闭继承的全局 `proxy_cache`，即使应用响应包含 `private, no-store`。
 否则外层缓存逻辑可能不向上游发送 `Range`，导致后端和 gateway 返回 206，而公网入口变成整文件 200。
-`nwu.icu` 与 `api.nwu.icu` 都要检查；验收时用 GET + Range 比对字节，不能只测 HEAD 或首页状态。
+在每个下载入口用 GET + Range 比对字节，不能只测 HEAD 或首页状态。
 
-`api.nwu.icu/proxy/root.conf` 的其他 API 保持上游 `127.0.0.1:8000`，并额外拒绝：
+### 旧资料链接
 
-```nginx
-location ^~ /media/ {
-    return 404;
-}
-```
+后端兼容接口验收通过后，将[旧站模板](resour-redirect.locations.conf)合并到旧资料域名的 HTTP 和 HTTPS 站点。保留 DNS、证书、ACME 和站长验证入口。去掉旧站上强制 HTTP 跳转到 HTTPS 的规则。
+外层代理改写请求到 `/api/resources/legacy-redirect/`，并用 `X-Legacy-URI` 传递原始路径和查询串。
+Django 统一处理 `/local`、学院别名和旧签名，普通页面跳到 `/disk`，`/d/` 和 `/p/` 跳到主站
+`/api/resources/file/legacy/`，预览附加 `inline=1`。最终文件沿用主站鉴权和 Range。详见[资料迁移](resource-seo-migration.md)。
 
-`/etc/nwuicu/production.env` 的 `ALLOWED_HOSTS` 必须包含 `api.nwu.icu`；修改前将该文件以
-`0600` 权限复制到本次备份目录。环境文件内容变化后要重建 `web` 容器才能生效。
+### 入口配置检查和重载
 
 修改前将涉及的宿主机配置备份到本次备份目录，记录新增文件路径。每次先检查配置，再平滑重载。
 
 ```bash
-docker exec 1Panel-openresty-lzym openresty -t
-docker exec 1Panel-openresty-lzym openresty -s reload
+docker exec "$PROXY_CONTAINER" openresty -t && docker exec "$PROXY_CONTAINER" openresty -s reload
 ```
 
-如果 `openresty -t` 失败，不要重载。重载后验证：
+如果语法检查失败，不要重载。重载后复查首页、CSRF 接口和媒体访问限制。旧资料域名的第一跳和实际字节按[资料下载验收](release-validation.md#资料下载验收)验证。
 
 ```bash
-curl -I https://nwu.icu/
-curl -I https://nwu.icu/api/user/csrf/
-curl -I https://nwu.icu/media/test
-curl -I https://api.nwu.icu/api/user/csrf/
+python3 deploy/verify-release-http.py --site "$FRONTEND_URL" --api "${API_URL:-$FRONTEND_URL}"
 ```
-
-预期分别为 200、200、404、200。
 
 ### 首次启用资料下载网关
 
-完成第 7 节双库备份和第 8 节的一次性准备后，使用同一发布目录的前后端配置。生产 Compose 已为 web 启用 `RESOURCE_DOWNLOAD_X_ACCEL=true`。普通文件通过 gateway 的内部路径发送，归档 ZIP 由 Django 验证领取记录和权限，内部 Go 服务持锁传输。
+完成第 7 节备份和第 8 节的一次性准备后，使用同一发布目录的前后端配置。生产 Compose 已为 web 启用 `RESOURCE_DOWNLOAD_X_ACCEL=true`。普通文件通过 gateway 的内部路径发送，归档 ZIP 由 Django 验证领取记录和权限，内部 Go 服务持锁传输。
 
-1. 用 `docker exec 1Panel-openresty-lzym openresty -T` 核对宿主机挂载源、`http` 的 include 目录及两个站点的 `server`。将同一前端提交的 `nginx/zip-download-limit.conf` 和 `nginx/snippets/download-observation-http.conf` 各装入 `http` 上下文一次。两个站点共用其中的 `zip_downloads` 和下载日志格式。
-2. 在两个站点的代理配置中，用[下载路由配置](openresty-downloads.locations.conf)替换原文件下载 location。当前 1Panel 配置的通用 API 使用 `location ^~ /api/`，会跳过下载正则。在两个站点将该声明改为 `location /api/`，保留块内指令和各自的上游。核对同一 server 里其他正则、上传专用前缀和管理入口仍按预期匹配。普通文件、旧版文件入口和两个归档下载入口都应转发至 `127.0.0.1:18080`。按上面的步骤检查并重载外层配置。在线切换时，先通过两个域名确认旧 web 仍能提供已知文件的 206 响应。
+1. 用 `docker exec "$PROXY_CONTAINER" openresty -T` 核对宿主机挂载源、`http` 的 include 目录及各下载站点的 `server`。按[站点代理](#站点代理)加载同版限流和日志配置，每份只加载一次。
+2. 在每个下载站点使用[下载路由配置](openresty-downloads.locations.conf)替换原下载 location。若已有 `location ^~ /api/`，改为 `location /api/`，避免跳过下载正则。确认普通文件、旧版文件和两种 ZIP 下载路径都走 `127.0.0.1:18080`。配置检查并重载后，在线切换时先确认各入口仍能提供已知文件的 206 响应。
 
 旧 web 仍在线时，执行下面的分步切换。先把 `RESOURCE_TEST_PATH` 设为已有测试资料的逻辑路径，以 `/` 开头。使用第 5 节的 `dc` 和已加载的镜像摘要。
 
@@ -492,7 +326,7 @@ curl -I https://api.nwu.icu/api/user/csrf/
 export CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 dc up -d --no-deps --no-build --pull never --wait --wait-timeout 120 zip-transfer
 dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 gateway
-docker inspect nwuicu-gateway-1 --format '{{range .Mounts}}{{if eq .Destination "/srv/resources"}}{{.Source}} rw={{.RW}}{{end}}{{end}}'
+docker inspect "$(dc ps -q gateway)" --format '{{range .Mounts}}{{if eq .Destination "/srv/resources"}}{{.Source}} rw={{.RW}}{{end}}{{end}}'
 dc exec -T --user resource-reader gateway test -r "/srv/resources${RESOURCE_TEST_PATH:?请设置测试资料路径}"
 ```
 
@@ -503,9 +337,9 @@ dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web
 dc exec -T gateway nginx -t && dc exec -T gateway nginx -s reload
 ```
 
-若处于第 7 节的停写维护窗口，保持两个公网入口返回 503，按第 8 节的联合启动命令恢复 web 和 gateway，再检查同一挂载与本机 gateway 下载。按第 10 节恢复后台服务和公网入口。两种流程都按[资料下载验收](release-validation.md#资料下载验收)检查字节、权限和两个域名的路由。
+若处于第 7 节的停写维护窗口，保持所有业务入口返回 503，按第 8 节的联合启动命令恢复 web 和 gateway，再检查同一挂载与本机 gateway 下载。按第 10 节恢复后台服务和公网入口。两种流程都按[资料下载验收](release-validation.md#资料下载验收)检查字节、权限和旧链接跳转。
 
-回滚到旧应用前按第 12 节确认数据库兼容性。新 web 已接管时，先从旧发布恢复 web，再恢复旧 gateway。撤销外层规则时，一起还原两个站点的下载 location 和全局限额配置，执行 `openresty -t` 并平滑重载，重新验证两个域名的下载。
+回滚到旧应用前按第 12 节确认数据库兼容性。新 web 已接管时，先从旧发布恢复 web，再恢复旧 gateway。撤销外层规则时，一起还原各入口的下载 location 和全局限额配置，执行 `openresty -t` 并平滑重载，重新验证主站下载与旧资料链接。
 
 ## 10. 分阶段启动后台服务
 
@@ -550,9 +384,7 @@ with (root / ".maintenance.lock").open("a+b") as lock:
 维护发布先保持公网 503，验证后台恢复和待处理任务，再恢复入口配置；验证失败继续维护。
 
 ```bash
-docker compose --env-file /etc/nwuicu/production.env \
-  -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  up -d --no-deps --no-build --pull never resource-worker archive-worker
+dc up -d --no-deps --no-build --pull never resource-worker archive-worker
 ```
 
 cron 使用镜像内版本化的 `/app/deploy/nwuicu.crontab`，生产时区为 `Asia/Shanghai`：
@@ -566,97 +398,18 @@ cron 使用镜像内版本化的 `/app/deploy/nwuicu.crontab`，生产时区为 
 后两项可能删除符合条件的临时文件，应单独确认后再启动：
 
 ```bash
-docker compose --env-file /etc/nwuicu/production.env \
-  -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  up -d --no-deps --no-build --pull never cron
+dc up -d --no-deps --no-build --pull never cron
 ```
 
-业务库和 `umami` 库的每日全量备份由宿主机的 `nwuicu-db-backup.timer` 管理，每天 04:00（`Asia/Shanghai`）
-执行。备份写入 `/root/nwuicuBack/daily/<timestamp>/`，分别生成 `nwuicu_full_<timestamp>.dump` 和
-`umami_full_<timestamp>.dump`，以及各自的 `pg_restore --list` 对象清单、元数据和 `SHA256SUMS`。
-每份快照先通过 `pg_restore --file=/dev/null` 完整读取验证；任一库失败都会让任务失败，目录保留为
-`.incomplete_*`，不发布为成功备份。timer 使用
-`Persistent=true`，服务器错过执行时间时会在下次启动后补跑；它不会自动删除历史备份。
-每日备份不能替代每次更新前第 7 节的双库全量快照。元数据的 `backup_format_version=2` 表示双库格式；
-`deploy/nas-download-latest-db-backup` 同时校验两个库，并兼容历史单库备份。更新备份脚本时应配套更新
-已有 NAS 下载端，否则旧版“恰好一个 dump/list”检查会拒绝新的双库目录。
+### 定时备份
 
-安装或更新任务：
-
-```bash
-install -m 0755 deploy/nwuicu-db-backup /usr/local/sbin/nwuicu-db-backup
-install -m 0644 deploy/systemd/nwuicu-db-backup.service \
-  /etc/systemd/system/nwuicu-db-backup.service
-install -m 0644 deploy/systemd/nwuicu-db-backup.timer \
-  /etc/systemd/system/nwuicu-db-backup.timer
-systemctl daemon-reload
-systemctl enable --now nwuicu-db-backup.timer
-```
-
-安装后先手工执行并验证一次：
-
-```bash
-systemctl start nwuicu-db-backup.service
-systemctl status --no-pager nwuicu-db-backup.service
-systemctl list-timers --all nwuicu-db-backup.timer
-latest=$(find /root/nwuicuBack/daily -mindepth 1 -maxdepth 1 -type d \
-  ! -name '.incomplete_*' -printf '%f\n' | sort | tail -1)
-(cd "/root/nwuicuBack/daily/$latest" && sha256sum -c SHA256SUMS)
-```
+如需定时备份，按[备份配置](README.md#定时备份和异地副本)安装 systemd 任务和可选的异地下载任务。更新脚本时同步配置私有环境文件，并手动执行一次校验。
 
 ## 11. 验收与观察
 
-统一执行 [发布验收说明](release-validation.md)：精确 HTTP 状态和响应结构、实际 JS/CSS、
-核心业务接口、下载 Range、六个服务的镜像/状态、队列进展，以及持续 15 分钟观察。
-后台服务没有 healthcheck，`running` 或重启数为零不能单独证明消费正常。
-单实例 Compose 替换有短暂中断；`--wait` 不提供零停机保证。
+按[发布验收说明](release-validation.md)核对服务健康、镜像、重启次数、队列和日志。检查首页、登录、课程、资料、下载和管理功能。检查 gateway 产物包含两个提交号，已启用的旧资料链接仅跳转一次。
 
-至少检查：
-
-- 首页、登录和验证码；
-- 课程列表、课程详情、评价和评价回复；
-- 学院、教师和学期接口；
-- 资源浏览、搜索、授权下载与投稿；
-- `/manage` Passkey；
-- `api.nwu.icu` 兼容接口；
-- `/media/` 返回 404；
-- 新容器重启次数为 0；未重建容器的历史计数在观察期不增加。
-
-从 `$CUTOVER_STARTED_AT` 开始记录，后台切换和公网验收通过后再连续观察至少 15 分钟。
-读取过去 15 分钟日志不是等待观察 15 分钟。以下辅助命令不能替代上述完整验收：
-
-```bash
-docker compose --env-file /etc/nwuicu/production.env \
-  -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  ps
-
-docker compose --env-file /etc/nwuicu/production.env \
-  -f docker-compose.production.yaml -f ../docker-compose.server.yaml \
-  logs --since "$CUTOVER_STARTED_AT" web gateway resource-worker cron archive-worker zip-transfer
-
-docker inspect nwuicu-web-1 nwuicu-gateway-1 nwuicu-resource-worker-1 nwuicu-cron-1 \
-  nwuicu-archive-worker-1 nwuicu-zip-transfer-1 \
-  --format '{{.Name}} restarts={{.RestartCount}} image={{.Config.Image}}'
-
-docker exec nwuicu-gateway-1 sh -lc \
-  "grep -R -q '$FRONTEND_COMMIT' /usr/share/nginx/html/assets && \
-   grep -R -q '$BACKEND_COMMIT' /usr/share/nginx/html/assets"
-
-curl -fsS https://nwu.icu/api/user/csrf/ > /dev/null
-curl -fsS https://api.nwu.icu/api/user/csrf/ > /dev/null
-
-free -h
-swapon --show
-if [ "${LOCAL_BUILD_SWAP_CREATED:-0}" = 1 ]; then
-  swapoff /swapfile
-  rm -f /swapfile
-  test -z "$(swapon --show=NAME --noheadings)"
-fi
-```
-
-确认应用容器的重启次数符合上述基线、gateway 静态资源包含两个完整提交号、两个域名的 CSRF
-接口均为 200。固定摘要发布还需核对容器镜像与本次 `release-images.env` 一致。
-本节的 `swapoff`/删除命令仅适用于第 6 节备用构建创建的临时 Swap；默认拉取流程跳过它们。
+从 `CUTOVER_STARTED_AT` 开始记录。后台切换且即时验收通过后连续观察至少 15 分钟，确认后台任务可推进、未出现异常重启或持续 5xx。单实例替换可能短暂中断，`--wait` 只验证健康状态。
 
 ## 12. 回滚边界
 
@@ -671,53 +424,7 @@ fi
 | 不可逆、数据已损坏，或没有验证过的兼容回退路径 | 保持维护，评估向前修复或恢复快照；数据库恢复须单独确认 |
 
 恢复快照会丢失快照时刻之后的写入。决定恢复前必须记录恢复点、损失窗口和需保留的新数据，
-并核对数据库与 media、已发布资源、归档缓存的一致性；两份数据库快照不包含这些文件。
+并核对数据库与 media、已发布资源、归档缓存的一致性；数据库快照不包含这些文件。
 仅业务库受影响时不要连带恢复健康的 Umami 库。只有已验证兼容的应用回退才适合自动化；
 不得自动恢复数据库、覆盖生产配置或删除旧发布/镜像/备份。
 普通代码回退不修改 OpenResty；只有本次改过入口时才按保存的配置恢复并先执行语法检查。
-
-## 13. 当前发布记录
-
-2026-09-22 collation 维护：
-
-```text
-处理前快照：/root/nwuicuBack/daily/20260922_190303
-NAS 副本：/opt/nwuicu-db-backups/backups/20260922_190303
-维护记录：/root/nwuicuBack/collation_20260922_190836
-```
-
-生产 PostgreSQL 17.11 的 glibc collation 从 2.36 变为 2.41。处理前完整读取并校验
-自定义格式快照，且 NAS 副本的 `SHA256SUMS` 文件哈希与服务器一致。维护期间两个域名返回
-503，停止 `web`、`cron` 和 `resource-worker`，保持 `pgsql` 运行；随后执行
-`REINDEX DATABASE mynwuicu`，并刷新 `mynwuicu`、`postgres` 与 `template1` 的 collation
-版本。验收时三个数据库的记录版本和实际版本均为 2.41，应用库无无效索引，所有容器
-重启次数为 0，OpenResty 配置已恢复且与维护前备份一致。
-
-2026-09-22 发布：
-
-```text
-发布目录：/opt/nwuicu/releases/20260922_2f450fe_944a505
-后端：2f450fe02d3ded383e7f0d87d2efe68b74ef5fa1
-前端：944a5058c58b4458240da91cfe5698df8cd029ea
-后端镜像：nwuicu-web:2f450fe0
-gateway 镜像：nwuicu-gateway:2f450fe0-944a5058
-数据库卷：nwuicu_pgdata
-数据库快照：/root/nwuicuBack/update_20260922_180901
-```
-
-本次发布应用了 `management_panel.0002_telegramnotificationsettings`，并在备份生产环境文件后
-将 `api.nwu.icu` 加入 `ALLOWED_HOSTS`。构建使用 4GB 临时 Swap，验收后已关闭并删除。
-
-2026-09-08 发布：
-
-```text
-发布目录：/opt/nwuicu/releases/20260908_152959
-后端：5c50a521333fff50798092721e7b7c2fac2a4eef
-前端：5cce738e4f6a5cfb6622142bc11e99193221766e
-后端镜像：nwuicu-web:5c50a521
-gateway 镜像：nwuicu-gateway:5c50a521-5cce738e
-数据库卷：nwuicu_pgdata
-```
-
-完整迁移前快照和 SHA-256 清单保存在服务器 `/root/nwuicuBack/predeploy_20260908_152959`
-及本地 `server-backups/`。

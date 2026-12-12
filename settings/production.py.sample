@@ -6,8 +6,6 @@ from .settings import *
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = False
 
-STATIC_ROOT = '/www/wwwroot/course.nwu.icu/static/'
-
 ALLOWED_HOSTS = ['127.0.0.1', 'localhost']
 
 TELEGRAM_BOT_API_TOKEN = '123:abc'
