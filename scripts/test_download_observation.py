@@ -13,6 +13,9 @@ import uuid
 FRONT = Path(__file__).resolve().parents[1]
 NGINX = FRONT / "nginx"
 EDGE_CONF = Path(os.getenv("NWU_EDGE_DOWNLOAD_CONF", FRONT.parent / "NWU.ICU/deploy/openresty-downloads.locations.conf"))
+SITE_CONF = EDGE_CONF.with_name("openresty-site.locations.conf")
+LEGACY_CONF = EDGE_CONF.with_name("resour-redirect.locations.conf")
+LEGACY_HOSTS = ("resour.nwu.icu", "resource.nwu.icu", "r.nwu.icu")
 IMAGE = os.getenv("GATEWAY_TEST_IMAGE", "nginx:1.30.7-alpine")
 TRACE = "1" + "b" * 31
 FAKE = "f" * 32
@@ -50,13 +53,16 @@ class TestObservation(unittest.TestCase):
                             "-v", f"{root}:/srv/resources:ro", IMAGE)
         cls.edge = None
         if EDGE_CONF.exists():
-            fragment = EDGE_CONF.read_text().replace("http://127.0.0.1:18080", "http://gateway")
-            # Use two named public virtual hosts and the real production routes and HSTS variable.
-            vhost = ("server { listen 80; server_name %s; add_header Strict-Transport-Security $nwuicu_edge_hsts always;\n"
-                     + fragment + "\n}")
+            def fragment(path):
+                return path.read_text().replace("http://127.0.0.1:18080", "http://gateway")
+
             conf = ("include /etc/nginx/snippets/download-observation-http.conf;\n"
                     "map $host $nwuicu_edge_hsts { default max-age=31536000; }\n"
-                    + vhost.replace("%s", "nwu.icu") + "\n" + vhost.replace("%s", "api.nwu.icu"))
+                    "server { listen 80; server_name nwu.icu; add_header Strict-Transport-Security $nwuicu_edge_hsts always;\n"
+                    + (fragment(SITE_CONF) if SITE_CONF.exists() else "") + fragment(EDGE_CONF) + "\n}")
+            if SITE_CONF.exists():
+                conf += ("\nserver { listen 80; server_name " + " ".join(LEGACY_HOSTS) + ";\n"
+                         + fragment(LEGACY_CONF) + "\n}")
             (root / "edge.conf").write_text(conf)
             cls.edge = start("edge", *common, "-v", f"{root}/edge.conf:/etc/nginx/conf.d/default.conf:ro", IMAGE)
         elif os.environ.get("NWU_EDGE_DOWNLOAD_CONF"):
@@ -110,12 +116,12 @@ class TestObservation(unittest.TestCase):
                 ("/api/resources/file/?denied&nwu_trace="+FAKE,403,"unknown",""),
             ):
                 with self.subTest(layer=target, path=path):
-                    (code,h,data), row = self.observe(target,path,host="api.nwu.icu",Range="bytes=2-5",**{
+                    (code,h,data), row = self.observe(target,path,Range="bytes=2-5",**{
                         "X-NWU-Transfer-Request":FAKE,"X-NWU-Download-Trace":FAKE,
                         "Cookie":"private-cookie","User-Agent":"private-agent","Referer":"https://x/private-ticket"})
                     self.assertEqual(code,status)
                     self.assertEqual((row["status"],row["mode"],row["trace"],row["site"],row["method"]),
-                                     (status,mode,expected_trace,"api.nwu.icu","GET"))
+                                     (status,mode,expected_trace,"nwu.icu","GET"))
                     self.assertEqual(row["body_bytes_sent"],len(data))
                     self.assertEqual(row["request_range"],"bytes=2-5")
                     self.assertGreaterEqual(row["request_time"],0)
@@ -136,15 +142,36 @@ class TestObservation(unittest.TestCase):
             for sensitive in ("private-fixture.pdf","private-ticket","private-cookie","private-agent",ZIP,FAKE):
                 self.assertNotIn(sensitive,stdout)
 
+    def test_legacy_links_reach_the_main_site_in_one_hop(self):
+        targets = [self.gateway]
+        if self.edge and SITE_CONF.exists():
+            targets.append(self.edge)
+            self.assertEqual(self.get(self.edge, "/admin/login/")[0], 404)
+            self.assertEqual(self.get(self.edge, "/media/release-check")[0], 404)
+        for target in targets:
+            for host in LEGACY_HOSTS:
+                self.assertEqual(self.get(target, "/sitemap.xml", host)[1]["Location"], "https://nwu.icu/sitemap.xml")
+                self.assertIn(b"Sitemap: https://nwu.icu/sitemap.xml", self.get(target, "/robots.txt", host)[2])
+                for kind in ("d", "p"):
+                    with self.subTest(target=target, host=host, kind=kind):
+                        status, headers, _ = self.get(target, f"/{kind}/local/a%20%2523.pdf?sign=expired", host, **{
+                            "Cookie": "old-session", "Authorization": "Bearer expired", "X-Legacy-URI": "/forged",
+                        })
+                        path = "/api/resources/file/legacy/?path=%2Fa+%2523.pdf" + ("&inline=1" if kind=="p" else "")
+                        self.assertEqual((status, headers.get("Location")), (301, "https://nwu.icu" + path))
+                        code, headers, body = self.get(target, path, Range="bytes=2-5")
+                        self.assertEqual((code, headers["Content-Range"], body), (206, "bytes 2-5/10", b"cdef"))
+                        self.assertEqual(headers.get_content_disposition(), "inline" if kind=="p" else "attachment")
+
     def test_outer_capacity(self):
         if not self.edge:
             self.skipTest("edge template from paired backend not supplied")
         held=[]
         try:
-            for host in ("nwu.icu","api.nwu.icu"):
+            for path in (ZIP, "/api/resources/archives/cccccccc-cccc-4ccc-aaaa-cccccccccccc/download/"):
                 conn=http.client.HTTPConnection("127.0.0.1",self.ports[self.edge],timeout=5)
                 held.append(conn)
-                conn.request("GET",ZIP+"?slow=1",headers={"Host":host})
+                conn.request("GET",path+"?slow=1",headers={"Host":"nwu.icu"})
                 resp=conn.getresponse()
                 self.assertEqual(resp.status,200)
                 self.assertEqual(resp.read(1),b"x")

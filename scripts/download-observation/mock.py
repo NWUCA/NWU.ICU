@@ -11,6 +11,22 @@ gate = Event()
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         uri = urlsplit(self.path)
+        if uri.path == "/api/resources/legacy-redirect/":
+            # Only accept the exact encoded input. Django tests cover the alias mapping.
+            raw = self.headers.get("X-Legacy-URI", "")
+            valid = (
+                self.headers.get("Host") == "nwu.icu"
+                and self.headers.get("X-Forwarded-Proto") == "https"
+                and not self.headers.get("Cookie") and not self.headers.get("Authorization")
+                and not uri.query
+                and raw in ("/d/local/a%20%2523.pdf?sign=expired", "/p/local/a%20%2523.pdf?sign=expired")
+            )
+            self.send_response(301 if valid else 400)
+            if valid:
+                preview = "&inline=1" if raw.startswith("/p/") else ""
+                self.send_header("Location", "https://nwu.icu/api/resources/file/legacy/?path=%2Fa+%2523.pdf" + preview)
+            self.end_headers()
+            return
         if self.server.server_port == 8080:
             slow = "slow=1" in uri.query
             body = b"x" * (32768 if slow else 16)

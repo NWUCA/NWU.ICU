@@ -105,6 +105,11 @@ jobs:
             if docker run --rm --entrypoint test "$ZIP_TRANSFER_TEST_IMAGE" -f /app/common/file/download_trace.py; then
               export NWU_EDGE_DOWNLOAD_CONF="$RUNNER_TEMP/openresty-downloads.locations.conf"
               docker run --rm --entrypoint cat "$ZIP_TRANSFER_TEST_IMAGE" /app/deploy/openresty-downloads.locations.conf > "$NWU_EDGE_DOWNLOAD_CONF"
+              if docker run --rm --entrypoint test "$ZIP_TRANSFER_TEST_IMAGE" -f /app/deploy/openresty-site.locations.conf; then
+                for fragment in openresty-site.locations.conf resour-redirect.locations.conf; do
+                  docker run --rm --entrypoint cat "$ZIP_TRANSFER_TEST_IMAGE" "/app/deploy/$fragment" > "$RUNNER_TEMP/$fragment"
+                done
+              fi
               python3 scripts/test_download_observation.py
             fi
           elif [ "$helper" = legacy ]; then
