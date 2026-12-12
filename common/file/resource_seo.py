@@ -7,14 +7,17 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 from django.conf import settings
 from django.http import Http404, HttpResponse, HttpResponsePermanentRedirect
 from django.shortcuts import render
+from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.views.decorators.http import require_safe
 from rest_framework.exceptions import NotAuthenticated, ValidationError
 
 from common.site_config import public_site_config
+from utils.utils import format_file_size
 
 from .resource_access import ResourceAccess
 from .resource_browser import (
+    INLINE_TYPES,
     ResourceUnavailable,
     browse_resource,
     normalize_resource_path,
@@ -53,6 +56,16 @@ def resource_metadata(contents):
     }
 
 
+def document_entry(entry):
+    """Format the initial HTML without changing the data Vue receives."""
+    return {
+        **entry,
+        'url': resource_page_url(entry['path']),
+        'date': timezone.localtime(parse_datetime(entry['modified_at'])).strftime('%Y/%m/%d'),
+        'size_label': format_file_size(entry['size']) if entry['type'] == 'file' else '—',
+    }
+
+
 @require_safe
 def resource_page(request, path=''):
     raw_path = '/' + path
@@ -74,10 +87,19 @@ def resource_page(request, path=''):
                 context['breadcrumbs'].append(
                     {'name': name, 'url': resource_page_url('/' + '/'.join(parts[: index + 1]))}
                 )
-        context['entries'] = [
-            {**entry, 'url': resource_page_url(entry['path'])} for entry in contents.get('entries', [])
-        ]
-        context['download_url'] = '/api/resources/file/?' + urlencode({'path': contents['path']})
+        if contents['type'] == 'directory':
+            if contents['path'] != '/':
+                context['parent_url'] = context['breadcrumbs'][-2]['url']
+            entries = [document_entry(entry) for entry in contents['entries']]
+            folders = sum(entry['type'] == 'directory' for entry in entries)
+            context.update(entries=entries, folders=folders, files=len(entries) - folders)
+        else:
+            context['file'] = document_entry(contents)
+            if not contents['download_gate_enabled']:
+                query = urlencode({'path': contents['path']})
+                context['download_url'] = f'/api/resources/file/?{query}'
+                if posixpath.splitext(contents['name'])[1].lower() in INLINE_TYPES:
+                    context['preview_url'] = context['download_url'] + '&inline=1'
     except NotAuthenticated:
         status = 401
         context.update(title=f'资料需要登录 - {settings.WEBSITE_NAME}', error='此目录需要登录后访问。')

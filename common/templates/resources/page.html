@@ -11,30 +11,133 @@
   {% if noindex %}<meta name="robots" content="noindex, follow">{% endif %}
   <link rel="icon" href="/favicon.ico">
   <link rel="stylesheet" href="/resource-entry.css">
+  <style>{% include "resources/document.css" %}</style>
   <script type="module" src="/resource-entry.js"></script>
 </head>
 <body>
   <div id="app">
-    <main class="mx-auto max-w-6xl px-4 py-8">
-      <a href="/">{{ site_name }}</a>
-      {% if error %}
-        <h1>{{ title }}</h1><p role="alert">{{ error }}</p>
-        {% if status == 401 %}<a href="/login">登录后访问</a>{% endif %}
-        <a href="/disk">返回全部资料</a>
-      {% else %}
-        <nav aria-label="资料目录"><ol>{% for crumb in breadcrumbs %}<li><a href="{{ crumb.url }}">{{ crumb.name }}</a></li>{% endfor %}</ol></nav>
-        <h1 class="my-6 text-2xl font-bold">{% if contents.path == '/' %}资料下载{% else %}{{ contents.name }}{% endif %}</h1>
-        {% if contents.readme %}<section aria-label="目录说明"><h2>目录说明</h2><pre class="whitespace-pre-wrap break-words">{{ contents.readme }}</pre></section>{% endif %}
-        {% if contents.type == 'directory' %}
-          <section aria-label="文件列表"><h2>文件与目录</h2><ul>
-          {% for entry in entries %}<li class="border-b py-3"><a href="{{ entry.url }}">{{ entry.name }}</a>{% if entry.type == 'file' %} <span>{{ entry.size|filesizeformat }}</span>{% endif %}</li>{% empty %}<li>此目录暂无公开资料。</li>{% endfor %}
-          </ul></section>
+    <div class="resource-document">
+      <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+        <symbol id="doc-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h8M8 9h2"/></symbol>
+        <symbol id="doc-directory" viewBox="0 0 24 24"><path d="M3 5a2 2 0 0 1 2-2h5l3 4h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+      </svg>
+      <header>
+        <div class="doc-width">
+          <a class="doc-brand" href="/">
+            <img width="32" height="32" src="/favicon.ico?size=32" alt="">
+            <span>{{ site_name }}<small>Campus community</small></span>
+          </a>
+          <nav aria-label="主导航">
+            <a href="/">主页</a>
+            <a href="/review/timeline">课程评价 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></a>
+            <a href="/guestbook">留言板</a>
+            <a href="/disk" aria-current="true">资料下载</a>
+            <a href="/announcements">公告栏</a>
+            <a href="/about">关于本站</a>
+          </nav>
+        </div>
+      </header>
+      <main class="doc-width">
+        <div class="doc-heading">
+          {% if contents.path == '/' %}<h1>资料下载</h1>{% else %}<p>资料下载</p>{% endif %}
+          <a class="doc-button" href="/upload">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4M12 16V3M7 8l5-5 5 5"/></svg>分享资料
+          </a>
+        </div>
+        {% if error %}
+          <section class="doc-card doc-detail">
+            <h1 role="alert">{{ error }}</h1>
+            <div class="doc-actions">
+              {% if status == 401 %}
+                <a class="doc-button" href="/login?redirect={{ request.get_full_path|urlencode:'' }}">登录后访问</a>
+              {% endif %}
+              <a class="doc-button doc-secondary" href="/disk">返回全部资料</a>
+            </div>
+          </section>
         {% else %}
-          <section aria-label="文件详情"><p>文件大小：{{ contents.size|filesizeformat }}</p><p>修改时间：<time>{{ contents.modified_at }}</time></p>
-          {% if contents.download_gate_enabled %}<noscript>下载此资料需要启用 JavaScript 完成访问验证。</noscript>{% else %}<a href="{{ download_url }}" rel="nofollow">下载文件</a>{% endif %}</section>
+          <nav aria-label="资料目录" class="doc-path">
+            <ol>
+              {% for crumb in breadcrumbs %}
+                <li{% if forloop.last %} aria-current="page"{% endif %}>
+                  {% if forloop.first %}<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10l9-8 9 8v11h-6v-7H9v7H3z"/></svg>{% endif %}
+                  {% if forloop.last and not forloop.first %}
+                    {% if file %}<span>{{ crumb.name }}</span>{% else %}<h1>{{ crumb.name }}</h1>{% endif %}
+                  {% else %}
+                    <a href="{{ crumb.url }}">{{ crumb.name }}</a>
+                  {% endif %}
+                </li>
+              {% endfor %}
+            </ol>
+            <a class="doc-refresh" href="{{ request.get_full_path }}" aria-label="刷新目录">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15-6l3 3m0-6v6h-6m6 3a9 9 0 0 1-15 6l-3-3m0 6v-6h6"/></svg>
+            </a>
+          </nav>
+          {% if contents.readme %}
+            <details class="doc-card doc-readme" aria-label="目录说明">
+              <summary>目录说明</summary>
+              <pre>{{ contents.readme }}</pre>
+            </details>
+          {% endif %}
+          {% if contents.readme_warning %}<p class="doc-warning" role="status">{{ contents.readme_warning }}</p>{% endif %}
+          {% if file %}
+            <section aria-label="文件详情" class="doc-card doc-detail">
+              <span class="doc-icon"><svg aria-hidden="true"><use href="#doc-file"/></svg></span>
+              <h1>{{ file.name }}</h1>
+              <p>{{ file.size_label }} · <time datetime="{{ file.modified_at }}">{{ file.date }}</time></p>
+              <div class="doc-actions">
+                {% if download_url %}
+                  {# A navigation here can cancel the module load before Vue takes over. #}
+                  <a class="doc-button" href="{{ download_url }}" download rel="nofollow">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4M12 3v13M7 11l5 5 5-5"/></svg>下载文件
+                  </a>
+                  {% if preview_url %}
+                    <a class="doc-button doc-secondary" href="{{ preview_url }}" rel="nofollow noopener noreferrer" target="_blank">
+                      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 3h7v7m0-7L10 14M10 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-5"/></svg>打开预览
+                    </a>
+                  {% endif %}
+                  <span class="doc-slot" aria-hidden="true"></span>
+                {% else %}
+                  <noscript>下载此资料需要启用 JavaScript 完成访问验证。</noscript>
+                  <span class="doc-pending" role="status">下载前需要完成验证。<a href="{{ request.get_full_path }}">重新加载</a></span>
+                {% endif %}
+              </div>
+            </section>
+          {% else %}
+            <div class="doc-card">
+              <div class="doc-toolbar">
+                <p>{{ folders }} 个文件夹 · {{ files }} 个文件</p>
+                <span class="doc-slot" aria-hidden="true"></span>
+                <span class="doc-slot doc-search" aria-hidden="true"></span>
+              </div>
+              <div class="doc-row doc-columns" aria-hidden="true"><span>名称</span><span>修改时间</span><span>大小</span></div>
+              {% if parent_url %}
+                <a class="doc-parent" href="{{ parent_url }}">
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 10 6-6 6 6M10 4v12a4 4 0 0 0 4 4h6"/></svg>返回上一级
+                </a>
+              {% endif %}
+              <section aria-label="文件列表">
+                <ul>
+                  {% for entry in entries %}
+                    <li>
+                      <a class="doc-row" href="{{ entry.url }}">
+                        <span class="doc-name">
+                          <span class="doc-icon"><svg aria-hidden="true"><use href="#doc-{{ entry.type }}"/></svg></span>
+                          {{ entry.name }}
+                        </span>
+                        <time datetime="{{ entry.modified_at }}">{{ entry.date }}</time>
+                        <span>{{ entry.size_label }}</span>
+                      </a>
+                    </li>
+                  {% empty %}
+                    <li class="doc-empty">这个目录还没有资料。</li>
+                  {% endfor %}
+                </ul>
+              </section>
+            </div>
+          {% endif %}
         {% endif %}
-      {% endif %}
-    </main>
+      </main>
+    </div>
   </div>
   {% if contents %}{{ contents|json_script:"resource-bootstrap" }}{% endif %}
   {{ site_config|json_script:"site-config-bootstrap" }}

@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
 
 from bs4 import BeautifulSoup
@@ -62,9 +63,49 @@ class ResourceSEOTests(TestCase):
         api = self.client.get('/api/resources/browse/', {'path': path})
         self.assertEqual(bootstrap, api.json()['contents'])
 
+    def test_direct_file_has_a_usable_first_view_before_vue_starts(self):
+        path = '/课程(一)/' + self.filename
+        document = BeautifulSoup(self.client.get(resource_page_url(path)).content, 'html.parser')
+        self.assertIn('.resource-document', document.head.style.string)
+        self.assertIsNotNone(document.select_one('script[type="module"][src="/resource-entry.js"]'))
+        root = document.select_one('#app .resource-document')
+        self.assertEqual(root.select_one('[aria-current="page"]').get_text(strip=True), self.filename)
+        self.assertEqual(root.select_one('details pre').text, '说明 </script><script>alert(1)</script>')
+        detail = root.select_one('section[aria-label="文件详情"]')
+        self.assertEqual(detail.h1.text, self.filename)
+        self.assertIn('7 B', detail.text)
+        self.assertRegex(detail.time.text, r'^\d{4}/\d{2}/\d{2}$')
+        # An early click must start a download without navigating away during startup.
+        download = detail.select_one('a[download][rel="nofollow"]')
+        self.assertIsNotNone(download)
+        self.assertEqual(parse_qs(urlsplit(download['href']).query), {'path': [path]})
+        self.assertEqual(len(detail.select('a')), 1)
+
+    def test_initial_preview_uses_the_file_endpoint_and_respects_the_download_gate(self):
+        (self.folder / '笔记 & 例题.txt').write_text('内容', encoding='utf-8')
+        path = '/课程(一)/笔记 & 例题.txt'
+        for gated in (False, True):
+            with self.subTest(gated=gated), patch(
+                'common.file.resource_browser.download_gate_enabled', return_value=gated
+            ):
+                response = self.client.get(resource_page_url(path))
+                document = BeautifulSoup(response.content, 'html.parser')
+                links = document.select('a[href^="/api/resources/file/"]')
+                if gated:
+                    self.assertEqual(links, [])
+                    self.assertIn('JavaScript', document.noscript.text)
+                else:
+                    self.assertEqual(
+                        [parse_qs(urlsplit(link['href']).query) for link in links],
+                        [{'path': [path]}, {'path': [path], 'inline': ['1']}],
+                    )
+
     def test_directory_links_are_encoded_and_hidden_entries_are_absent(self):
         response = self.client.get(resource_page_url('/课程(一)'))
         document = BeautifulSoup(response.content, 'html.parser')
+        self.assertEqual(document.h1.text, '课程(一)')
+        self.assertIn('0 个文件夹 · 1 个文件', document.main.text)
+        self.assertEqual(document.select_one('a.doc-parent')['href'], '/disk')
         links = [link['href'] for link in document.select('section[aria-label="文件列表"] a')]
         self.assertEqual(links, [resource_page_url('/课程(一)/' + self.filename)])
         self.assertNotIn('readme.md', response.content.decode())
