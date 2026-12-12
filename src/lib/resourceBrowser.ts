@@ -11,6 +11,7 @@ export type ResourceEntry = {
 }
 export type ResourceContents = ResourceEntry & {
   entries?: ResourceEntry[]
+  page_size?: number
   readme: string
   readme_warning: string
   download_gate_enabled?: boolean

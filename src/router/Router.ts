@@ -1,6 +1,6 @@
 import { setPageMetadata } from '@/lib/pageMetadata'
 import { managementNavigationNeedsReload } from '@/lib/managementRoute'
-import { createRouter, createWebHistory, RouteRecordRaw } from 'vue-router'
+import { createRouter, createWebHistory, RouteRecordRaw, START_LOCATION } from 'vue-router'
 import { checkLoginStatus } from '@/lib/logins'
 
 const courseReviewRoutes = [
@@ -304,7 +304,7 @@ const Router = createRouter({
   scrollBehavior: (to, from, savedPosition) => {
     if (savedPosition) {
       return savedPosition
-    } else if (to.name === 'disk' && to.path === from.path) {
+    } else if (to.name === 'disk' && (to.path === from.path || from === START_LOCATION)) {
       return false
     } else {
       return { top: 0 }

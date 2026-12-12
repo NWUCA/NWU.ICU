@@ -8,6 +8,7 @@ import { redactSensitiveUrl } from '@/lib/security'
 import { isManagementPath } from '@/lib/managementRoute'
 import { siteConfig } from '@/lib/siteConfig'
 import { loadSiteConfigWithRetry } from '@/lib/siteStartup'
+import { captureResourceDocument, resourceDocumentKey } from '@/lib/resourceDocument'
 import { initializeStatistics } from '@/lib/analytics'
 
 captureActionTokenFromUrl()
@@ -46,6 +47,8 @@ async function start() {
 
   // Keep server-rendered resource content visible until its Vue route is ready.
   await Router.isReady()
+  const resourceDocument = captureResourceDocument()
+  if (resourceDocument) app.provide(resourceDocumentKey, resourceDocument)
   app.mount('#app')
 }
 

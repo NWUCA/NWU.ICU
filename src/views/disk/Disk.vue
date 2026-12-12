@@ -31,6 +31,19 @@
       </div>
     </section>
     <template v-else-if="contents">
+      <section v-if="contents.type === 'file'" aria-label="文件详情" class="mb-6 rounded-xl border border-zinc-200 bg-white p-6 text-center shadow-sm sm:p-12">
+        <span class="mx-auto flex h-16 w-16 items-center justify-center rounded-xl border border-zinc-200 bg-zinc-50"><FileText class="h-7 w-7 text-zinc-500" aria-hidden="true" /></span>
+        <h2 class="mt-5 break-all text-xl font-semibold text-zinc-900">{{ contents.name }}</h2>
+        <p class="mt-3 text-sm text-zinc-500">{{ formatResourceSize(contents.size) }} · {{ formatDate(contents.modified_at) }}</p>
+        <div class="mt-7 flex flex-wrap justify-center gap-3">
+          <button type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="openResource(contents.path, false)"><Download class="h-4 w-4" aria-hidden="true" />下载文件</button>
+          <button v-if="canPreview" type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="openResource(contents.path, true)"><ExternalLink class="h-4 w-4" aria-hidden="true" />打开预览</button>
+          <button type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="copyLink"><Link class="h-4 w-4" aria-hidden="true" />复制链接</button>
+        </div>
+        <p v-if="previewError" role="status" class="mx-auto mt-5 max-w-lg rounded-md border border-amber-200 bg-amber-50/50 px-4 py-3 text-sm text-amber-700">{{ previewError }}</p>
+        <p v-if="!canPreview" class="mt-5 text-sm text-zinc-400">此格式请下载后使用相应软件打开。</p>
+        <img v-if="isImage && imagePreviewUrl" :src="imagePreviewUrl" :alt="contents.name" class="mx-auto mt-8 max-h-[70vh] max-w-full rounded-md object-contain" />
+      </section>
       <section v-if="readmeHtml" aria-label="目录说明" class="mb-6 rounded-xl border border-zinc-200 bg-white px-5 py-4 shadow-sm sm:px-7 sm:py-5">
         <div class="flex items-center justify-between gap-3">
           <h2 class="inline-flex items-center gap-2 text-sm font-medium text-zinc-900"><BookOpen class="h-4 w-4 text-zinc-500" aria-hidden="true" />目录说明</h2>
@@ -97,26 +110,13 @@
         </div>
       </section>
       <div v-if="contents.type === 'directory' && pageCount > 1" class="mt-8 flex justify-center"><ReviewPagination :page="page" :page-count="pageCount" @update:page="changePage" /></div>
-      <section v-if="contents.type === 'file'" aria-label="文件详情" class="rounded-xl border border-zinc-200 bg-white p-6 text-center shadow-sm sm:p-12">
-        <span class="mx-auto flex h-16 w-16 items-center justify-center rounded-xl border border-zinc-200 bg-zinc-50"><FileText class="h-7 w-7 text-zinc-500" aria-hidden="true" /></span>
-        <h2 class="mt-5 break-all text-xl font-semibold text-zinc-900">{{ contents.name }}</h2>
-        <p class="mt-3 text-sm text-zinc-500">{{ formatResourceSize(contents.size) }} · {{ formatDate(contents.modified_at) }}</p>
-        <div class="mt-7 flex flex-wrap justify-center gap-3">
-          <button type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="openResource(contents.path, false)"><Download class="h-4 w-4" aria-hidden="true" />下载文件</button>
-          <button v-if="canPreview" type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="openResource(contents.path, true)"><ExternalLink class="h-4 w-4" aria-hidden="true" />打开预览</button>
-          <button type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="copyLink"><Link class="h-4 w-4" aria-hidden="true" />复制链接</button>
-        </div>
-        <p v-if="previewError" role="status" class="mx-auto mt-5 max-w-lg rounded-md border border-amber-200 bg-amber-50/50 px-4 py-3 text-sm text-amber-700">{{ previewError }}</p>
-        <p v-if="!canPreview" class="mt-5 text-sm text-zinc-400">此格式请下载后使用相应软件打开。</p>
-        <img v-if="isImage && imagePreviewUrl" :src="imagePreviewUrl" :alt="contents.name" class="mx-auto mt-8 max-h-[70vh] max-w-full rounded-md object-contain" />
-      </section>
     </template>
     <ResourceArchivePanel :control="archives" />
   </AppPageLayout>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowDown, ArrowUp, ArrowUpDown, BookOpen, ChevronDown, ChevronRight, CircleAlert, CornerLeftUp, Download, ExternalLink, FileText, Folder, FolderOpen, House, Link, LoaderCircle, RefreshCw, Search, Upload, X } from 'lucide-vue-next'
 import AppPageLayout from '@/components/layout/AppPageLayout.vue'
@@ -125,6 +125,7 @@ import ResourceArchivePanel from '@/components/disk/ResourceArchivePanel.vue'
 import { useResourceArchives } from '@/lib/useResourceArchives'
 import { formatResourceSize, newResourceTransferUrl, renderResourceReadme, resourcePageUrl, resourceMetadata, takeResourceBootstrap, type ResourceContents, type ResourceEntry } from '@/lib/resourceBrowser'
 import { setPageMetadata } from '@/lib/pageMetadata'
+import { readReadmePreference, resourceDocumentKey, saveReadmePreference } from '@/lib/resourceDocument'
 import { api } from '@/lib/requests'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 
@@ -142,16 +143,11 @@ const breadcrumbs = computed(() => {
 })
 const contents = ref<ResourceContents | null>(null)
 const readmeHtml = ref('')
-const readmePreferenceKey = 'nwuicu:resource-readme-collapsed'
-function readReadmePreference() {
-  try { return localStorage.getItem(readmePreferenceKey) === 'true' } catch { return false }
-}
+const initialDocument = inject(resourceDocumentKey, undefined)
 const readmeCollapsed = ref(readReadmePreference())
 function toggleReadme() {
   readmeCollapsed.value = !readmeCollapsed.value
-  try { localStorage.setItem(readmePreferenceKey, String(readmeCollapsed.value)) } catch {
-    // Keep the toggle usable when the browser blocks persistent storage.
-  }
+  saveReadmePreference(readmeCollapsed.value)
 }
 const error = ref('')
 const loginRequired = ref(false)
@@ -232,6 +228,9 @@ function queueSearch(delay = 600) {
 
 async function loadContents() {
   const version = ++loadVersion
+  const bootstrap = takeResourceBootstrap(currentPath.value)
+  const firstView = bootstrap && initialDocument
+  if (firstView) readmeCollapsed.value = firstView.readmeCollapsed
   let noindex = false
   controller?.abort()
   controller = new AbortController()
@@ -244,7 +243,7 @@ async function loadContents() {
   contents.value = null
   setPageMetadata({ title: '资料下载' })
   try {
-    let data = takeResourceBootstrap(currentPath.value)
+    let data = bootstrap
     if (!data) {
       const response = await fetch(`/api/resources/browse/?${new URLSearchParams({ path: currentPath.value })}`, { signal: controller.signal })
       if (!response.ok) {
@@ -280,23 +279,41 @@ async function loadContents() {
     }
   } finally {
     if (version === loadVersion) loading.value = false
+    if (firstView?.scrollTop && version === loadVersion) {
+      await nextTick()
+      if (version === loadVersion) window.scrollTo(0, firstView.scrollTop)
+    }
   }
 }
 
 const entries = computed(() => (contents.value?.entries || []).filter(entry => entry.name.toLowerCase() !== 'readme.md'))
 const directoryCount = computed(() => entries.value.filter(entry => entry.type === 'directory').length)
 const fileCount = computed(() => entries.value.length - directoryCount.value)
-const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
-const filteredEntries = computed(() => [...entries.value].sort((a, b) => {
-  if (a.type !== b.type) return a.type === 'directory' ? -1 : 1
+const filteredEntries = computed(() => {
+  // The full bootstrap and refreshed listings share the server's natural name order.
+  const ordered = [...entries.value]
+  if (!contents.value?.page_size) {
+    // Older browse responses used lexicographic order.
+    const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+    ordered.sort((a, b) => collator.compare(a.name, b.name))
+  }
   const direction = sortDirection.value === 'asc' ? 1 : -1
-  if (sort.value === 'modified') return direction * a.modified_at.localeCompare(b.modified_at) || collator.compare(a.name, b.name)
-  if (sort.value === 'size') return direction * ((a.size || 0) - (b.size || 0)) || collator.compare(a.name, b.name)
-  return direction * collator.compare(a.name, b.name)
-}))
+  if (sort.value === 'name' && direction === -1) ordered.reverse()
+  return ordered.sort((a, b) => {
+    if (a.type !== b.type) return a.type === 'directory' ? -1 : 1
+    if (sort.value === 'modified') return direction * (a.modified_at < b.modified_at ? -1 : a.modified_at > b.modified_at ? 1 : 0)
+    if (sort.value === 'size') return direction * ((a.size ?? 0) - (b.size ?? 0))
+    return 0
+  })
+})
 const totalEntries = computed(() => searching.value ? searchTotal.value : filteredEntries.value.length)
-const pageCount = computed(() => Math.max(1, Math.ceil(totalEntries.value / 100)))
-const pagedEntries = computed(() => searching.value ? searchEntries.value : filteredEntries.value.slice((page.value - 1) * 100, page.value * 100))
+const pageSize = computed(() => contents.value?.page_size || 100)
+const pageCount = computed(() => Math.max(1, Math.ceil(totalEntries.value / pageSize.value)))
+const pagedEntries = computed(() => {
+  if (searching.value) return searchEntries.value
+  const start = (Math.min(page.value, pageCount.value) - 1) * pageSize.value
+  return filteredEntries.value.slice(start, start + pageSize.value)
+})
 const archives = useResourceArchives(pagedEntries, computed(() => `${currentPath.value}\n${filter.value}`))
 function toggleArchivePage(event: Event) {
   archives.selectPage()
@@ -372,7 +389,8 @@ watch(() => route.fullPath, (_fullPath, previous) => {
   sort.value = key === 'size' || key === 'modified' ? key : 'name'
   const direction = queryText('direction')
   sortDirection.value = direction === 'asc' || direction === 'desc' ? direction : (sort.value === 'name' ? 'asc' : 'desc')
-  const requestedPage = Number(queryText('page'))
+  const rawPage = queryText('page')
+  const requestedPage = /^[0-9]{1,16}$/.test(rawPage) ? Number(rawPage) : 1
   page.value = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1
   if (previous === undefined || router.resolve(previous).path !== route.path) {
     resetSearch()

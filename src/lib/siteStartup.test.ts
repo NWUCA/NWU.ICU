@@ -13,6 +13,7 @@ function mountStartupShell() {
 afterEach(() => {
   vi.unstubAllGlobals()
   document.body.replaceChildren()
+  document.head.querySelectorAll('link[href$="/resource-entry.css"]').forEach(link => link.remove())
   window.history.replaceState({}, '', '/')
   clearActionToken('password-reset')
   clearActionToken('account-activation')
@@ -20,6 +21,30 @@ afterEach(() => {
 })
 
 describe('site startup recovery', () => {
+  it('leaves resource HTML usable until its non-blocking stylesheet loads, including after a retry', async () => {
+    const root = document.createElement('div')
+    root.innerHTML = '<article>已有内容</article>'
+    const article = root.firstChild
+    document.head.insertAdjacentHTML('beforeend', '<link id="resource-styles" rel="preload" as="style" href="/resource-entry.css">')
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...siteConfig }) }))
+    const applied = () => document.head.querySelector<HTMLLinkElement>('link[rel="stylesheet"][href$="/resource-entry.css"]')
+    const finished = vi.fn()
+    const ready = loadSiteConfigWithRetry(root).then(finished)
+    await vi.waitFor(() => expect(applied()).not.toBeNull())
+    expect(finished).not.toHaveBeenCalled()
+    applied()!.dispatchEvent(new Event('error'))
+    await vi.waitFor(() => expect(root.querySelector('button')).not.toBeNull())
+    expect(root.querySelector('article')).toBe(article)
+    root.querySelector('button')!.click()
+    await vi.waitFor(() => expect(applied()).not.toBeNull())
+    expect(finished).not.toHaveBeenCalled()
+    applied()!.dispatchEvent(new Event('load'))
+    await ready
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(root.querySelector('button')).toBeNull()
+    expect(document.getElementById('resource-styles')).toBeNull()
+    expect(root.querySelector('article')).toBe(article)
+  })
   it('keeps the page skeleton until the initial route can replace it', async () => {
     const root = mountStartupShell()
     let finish!: (response: unknown) => void

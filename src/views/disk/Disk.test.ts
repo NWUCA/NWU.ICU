@@ -3,6 +3,7 @@ import { createApp, h, nextTick, type App } from 'vue'
 import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
 import Disk from './Disk.vue'
 import { resourcePageUrl, type ResourceContents } from '@/lib/resourceBrowser'
+import { captureResourceDocument, resourceDocumentKey } from '@/lib/resourceDocument'
 
 const toast = vi.hoisted(() => ({ warning: vi.fn(), success: vi.fn(), error: vi.fn() }))
 vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => toast }))
@@ -39,6 +40,8 @@ async function mount(path = '/disk') {
   await router.push(path)
   await router.isReady()
   app = createApp({ render: () => h(RouterView) }).use(router)
+  const initial = captureResourceDocument()
+  if (initial) app.provide(resourceDocumentKey, initial)
   app.mount(host)
   await flush()
 }
@@ -219,6 +222,47 @@ describe('resource browser page', () => {
     expect(document.getElementById('resource-bootstrap')).toBeNull()
     host.querySelector<HTMLButtonElement>('[aria-label="刷新目录"]')!.click(); await flush()
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+  it.each([true, false])('keeps an early README toggle and scroll when initially collapsed=%s', async (collapsed) => {
+    const data = { ...folder('/doc/notes.txt'), type: 'file', name: 'notes.txt', size: 20 }
+    host.id = 'app'
+    host.innerHTML = `<div class="resource-document">
+      <details class="doc-readme" ${collapsed ? 'data-collapsed' : 'open'}><summary>目录说明</summary></details>
+    </div>`
+    const bootstrap = document.createElement('script')
+    bootstrap.id = 'resource-bootstrap'
+    bootstrap.type = 'application/json'
+    bootstrap.textContent = JSON.stringify(data)
+    document.body.appendChild(bootstrap)
+    const scrollTo = vi.fn()
+    vi.stubGlobal('scrollTo', scrollTo)
+    vi.stubGlobal('scrollY', 450)
+    host.querySelector('details')!.open = collapsed
+    await mount('/disk/doc/notes.txt')
+    expect(host.querySelector('[aria-controls="resource-readme-content"]')?.getAttribute('aria-expanded')).toBe(String(collapsed))
+    expect(localStorage.getItem('nwuicu:resource-readme-collapsed')).toBe(String(!collapsed))
+    expect(host.querySelector('[aria-label="文件详情"] + [aria-label="目录说明"]')).not.toBeNull()
+    expect(scrollTo).toHaveBeenCalledWith(0, 450)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+  it('pages in server name order, clamps stale pages and keeps ties stable after a refresh', async () => {
+    const data = folder('/', '')
+    data.page_size = 2
+    data.entries = ['A', '第2章', '第10章', '资料'].map((name, i) => ({
+      name, path: '/' + name, type: 'file', size: i < 2 ? 20 : 10, modified_at: '2026-01-01T00:00:00Z',
+    }))
+    fetchMock.mockResolvedValue(response(data))
+    const names = () => [...host.querySelectorAll('.resource-entry-name')].map(a => a.textContent)
+    await mount('/disk?page=2')
+    expect(names()).toEqual(['第10章', '资料'])
+    await router.push('/disk?direction=desc&page=2'); await flush()
+    expect(names()).toEqual(['第2章', 'A'])
+    await router.push('/disk?sort=size&direction=asc&page=9999'); await flush()
+    expect(names()).toEqual(['A', '第2章'])
+    host.querySelector<HTMLButtonElement>('[aria-label="刷新目录"]')!.click(); await flush()
+    expect(names()).toEqual(['A', '第2章'])
+    await router.push('/disk?sort=modified&page=bad'); await flush()
+    expect(names()).toEqual(['A', '第2章'])
   })
   it('does not index errors and clears that instruction after a successful retry', async () => {
     fetchMock.mockResolvedValue({ ok: false, status: 404 })

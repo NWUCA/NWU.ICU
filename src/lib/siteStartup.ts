@@ -1,4 +1,5 @@
 import { loadSiteConfig } from './siteConfig'
+import { loadResourceStyles } from './resourceDocument'
 
 // Retry in this document: reloading would discard captured email-link tokens.
 export async function loadSiteConfigWithRetry(root: Element | null) {
@@ -19,9 +20,14 @@ export async function loadSiteConfigWithRetry(root: Element | null) {
         : /^\/(?:home\/?)?$/.test(path) ? 'home' : 'content'
   }
 
+  let configured = false
   while (true) {
     try {
-      await loadSiteConfig()
+      if (!configured) {
+        await loadSiteConfig()
+        configured = true
+      }
+      await loadResourceStyles()
       notice.remove()
       // Vue replaces this only after the initial route is ready.
       if (loading) loading.hidden = false
