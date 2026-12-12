@@ -66,7 +66,7 @@ export type TeacherSearchResult = {
   name: string
   name_highlight_ranges?: [number, number][]
   school: string
-  avatar_uuid?: string
+  avatar_uuid?: string | null
 }
 export type ResourceSearchResult = {
   id?: number

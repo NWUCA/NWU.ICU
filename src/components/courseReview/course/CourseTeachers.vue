@@ -9,7 +9,12 @@
           :to="`/review/teacher/${teacher.id}`"
           class="flex min-w-0 items-center gap-3 px-5 py-4 transition-colors hover:bg-zinc-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-zinc-400 sm:px-6"
         >
-          <ShadcnAvatar :size="40" round :src="`/api/download/${teacher.avatar_uuid}/`" class="shrink-0">
+          <ShadcnAvatar
+            :size="40"
+            round
+            :src="teacher.avatar_uuid ? `/api/download/${teacher.avatar_uuid}/` : undefined"
+            class="shrink-0"
+          >
             <template #fallback>
               <div class="flex size-full items-center justify-center bg-zinc-100 text-base font-medium text-zinc-600">
                 {{ teacher.name.charAt(0).toUpperCase() }}
@@ -35,6 +40,6 @@ import { RouterLink } from 'vue-router'
 import type { CourseData } from '@/types/courseReview'
 
 const { courseData } = defineProps<{
-  courseData: CourseData
+  courseData: Pick<CourseData, 'teachers'>
 }>()
 </script>

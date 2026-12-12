@@ -99,7 +99,7 @@ export type APICourseInfo = {
     category: string
     teachers: {
       id: number
-      avatar_uuid: string
+      avatar_uuid: string | null
       name: string
       school: string
       course: {
