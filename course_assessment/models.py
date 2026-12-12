@@ -1,5 +1,4 @@
 import re
-import uuid
 
 from django.contrib.postgres.indexes import GinIndex
 from django.contrib.postgres.search import SearchVectorField
@@ -38,7 +37,7 @@ class Teacher(models.Model):
     school = models.ForeignKey('School', on_delete=models.CASCADE, verbose_name='院系', null=True)
     created_by = models.ForeignKey(User, on_delete=models.CASCADE, null=True)
     created_time = models.DateTimeField(auto_now_add=True)
-    avatar_uuid = models.UUIDField(null=True, default=uuid.uuid4)
+    avatar_uuid = models.UUIDField(null=True, blank=True)
     objects = SearchManager()
 
     def __str__(self):
@@ -156,8 +155,11 @@ class Review(SoftDeleteModel):
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=['course', 'created_by'], condition=models.Q(is_deleted=False),
-                                    name='unique_review'),
+            models.UniqueConstraint(
+                fields=['course', 'created_by'],
+                condition=models.Q(is_deleted=False),
+                name='unique_review',
+            ),
         ]
 
 

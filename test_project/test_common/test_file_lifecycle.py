@@ -11,10 +11,20 @@ from django.contrib import admin
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.db import close_old_connections, connection
-from django.test import RequestFactory, SimpleTestCase, TransactionTestCase, override_settings
+from django.test import (
+    RequestFactory,
+    SimpleTestCase,
+    TransactionTestCase,
+    override_settings,
+)
 from django.urls import reverse
 from rest_framework.exceptions import ValidationError
-from rest_framework.test import APIClient, APIRequestFactory, APITestCase, force_authenticate
+from rest_framework.test import (
+    APIClient,
+    APIRequestFactory,
+    APITestCase,
+    force_authenticate,
+)
 
 from common.file.models import UploadedFile
 from common.file.references import (
@@ -26,7 +36,14 @@ from common.file.references import (
 )
 from common.file.view import FileUpdateView
 from common.models import About, Announcement, Bulletin
-from course_assessment.models import Course, Review, ReviewHistory, School, Semeseter, Teacher
+from course_assessment.models import (
+    Course,
+    Review,
+    ReviewHistory,
+    School,
+    Semeseter,
+    Teacher,
+)
 from guestbook.announcements import publish_announcement
 from guestbook.models import GuestbookEntry
 from test_project.common import create_user
@@ -59,20 +76,32 @@ class FileLifecycleTests(APITestCase):
 
     def upload(self, data=b'attachment', **kwargs):
         return UploadedFile.objects.create(
-            file=SimpleUploadedFile('attachment.txt', data), file_size=len(data),
-            created_by=self.user, **kwargs,
+            file=SimpleUploadedFile('attachment.txt', data),
+            file_size=len(data),
+            created_by=self.user,
+            **kwargs,
         )
 
     def review(self, content):
         school = School.objects.create(name='附件测试院系')
         semester = Semeseter.objects.create(name='2026秋')
         course = Course.objects.create(
-            course_code='attachment', name='附件测试课程', school=school,
-            classification='general', created_by=self.user,
+            course_code='attachment',
+            name='附件测试课程',
+            school=school,
+            classification='general',
+            created_by=self.user,
         )
         return Review.objects.create(
-            course=course, semester=semester, created_by=self.user, content=content,
-            rating=4, difficulty=3, grade=3, homework=3, reward=3,
+            course=course,
+            semester=semester,
+            created_by=self.user,
+            content=content,
+            rating=4,
+            difficulty=3,
+            grade=3,
+            homework=3,
+            reward=3,
         )
 
     def clean(self):
@@ -135,7 +164,9 @@ class FileLifecycleTests(APITestCase):
 
     def test_current_avatar_rejects_delete_and_replace_without_a_cached_count(self):
         avatar = self.upload(file_type='avatar')
-        response = self.client.post(reverse('api:my_profile'), {'avatar_uuid': str(avatar.pk)}, format='json')
+        response = self.client.post(
+            reverse('api:my_profile'), {'avatar_uuid': str(avatar.pk)}, format='json'
+        )
         self.assertEqual(response.status_code, 200)
         avatar.refresh_from_db()
         self.assertEqual(avatar.ref_count, 0)
@@ -143,7 +174,8 @@ class FileLifecycleTests(APITestCase):
         deleted = self.client.delete(reverse('api:file-delete', args=[avatar.pk]))
         self.assertEqual(deleted.status_code, 409)
         request = APIRequestFactory().put(
-            '/unused-file-update/', {'file': SimpleUploadedFile('new.txt', b'new'), 'file_type': 'file'},
+            '/unused-file-update/',
+            {'file': SimpleUploadedFile('new.txt', b'new'), 'file_type': 'file'},
             format='multipart',
         )
         force_authenticate(request, self.user)
@@ -153,12 +185,17 @@ class FileLifecycleTests(APITestCase):
 
     def test_all_preserved_content_and_system_avatars_are_protected(self):
         files = [self.upload(data=f'file-{index}'.encode()) for index in range(8)]
-        content = lambda file: f'<img src="/api/download/{file.pk}/">'
+
+        def content(file):
+            return f'<img src="/api/download/{file.pk}/">'
+
         review = self.review(content(files[0]))
         review.soft_delete()
         ReviewHistory.all_objects.create(review=review, content=content(files[1]), is_deleted=True)
         GuestbookEntry.all_objects.create(
-            author=self.user, content=content(files[2]), board=GuestbookEntry.BOARD_ANNOUNCEMENT,
+            author=self.user,
+            content=content(files[2]),
+            board=GuestbookEntry.BOARD_ANNOUNCEMENT,
             is_deleted=True,
         )
         Teacher.objects.create(name='附件教师', avatar_uuid=files[3].pk)
@@ -173,7 +210,9 @@ class FileLifecycleTests(APITestCase):
         for file in files:
             with self.subTest(file=file.pk):
                 self.assertTrue(file_is_referenced(file.pk))
-                self.assertEqual(self.client.delete(reverse('api:file-delete', args=[file.pk])).status_code, 409)
+                self.assertEqual(
+                    self.client.delete(reverse('api:file-delete', args=[file.pk])).status_code, 409
+                )
         self.clean()
         counts = collect_file_reference_counts()
         for file in files:
@@ -201,10 +240,14 @@ class FileLifecycleTests(APITestCase):
         request = RequestFactory().get('/admin/common/about/add/')
         request.user = self.user
         form_class = admin.site._registry[About].get_form(request)
-        form = form_class(data={
-            'title': 'About', 'content': f'<img src="/api/download/{uuid4()}/">',
-            'weight': 0, 'type': 'about',
-        })
+        form = form_class(
+            data={
+                'title': 'About',
+                'content': f'<img src="/api/download/{uuid4()}/">',
+                'weight': 0,
+                'type': 'about',
+            }
+        )
         self.assertFalse(form.is_valid())
         self.assertIn('content', form.errors)
 
@@ -220,14 +263,20 @@ class FileLifecycleTests(APITestCase):
 
         school = School.objects.create(name='Teacher school')
         teacher_form_class = admin.site._registry[Teacher].get_form(
-            request, fields=('name', 'school', 'created_by', 'avatar_uuid'),
+            request,
+            fields=('name', 'school', 'created_by', 'avatar_uuid'),
         )
         self.assertNotIn('search_vector', teacher_form_class.base_fields)
-        self.assertIsNone(teacher_form_class().initial['avatar_uuid'])
-        teacher_form = teacher_form_class(data={
-            'name': 'No avatar teacher', 'school': school.pk, 'created_by': self.user.pk,
-            'avatar_uuid': '',
-        })
+        self.assertIsNone(teacher_form_class()['avatar_uuid'].value())
+        self.assertIsNone(Teacher.objects.create(name='No uploaded avatar').avatar_uuid)
+        teacher_form = teacher_form_class(
+            data={
+                'name': 'No avatar teacher',
+                'school': school.pk,
+                'created_by': self.user.pk,
+                'avatar_uuid': '',
+            }
+        )
         self.assertTrue(teacher_form.is_valid(), teacher_form.errors)
         self.assertIsNone(teacher_form.save().avatar_uuid)
 
@@ -242,7 +291,9 @@ class FileLifecycleConcurrencyTests(TransactionTestCase):
         self.addCleanup(self.settings_override.disable)
         self.user = create_user(is_active=True)
         self.file = UploadedFile.objects.create(
-            file=SimpleUploadedFile('shared.txt', b'shared'), file_size=6, created_by=self.user,
+            file=SimpleUploadedFile('shared.txt', b'shared'),
+            file_size=6,
+            created_by=self.user,
             file_type='avatar',
         )
 
@@ -267,7 +318,9 @@ class FileLifecycleConcurrencyTests(TransactionTestCase):
 
     def test_setting_avatar_and_deleting_never_leave_a_broken_reference(self):
         profile, deleted = self.concurrently(
-            lambda client: client.post(reverse('api:my_profile'), {'avatar_uuid': str(self.file.pk)}, format='json'),
+            lambda client: client.post(
+                reverse('api:my_profile'), {'avatar_uuid': str(self.file.pk)}, format='json'
+            ),
             lambda client: client.delete(reverse('api:file-delete', args=[self.file.pk])),
         )
         self.assertIn((profile.status_code, deleted.status_code), {(200, 409), (400, 204)})
@@ -284,7 +337,9 @@ class FileLifecycleConcurrencyTests(TransactionTestCase):
             call_command('clean_unused_file', yes=True, stdout=StringIO())
 
         profile, _ = self.concurrently(
-            lambda client: client.post(reverse('api:my_profile'), {'avatar_uuid': str(self.file.pk)}, format='json'),
+            lambda client: client.post(
+                reverse('api:my_profile'), {'avatar_uuid': str(self.file.pk)}, format='json'
+            ),
             cleanup,
         )
         self.assertIn(profile.status_code, (200, 400))
@@ -300,7 +355,8 @@ class FileLifecycleConcurrencyTests(TransactionTestCase):
         uploaded, deleted = self.concurrently(
             lambda client: client.post(
                 reverse('api:file-upload'),
-                {'file': SimpleUploadedFile('new.txt', b'shared'), 'file_type': 'file'}, format='multipart',
+                {'file': SimpleUploadedFile('new.txt', b'shared'), 'file_type': 'file'},
+                format='multipart',
             ),
             lambda client: client.delete(reverse('api:file-delete', args=[self.file.pk])),
         )

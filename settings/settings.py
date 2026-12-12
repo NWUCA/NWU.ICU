@@ -22,6 +22,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 env = environ.Env()
 environ.Env.read_env(os.path.join(BASE_DIR, '.env'))
+DEBUG = env.bool('DEBUG')
 
 # Application definition
 
@@ -66,6 +67,7 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 REST_FRAMEWORK = {
+    'DEFAULT_RENDERER_CLASSES': ('rest_framework.renderers.JSONRenderer',),
     'EXCEPTION_HANDLER': 'utils.utils.custom_exception_handler',  # 不知道为什么会报黄
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'utils.authentication.CSRFSafeSessionAuthentication',
@@ -76,6 +78,9 @@ REST_FRAMEWORK = {
     # direct development keeps this at zero through its environment file.
     'NUM_PROXIES': env.int('TRUSTED_PROXY_COUNT', default=0),
 }
+if DEBUG:
+    REST_FRAMEWORK['DEFAULT_RENDERER_CLASSES'] += ('rest_framework.renderers.BrowsableAPIRenderer',)
+
 # Bound non-file form and JSON payloads before application-level validation.
 DATA_UPLOAD_MAX_MEMORY_SIZE = 2 * 1024 * 1024
 ROOT_URLCONF = 'settings.urls'
@@ -224,7 +229,6 @@ FILE_UPLOAD_PERMISSIONS = None if DISABLE_FILE_UPLOAD_CHMOD else 0o640
 FILE_UPLOAD_DIRECTORY_PERMISSIONS = None if DISABLE_FILE_UPLOAD_CHMOD else 0o750
 
 SECRET_KEY = env('SECRET_KEY')
-DEBUG = env.bool('DEBUG')
 # django-simple-captcha accepts a universal test answer in test mode. Never
 # permit an environment override to enable it when Django is running in production.
 CAPTCHA_TEST_MODE = DEBUG and env.bool('CAPTCHA_TEST_MODE', default=False)
