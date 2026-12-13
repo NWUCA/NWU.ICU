@@ -1,13 +1,15 @@
 import warnings
 
-from PIL import Image, UnidentifiedImageError
 from django.conf import settings
+from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 
 from utils.utils import format_file_size
-from .resource_notifications import get_resource_public_url
-from .resource_directories import normalize_directory_path
+
+from .images import compress_image_with_resize
 from .models import ResourceUploadFile, ResourceUploadRequest, UploadedFile
+from .resource_directories import normalize_directory_path
+from .resource_notifications import get_resource_public_url
 from .resource_workflow import resource_upload_files_expire_at
 
 
@@ -34,13 +36,30 @@ class UploadedFileSerializer(serializers.ModelSerializer):
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter('error', Image.DecompressionBombWarning)
-                    image = Image.open(uploaded_file)
-                    image.verify()
+                    with Image.open(uploaded_file) as image:
+                        if (
+                            file_type == 'avatar'
+                            and image.width * image.height > settings.AVATAR_MAX_INPUT_PIXELS
+                        ):
+                            raise serializers.ValidationError({'file': '头像像素过多，请缩小图片后上传'})
+                        longest_side = max(image.size)
+                        image.verify()
+                    if file_type == 'avatar' and (
+                        longest_side > settings.AVATAR_MAX_SIDE or uploaded_file.size > final_limit
+                    ):
+                        uploaded_file.seek(0)
+                        attrs['file'] = compress_image_with_resize(
+                            uploaded_file,
+                            final_limit,
+                            max_side=settings.AVATAR_MAX_SIDE,
+                        )
             except (
-                    UnidentifiedImageError,
-                    OSError,
-                    Image.DecompressionBombError,
-                    Image.DecompressionBombWarning,
+                UnidentifiedImageError,
+                OSError,
+                ValueError,
+                SyntaxError,
+                Image.DecompressionBombError,
+                Image.DecompressionBombWarning,
             ):
                 raise serializers.ValidationError({'file': '上传内容不是有效图片'})
             finally:
@@ -60,7 +79,15 @@ class ResourceUploadFileSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ResourceUploadFile
-        fields = ('id', 'original_name', 'relative_path', 'size', 'size_display', 'published_path', 'published_at')
+        fields = (
+            'id',
+            'original_name',
+            'relative_path',
+            'size',
+            'size_display',
+            'published_path',
+            'published_at',
+        )
 
     def get_size_display(self, obj):
         return format_file_size(obj.size)
@@ -78,18 +105,42 @@ class ResourceUploadRequestSerializer(serializers.ModelSerializer):
     class Meta:
         model = ResourceUploadRequest
         fields = (
-            'id', 'uploaded_by', 'target_path', 'creates_new_folder', 'status', 'total_size', 'total_size_display',
-            'files', 'created_at', 'updated_at', 'revision', 'reviewed_at', 'reviewed_by', 'rejection_reason',
-            'publish_error', 'files_deleted_at', 'files_expires_at', 'can_edit', 'resource_url',
+            'id',
+            'uploaded_by',
+            'target_path',
+            'creates_new_folder',
+            'status',
+            'total_size',
+            'total_size_display',
+            'files',
+            'created_at',
+            'updated_at',
+            'revision',
+            'reviewed_at',
+            'reviewed_by',
+            'rejection_reason',
+            'publish_error',
+            'files_deleted_at',
+            'files_expires_at',
+            'can_edit',
+            'resource_url',
         )
 
     def get_uploaded_by(self, obj):
-        return {'id': obj.uploaded_by_id, 'username': obj.uploaded_by.username, 'nickname': obj.uploaded_by.nickname}
+        return {
+            'id': obj.uploaded_by_id,
+            'username': obj.uploaded_by.username,
+            'nickname': obj.uploaded_by.nickname,
+        }
 
     def get_reviewed_by(self, obj):
         if obj.reviewed_by is None:
             return None
-        return {'id': obj.reviewed_by_id, 'username': obj.reviewed_by.username, 'nickname': obj.reviewed_by.nickname}
+        return {
+            'id': obj.reviewed_by_id,
+            'username': obj.reviewed_by.username,
+            'nickname': obj.reviewed_by.nickname,
+        }
 
     def get_total_size_display(self, obj):
         return format_file_size(obj.total_size)
@@ -121,8 +172,12 @@ class ResourceUploadCreateSerializer(serializers.Serializer):
             raise serializers.ValidationError({'target_path': '目标路径必须是合法的绝对路径'})
         new_folder_name = attrs.get('new_folder_name', '').strip()
         if new_folder_name:
-            if (new_folder_name in {'.', '..'} or '/' in new_folder_name or '\\' in new_folder_name
-                    or any(ord(char) < 32 or ord(char) == 127 for char in new_folder_name)):
+            if (
+                new_folder_name in {'.', '..'}
+                or '/' in new_folder_name
+                or '\\' in new_folder_name
+                or any(ord(char) < 32 or ord(char) == 127 for char in new_folder_name)
+            ):
                 raise serializers.ValidationError({'new_folder_name': '文件夹名称不合法'})
             try:
                 target_path = normalize_directory_path(

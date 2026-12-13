@@ -5,14 +5,15 @@ from uuid import UUID
 from django.contrib.postgres.search import SearchVector
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models.signals import post_save, post_delete, pre_save
+from django.db.models.signals import post_delete, post_save, pre_save
 from django.dispatch import receiver
-from pypinyin import lazy_pinyin
 
 from common.models import Notification
 from common.signals import soft_delete_signal
 from utils.utils import get_cache_key, get_user_avatar_info
-from .models import Review, Course, ReviewAndReplyLike, CourseLike, Teacher, ReviewReply
+
+from .models import Course, CourseLike, Review, ReviewAndReplyLike, ReviewReply, Teacher
+from .pinyin import to_pinyin
 from .ratings import recalculate_course_ratings
 
 
@@ -29,7 +30,9 @@ def update_review_reply_like_dislike_counts(instance):
     if instance.review and instance.review_reply is None:
         review = instance.review
         like_count = ReviewAndReplyLike.objects.filter(review=review, review_reply=None, like=1).count()
-        dislike_count = ReviewAndReplyLike.objects.filter(review=review, review_reply=None, like=-1).count()
+        dislike_count = ReviewAndReplyLike.objects.filter(
+            review=review, review_reply=None, like=-1
+        ).count()
         Review.all_objects.filter(pk=review.pk).update(
             like_count=like_count,
             dislike_count=dislike_count,
@@ -144,13 +147,17 @@ def update_chat_reply(instance: ReviewReply, operate: Operate):
                 },
                 'datetime': instance.create_time.isoformat(),
             }
-            notification.save(update_fields=(
-                'recipient', 'actor', 'kind', 'payload', 'updated_at',
-            ))
+            notification.save(
+                update_fields=(
+                    'recipient',
+                    'actor',
+                    'kind',
+                    'payload',
+                    'updated_at',
+                )
+            )
         elif operate == Operate.DELETE:
-            Notification.objects.filter(
-                dedupe_key=f'reply:{instance.id}:{receiver_user.id}'
-            ).delete()
+            Notification.objects.filter(dedupe_key=f'reply:{instance.id}:{receiver_user.id}').delete()
 
 
 @receiver(post_save, sender=ReviewReply)
@@ -193,12 +200,12 @@ def review_created(sender, instance, **kwargs):
 
 @receiver(pre_save, sender=Teacher)
 def update_teacher_pinyin_and_vector(sender, instance, **kwargs):
-    instance.pinyin = ''.join(lazy_pinyin(instance.name))
+    instance.pinyin = to_pinyin(instance.name)
 
 
 @receiver(pre_save, sender=Course)
 def update_course_pinyin_and_vector(sender, instance, **kwargs):
-    instance.pinyin = ''.join(lazy_pinyin(instance.name))
+    instance.pinyin = to_pinyin(instance.name)
 
 
 @receiver(post_save, sender=Course)
@@ -223,7 +230,7 @@ def update_review_count(sender, instance, **kwargs):
 
 @receiver(pre_save, sender=Review)
 def update_review_pinyin_and_vector(sender, instance, **kwargs):
-    instance.pinyin = ''.join(lazy_pinyin(instance.content))
+    instance.pinyin = to_pinyin(instance.content)
 
 
 @receiver(post_save, sender=Teacher)

@@ -13,7 +13,7 @@ from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.management import call_command
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
 from django.http import Http404
 from django.test import TransactionTestCase, override_settings
 from django.urls import resolve
@@ -86,6 +86,37 @@ class ArchiveSetup:
 
 
 class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
+    def test_wake_only_after_commit_of_new_job(self):
+        with patch.object(s, 'wake_archive_worker') as wake:
+            with transaction.atomic():
+                self.submit()
+                transaction.set_rollback(True)
+            wake.assert_not_called()
+            with transaction.atomic():
+                self.submit()
+                wake.assert_not_called()
+            self.submit(self.b)
+            wake.assert_called_once_with()
+
+    def test_idle_exit_waits_for_cleanup_and_notification(self):
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+            self.assertLess(clock[0], 5)
+
+        with patch.object(worker.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(
+            worker.time, 'sleep', side_effect=sleep
+        ), patch.object(s, 'process_one', return_value=False), patch.object(
+            s, 'maintenance', side_effect=[True, True, False]
+        ) as maintain, patch.object(
+            worker, 'NoticeSender'
+        ) as sender:
+            sender.return_value.thread.is_alive.side_effect = lambda: clock[0] < 3
+            worker.Command().handle(once=False, exit_idle_seconds=1)
+        self.assertEqual(maintain.call_count, 3)
+        self.assertEqual(clock[0], 3)
+
     @override_settings(RESOURCE_ARCHIVE_X_ACCEL=True)
     def test_transfer_handoff_requires_authorization_and_paired_gateway(self):
         receipt = self.finish()
@@ -204,6 +235,22 @@ class ResourceArchiveTests(ArchiveSetup, TransactionTestCase):
             worker.threading, 'Thread', side_effect=AssertionError
         ):
             sender.start_if_due()
+
+    def test_blocked_queue_backs_off_without_restarting_django(self):
+        self.submit()
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+            if clock[0] >= 3:
+                Archive.objects.update(status='cancelled')
+            self.assertLess(clock[0], 10)
+
+        with patch.object(worker.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(
+            worker.time, 'sleep', side_effect=sleep
+        ), patch.object(s, 'process_one', return_value=False):
+            worker.Command().handle(once=False, exit_idle_seconds=1)
+        self.assertGreaterEqual(clock[0], 3)
 
     def test_zip_name_uses_folder_in_task_and_actual_download_header(self):
         folder = self.source / '计算机网络'

@@ -86,6 +86,9 @@ class RegistryComposeTests(unittest.TestCase):
         self.assert_single_gateway(merged, '18080')
         self.assertIn('exec gunicorn', services['web']['command'][2])
         self.assertNotIn('migrate', services['web']['command'][2])
+        self.assertEqual(
+            services['archive-worker']['command'], ['python', '-m', 'scripts.run_archive_worker']
+        )
         self.assertEqual(services['web']['environment']['RESOURCE_DOWNLOAD_X_ACCEL'], 'true')
         resources = next(m for m in services['gateway']['volumes'] if m['target'] == '/srv/resources')
         self.assertTrue(resources['read_only'])

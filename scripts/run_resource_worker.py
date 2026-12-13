@@ -19,7 +19,7 @@ PROBE_SQL = f"""SELECT EXISTS (SELECT FROM common_resourcepublishjob WHERE {DUE}
                     OR EXISTS (SELECT FROM common_resourcenotificationoutbox WHERE {DUE})"""
 
 
-def connect():
+def connect(application_name='resource-worker-probe'):
     conn = psycopg2.connect(
         dbname=os.environ['DB_NAME'],
         user=os.environ['DB_USER'],
@@ -28,7 +28,7 @@ def connect():
         port=os.environ['DB_PORT'],
         connect_timeout=5,
         options='-c statement_timeout=5000',
-        application_name='resource-worker-probe',
+        application_name=application_name,
     )
     conn.autocommit = True
     return conn

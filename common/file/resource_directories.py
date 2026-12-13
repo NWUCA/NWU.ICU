@@ -10,6 +10,7 @@ from pathlib import Path
 import requests
 from django.conf import settings
 
+from scripts.export_resource_tree import order_search_index
 from utils.utils import format_file_size
 
 
@@ -95,6 +96,7 @@ def read_resource_directory_cache():
         raise ResourceDirectoryCacheError('资料目录缓存的文件树格式错误')
     return {
         'version': payload.get('version', 1),
+        'search_order': payload.get('search_order'),
         'updated_at': payload.get('updated_at'),
         'source': payload.get('source'),
         'storage_root': payload.get('storage_root'),
@@ -128,10 +130,9 @@ def write_resource_directory_cache(paths, source=None, entries=None, storage_roo
         'paths': normalized_paths,
         'entries': entries,
     }
+    order_search_index(payload)
     total_file_size = sum(
-        entry.get('size') or 0
-        for entry in payload['entries']
-        if entry.get('type') == 'file'
+        entry.get('size') or 0 for entry in payload['entries'] if entry.get('type') == 'file'
     )
     payload['summary'] = {
         'directory_count': len(normalized_paths),
@@ -144,12 +145,12 @@ def write_resource_directory_cache(paths, source=None, entries=None, storage_roo
     temporary_file = None
     try:
         with tempfile.NamedTemporaryFile(
-                mode='w',
-                encoding='utf-8',
-                dir=cache_file.parent,
-                prefix=cache_file.name + '.',
-                suffix='.tmp',
-                delete=False,
+            mode='w',
+            encoding='utf-8',
+            dir=cache_file.parent,
+            prefix=cache_file.name + '.',
+            suffix='.tmp',
+            delete=False,
         ) as file:
             temporary_file = Path(file.name)
             json.dump(payload, file, ensure_ascii=False, indent=2)
@@ -178,11 +179,7 @@ def add_resource_directory_paths(paths):
             entries = []
             storage_root = None
 
-        existing_entry_paths = {
-            entry.get('path')
-            for entry in entries
-            if isinstance(entry, dict)
-        }
+        existing_entry_paths = {entry.get('path') for entry in entries if isinstance(entry, dict)}
         for requested_path in requested_paths:
             current_path = requested_path
             while current_path != '/':
@@ -194,14 +191,16 @@ def add_resource_directory_paths(paths):
         for directory_path in sorted(cached_paths):
             if directory_path in existing_entry_paths:
                 continue
-            entries.append({
-                'path': directory_path,
-                'name': '/' if directory_path == '/' else posixpath.basename(directory_path),
-                'type': 'directory',
-                'size': None,
-                'size_display': None,
-                'modified_at': None,
-            })
+            entries.append(
+                {
+                    'path': directory_path,
+                    'name': '/' if directory_path == '/' else posixpath.basename(directory_path),
+                    'type': 'directory',
+                    'size': None,
+                    'size_display': None,
+                    'modified_at': None,
+                }
+            )
             existing_entry_paths.add(directory_path)
         return write_resource_directory_cache(
             cached_paths,
@@ -214,10 +213,7 @@ def add_resource_directory_paths(paths):
 def add_resource_file_entries(file_entries, directory_paths=(), storage_root=None):
     """Atomically merge newly published files and their parent directories into the cache."""
     normalized_files = []
-    requested_directories = {
-        normalize_directory_path(path)
-        for path in directory_paths
-    }
+    requested_directories = {normalize_directory_path(path) for path in directory_paths}
     for entry in file_entries:
         if not isinstance(entry, dict):
             raise ValueError('文件树条目格式错误')
@@ -264,9 +260,7 @@ def add_resource_file_entries(file_entries, directory_paths=(), storage_root=Non
         for directory_path in sorted(cached_paths):
             existing_entry = entries_by_path.get(directory_path)
             if existing_entry and existing_entry.get('type') != 'directory':
-                raise ResourceDirectoryCacheError(
-                    f'资源树路径与已有文件冲突：{directory_path}'
-                )
+                raise ResourceDirectoryCacheError(f'资源树路径与已有文件冲突：{directory_path}')
             entries_by_path[directory_path] = existing_entry or {
                 'path': directory_path,
                 'name': '/' if directory_path == '/' else posixpath.basename(directory_path),
@@ -279,19 +273,13 @@ def add_resource_file_entries(file_entries, directory_paths=(), storage_root=Non
         for entry in normalized_files:
             existing_entry = entries_by_path.get(entry['path'])
             if existing_entry and existing_entry.get('type') == 'directory':
-                raise ResourceDirectoryCacheError(
-                    f'资源树路径与已有目录冲突：{entry["path"]}'
-                )
+                raise ResourceDirectoryCacheError(f'资源树路径与已有目录冲突：{entry["path"]}')
             entries_by_path[entry['path']] = entry
 
-        entries = sorted(
-            entries_by_path.values(),
-            key=lambda entry: (entry.get('path', '').casefold(), entry.get('type') != 'directory'),
-        )
         return write_resource_directory_cache(
             cached_paths,
             source=source,
-            entries=entries,
+            entries=entries_by_path.values(),
             storage_root=str(storage_root) if storage_root else cached_storage_root,
         )
 
@@ -304,13 +292,15 @@ def get_cached_child_directories(parent_path):
     for path in payload['paths']:
         if not path.startswith(prefix) or path == parent_path:
             continue
-        remainder = path[len(prefix):]
+        remainder = path[len(prefix) :]
         if remainder and '/' not in remainder:
-            directories.append({
-                'name': remainder,
-                'path': path,
-                'modified': None,
-            })
+            directories.append(
+                {
+                    'name': remainder,
+                    'path': path,
+                    'modified': None,
+                }
+            )
     return {
         'path': parent_path,
         'directories': directories,
@@ -343,9 +333,7 @@ def fetch_all_resource_directory_paths(base_url, session=None, page_size=200, ti
                 response.raise_for_status()
                 result = response.json()
             except (requests.RequestException, ValueError) as error:
-                raise ResourceDirectoryCacheError(
-                    f'资料服务读取目录失败：{current_path}'
-                ) from error
+                raise ResourceDirectoryCacheError(f'资料服务读取目录失败：{current_path}') from error
             data = result.get('data') or {}
             content = data.get('content')
             if result.get('code') == 200 and content is None:
@@ -357,7 +345,13 @@ def fetch_all_resource_directory_paths(base_url, session=None, page_size=200, ti
 
             for item in content:
                 name = item.get('name')
-                if not item.get('is_dir') or not name or '/' in name or '\\' in name or name in {'.', '..'}:
+                if (
+                    not item.get('is_dir')
+                    or not name
+                    or '/' in name
+                    or '\\' in name
+                    or name in {'.', '..'}
+                ):
                     continue
                 child_path = normalize_directory_path(posixpath.join(current_path, name))
                 if child_path not in visited:

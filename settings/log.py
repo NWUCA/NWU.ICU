@@ -8,7 +8,9 @@ class TelegramBotHandler(logging.Handler):
     def __init__(self, send_timeout=None):
         super().__init__()
         self.send_timeout = send_timeout
-        self.bot = telebot.TeleBot(settings.TELEGRAM_BOT_API_TOKEN)
+        # Send-only clients have no update handlers. Each default pool would
+        # otherwise keep two waiting threads alive after this handler is gone.
+        self.bot = telebot.TeleBot(settings.TELEGRAM_BOT_API_TOKEN, threaded=False)
         telebot.apihelper.RETRY_ON_ERROR = True
 
     def emit(self, record):

@@ -3,10 +3,35 @@ import argparse
 import json
 import os
 import posixpath
+import re
 import stat
 import tempfile
 from datetime import datetime, timezone
+from importlib.util import find_spec
 from pathlib import Path
+
+# Change this marker whenever the stable search ordering changes. Older
+# exporters can still produce unmarked DFS indexes without installing Django.
+SEARCH_ORDER = 'pinyin-natural-path-v1'
+
+
+def resource_name_key(entry):
+    """Give directory listings and indexed searches the same natural order."""
+    from pypinyin import lazy_pinyin
+
+    name = entry['name']
+    parts = re.split(r'([0-9]+)', ''.join(lazy_pinyin(name)).casefold())
+    natural = tuple(int(part) if i % 2 else part for i, part in enumerate(parts))
+    return entry['type'] != 'directory', natural, name.casefold(), name
+
+
+def search_order_key(entry):
+    return resource_name_key(entry), entry['path']
+
+
+def order_search_index(payload):
+    payload['entries'] = sorted(payload['entries'], key=search_order_key)
+    payload['search_order'] = SEARCH_ORDER
 
 
 def format_file_size(size):
@@ -32,14 +57,16 @@ def build_resource_tree(storage_root, source='https://resour.nwu.icu'):
 
     root_stat = storage_root.stat()
     directory_paths = {'/'}
-    entries = [{
-        'path': '/',
-        'name': '/',
-        'type': 'directory',
-        'size': None,
-        'size_display': None,
-        'modified_at': timestamp_from_stat(root_stat),
-    }]
+    entries = [
+        {
+            'path': '/',
+            'name': '/',
+            'type': 'directory',
+            'size': None,
+            'size_display': None,
+            'modified_at': timestamp_from_stat(root_stat),
+        }
+    ]
     stack = [(storage_root, '/')]
 
     while stack:
@@ -57,44 +84,46 @@ def build_resource_tree(storage_root, source='https://resour.nwu.icu'):
                 continue
             if child.is_dir(follow_symlinks=False):
                 directory_paths.add(virtual_path)
-                entries.append({
-                    'path': virtual_path,
-                    'name': child.name,
-                    'type': 'directory',
-                    'size': None,
-                    'size_display': None,
-                    'modified_at': timestamp_from_stat(stat_result),
-                })
+                entries.append(
+                    {
+                        'path': virtual_path,
+                        'name': child.name,
+                        'type': 'directory',
+                        'size': None,
+                        'size_display': None,
+                        'modified_at': timestamp_from_stat(stat_result),
+                    }
+                )
                 child_directories.append((Path(child.path), virtual_path))
             elif child.is_file(follow_symlinks=False):
-                entries.append({
-                    'path': virtual_path,
-                    'name': child.name,
-                    'type': 'file',
-                    'size': stat_result.st_size,
-                    'size_display': format_file_size(stat_result.st_size),
-                    'modified_at': timestamp_from_stat(stat_result),
-                })
+                entries.append(
+                    {
+                        'path': virtual_path,
+                        'name': child.name,
+                        'type': 'file',
+                        'size': stat_result.st_size,
+                        'size_display': format_file_size(stat_result.st_size),
+                        'modified_at': timestamp_from_stat(stat_result),
+                    }
+                )
             elif child.is_symlink():
-                entries.append({
-                    'path': virtual_path,
-                    'name': child.name,
-                    'type': 'symlink',
-                    'size': None,
-                    'size_display': None,
-                    'modified_at': timestamp_from_stat(stat_result),
-                    'target': os.readlink(child.path),
-                })
+                entries.append(
+                    {
+                        'path': virtual_path,
+                        'name': child.name,
+                        'type': 'symlink',
+                        'size': None,
+                        'size_display': None,
+                        'modified_at': timestamp_from_stat(stat_result),
+                        'target': os.readlink(child.path),
+                    }
+                )
 
         # 反向压栈，保持实际 DFS 输出顺序与按名称升序遍历一致。
         stack.extend(reversed(child_directories))
 
     file_count = sum(entry['type'] == 'file' for entry in entries)
-    total_file_size = sum(
-        entry['size'] or 0
-        for entry in entries
-        if entry['type'] == 'file'
-    )
+    total_file_size = sum(entry['size'] or 0 for entry in entries if entry['type'] == 'file')
     return {
         'version': 1,
         'updated_at': datetime.now(timezone.utc).isoformat(),
@@ -119,12 +148,12 @@ def write_json_atomically(payload, output_file):
     temporary_file = None
     try:
         with tempfile.NamedTemporaryFile(
-                mode='w',
-                encoding='utf-8',
-                dir=output_file.parent,
-                prefix=output_file.name + '.',
-                suffix='.tmp',
-                delete=False,
+            mode='w',
+            encoding='utf-8',
+            dir=output_file.parent,
+            prefix=output_file.name + '.',
+            suffix='.tmp',
+            delete=False,
         ) as file:
             temporary_file = Path(file.name)
             json.dump(payload, file, ensure_ascii=False, indent=2)
@@ -152,6 +181,9 @@ def parse_args():
 def main():
     args = parse_args()
     payload = build_resource_tree(args.root, source=args.source)
+    # The standalone export script also runs on storage hosts with only stdlib.
+    if find_spec('pypinyin') is not None:
+        order_search_index(payload)
     write_json_atomically(payload, args.output)
     summary = payload['summary']
     print(

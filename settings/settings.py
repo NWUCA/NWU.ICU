@@ -219,6 +219,8 @@ CAPTCHA_IMAGE_SIZE = (120, 50)
 
 # 文件上传设置
 FILE_UPLOAD_SIZE_LIMIT = {'avatar': 66 * 1024, 'file': 25 * 1024 * 1024, 'img': 25 * 1024 * 1024}
+AVATAR_MAX_INPUT_PIXELS = 2048 * 2048
+AVATAR_MAX_SIDE = 512
 USER_UPLOAD_QUOTA_BYTES = env.int('USER_UPLOAD_QUOTA_BYTES', default=1024**3)
 
 # Windows bind mounts exposed to Linux containers do not consistently support
@@ -474,6 +476,7 @@ RESOURCE_DOWNLOAD_X_ACCEL = env.bool('RESOURCE_DOWNLOAD_X_ACCEL', default=False)
 RESOURCE_ARCHIVE_X_ACCEL = env.bool('RESOURCE_ARCHIVE_X_ACCEL', default=False)
 
 # ZIP cache: queue capacity excludes running tasks; size values are bytes.
+RESOURCE_ARCHIVE_EXIT_IDLE_SECONDS = env.int('RESOURCE_ARCHIVE_EXIT_IDLE_SECONDS', default=15)
 RESOURCE_ARCHIVE = {
     'enabled': env.bool('RESOURCE_ARCHIVE_ENABLED', default=True),
     'max_files': env.int('RESOURCE_ARCHIVE_MAX_FILES', default=20),

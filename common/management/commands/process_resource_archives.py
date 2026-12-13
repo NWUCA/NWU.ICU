@@ -47,6 +47,12 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument('--once', action='store_true')
+        parser.add_argument(
+            '--exit-idle-seconds',
+            type=int,
+            default=0,
+            help='Release the Django process after this idle period (0 keeps it running)',
+        )
 
     def handle(self, *args, **options):
         if options['once']:
@@ -57,14 +63,18 @@ class Command(BaseCommand):
         cursor = archives.MaintenanceCursor()
         sender = NoticeSender()
         next_maintenance = 0
+        grace = options.get('exit_idle_seconds', 0)
         idle = 1
+        last_activity = time.monotonic()
+        more = False
         try:
             while True:
                 close_old_connections()
                 if time.monotonic() >= next_maintenance:
                     interval = max(1, archives.config()['cleanup_interval'])
                     try:
-                        if archives.maintenance(cursor, send_notices=False):
+                        more = archives.maintenance(cursor, send_notices=False)
+                        if more:
                             # Drain a backlog in small steps, admitting a ZIP between batches.
                             interval = 1
                         sender.start_if_due()
@@ -72,11 +82,25 @@ class Command(BaseCommand):
                         logger.exception('Archive cache maintenance interrupted')
                         cursor.close()
                         cursor = archives.MaintenanceCursor()
+                        more = False
                     next_maintenance = time.monotonic() + interval
                 if archives.process_one():
                     idle = 1
-                else:
-                    time.sleep(min(idle, max(0, next_maintenance - time.monotonic())))
-                    idle = min(MAX_IDLE_SLEEP, idle * 2)
+                    last_activity = time.monotonic()
+                    continue
+                now = time.monotonic()
+                if grace > 0:
+                    # A queued job blocked on disk space would immediately wake
+                    # the supervisor again. Back off in this process instead.
+                    if (
+                        now - last_activity < grace
+                        or more
+                        or (sender.thread and sender.thread.is_alive())
+                    ):
+                        idle = 0.5
+                    elif not archives.has_queued_jobs():
+                        return
+                time.sleep(min(idle, max(0, next_maintenance - now)))
+                idle = min(MAX_IDLE_SLEEP, idle * 2)
         finally:
             cursor.close()

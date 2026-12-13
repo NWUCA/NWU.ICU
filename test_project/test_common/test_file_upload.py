@@ -1,11 +1,11 @@
 import tempfile
-from unittest.mock import patch
 from io import BytesIO
+from unittest.mock import patch
 
-from PIL import Image
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.urls import reverse
+from PIL import Image
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
@@ -36,9 +36,7 @@ class FileUploadSecurityTests(APITestCase):
         response = self.client.post(
             self.upload_url,
             {
-                'file': SimpleUploadedFile(
-                    'notes.txt', b'plain text', content_type='text/plain'
-                ),
+                'file': SimpleUploadedFile('notes.txt', b'plain text', content_type='text/plain'),
                 'file_type': 'file',
             },
             format='multipart',
@@ -53,9 +51,7 @@ class FileUploadSecurityTests(APITestCase):
         response = self.client.post(
             self.upload_url,
             {
-                'file': SimpleUploadedFile(
-                    'avatar.png', b'not an image', content_type='image/png'
-                ),
+                'file': SimpleUploadedFile('avatar.png', b'not an image', content_type='image/png'),
                 'file_type': 'avatar',
             },
             format='multipart',
@@ -64,13 +60,42 @@ class FileUploadSecurityTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(UploadedFile.objects.count(), 0)
 
+    @override_settings(AVATAR_MAX_INPUT_PIXELS=3)
+    def test_avatar_pixel_limit_applies_before_decoding_even_for_small_files(self):
+        image = self.png_file()
+        with patch('PIL.PngImagePlugin.PngImageFile.load', side_effect=AssertionError):
+            response = self.client.post(
+                self.upload_url,
+                {'file': image, 'file_type': 'avatar'},
+                format='multipart',
+            )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(UploadedFile.objects.exists())
+
+    def test_avatar_thumbnail_preserves_aspect_and_output_budget(self):
+        for level in (0, 6):
+            with self.subTest(compression=level):
+                contents = BytesIO()
+                Image.new('RGB', (1024, 768), 'blue').save(contents, 'PNG', compress_level=level)
+                upload = SimpleUploadedFile('large.png', contents.getvalue(), content_type='image/png')
+                result = self.client.post(
+                    self.upload_url,
+                    {'file': upload, 'file_type': 'avatar'},
+                    format='multipart',
+                )
+                self.assertEqual(result.status_code, status.HTTP_201_CREATED)
+                stored = UploadedFile.objects.get(pk=result.data['contents']['uuid'])
+                self.assertLessEqual(stored.file_size, 66 * 1024)
+                self.assertEqual(stored.file.size, stored.file_size)
+                with stored.file.open() as stream, Image.open(stream) as image:
+                    self.assertEqual(image.size, (512, 384))
+                    self.assertEqual(image.format, 'WEBP')
+
     def test_non_image_mime_is_rejected_for_avatar(self):
         response = self.client.post(
             self.upload_url,
             {
-                'file': SimpleUploadedFile(
-                    'avatar.png', b'not an image', content_type='text/plain'
-                ),
+                'file': SimpleUploadedFile('avatar.png', b'not an image', content_type='text/plain'),
                 'file_type': 'avatar',
             },
             format='multipart',
@@ -162,14 +187,10 @@ class FileUploadSecurityTests(APITestCase):
             format='multipart',
         )
         own_uuid = own_upload.data['contents']['uuid']
-        accepted = self.client.post(
-            reverse('api:my_profile'), {'avatar_uuid': own_uuid}, format='json'
-        )
+        accepted = self.client.post(reverse('api:my_profile'), {'avatar_uuid': own_uuid}, format='json')
 
         second_client = APIClient()
-        create_user(
-            username='second_user', email='second@example.com', is_active=True
-        )
+        create_user(username='second_user', email='second@example.com', is_active=True)
         login_user(
             second_client,
             {'username': 'second_user', 'password': 'test_password'},
@@ -230,9 +251,7 @@ class FileUploadSecurityTests(APITestCase):
             {'file': SimpleUploadedFile('notes.txt', b'plain text'), 'file_type': 'file'},
             format='multipart',
         )
-        response = self.client.get(
-            reverse('api:file-download', args=[upload.data['contents']['uuid']])
-        )
+        response = self.client.get(reverse('api:file-download', args=[upload.data['contents']['uuid']]))
         self.addCleanup(response.close)
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)

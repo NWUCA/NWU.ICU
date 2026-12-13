@@ -6,43 +6,42 @@ from pathlib import PurePosixPath
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Case, IntegerField, Value, When
-from django.http import Http404, FileResponse
-from rest_framework import status, generics
-from rest_framework.parsers import MultiPartParser, FormParser
+from django.http import FileResponse, Http404
+from rest_framework import generics, status
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.views import APIView
+
 from management_panel.security import require_management_access
 from settings.log import TelegramBotHandler
+from utils.utils import get_err_msg, return_response
 
-from utils.utils import get_err_msg
-from utils.utils import return_response
-from .resource_directories import (
-    ResourceDirectoryCacheError,
-    get_cached_child_directories,
-)
-from .models import ResourceUploadFile, ResourceUploadRequest, UploadedFile
-from .resource_blacklist import (
-    get_resource_upload_blacklist,
-    is_resource_upload_path_blocked,
-    resource_upload_blacklist_errors,
-)
-from .resource_notifications import queue_resource_upload_notifications
-from .resource_access import ResourceAccess
 from .file_dedup import delete_storage_file_if_unreferenced, lock_file_hash
-from .references import file_is_referenced, file_lifecycle
+from .models import ResourceUploadFile, ResourceUploadRequest, UploadedFile
 from .quota import (
     get_upload_quota,
     lock_upload_quota,
     quota_error_response_data,
     quota_would_be_exceeded,
 )
+from .references import file_is_referenced, file_lifecycle
+from .resource_access import ResourceAccess
+from .resource_blacklist import (
+    get_resource_upload_blacklist,
+    is_resource_upload_path_blocked,
+    resource_upload_blacklist_errors,
+)
+from .resource_directories import (
+    ResourceDirectoryCacheError,
+    get_cached_child_directories,
+)
+from .resource_notifications import queue_resource_upload_notifications
 from .serializers import (
     ResourceDirectorySerializer,
     ResourceUploadCreateSerializer,
     ResourceUploadRequestSerializer,
     UploadedFileSerializer,
 )
-
 
 logger = logging.getLogger(__name__)
 resource_upload_notification_executor = ThreadPoolExecutor(
@@ -52,9 +51,40 @@ resource_upload_notification_executor = ThreadPoolExecutor(
 RESOURCE_UPLOAD_MAX_FILE_SIZE = 100 * 1024 * 1024
 RESOURCE_UPLOAD_MAX_FILE_COUNT = 20
 RESOURCE_UPLOAD_ALLOWED_EXTENSIONS = {
-    '.7z', '.avif', '.bmp', '.bz2', '.csv', '.doc', '.docx', '.gif', '.gz', '.heic', '.heif', '.ico', '.jfif',
-    '.jpeg', '.jpg', '.md', '.ods', '.odp', '.odt', '.pdf', '.png', '.ppt', '.pptx', '.rar', '.svg', '.tar',
-    '.tif', '.tiff', '.txt', '.webp', '.xls', '.xlsx', '.xz', '.zip',
+    '.7z',
+    '.avif',
+    '.bmp',
+    '.bz2',
+    '.csv',
+    '.doc',
+    '.docx',
+    '.gif',
+    '.gz',
+    '.heic',
+    '.heif',
+    '.ico',
+    '.jfif',
+    '.jpeg',
+    '.jpg',
+    '.md',
+    '.ods',
+    '.odp',
+    '.odt',
+    '.pdf',
+    '.png',
+    '.ppt',
+    '.pptx',
+    '.rar',
+    '.svg',
+    '.tar',
+    '.tif',
+    '.tiff',
+    '.txt',
+    '.webp',
+    '.xls',
+    '.xlsx',
+    '.xz',
+    '.zip',
 }
 
 
@@ -99,9 +129,7 @@ def report_upload_quota_exceeded(user, endpoint, attempted_size):
 
 def enqueue_resource_upload_telegram_notification(upload_request, event='created'):
     """Deprecated compatibility helper retained for existing integrations."""
-    file_lines = '\n'.join(
-        f'- {item.relative_path}' for item in upload_request.files.all()
-    )
+    file_lines = '\n'.join(f'- {item.relative_path}' for item in upload_request.files.all())
     resource_upload_notification_executor.submit(
         send_resource_upload_telegram_notification,
         upload_request.pk,
@@ -130,8 +158,12 @@ def validate_resource_upload_files(files, relative_paths, reserved_relative_path
         ):
             return None, {'relative_paths': get_err_msg('resource_upload_invalid_relative_path')}
         normalized_path = posixpath.normpath(relative_path)
-        if normalized_path.startswith('/') or normalized_path in {'.', '..'} or any(
-                part in {'', '.', '..'} for part in relative_path.split('/')) or normalized_path != relative_path:
+        if (
+            normalized_path.startswith('/')
+            or normalized_path in {'.', '..'}
+            or any(part in {'', '.', '..'} for part in relative_path.split('/'))
+            or normalized_path != relative_path
+        ):
             return None, {'relative_paths': get_err_msg('resource_upload_invalid_relative_path')}
         normalized_paths.append(normalized_path)
 
@@ -162,8 +194,9 @@ class FileDeleteView(generics.DestroyAPIView):
         try:
             instance = UploadedFile.objects.select_for_update().get(pk=kwargs['id'])
             if instance.created_by != request.user and not request.user.is_staff:
-                return return_response(errors={"auth": get_err_msg('auth_error')},
-                                       status_code=status.HTTP_403_FORBIDDEN)
+                return return_response(
+                    errors={"auth": get_err_msg('auth_error')}, status_code=status.HTTP_403_FORBIDDEN
+                )
             if file_is_referenced(instance.pk):
                 return return_response(
                     errors={"file": {"err_code": "file_in_use", "err_msg": "文件正在被内容引用，不能删除"}},
@@ -179,8 +212,9 @@ class FileDeleteView(generics.DestroyAPIView):
             )
             return return_response(message="delete success", status_code=status.HTTP_204_NO_CONTENT)
         except (Http404, UploadedFile.DoesNotExist):
-            return return_response(errors={"file": get_err_msg('file_not_exist')},
-                                   status_code=status.HTTP_404_NOT_FOUND)
+            return return_response(
+                errors={"file": get_err_msg('file_not_exist')}, status_code=status.HTTP_404_NOT_FOUND
+            )
 
 
 class FileUploadView(generics.CreateAPIView):
@@ -196,16 +230,20 @@ class FileUploadView(generics.CreateAPIView):
             file = serializer.validated_data['file']
             serializer.validated_data['file_name'] = file.name
             file_size = file.size
+            # Preserve the source upload quota check even for resized avatars.
+            quota_size = max(file_size, request.FILES['file'].size)
             with transaction.atomic():
                 quota_user = lock_upload_quota(request.user)
-                if quota_would_be_exceeded(quota_user, file_size):
-                    report_upload_quota_exceeded(quota_user, request.path, file_size)
+                if quota_would_be_exceeded(quota_user, quota_size):
+                    report_upload_quota_exceeded(quota_user, request.path, quota_size)
                     return return_response(
                         errors=quota_error_response_data(),
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                     )
                 serializer.save(created_by=quota_user, file_size=file_size)
-            return return_response(contents={'uuid': serializer.instance.id}, status_code=status.HTTP_201_CREATED)
+            return return_response(
+                contents={'uuid': serializer.instance.id}, status_code=status.HTTP_201_CREATED
+            )
         return return_response(errors=serializer.errors, status_code=status.HTTP_400_BAD_REQUEST)
 
 
@@ -223,8 +261,10 @@ class FileUpdateView(generics.UpdateAPIView):
             with transaction.atomic():
                 instance = UploadedFile.objects.select_for_update().get(pk=kwargs['id'])
                 if instance.created_by != request.user and not request.user.is_staff:
-                    return return_response(errors={"auth": get_err_msg('auth_error')},
-                                           status_code=status.HTTP_403_FORBIDDEN)
+                    return return_response(
+                        errors={"auth": get_err_msg('auth_error')},
+                        status_code=status.HTTP_403_FORBIDDEN,
+                    )
                 if file_is_referenced(instance.pk):
                     return return_response(
                         errors={"file": {"err_code": "file_in_use", "err_msg": "文件正在被内容引用，不能修改"}},
@@ -239,11 +279,15 @@ class FileUpdateView(generics.UpdateAPIView):
                     if file_type in {'avatar', 'img'}:
                         limit = 25 * 1024 * 1024
                     if file_obj.size > limit:
-                        return return_response(errors={"file": get_err_msg('file_over_size')},
-                                               status_code=status.HTTP_400_BAD_REQUEST)
+                        return return_response(
+                            errors={"file": get_err_msg('file_over_size')},
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                        )
                     if quota_would_be_exceeded(quota_user, file_obj.size - (instance.file_size or 0)):
                         report_upload_quota_exceeded(
-                            quota_user, request.path, file_obj.size - (instance.file_size or 0),
+                            quota_user,
+                            request.path,
+                            file_obj.size - (instance.file_size or 0),
                         )
                         return return_response(
                             errors=quota_error_response_data(),
@@ -259,14 +303,17 @@ class FileUpdateView(generics.UpdateAPIView):
                 if old_file_name != instance.file.name:
                     transaction.on_commit(
                         lambda: delete_storage_file_if_unreferenced(
-                            old_file_hash, old_file_name, old_storage,
+                            old_file_hash,
+                            old_file_name,
+                            old_storage,
                         )
                     )
 
                 return return_response(contents=serializer.data)
         except (Http404, UploadedFile.DoesNotExist):
-            return return_response(errors={"file": get_err_msg('file_not_exist')},
-                                   status_code=status.HTTP_404_NOT_FOUND)
+            return return_response(
+                errors={"file": get_err_msg('file_not_exist')}, status_code=status.HTTP_404_NOT_FOUND
+            )
 
 
 class ResourceDirectoryView(APIView):
@@ -291,7 +338,8 @@ class ResourceDirectoryView(APIView):
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         contents['directories'] = [
-            directory for directory in contents['directories']
+            directory
+            for directory in contents['directories']
             if not is_resource_upload_path_blocked(directory['path'], blacklist)
             and access.allowed(directory['path'])
         ]
@@ -304,12 +352,14 @@ class ResourceUploadConfigView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        return return_response(contents={
-            'max_file_size': RESOURCE_UPLOAD_MAX_FILE_SIZE,
-            'max_file_count': RESOURCE_UPLOAD_MAX_FILE_COUNT,
-            'allowed_extensions': sorted(RESOURCE_UPLOAD_ALLOWED_EXTENSIONS),
-            'quota': get_upload_quota(request.user),
-        })
+        return return_response(
+            contents={
+                'max_file_size': RESOURCE_UPLOAD_MAX_FILE_SIZE,
+                'max_file_count': RESOURCE_UPLOAD_MAX_FILE_COUNT,
+                'allowed_extensions': sorted(RESOURCE_UPLOAD_ALLOWED_EXTENSIONS),
+                'quota': get_upload_quota(request.user),
+            }
+        )
 
 
 class ResourceUploadRequestView(APIView):
@@ -318,8 +368,7 @@ class ResourceUploadRequestView(APIView):
 
     def get(self, request):
         upload_requests = (
-            ResourceUploadRequest.objects
-            .filter(uploaded_by=request.user)
+            ResourceUploadRequest.objects.filter(uploaded_by=request.user)
             .annotate(
                 status_order=Case(
                     When(status=ResourceUploadRequest.STATUS_REJECTED, then=Value(0)),
@@ -331,7 +380,11 @@ class ResourceUploadRequestView(APIView):
             .prefetch_related('files')
             .order_by('status_order', '-created_at')
         )
-        return return_response(contents={'upload_requests': ResourceUploadRequestSerializer(upload_requests, many=True).data})
+        return return_response(
+            contents={
+                'upload_requests': ResourceUploadRequestSerializer(upload_requests, many=True).data
+            }
+        )
 
     def post(self, request):
         serializer = ResourceUploadCreateSerializer(data=request.data)
@@ -348,14 +401,20 @@ class ResourceUploadRequestView(APIView):
                 errors={'files': get_err_msg('resource_upload_too_many_files')},
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
-        relative_paths = request.data.getlist('relative_paths') if hasattr(request.data, 'getlist') else []
+        relative_paths = (
+            request.data.getlist('relative_paths') if hasattr(request.data, 'getlist') else []
+        )
         normalized_paths, validation_errors = validate_resource_upload_files(files, relative_paths)
         if not validation_errors:
             access = ResourceAccess(request.user)
             access.require(serializer.validated_data['target_path'])
             for relative_path in normalized_paths:
-                access.require(serializer.validated_data['target_path'].rstrip('/') + '/' + relative_path)
-            validation_errors = resource_upload_blacklist_errors(serializer.validated_data['target_path'], normalized_paths)
+                access.require(
+                    serializer.validated_data['target_path'].rstrip('/') + '/' + relative_path
+                )
+            validation_errors = resource_upload_blacklist_errors(
+                serializer.validated_data['target_path'], normalized_paths
+            )
         if validation_errors:
             return return_response(
                 errors=validation_errors,
@@ -377,19 +436,23 @@ class ResourceUploadRequestView(APIView):
                 creates_new_folder=creates_new_folder,
                 total_size=total_size,
             )
-            ResourceUploadFile.objects.bulk_create([
-                ResourceUploadFile(
-                    upload_request=upload_request,
-                    file=uploaded_file,
-                    original_name=uploaded_file.name,
-                    relative_path=normalized_paths[index],
-                    size=uploaded_file.size,
-                )
-                for index, uploaded_file in enumerate(files)
-            ])
+            ResourceUploadFile.objects.bulk_create(
+                [
+                    ResourceUploadFile(
+                        upload_request=upload_request,
+                        file=uploaded_file,
+                        original_name=uploaded_file.name,
+                        relative_path=normalized_paths[index],
+                        size=uploaded_file.size,
+                    )
+                    for index, uploaded_file in enumerate(files)
+                ]
+            )
             # The outbox row belongs to the same transaction as the submission.
             queue_resource_upload_notifications(upload_request, event='created')
-        upload_request = ResourceUploadRequest.objects.prefetch_related('files').get(pk=upload_request.pk)
+        upload_request = ResourceUploadRequest.objects.prefetch_related('files').get(
+            pk=upload_request.pk
+        )
         return return_response(
             contents={'upload_request': ResourceUploadRequestSerializer(upload_request).data},
             status_code=status.HTTP_201_CREATED,
@@ -403,11 +466,17 @@ class ResourceUploadRequestDetailView(APIView):
     def put(self, request, request_id):
         path_serializer = ResourceUploadCreateSerializer(data=request.data)
         if not path_serializer.is_valid():
-            return return_response(errors=path_serializer.errors, status_code=status.HTTP_400_BAD_REQUEST)
+            return return_response(
+                errors=path_serializer.errors, status_code=status.HTTP_400_BAD_REQUEST
+            )
 
         files = request.FILES.getlist('files')
-        relative_paths = request.data.getlist('relative_paths') if hasattr(request.data, 'getlist') else []
-        raw_remove_file_ids = request.data.getlist('remove_file_ids') if hasattr(request.data, 'getlist') else []
+        relative_paths = (
+            request.data.getlist('relative_paths') if hasattr(request.data, 'getlist') else []
+        )
+        raw_remove_file_ids = (
+            request.data.getlist('remove_file_ids') if hasattr(request.data, 'getlist') else []
+        )
         try:
             remove_file_ids = {int(file_id) for file_id in raw_remove_file_ids}
         except (TypeError, ValueError):
@@ -426,8 +495,7 @@ class ResourceUploadRequestDetailView(APIView):
         with transaction.atomic():
             quota_user = lock_upload_quota(request.user)
             upload_request = (
-                ResourceUploadRequest.objects
-                .select_for_update()
+                ResourceUploadRequest.objects.select_for_update()
                 .filter(pk=request_id, uploaded_by=request.user)
                 .first()
             )
@@ -464,12 +532,10 @@ class ResourceUploadRequestDetailView(APIView):
                 )
 
             removed_files = [
-                upload_file for upload_file in existing_files
-                if upload_file.pk in remove_file_ids
+                upload_file for upload_file in existing_files if upload_file.pk in remove_file_ids
             ]
             kept_files = [
-                upload_file for upload_file in existing_files
-                if upload_file.pk not in remove_file_ids
+                upload_file for upload_file in existing_files if upload_file.pk not in remove_file_ids
             ]
             final_file_count = len(kept_files) + len(files)
             if final_file_count == 0:
@@ -491,8 +557,12 @@ class ResourceUploadRequestDetailView(APIView):
             if not validation_errors:
                 access = ResourceAccess(request.user)
                 access.require(path_serializer.validated_data['target_path'])
-                for relative_path in normalized_paths + [upload_file.relative_path for upload_file in kept_files]:
-                    access.require(path_serializer.validated_data['target_path'].rstrip('/') + '/' + relative_path)
+                for relative_path in normalized_paths + [
+                    upload_file.relative_path for upload_file in kept_files
+                ]:
+                    access.require(
+                        path_serializer.validated_data['target_path'].rstrip('/') + '/' + relative_path
+                    )
                 validation_errors = resource_upload_blacklist_errors(
                     path_serializer.validated_data['target_path'],
                     normalized_paths + [upload_file.relative_path for upload_file in kept_files],
@@ -503,12 +573,10 @@ class ResourceUploadRequestDetailView(APIView):
                     status_code=status.HTTP_400_BAD_REQUEST,
                 )
 
-            replacement_size = (
-                sum(upload_file.size for upload_file in kept_files)
-                + sum(uploaded_file.size for uploaded_file in files)
+            replacement_size = sum(upload_file.size for upload_file in kept_files) + sum(
+                uploaded_file.size for uploaded_file in files
             )
-            if quota_would_be_exceeded(
-                    quota_user, replacement_size - upload_request.total_size):
+            if quota_would_be_exceeded(quota_user, replacement_size - upload_request.total_size):
                 report_upload_quota_exceeded(
                     quota_user,
                     request.path,
@@ -525,22 +593,28 @@ class ResourceUploadRequestDetailView(APIView):
                     pk__in=remove_file_ids,
                 ).delete()
                 transaction.on_commit(
-                    lambda deleted_files=removed_files: delete_resource_upload_files_from_storage(deleted_files)
+                    lambda deleted_files=removed_files: delete_resource_upload_files_from_storage(
+                        deleted_files
+                    )
                 )
 
-            ResourceUploadFile.objects.bulk_create([
-                ResourceUploadFile(
-                    upload_request=upload_request,
-                    file=uploaded_file,
-                    original_name=uploaded_file.name,
-                    relative_path=normalized_paths[index],
-                    size=uploaded_file.size,
-                )
-                for index, uploaded_file in enumerate(files)
-            ])
+            ResourceUploadFile.objects.bulk_create(
+                [
+                    ResourceUploadFile(
+                        upload_request=upload_request,
+                        file=uploaded_file,
+                        original_name=uploaded_file.name,
+                        relative_path=normalized_paths[index],
+                        size=uploaded_file.size,
+                    )
+                    for index, uploaded_file in enumerate(files)
+                ]
+            )
 
             upload_request.target_path = path_serializer.validated_data['target_path']
-            upload_request.creates_new_folder = bool(path_serializer.validated_data.get('new_folder_name'))
+            upload_request.creates_new_folder = bool(
+                path_serializer.validated_data.get('new_folder_name')
+            )
             upload_request.total_size = replacement_size
             upload_request.status = ResourceUploadRequest.STATUS_PENDING
             upload_request.reviewed_at = None
@@ -549,23 +623,27 @@ class ResourceUploadRequestDetailView(APIView):
             upload_request.publish_error = ''
             upload_request.files_deleted_at = None
             upload_request.revision += 1
-            upload_request.save(update_fields=(
-                'target_path',
-                'creates_new_folder',
-                'total_size',
-                'status',
-                'reviewed_at',
-                'reviewed_by',
-                'rejection_reason',
-                'publish_error',
-                'files_deleted_at',
-                'revision',
-                'updated_at',
-            ))
+            upload_request.save(
+                update_fields=(
+                    'target_path',
+                    'creates_new_folder',
+                    'total_size',
+                    'status',
+                    'reviewed_at',
+                    'reviewed_by',
+                    'rejection_reason',
+                    'publish_error',
+                    'files_deleted_at',
+                    'revision',
+                    'updated_at',
+                )
+            )
 
             # The edit and administrator notification succeed or roll back together.
             queue_resource_upload_notifications(upload_request, event='updated')
-        upload_request = ResourceUploadRequest.objects.prefetch_related('files').get(pk=upload_request.pk)
+        upload_request = ResourceUploadRequest.objects.prefetch_related('files').get(
+            pk=upload_request.pk
+        )
         return return_response(
             contents={'upload_request': ResourceUploadRequestSerializer(upload_request).data},
         )
@@ -602,17 +680,18 @@ class FileDownloadView(APIView):
         try:
             file_instance = UploadedFile.objects.get(pk=file_uuid)
         except UploadedFile.DoesNotExist:
-            return return_response(errors={"file": get_err_msg('file_not_exist')},
-                                   status_code=status.HTTP_404_NOT_FOUND)
+            return return_response(
+                errors={"file": get_err_msg('file_not_exist')}, status_code=status.HTTP_404_NOT_FOUND
+            )
         try:
             response = FileResponse(file_instance.file)
         except FileNotFoundError:
-            return return_response(errors={"file": get_err_msg('file_not_exist')},
-                                   status_code=status.HTTP_404_NOT_FOUND)
+            return return_response(
+                errors={"file": get_err_msg('file_not_exist')}, status_code=status.HTTP_404_NOT_FOUND
+            )
         response['Content-Disposition'] = f'attachment; filename="{file_instance.file.name}"'
-        if (
-            file_instance.file_type in {'avatar', 'img'}
-            or response.get('Content-Type', '').startswith('image/')
+        if file_instance.file_type in {'avatar', 'img'} or response.get('Content-Type', '').startswith(
+            'image/'
         ):
             # Image URLs are UUID-based and a replacement gets a new UUID, so
             # clients can safely keep these immutable resources long-term.

@@ -84,7 +84,7 @@ services:
 
   archive-worker:
     <<: *backend-service
-    command: python manage.py process_resource_archives
+    command: python -m scripts.run_archive_worker
     cpus: "${RESOURCE_ARCHIVE_CPU_LIMIT:-0.5}"
     mem_limit: ${RESOURCE_ARCHIVE_MEMORY_LIMIT:-256m}
     volumes:

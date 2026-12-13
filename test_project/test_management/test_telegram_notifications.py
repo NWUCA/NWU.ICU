@@ -39,6 +39,9 @@ def test_background_notification_uses_mocked_telegram_transport(mock_telegram_se
         future.result(timeout=5)
 
     api_request.assert_not_called()
+    bot = mock_telegram_send_message.call_args.args[0]
+    assert not bot.threaded
+    assert not hasattr(bot, 'worker_pool')
     mock_telegram_send_message.assert_any_call(
         ANY,
         'test-chat',

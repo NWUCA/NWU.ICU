@@ -9,12 +9,16 @@ from urllib.parse import quote
 from django.conf import settings
 from django.http import FileResponse, Http404, HttpResponse, StreamingHttpResponse
 from django.utils.http import content_disposition_header, http_date
-from pypinyin import lazy_pinyin
 from rest_framework import serializers
 from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
+from scripts.export_resource_tree import (
+    SEARCH_ORDER,
+    resource_name_key,
+    search_order_key,
+)
 from utils.utils import return_response
 
 from .download_trace import TRACE_HEADER, download_trace
@@ -32,14 +36,6 @@ from .resource_limits import (
 from .resource_statistics import record_download
 
 RESOURCE_PAGE_SIZE = 100
-
-
-def resource_name_key(entry):
-    """Give HTML and Vue the same stable, numeric-aware Chinese name order."""
-    name = entry['name']
-    parts = re.split(r'([0-9]+)', ''.join(lazy_pinyin(name)).casefold())
-    natural = tuple(int(part) if i % 2 else part for i, part in enumerate(parts))
-    return entry['type'] != 'directory', natural, name.casefold(), name
 
 
 class ResourceUnavailable(APIException):
@@ -186,9 +182,9 @@ class ResourceBrowseView(APIView):
         return response
 
 
-def resource_search_entries():
+def resource_search_index():
     try:
-        return read_resource_directory_cache()['entries']
+        return read_resource_directory_cache()
     except ResourceDirectoryCacheError as error:
         raise ResourceUnavailable('资料搜索索引暂时不可用，请先按目录浏览。') from error
 
@@ -196,7 +192,7 @@ def resource_search_entries():
 def matching_resources(keyword, user=None, *, entries=None, access=None):
     """Search indexed metadata with live ACLs; browsing/downloads check disk."""
     if entries is None:
-        entries = resource_search_entries()
+        entries = resource_search_index()['entries']
     matches = []
     access = access or ResourceAccess(user)
     keyword = keyword.casefold()
@@ -294,7 +290,8 @@ def search_resource_page(params, user):
     path = normalize_resource_path(query['path'])
     access = ResourceAccess(user)
     access.require(path)
-    entries = resource_search_entries()
+    index = resource_search_index()
+    entries = index['entries']
     if path != '/':
         current = next((entry for entry in entries if entry.get('path') == path), None)
         if not current or current.get('type') not in {'file', 'directory'}:
@@ -306,7 +303,8 @@ def search_resource_page(params, user):
         matches = [item for item in matches if item['type'] == query['type']]
     # Stable ties keep paginated results deterministic. Apply locality before
     # slicing, so current-folder files cannot fall behind remote folders.
-    matches.sort(key=lambda item: (resource_name_key(item), item['path']))
+    if index.get('search_order') != SEARCH_ORDER:
+        matches.sort(key=search_order_key)
     descending = query.get('direction', 'asc' if query['sort'] == 'name' else 'desc') == 'desc'
     if query['sort'] == 'modified':
         matches.sort(key=lambda item: item['modified_at'] or '', reverse=descending)

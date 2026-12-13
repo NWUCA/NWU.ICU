@@ -14,7 +14,6 @@ import shutil
 import signal
 import threading
 import time
-import uuid
 import zipfile
 from contextlib import contextmanager
 from datetime import timedelta
@@ -23,7 +22,7 @@ from pathlib import Path
 
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q, Sum
 from django.http import Http404
 from django.utils import timezone
@@ -44,13 +43,19 @@ from utils.throttle import (
     throttle_cache,
 )
 
+from .archive_queue import (
+    MAINTENANCE_BATCH,
+    WAKE_CHANNEL,
+    archive_files,
+    retention_seconds,
+    stale_seconds,
+)
 from .resource_access import ResourceAccess
 from .resource_browser import resolve_resource
 
 logger = logging.getLogger(__name__)
 LIVE = ('queued', 'running', 'cancelling')
 TERMINAL = ('expired', 'evicted', 'failed', 'cancelled')
-MAINTENANCE_BATCH = 32
 SOURCE_CHANGED_MESSAGES = (
     '部分资料已经变化，请重新选择并打包。',
     '源文件大小发生变化，请重新选择。',
@@ -220,6 +225,12 @@ def serialize(receipt):
     }
 
 
+def wake_archive_worker():
+    # A lost notification only delays pickup until the next queue check.
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_notify(%s, %s)', [WAKE_CHANNEL, ''])
+
+
 def submit(request, paths, request_key):
     actor, browser = identities(request)
     manifest = manifest_for(paths, request.user)
@@ -274,6 +285,7 @@ def submit(request, paths, request_key):
                     creator=actor,
                     ip_digest=client_ip(request),
                 )
+                transaction.on_commit(wake_archive_worker, robust=True)
         if not captcha_required:
             receipt = Receipt.objects.create(
                 archive=archive,
@@ -406,7 +418,7 @@ def cleanup_locked(cursor):
         'stale',
         Archive.objects.filter(
             status__in=['running', 'cancelling'],
-            heartbeat_at__lt=now - timedelta(seconds=config()['timeout'] + 30),
+            heartbeat_at__lt=now - timedelta(seconds=stale_seconds(config())),
         ),
     )
     for a in stale:
@@ -423,7 +435,7 @@ def cleanup_locked(cursor):
     for a in candidates:
         remove_artifact(a, 'expired' if a.status == 'ready' else a.status)
     # Receipts remain long enough for retries and the full rolling CAPTCHA window.
-    retention = max(config()['history_ttl'], config()['window'])
+    retention = retention_seconds(config())
     history, more_history = cursor.page(
         'history',
         Archive.objects.filter(
@@ -473,9 +485,13 @@ def reserve_space(required):
     return True
 
 
+def has_queued_jobs():
+    return config()['enabled'] and Archive.objects.filter(status='queued').exists()
+
+
 def claim():
     # A quiet worker needs only one indexed read, without locking admission.
-    if not config()['enabled'] or not Archive.objects.filter(status='queued').exists():
+    if not has_queued_jobs():
         return None
     with gate():
         if (
@@ -636,15 +652,7 @@ def clean_orphan_batch(cursor):
     if not more:
         cursor.close()
         cursor.done.add('disk')
-    paths = {}
-    for entry in entries:
-        path = Path(entry.path)
-        if path.suffix not in ('.part', '.zip') or not entry.is_file(follow_symlinks=False):
-            continue
-        try:
-            paths[path] = uuid.UUID(path.stem)
-        except ValueError:
-            continue
+    paths = dict(archive_files(entries))
     if paths:
         with gate():
             known = set(Archive.objects.filter(pk__in=paths.values()).values_list('pk', flat=True))

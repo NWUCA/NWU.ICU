@@ -1,3 +1,4 @@
+import json
 from copy import deepcopy
 from io import StringIO
 from pathlib import Path
@@ -17,15 +18,45 @@ from common.file.resource_browser import (
     ResourceFileAuthorizeView,
     ResourceFileView,
     ResourceSearchView,
+    search_resource_page,
     search_resources,
 )
-from common.file.resource_directories import write_resource_directory_cache
+from common.file.resource_directories import (
+    add_resource_file_entries,
+    write_resource_directory_cache,
+)
 from common.models import ResourceAccessRule
 from scripts.export_resource_tree import build_resource_tree
 from utils.throttle import issue_captcha_proof
 
 
 class ResourceBrowserTests(TestCase):
+    def test_index_order_survives_incremental_writes_and_old_indexes_fall_back(self):
+        def entry(path):
+            return {'type': 'file', 'path': path, 'name': path.split('/')[-1], 'size': 5}
+
+        write_resource_directory_cache(['/', '/乙'], entries=[entry('/乙/试卷10.pdf'), entry('/试卷3.pdf')])
+        payload = add_resource_file_entries([entry('/乙/试卷2.pdf'), entry('/甲/试卷2.pdf')])
+        query = {'q': '试卷', 'sort': 'size'}
+        user = AnonymousUser()
+        with patch('pypinyin.lazy_pinyin', side_effect=AssertionError('search re-sorted the index')):
+            expected = search_resource_page(query, user)
+            # Location first, then stable name and path for equal sizes.
+            self.assertEqual(
+                [item['path'] for item in expected['entries']],
+                ['/试卷3.pdf', '/乙/试卷2.pdf', '/甲/试卷2.pdf', '/乙/试卷10.pdf'],
+            )
+            rule = ResourceAccessRule.objects.create(path='/乙', mode='login')
+            self.assertEqual(search_resource_page(query, user)['total_count'], 2)
+            rule.delete()
+        payload['entries'].reverse()
+        for version in (None, 'other-version'):
+            payload.pop('search_order', None)
+            if version:
+                payload['search_order'] = version
+            settings.RESOURCE_DIRECTORY_CACHE_FILE.write_text(json.dumps(payload), encoding='utf-8')
+            self.assertEqual(search_resource_page(query, user), expected)
+
     def test_search_sort_direction_applies_before_pagination_and_preserves_grouping(self):
         entries = [
             {
@@ -40,7 +71,10 @@ class ResourceBrowserTests(TestCase):
         entries.append(
             {'name': '排序文件夹', 'path': '/排序文件夹', 'type': 'directory', 'size': None, 'modified_at': ''}
         )
-        with patch('common.file.resource_browser.resource_search_entries', return_value=entries):
+        with patch(
+            'common.file.resource_browser.read_resource_directory_cache',
+            return_value={'entries': entries},
+        ):
             for sort in ('name', 'modified', 'size'):
                 for direction in ('asc', 'desc'):
                     with self.subTest(sort=sort, direction=direction):

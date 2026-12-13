@@ -30,9 +30,13 @@ ZIP 使用 `ZIP_STORED`，分块读取，保留从资料根目录开始的相对
 
 配置集中在 `settings/settings.py` 的 `RESOURCE_ARCHIVE`，环境变量示例见 `.env.production.example`。按生产 runbook 切换 web 和 archive-worker 后，应用使用新配置。`queue_limit` 只计等待任务，`concurrency` 控制执行数上限。每个 archive-worker 同时执行一个打包任务。
 
-`archive-worker` 运行 `python manage.py process_resource_archives`，负责生成 ZIP 和维护磁盘缓存。缓存位于 `/app/archive-cache`，源资料对该服务只读。worker 的默认上限为 256 MiB、0.5 CPU，可通过 `RESOURCE_ARCHIVE_MEMORY_LIMIT` 和 `RESOURCE_ARCHIVE_CPU_LIMIT` 调整。这些上限不限制磁盘 I/O。web、archive-worker 和生产 zip-transfer 使用同一缓存卷，zip-transfer 只读挂载。初次部署需运行已有迁移 `0047_resource_archives`。合并清理进程本身没有新增迁移。
+`archive-worker` 运行 `python -m scripts.run_archive_worker`。空闲时探测进程保持一个 PostgreSQL 连接，新任务提交后通过 `LISTEN/NOTIFY` 唤醒，最多每 5 秒主动查一次队列。初次监听、断线重连和子进程退出后都会重新检查队列。通知不携带任务数据，数据库中的任务记录决定是否需要处理。
 
-空队列只查询是否存在待打包任务，探测间隔从 1 秒退避到最多 5 秒。worker 在每个任务之间检查维护时间，默认每 60 秒启动一次。若正在打包，当前任务完成或超时后进入维护。清理过期文件、陈旧执行记录、历史与孤儿文件时分批处理，每类每批最多 32 条。有积压时约 1 秒后可处理下一批，两批之间允许领取打包任务。文件锁保护正在传输的过期包，下一次扫描再尝试删除。历史记录至少保留 24 小时及完整的验证码滚动窗口。人工补扫可在 archive-worker 的环境中运行 `python manage.py clean_resource_archives`。
+有可领取的任务、待清理的记录或文件、到期且可发送的通知时，探测进程关闭连接并启动 `python manage.py process_resource_archives --exit-idle-seconds 15`。Django 负责领取、权限检查、打包、文件锁、清理和通知。连续任务复用同一进程。空闲超过 `RESOURCE_ARCHIVE_EXIT_IDLE_SECONDS`（默认 15 秒）且维护批次和通知线程已完成后退出。设为 0 可恢复常驻模式。直接运行管理命令仍默认常驻，`--once` 保留单次处理语义。
+
+维护间隔由 `RESOURCE_ARCHIVE_CLEANUP_INTERVAL_SECONDS` 控制，默认 60 秒。若正在打包，当前任务完成或超时后进入维护。清理过期文件、陈旧执行记录、历史与孤儿文件时分批处理，每类每批最多 32 条。有积压时约 1 秒后可处理下一批，两批之间允许领取打包任务。文件锁保护正在传输的过期包，下一次扫描再尝试删除。历史记录按配置保留，默认 24 小时，至少覆盖完整的验证码滚动窗口。人工补扫可在 archive-worker 的环境中运行 `python manage.py clean_resource_archives`。
+
+缓存位于 `/app/archive-cache`，源资料对该服务只读。worker 的默认上限为 256 MiB、0.5 CPU，可通过 `RESOURCE_ARCHIVE_MEMORY_LIMIT` 和 `RESOURCE_ARCHIVE_CPU_LIMIT` 调整。这些上限不限制磁盘 I/O。web、archive-worker 和生产 zip-transfer 使用同一缓存卷，zip-transfer 只读挂载。初次部署需运行已有迁移 `0047_resource_archives`。按需启动没有新增迁移。
 
 生产网关将 Django 已核验凭证、领取人、清单版本和权限的下载交给内部 Go 服务 zip-transfer。该服务获取文件共享锁，再在锁内核对文件身份并发送。若交接时文件已被淘汰则返回 410。已开始的传输持锁直至完成或断开。兼容旧网关和本地直连时，ZIP 仍由 Django 持锁发送。生产升级包括新服务和网关的切换及旧 archive-cleaner 的退役，步骤见生产 runbook。
 
