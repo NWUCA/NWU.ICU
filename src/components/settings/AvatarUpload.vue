@@ -179,7 +179,7 @@ const panel = useTemplateRef<HTMLElement>('panel')
 const fileInput = useTemplateRef<HTMLInputElement>('fileInput')
 const submitButton = useTemplateRef<HTMLButtonElement>('submitButton')
 const cropper = useTemplateRef<{
-  getCroppedCanvas: () => HTMLCanvasElement | undefined
+  getCroppedCanvas: (options: { maxWidth: number, maxHeight: number }) => HTMLCanvasElement | undefined
   rotate: (angle: number) => void
 }>('cropper')
 const headingId = `avatar-upload-${useId()}`
@@ -189,6 +189,7 @@ let previousFocus: HTMLElement | null = null
 let previousOverflow = ''
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024
+const AVATAR_MAX_SIDE = 512
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp']
 const MESSAGE_IMAGE_EXTENSION_NOT_ALLOW = '只支持 JPEG, PNG 和 WebP 格式的图片'
 const MESSAGE_IMAGE_FILE_SIZE_EXCEED = '头像文件大小不能超过5MB'
@@ -303,7 +304,10 @@ const submitImage = async () => {
   const source = selectedFile.value
   processing.value = true
   try {
-    const canvas = cropper.value.getCroppedCanvas()
+    const canvas = cropper.value.getCroppedCanvas({
+      maxWidth: AVATAR_MAX_SIDE,
+      maxHeight: AVATAR_MAX_SIDE,
+    })
     if (!canvas) throw new Error('头像裁剪失败')
     const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, source.type))
     if (!active) return

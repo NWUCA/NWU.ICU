@@ -184,6 +184,7 @@ describe('avatar upload dialog behavior', () => {
     expect(mocks.rotate.mock.calls).toEqual([[-90], [90]])
     button('上传').click()
     await flush()
+    expect(mocks.getCroppedCanvas).toHaveBeenCalledWith({ maxWidth: 512, maxHeight: 512 })
     expect(mocks.toBlob).toHaveBeenCalledWith(expect.any(Function), type)
     expect(mocks.uploadFile).toHaveBeenCalledOnce()
     const uploadedFile = mocks.uploadFile.mock.calls[0][0] as File
