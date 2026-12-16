@@ -13,6 +13,8 @@ python3 scripts/test_download_observation.py
 
 ## 后端
 
+后端应用要求 Python 3.11.5 或更高的 3.x 版本。使用下方 Docker 流程时，镜像会提供所需的 Python 环境。
+
 在有 Docker Engine、Compose、Bash 和 `ss` 的 Linux 或 WSL 环境中，从后端仓库根目录执行。
 
 ```bash
