@@ -1,12 +1,11 @@
 import logging
 import re
-from typing import List
 
 from django.conf import settings
 from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Prefetch, Q, Window
 from django.db.models.functions import TruncDate
 from rest_framework import status
 from rest_framework.generics import GenericAPIView
@@ -79,16 +78,7 @@ class CourseList(GenericAPIView):
         order_by = {'rating': '-average_rating', 'popular': '-review_count'}.get(
             order_by, 'average_rating'
         )
-        total_key = 'total_courses_count' + course_type
-        total = cache.get(total_key)
-        if total is None:
-            total = (
-                Course.objects.count()
-                if course_type == 'all'
-                else Course.objects.filter(classification=course_type).count()
-            )
-            cache.set(total_key, total, timeout=None)
-        courses = Course.objects.select_related('school').prefetch_related('semester', 'teachers')
+        courses = Course.objects.prefetch_related('semester', 'teachers')
         if course_type != 'all':
             courses = courses.filter(classification=course_type)
         courses = courses.order_by(order_by, 'like_count')
@@ -125,12 +115,11 @@ class CourseView(APIView):
         if user.id is None:
             return
         if reviews:
-            likes_query = ReviewAndReplyLike.objects.filter(
-                created_by=user, review__in=reviews
-            ).select_related('review', 'review_reply')
-            for like in likes_query:
-                key = (like.review_id, like.review_reply_id)
-                self.user_likes_cache[key] = like.like
+            likes = ReviewAndReplyLike.objects.filter(created_by=user, review__in=reviews).values_list(
+                'review_id', 'review_reply_id', 'like'
+            )
+            for review_id, reply_id, like in likes:
+                self.user_likes_cache[(review_id, reply_id)] = like
 
     def get_user_option(self, review, user, reply=None, course=None):
         if user.id is None:
@@ -156,10 +145,20 @@ class CourseView(APIView):
                 errors={'course': get_err_msg('course_not_exist')},
                 status_code=status.HTTP_404_NOT_FOUND,
             )
+        # The window counts all floors, including deleted replies, before Django
+        # applies the per-review slice. Only previews for this page are fetched.
+        preview_replies = (
+            ReviewReply.all_objects.select_related('created_by')
+            .annotate(total_replies=Window(Count('pk'), partition_by='review_id'))
+            .order_by('id')[:20]
+        )
         reviews = (
             Review.all_objects.filter(course_id=course_id)
             .filter(Q(is_deleted=False) | Q(reviewreply__is_deleted=False))
             .select_related('created_by', 'semester')
+            .prefetch_related(
+                Prefetch('reviewreply_set', queryset=preview_replies, to_attr='preview_replies')
+            )
             .distinct()
         )
         semester_filter = request.query_params.get('semester')
@@ -244,13 +243,8 @@ class CourseView(APIView):
             request_user_review_data = None
         reviews_data = []
         for review in reviews:
-            reply_queryset = (
-                ReviewReply.all_objects.filter(review=review)
-                .select_related('created_by', 'parent')
-                .order_by('id')
-            )
-            reply_count = reply_queryset.count()
-            review_replies: List[ReviewReply] = list(reply_queryset[:20])
+            review_replies = review.preview_replies
+            reply_count = review_replies[0].total_replies if review_replies else 0
             reviews_data.append(
                 {
                     'id': review.id,
@@ -308,7 +302,7 @@ class CourseView(APIView):
                             'floor_number': index + 1,
                             'content': reviewReply.content if not reviewReply.is_deleted else "内容已删除",
                             'created_time': reviewReply.create_time,
-                            'parent': 0 if (reviewReply.parent is None) else reviewReply.parent.id,
+                            'parent': reviewReply.parent_id or 0,
                             'created_by': {
                                 'id': reviewReply.created_by.id if not reviewReply.is_deleted else 0,
                                 'name': reviewReply.created_by.nickname
@@ -445,7 +439,7 @@ class LatestReviewView(GenericAPIView):
         review_all_set = (
             Review.objects.all()
             .order_by(('-' if desc == '1' else '') + 'modify_time')
-            .select_related('created_by', 'course', 'course__school')
+            .select_related('created_by', 'course', 'semester')
             .prefetch_related('course__teachers')
         )
 

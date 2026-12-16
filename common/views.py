@@ -2,6 +2,7 @@ import logging
 
 from captcha.helpers import captcha_image_url
 from captcha.models import CaptchaStore
+from django.db.models import Count
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.generics import GenericAPIView
@@ -30,9 +31,9 @@ from utils.utils import get_err_msg, get_user_avatar_info, return_response, user
 from .about import current_about
 from .messaging import (
     get_conversation,
-    get_unread_message_count,
     mark_conversation_read,
     send_direct_message,
+    unread_direct_messages,
 )
 from .models import (
     About,
@@ -170,6 +171,12 @@ class MessageBoxView(GenericAPIView):
             .order_by('-conversation__last_message_id', '-conversation_id')
         )
         page = self.paginate_queryset(participations)
+        unread_by_conversation = dict(
+            unread_direct_messages(request.user)
+            .filter(conversation_id__in=[item.conversation_id for item in page])
+            .values_list('conversation_id')
+            .annotate(total=Count('pk'))
+        )
         result = []
         for participation in page:
             conversation = participation.conversation
@@ -188,11 +195,7 @@ class MessageBoxView(GenericAPIView):
                         'content': last_message.content if last_message else '',
                         'datetime': last_message.created_at if last_message else None,
                     },
-                    'unread_count': get_unread_message_count(
-                        conversation,
-                        request.user,
-                        participation.last_read_message_id,
-                    ),
+                    'unread_count': unread_by_conversation.get(conversation.id, 0),
                 }
             )
         return self.get_paginated_response(result)
@@ -340,22 +343,14 @@ class MessageBoxView(GenericAPIView):
 
 class MessageUnreadView(APIView):
     def get(self, request):
-        unread_counts = {'user': 0, 'system': 0, 'like': 0, 'reply': 0}
-        participations = ConversationParticipant.objects.filter(user=request.user).select_related(
-            'conversation'
+        kinds = (Notification.KIND_SYSTEM, Notification.KIND_LIKE, Notification.KIND_REPLY)
+        unread_counts = dict.fromkeys(kinds, 0)
+        unread_counts['user'] = unread_direct_messages(request.user).count()
+        unread_counts.update(
+            Notification.objects.filter(recipient=request.user, kind__in=kinds, read_at__isnull=True)
+            .values_list('kind')
+            .annotate(total=Count('pk'))
         )
-        for participation in participations:
-            unread_counts['user'] += get_unread_message_count(
-                participation.conversation,
-                request.user,
-                participation.last_read_message_id,
-            )
-        for kind in (Notification.KIND_SYSTEM, Notification.KIND_LIKE, Notification.KIND_REPLY):
-            unread_counts[kind] = Notification.objects.filter(
-                recipient=request.user,
-                kind=kind,
-                read_at__isnull=True,
-            ).count()
         return return_response(contents={'unread': unread_counts, 'total': sum(unread_counts.values())})
 
 
@@ -414,6 +409,7 @@ class CourseTeacherSearchView(APIView):
                 search_keyword,
                 page_size=page_size,
                 current_page=current_page,
+                select_related_fields=['school'],
                 prefetch_related_fields=['semester', 'teachers'],
             )
             search_result_list = [

@@ -40,7 +40,7 @@ errcode_dict = {
     'not_college_email': f'非{settings.settings.UNIVERSITY_CHINESE_NAME}邮箱',
     'avatar_uuid_error': '头像uuid错误',
     'nickname_not_match_length': '昵称长度必须在2到30之间',
-    'nickname_invalid_char': '昵称只能包含汉字、英文字母、数字和!@#$%^&*()_+~\-={}',
+    'nickname_invalid_char': r'昵称只能包含汉字、英文字母、数字和!@#$%^&*()_+~\-={}',
     'not_active': '用户尚未激活',
     'has_active': '用户已经激活',
     'review_has_exist': '课程评价已经存在',
@@ -89,8 +89,4 @@ message_dict = {
     'reset_password_success': '已成功重置密码',
     'password_reset_email_sent': '密码重置链接已经发送',
     'have_login': '已经登录',
-}
-cache_key_dict = {
-    'total_review_count': 'total_review_count',
-    'total_courses_count': 'total_courses_count',
 }

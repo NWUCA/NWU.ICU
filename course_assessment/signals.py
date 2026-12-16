@@ -3,14 +3,13 @@ from functools import partial
 from uuid import UUID
 
 from django.contrib.postgres.search import SearchVector
-from django.core.cache import cache
 from django.db import transaction
 from django.db.models.signals import post_delete, post_save, pre_save
 from django.dispatch import receiver
 
 from common.models import Notification
 from common.signals import soft_delete_signal
-from utils.utils import get_cache_key, get_user_avatar_info
+from utils.utils import get_user_avatar_info
 
 from .models import Course, CourseLike, Review, ReviewAndReplyLike, ReviewReply, Teacher
 from .pinyin import to_pinyin
@@ -206,26 +205,6 @@ def update_teacher_pinyin_and_vector(sender, instance, **kwargs):
 @receiver(pre_save, sender=Course)
 def update_course_pinyin_and_vector(sender, instance, **kwargs):
     instance.pinyin = to_pinyin(instance.name)
-
-
-@receiver(post_save, sender=Course)
-@receiver(post_delete, sender=Course)
-def update_course_count(sender, instance, **kwargs):
-    course_classification = instance.classification
-    course_total_key = get_cache_key('total_courses_count')
-    course_classify_total_key = course_total_key + course_classification
-    course_classify_total = Course.objects.filter(classification=course_classification).count()
-    cache.set(course_classify_total_key, course_classify_total, timeout=None)
-    course_total = Course.objects.count()
-    cache.set(course_total_key, course_total, timeout=None)
-
-
-@receiver(post_save, sender=Review)
-@receiver(soft_delete_signal, sender=Review)
-def update_review_count(sender, instance, **kwargs):
-    review_total_key = get_cache_key('total_review_count')
-    review_total = Review.objects.count()
-    cache.set(review_total_key, review_total, timeout=None)
 
 
 @receiver(pre_save, sender=Review)
