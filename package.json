@@ -29,7 +29,7 @@
     "@vueuse/core": "^10.11.1",
     "cropperjs": "^1.6.2",
     "dayjs": "^1.11.11",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.0",
     "lodash-es": "4.18.1",
     "lucide-vue-next": "^0.460.0",
     "marked": "^15.0.12",
@@ -62,8 +62,8 @@
     "overrides": {
       "@babel/runtime": "7.29.7",
       "@tailwindcss/typography>postcss-selector-parser": "6.1.6",
-      "@typescript-eslint/typescript-estree>minimatch": "11.0.6",
-      "cross-spawn": "7.0.6",
+      "@typescript-eslint/typescript-estree>minimatch": "11.0.10",
+      "cross-spawn": "7.1.1",
       "esbuild": "0.25.12",
       "lodash": "4.18.1",
       "lodash-es": "4.18.1",
@@ -73,6 +73,8 @@
       "picomatch@>=4.0.0 <4.0.4": "4.0.7",
       "postcss@>=8.0.0 <9": "8.5.23",
       "rollup@>=4.0.0 <4.59.0": "4.62.2",
+      "semver@>=7.0.0 <7.8.6": "7.8.6",
+      "ws@>=8.0.0 <8.23.0": "8.23.0",
       "yaml@>=2.0.0 <2.8.3": "2.9.0"
     }
   },
