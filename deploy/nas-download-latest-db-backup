@@ -8,6 +8,11 @@ readonly remote_host="${BACKUP_SSH_HOST:?Set BACKUP_SSH_HOST to a trusted SSH de
 readonly remote_root="${BACKUP_REMOTE_DIR:?Set BACKUP_REMOTE_DIR to the remote backup directory}"
 readonly local_root="${BACKUP_LOCAL_DIR:?Set BACKUP_LOCAL_DIR to a private local directory}"
 readonly backup_root="${local_root}/backups"
+readonly max_age_hours="${BACKUP_MAX_AGE_HOURS-36}"
+if [[ ! "$max_age_hours" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    echo "BACKUP_MAX_AGE_HOURS must be an integer between 1 and 999999." >&2
+    exit 1
+fi
 
 # SSH runs the remote command through a shell. Accept only plain absolute paths.
 if [[ "$remote_host" == -* || ! "$remote_root" =~ ^/[a-zA-Z0-9._/-]+$ ||
@@ -27,11 +32,14 @@ fi
 
 mkdir -p -m 700 -- "${local_root}" "${backup_root}"
 
-exec 9>"${local_root}/download.lock"
-if ! flock -n 9; then
-    echo "Another NWU.ICU backup download is already running; skipping." >&2
-    exit 0
-fi
+exec 9>>"${local_root}/download.lock"
+flock -n -E 75 9 || {
+    status=$?
+    if (( status == 75 )); then
+        echo "Another NWU.ICU backup download holds the lock. No backup was checked or downloaded." >&2
+    fi
+    exit "$status"
+}
 
 echo "Looking for the latest production database backup at $(date --iso-8601=seconds)."
 
@@ -46,6 +54,35 @@ if [[ ! "${latest}" =~ ^[0-9]{8}_[0-9]{6}$ ]]; then
 fi
 
 final_dir="${backup_root}/${latest}"
+check_freshness() {
+    local directory="$1" created_at created_epoch now age
+    local -a timestamps
+    mapfile -t timestamps < <(grep '^created_at=' "$directory/metadata.txt")
+    if (( ${#timestamps[@]} )); then
+        created_at=${timestamps[0]#created_at=}
+        local iso_time='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$'
+        if (( ${#timestamps[@]} != 1 )) || [[ ! "$created_at" =~ $iso_time ]] ||
+           ! created_epoch=$(date -u -d "$created_at" +%s); then
+            echo "Invalid created_at in backup $latest. Expected one ISO 8601 timestamp with time zone." >&2
+            return 1
+        fi
+    else
+        # Legacy directories use the source host's local clock, which can differ from the NAS.
+        created_at="${latest:0:4}-${latest:4:2}-${latest:6:2} ${latest:9:2}:${latest:11:2}:${latest:13:2}"
+        created_epoch=$(ssh "${ssh_options[@]}" "$remote_host" "date -d '$created_at' +%s")
+    fi
+    now=$(date -u +%s)
+    if [[ ! "$created_epoch" =~ ^[1-9][0-9]{0,10}$ ]] || (( created_epoch > now )); then
+        echo "Invalid or future timestamp for backup $latest. Check the source and replica clocks." >&2
+        return 1
+    fi
+    age=$((now - created_epoch))
+    if (( age > max_age_hours * 3600 )); then
+        echo "Stale backup $latest: age ${age}s exceeds ${max_age_hours}h. Check the source backup job." >&2
+        return 1
+    fi
+}
+
 validate_backup() {
     local directory="$1"
     local expected_count=1
@@ -66,6 +103,7 @@ validate_backup() {
         sha256sum "${expected_files[@]}" metadata.txt | cmp -s - SHA256SUMS
         sha256sum -c SHA256SUMS
     )
+    check_freshness "$directory"
 }
 
 if [[ -d "${final_dir}" ]]; then

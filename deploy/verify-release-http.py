@@ -80,15 +80,26 @@ class Checks:
         require('contents' in payload, 'Missing API contents')
         return payload['contents']
 
-    def site(self, base):
+    def site(self, base, light=False, commits=()):
         content_type, body = self.get(base + '/')
         require(content_type == 'text/html', 'Expected homepage HTML')
         parser = Assets()
         parser.feed(body.decode('utf-8'))
         require({'js', 'css'} <= {kind for _, kind in parser.assets}, 'Missing homepage JS/CSS')
+        schools = self.json(base + '/api/assessment/school/')
+        require(
+            isinstance(schools, dict) and isinstance(schools.get('schools'), list),
+            'Invalid schools response',
+        )
+        require(bool(schools['schools']), 'Production schools list is empty')
+        self.csrf(base)
+        if light:
+            return
+
+        missing = set(commits)
         for path, kind in sorted(parser.assets):
             url = urljoin(base + '/', path)
-            require(urlsplit(url).netloc == urlsplit(base).netloc, 'Unexpected external asset')
+            require(urlsplit(url)[:2] == urlsplit(base)[:2], 'Unexpected external asset')
             asset_type, asset_body = self.get(url)
             allowed = {'text/css'} if kind == 'css' else {'text/javascript', 'application/javascript'}
             require(asset_type in allowed and asset_body.strip(), f'Invalid {kind} asset')
@@ -96,16 +107,13 @@ class Checks:
                 not asset_body.lstrip().lower().startswith((b'<!doctype html', b'<html')),
                 'HTML asset fallback',
             )
+            if kind == 'js':
+                missing = {commit for commit in missing if commit.encode() not in asset_body}
+        require(not missing, 'Homepage JavaScript does not match expected release commits')
         for path in ('/review/timeline', '/manage', '/disk'):
             content_type, body = self.get(base + path)
             require(content_type == 'text/html' and body.strip(), f'Invalid HTML route: {path}')
         self.get(base + '/media/release-check', expected=404)
-        schools = self.json(base + '/api/assessment/school/')
-        require(
-            isinstance(schools, dict) and isinstance(schools.get('schools'), list),
-            'Invalid schools response',
-        )
-        require(bool(schools['schools']), 'Production schools list is empty')
 
     def csrf(self, base):
         contents = self.json(base + '/api/user/csrf/')
@@ -121,13 +129,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--site', default=MAIN_SITE)
     parser.add_argument('--host', help='Host header for loopback checks during maintenance')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--light', action='store_true', help='Only check homepage, schools and CSRF')
+    mode.add_argument('--commits', nargs=2, metavar=('FRONTEND', 'BACKEND'), default=())
     args = parser.parse_args()
     target = 'main site'
     try:
         check = Checks(args.host)
         site = args.site.rstrip('/')
-        check.site(site)
-        check.csrf(site)
+        check.site(site, args.light, args.commits)
+        if args.light:
+            print('Homepage, schools and CSRF passed.')
+            return 0
         if args.host == 'nwu.icu':
             # Maintenance checks stay on the specified loopback port, including aliases.
             for target in LEGACY_HOSTS:

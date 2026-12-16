@@ -1,6 +1,6 @@
 # 发布验收与观察
 
-在目标发布的后端目录执行。沿用[发布手册](production-runbook.md#6-加载镜像和运行配置)的 `dc` 函数、`ENV_FILE`、`GATEWAY_PORT` 和前后端提交号。使用预构建镜像时加载 `release-images.env`，本地构建则将 `BACKEND_IMAGE` 和 `GATEWAY_IMAGE` 设为实际的镜像标签。
+在目标发布的后端目录执行，先按[发布手册](production-runbook.md#6-加载镜像和运行配置)加载目标环境、镜像和提交号。下列命令由[日常更新速查](quick-update.md)按阶段调用，已完成的检查无需重复执行。脚本只读检查，失败后立即停止切换并按下文核对现场。
 
 ```bash
 set -euo pipefail
@@ -10,13 +10,14 @@ test -n "$SITE_HOST"
 
 ## HTTP 与实际静态资源
 
-核心切换后、后台切换后各执行一次：
+| 时机 | 命令 | 自动检查 |
+| --- | --- | --- |
+| 核心切换后 | `python3 deploy/verify_release.py core` | web、gateway、zip-transfer，回环与公网完整 HTTP 检查 |
+| 两个 worker 和 cron 切换后 | `python3 deploy/verify_release.py all` | 六个应用服务，回环与公网完整 HTTP 检查 |
+| 即时验收通过后 | `python3 deploy/verify_release.py observe` | 持续观察至少 15 分钟，结束时再完整检查一次 |
 
-```bash
-python3 deploy/verify-release-http.py --site "$FRONTEND_URL"
-```
-
-脚本只读访问主站。首页、主要 HTML 路由、同源 CSRF 和学院接口须为 200，`/media/` 须为 404。
+完整检查会核对首页实际加载的 JS 包含前后端两个完整提交号。单独排查 HTTP 时可执行 `python3 deploy/verify-release-http.py --site "$FRONTEND_URL" --commits "$FRONTEND_COMMIT" "$BACKEND_COMMIT"`。
+首页、主要 HTML 路由、同源 CSRF 和学院接口须为 200，`/media/` 须为 404。
 校验 JSON 结构、CSRF token 和学院列表，读取首页引用的实际 JS/CSS 并检查状态、类型和非空内容。
 主站 3xx、以 HTML 代替 JS/CSS、返回错误 JSON 都会失败。
 
@@ -25,15 +26,7 @@ python3 deploy/verify-release-http.py --site "$FRONTEND_URL"
 这些请求不跟随跳转，不消耗真实资料下载额度。实际文件验收见[资料下载验收](#资料下载验收)。
 在浏览器中另行打开登录、课程详情、`/manage` 和资料浏览页面，检查渲染、控制台及网络请求。投稿和管理员操作使用专用的测试账号和数据。
 
-维护期间公网必须保持 503，先绕过外层入口验证本机应用：
-
-```bash
-python3 deploy/verify-release-http.py \
-  --site "http://127.0.0.1:$GATEWAY_PORT" --host "$SITE_HOST"
-```
-
-该命令只访问回环端口。对于 NWU.ICU，脚本还会切换 Host 验证旧资料域名。
-后台恢复检查通过后解除维护，再执行默认公网检查。自建站使用自己的 `--site` 时只检查该站点。
+维护期间公网保持 503，先用 `python3 deploy/verify_release.py core --loopback-only`，后台切换后用 `python3 deploy/verify_release.py all --loopback-only`。这两条命令只访问本机 gateway，按目标域名设置 Host，同时覆盖已启用的旧资料别名。解除维护后再执行 `all` 检查公网，确认通过再开始观察。
 
 ### 公网 HSTS
 
@@ -90,36 +83,13 @@ done
 
 ## 六个服务、固定镜像与重启基线
 
-切换前记录 PostgreSQL 和已启用的 Umami 的容器 ID、启动时间和重启次数，切换后确认未变化。
-对本次六个应用服务执行以下断言（备用构建的两个 IMAGE 变量须设成 override 中的标签）：
+切换前记录 PostgreSQL、已启用的 Umami 和外层代理容器的 ID、启动时间及重启次数，切换后确认未变化。将已核对的容器名或 ID 作为参数逐个传入以下只读命令，宿主机原生服务按其管理方式核对。
 
 ```bash
-export BACKEND_IMAGE GATEWAY_IMAGE GATEWAY_PORT
-mapfile -t ids < <(dc ps -q web gateway resource-worker cron archive-worker zip-transfer)
-test "${#ids[@]}" -eq 6
-docker inspect "${ids[@]}" | python3 -c '
-import json, os, sys
-containers = json.load(sys.stdin)
-assert len(containers) == 6
-for c in containers:
-    service = c["Config"]["Labels"]["com.docker.compose.service"]
-    ports = c["HostConfig"]["PortBindings"] or {}
-    expected_ports = {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": os.environ["GATEWAY_PORT"]}]} if service == "gateway" else {}
-    assert ports == expected_ports, service + ": unexpected host port"
-    expected = os.environ["GATEWAY_IMAGE" if service == "gateway" else "BACKEND_IMAGE"]
-    assert c["Config"]["Image"] == expected, service + ": wrong image"
-    assert c["State"]["Running"], service + ": not running"
-    assert not c["State"].get("OOMKilled"), service + ": OOM"
-    if service in ("web", "gateway", "zip-transfer"):
-        assert c["State"]["Health"]["Status"] == "healthy", service
-    print(service, c["Id"], "restarts=" + str(c["RestartCount"]))
-'
-dc exec -T gateway sh -lc \
-  "grep -R -q '$FRONTEND_COMMIT' /usr/share/nginx/html/assets && \
-   grep -R -q '$BACKEND_COMMIT' /usr/share/nginx/html/assets"
+docker inspect --type container --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' "$DB_CONTAINER"
 ```
 
-新建容器重启数应为零；未重建服务可以有历史计数，但观察期不能增加，容器 ID 不能意外变化。
+`core` 和 `all` 会核对容器所属项目、服务集合、镜像、回环端口、运行状态、OOM 和健康检查，打印容器 ID、重启次数和启动时间。新建容器重启数应为零；未重建服务可以有历史计数，但观察期不能增加，容器 ID 不能意外变化。
 后台没有 healthcheck，不能用 `running` 代替下面的队列验证。
 
 ## 后台任务
@@ -201,20 +171,20 @@ docker logs --since 6h "$PROXY_CONTAINER" 2>/dev/null | python3 deploy/download_
 
 ### 持续观察
 
-在第一次 `up` 前记录并保存 `CUTOVER_STARTED_AT`（UTC）。全部后台服务启动且即时检查通过后，
-每 30 秒执行 HTTP 检查，连续观察至少 900 秒，同时在起止点比较容器 ID/重启数与队列状态：
+在第一次 `up` 前记录并保存 `CUTOVER_STARTED_AT`（UTC）。各阶段的完整 HTTP 检查和人工验收通过后，执行以下命令。
 
 ```bash
-OBSERVE_END=$((SECONDS + 900))
-while :; do
-  date -u +%Y-%m-%dT%H:%M:%SZ
-  python3 deploy/verify-release-http.py --site "$FRONTEND_URL"
-  if (( SECONDS >= OBSERVE_END )); then break; fi
-  sleep 30
-done
-dc logs --since "$CUTOVER_STARTED_AT" web gateway resource-worker cron archive-worker zip-transfer
+python3 deploy/verify_release.py observe
+```
+
+脚本用单调时钟计时至少 900 秒，每 30 秒访问公网首页、学院接口和 CSRF，核对六个容器状态。请求慢时跳过错过的采样点，避免集中补发。观察结束时复验回环及公网完整 HTTP、版本和容器。任一检查失败或容器 ID、启动时间、重启次数变化时立即返回非零。排除故障后重新验收并完整观察。
+
+无论结果如何，都要复查[后台任务](#后台任务)，核对数据库、统计库、代理、主机内存、Swap 和磁盘与基线的变化。在私有终端核对切换以来的应用及代理错误日志。若日志已轮转，标记未覆盖的时间段。
+
+```bash
+dc logs --since "${CUTOVER_STARTED_AT:?请恢复本次切换时间}" web gateway resource-worker cron archive-worker zip-transfer
 ```
 
 观察期间出现非预期状态、OOM、重启增长、迁移错误或持续 5xx，判定未通过；保留现场，
 按 Runbook 的兼容性分类处理，不自动恢复数据库。人工检查日志时避免外传个人数据和密钥。
-在仓库外的私有运维记录中保存版本、迁移、备份位置和验收结果，避免附带 Cookie、签名链接或原始日志。
+在仓库外的私有运维记录中保存版本、迁移、备份位置、观察起止时间与结果。单列真实下载、权限、ZIP、写入等项目的验证环境和未测原因。缺少授权账号或样本时保留未测记录，避免附带 Cookie、签名链接或原始日志。

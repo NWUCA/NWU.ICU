@@ -1,4 +1,5 @@
 """Run real backup shell workflows with isolated fake external commands."""
+import fcntl
 import hashlib
 import os
 import subprocess
@@ -8,6 +9,7 @@ from pathlib import Path
 
 DEPLOY = Path(__file__).resolve().parents[1]
 STAMP = '20300101_040000'
+CREATED = 1893441600  # 2030-01-01 04:00:00 +08:00
 
 
 class BackupScriptTests(unittest.TestCase):
@@ -25,11 +27,22 @@ class BackupScriptTests(unittest.TestCase):
             'BACKUP_SSH_HOST': 'reader@backup.example.com',
             'BACKUP_REMOTE_DIR': '/srv/backups',
             'BACKUP_SSH_IDENTITY': str(self.root / 'private-key'),
+            'NOW': str(CREATED + 60),
+            'TZ': 'America/New_York',
         }
         self.command(
             'date',
-            f"import sys\nprint('{STAMP}' if sys.argv[1:] == ['+%Y%m%d_%H%M%S'] "
-            "else '2030-01-01T04:00:00+08:00')",
+            f"""import os, sys
+args = sys.argv[1:]
+if args == ['+%Y%m%d_%H%M%S']:
+    print('{STAMP}')
+elif args == ['-u', '+%s']:
+    print(os.environ['NOW'])
+elif args == ['-u', '--iso-8601=seconds']:
+    print('2029-12-31T20:00:00+00:00')
+else:
+    os.execv('/usr/bin/date', ['date', *args])
+""",
         )
 
     def run_script(self, filename):
@@ -133,6 +146,8 @@ else:
         self.assertEqual(len(list(folder.glob('*.dump'))), 2)
         self.assertEqual(len(list(folder.glob('*.list'))), 2)
         self.assertIn('backup_format_version=2', (folder / 'metadata.txt').read_text())
+        self.assertIn('created_at=2029-12-31T20:00:00+00:00', (folder / 'metadata.txt').read_text())
+        self.assertEqual(self.download(folder).returncode, 0)
         self.assertEqual(len((folder / 'SHA256SUMS').read_text().splitlines()), 5)
         self.assertEqual(
             subprocess.run(
@@ -162,7 +177,7 @@ else:
                 self.assertEqual((old / 'keep').read_text(), 'previous backup')
                 self.root = original_root
 
-    def make_archive(self, version):
+    def make_archive(self, version, created_at=None):
         remote = self.root / 'remote'
         remote.mkdir()
         files = []
@@ -173,6 +188,7 @@ else:
                 files.append(name)
         (remote / 'metadata.txt').write_text(
             'database=business\n'
+            + (f'created_at={created_at}\n' if created_at is not None else '')
             + ('backup_format_version=2\numami_database=umami\n' if version == 2 else '')
         )
         self.manifest(remote, files + ['metadata.txt'])
@@ -192,9 +208,13 @@ else:
             'ssh',
             f"""import os, sys
 assert sys.argv[-2] == os.environ['BACKUP_SSH_HOST']
-assert os.environ['BACKUP_REMOTE_DIR'] in sys.argv[-1]
 assert os.environ['BACKUP_SSH_IDENTITY'] in sys.argv
-print('{STAMP}')
+if sys.argv[-1].startswith('date '):
+    assert sys.argv[-1] == "date -d '2030-01-01 04:00:00' +%s"
+    print({CREATED})
+else:
+    assert os.environ['BACKUP_REMOTE_DIR'] in sys.argv[-1]
+    print('{STAMP}')
 """,
         )
         self.command(
@@ -229,6 +249,84 @@ for file in Path(os.environ['REMOTE_FIXTURE']).iterdir():
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(len(list((self.root / 'nas' / 'backups' / STAMP).glob('*.dump'))), 2)
         self.assertEqual(self.download(remote).returncode, 0)
+
+    def test_nas_checks_existing_and_new_backups_at_the_age_limit(self):
+        remote = self.make_archive(2, '2030-01-01T04:00:00+08:00')
+        self.env['NOW'] = str(CREATED + 36 * 3600 + 1)
+        backups = self.root / 'nas' / 'backups'
+        old = backups / '20291231_040000'
+        old.mkdir(parents=True)
+        (old / 'keep').write_text('previous backup')
+        stale = self.download(remote)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn('Stale backup', stale.stderr)
+        self.assertIn('36h', stale.stderr)
+        self.assertEqual(list(backups.iterdir()), [old])
+        self.assertEqual((old / 'keep').read_text(), 'previous backup')
+
+        self.env['NOW'] = str(CREATED + 36 * 3600)
+        self.assertEqual(self.download(remote).returncode, 0)
+        self.env['BACKUP_MAX_AGE_HOURS'] = '24'
+        again = self.download(remote)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn('24h', again.stderr)
+        self.assertNotIn('already present', again.stdout)
+        self.assertEqual(
+            (backups / STAMP / 'SHA256SUMS').read_bytes(), (remote / 'SHA256SUMS').read_bytes()
+        )
+
+    def test_nas_checks_timestamp_of_legacy_backup_on_the_source(self):
+        remote = self.make_archive(1)
+        self.env['NOW'] = str(CREATED + 37 * 3600)
+        run = self.download(remote)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('Stale backup', run.stderr)
+        self.assertFalse((self.root / 'nas' / 'backups' / STAMP).exists())
+
+    def test_nas_rejects_invalid_creation_time_instead_of_using_directory_name(self):
+        remote = self.make_archive(2)
+        names = [line.split('  ')[1] for line in (remote / 'SHA256SUMS').read_text().splitlines()]
+        for timestamp in (
+            '2030-01-01T04:00:00',
+            '2029-02-31T04:00:00Z',
+            '2029-12-31T20:00:00Z\ncreated_at=2029-12-31T20:00:00Z',
+            '2030-01-01T04:00:00Z',
+        ):
+            with self.subTest(timestamp=timestamp):
+                (remote / 'metadata.txt').write_text(
+                    f'backup_format_version=2\ncreated_at={timestamp}\n'
+                )
+                self.manifest(remote, names)
+                run = self.download(remote)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn('Invalid', run.stderr)
+                self.assertFalse((self.root / 'nas' / 'backups' / STAMP).exists())
+
+    def test_nas_invalid_max_age_fails_before_download(self):
+        remote = self.make_archive(1)
+        for invalid in ('', '0', '-1', '1.5', '36h'):
+            with self.subTest(invalid=invalid):
+                self.env['BACKUP_MAX_AGE_HOURS'] = invalid
+                run = self.download(remote)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn('BACKUP_MAX_AGE_HOURS', run.stderr)
+                self.assertFalse((self.root / 'nas').exists())
+
+    def test_lock_conflicts_fail_without_creating_or_downloading_a_snapshot(self):
+        with (self.root / 'backup.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            run = self.producer()
+            self.assertEqual(run.returncode, 75, run.stderr)
+            self.assertIn('holds the lock', run.stderr)
+            self.assertFalse((self.root / 'calls').exists())
+        replica = self.root / 'nas'
+        replica.mkdir()
+        with (replica / 'download.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            run = self.download(self.make_archive(1))
+            self.assertEqual(run.returncode, 75, run.stderr)
+            self.assertIn('holds the lock', run.stderr)
+            self.assertEqual(list((replica / 'backups').iterdir()), [])
 
     def test_nas_rejects_missing_umami_even_when_manifest_matches_remaining_files(self):
         remote = self.make_archive(2)

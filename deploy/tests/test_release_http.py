@@ -84,6 +84,28 @@ class ReleaseHTTPTests(unittest.TestCase):
         self.assertNotIn('test-token', result.stdout)
         self.assertEqual(sum(path == '/api/user/csrf/' for _, path in self.requests), 1)
 
+    def test_light_probe_checks_only_homepage_and_two_apis_even_on_legacy_host_setup(self):
+        result = self.run_check('--light', '--host', 'nwu.icu')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(
+            self.requests,
+            [('nwu.icu', path) for path in ('/', '/api/assessment/school/', '/api/user/csrf/')],
+        )
+        self.routes['/api/user/csrf/'] = (200, 'text/html', 'wrong content')
+        self.assertNotEqual(self.run_check('--light').returncode, 0)
+
+    def test_both_commits_must_be_present_in_served_javascript(self):
+        frontend, backend = 'a' * 40, 'b' * 40
+        self.routes['/assets/app.js'] = (
+            200,
+            'text/javascript',
+            f'let builds=["{frontend}","{backend}"]',
+        )
+        result = self.run_check('--commits', frontend, backend)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.routes['/assets/app.css'] = (200, 'text/css', '/* ' + 'c' * 40 + ' */')
+        self.assertNotEqual(self.run_check('--commits', frontend, 'c' * 40).returncode, 0)
+
     def test_legacy_hosts_use_the_same_port_and_only_redirect_to_canonical_targets(self):
         old = quote('/【3】学院课程/物理学院/资料 #1%23.pdf')
         target = 'https://nwu.icu/api/resources/file/legacy/?' + urlencode(

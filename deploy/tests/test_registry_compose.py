@@ -1,11 +1,14 @@
 """Validate the real Compose merge without starting any containers."""
 import json
 import os
+import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND_IMAGE = 'ghcr.io/nwuca/nwu.icu@sha256:' + 'a' * 64
@@ -58,6 +61,18 @@ class RegistryComposeTests(unittest.TestCase):
                 env,
             )
         self.assertEqual(merged['name'], 'nwuicu')
+        # Exercise the preflight against Compose's real command expansion and volume names.
+        with patch.object(sys, 'path', [str(ROOT / 'deploy'), *sys.path]):
+            preflight = runpy.run_path(str(ROOT / 'deploy/verify-release-compose.py'))
+        with patch.dict(
+            os.environ,
+            BACKEND_IMAGE=BACKEND_IMAGE,
+            GATEWAY_IMAGE=GATEWAY_IMAGE,
+            GATEWAY_PORT='18080',
+            COMPOSE_PROJECT_NAME='nwuicu',
+            POSTGRES_VOLUME_NAME='nwuicu_pgdata',
+        ):
+            preflight['verify_services'](merged, local_build=False)
         services = merged['services']
         for name in ['web', 'cron', 'resource-worker', 'archive-worker', 'zip-transfer', 'gateway']:
             with self.subTest(service=name):

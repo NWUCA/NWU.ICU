@@ -4,7 +4,7 @@
 
 ## 1. 部署条件
 
-- Docker Engine 和 Compose 运行在 Linux 服务器上。使用镜像覆盖模板时需要 Compose 2.24.4 或以上版本。
+- Docker Engine 和 Compose 运行在 Linux 服务器上。使用镜像覆盖模板时需要 Compose 2.24.4 或以上版本。发布脚本使用 Bash、Git 和 Python 3.9 以上版本的标准库。
 - 外层 Nginx 或 OpenResty 终止 TLS，转发到 gateway 的单个回环端口，默认 `127.0.0.1:18080`。主站与同源 `/api/` 共用入口。Django 的 `web:8000` 仅在容器网络内使用。
 - PostgreSQL 使用现有实例和持久卷。保留原项目名、网络和卷名。用 `docker compose ps` 和 `docker inspect` 核对运行中的服务与存储，避免连接到新建的空库。
 - 生产配置保存在仓库外，权限设为 `0600`。通过 `ENV_FILE` 传入绝对路径。上传目录、静态文件、资料目录和索引由[环境模板](../.env.production.example)中的存储变量指定，备份独立存放。
@@ -85,24 +85,22 @@ volumes:
 
 ## 6. 加载镜像和运行配置
 
-使用预构建镜像时，按[镜像发布说明第 3 节](registry-images.md#3-服务器拉取并固定镜像)加载环境、拉取配套摘要、创建覆盖文件并定义 `dc`。核对项目、外部数据库卷和端口。若出现新卷、额外端口、错误绑定或镜像校验失败，停止发布。
+使用预构建镜像时，按[镜像发布说明第 3 节](registry-images.md#3-服务器拉取并固定镜像)拉取配套摘要、创建覆盖文件并加载目标版本。首次运行一次性容器前执行[发布前检查](registry-images.md#加载目标版本和发布前检查)，确认六个服务的镜像与清单一致，且现有项目、数据库、持久卷、启动命令和端口正确。检查失败就停止发布。重新登录时从目标版本重新加载并复查。
 
 ### 可选的服务器构建
 
-只有在使用保留 `build` 的本地构建覆盖文件时才执行以下命令。替换第 5 节中的镜像标签，使其对应目标提交。内存有限时串行构建，资源不足时改用预构建镜像。
+只有在使用保留 `build` 的本地构建覆盖文件时才执行以下命令。将 `BACKEND_IMAGE` 和 `GATEWAY_IMAGE` 设置为第 5 节覆盖文件中的实际版本标签，保留本次完整的提交号。内存有限时串行构建，资源不足时改用预构建镜像。
 
 ```bash
 set -euo pipefail
 cd "$RELEASE/NWU.ICU"
 export ENV_FILE="${ENV_FILE:?请指定生产配置文件}"
-source deploy/load-config.sh
+export DB_CONTAINER="${DB_CONTAINER:?请指定已核对的数据库容器}"
+export BACKEND_IMAGE="${BACKEND_IMAGE:?请指定本地后端标签}"
+export GATEWAY_IMAGE="${GATEWAY_IMAGE:?请指定本地网关标签}"
+source deploy/release-compose.sh --local-build
+python3 deploy/verify-release-compose.py --local-build
 export COMPOSE_PARALLEL_LIMIT=1
-dc() {
-  docker compose --env-file "$ENV_FILE" \
-    -f docker-compose.production.yaml -f ../docker-compose.server.yaml "$@"
-}
-dc config --quiet
-docker volume inspect "$POSTGRES_VOLUME_NAME" >/dev/null
 dc build web
 dc build --build-arg FRONTEND_COMMIT="$FRONTEND_COMMIT" \
   --build-arg BACKEND_COMMIT="$BACKEND_COMMIT" gateway
@@ -131,21 +129,14 @@ dc build --build-arg FRONTEND_COMMIT="$FRONTEND_COMMIT" \
 4. 保持 PostgreSQL 运行，确认停写后再制作快照。若升级 Umami 并迁移其数据库，
    同时暂停 Umami 写入；否则不更换、不停止 Umami。
 
-停止命令必须在旧发布目录中加载旧 manifest 和 override 执行：
+第 6 节的加载脚本提供 `old_dc`。在当前发布的 Shell 中指定已核对的旧发布绝对路径 `OLD`。
+若配置有变化，必须把 `OLD_ENV_FILE` 指向旧版对应的私有配置副本，未变化时沿用 `ENV_FILE`。
+`old_dc` 在独立环境中切换到旧发布目录，读取旧配置和覆盖文件，按需加载旧镜像清单和站点摘要。
+不含这些清单的早期版本不会继承新摘要。先用 `old_dc ps -a` 与运行中的项目、容器 ID 核对。
 
 ```bash
-# 仅在维护已获确认、入口已阻断后执行。
-old_dc() {
-  (set -euo pipefail
-   cd "$OLD/NWU.ICU"
-   if [ -f ../release-images.env ]; then
-     set -a; source ../release-images.env; set +a
-   fi
-   export ENV_FILE="${OLD_ENV_FILE:-$ENV_FILE}"
-   docker compose --env-file "$ENV_FILE" \
-     -f docker-compose.production.yaml -f ../docker-compose.server.yaml "$@")
-}
-# OLD 必须事先根据运行中容器的 Compose 标签核对，不能拿历史发布记录代替。
+old_dc ps -a
+# 仅在维护已获确认、入口已阻断并已核对旧服务身份后执行。
 old_dc stop web cron
 # 按上述第 2 步确认队列、请求和子任务已排空后再执行：
 old_dc stop resource-worker archive-worker
@@ -217,7 +208,10 @@ dc up -d --no-deps --no-build --pull never --wait --wait-timeout 120 zip-transfe
 dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web gateway
 ```
 
-解除维护前先按[发布验收说明](release-validation.md)验证回环入口的响应、静态资源与同源 API。Web 和网关验证通过后再切换后台进程。
+如果 web 已重建而 gateway 仍是旧容器，按[首次切换步骤](#首次启用资料下载网关)检查并平滑重载内层 Nginx，重新解析 web 地址。外层代理保持不变。
+按[发布验收说明](release-validation.md)检查回环入口、静态资源与同源 API。维护期间运行
+`python3 deploy/verify_release.py core --loopback-only`，保持公网 503。在线更新运行
+`python3 deploy/verify_release.py core`，同时验证公网。通过后再切换后台进程。
 
 ## 9. OpenResty / Nginx 配置
 
@@ -332,7 +326,7 @@ python3 deploy/verify-release-http.py --site "$FRONTEND_URL"
 1. 用 `docker exec "$PROXY_CONTAINER" openresty -T` 核对宿主机挂载源、`http` 的 include 目录及主站 `server`。按[站点代理](#站点代理)加载同版限流和日志配置，每份只加载一次。
 2. 在主站使用[下载路由配置](openresty-downloads.locations.conf)替换原下载 location。若已有 `location ^~ /api/`，改为 `location /api/`，避免跳过下载正则。确认普通文件、旧版文件和两种 ZIP 下载路径都走 `127.0.0.1:18080`。配置检查并重载后，在线切换时先确认主站仍能提供已知文件的 206 响应。
 
-旧 web 仍在线时，执行下面的分步切换。先把 `RESOURCE_TEST_PATH` 设为已有测试资料的逻辑路径，以 `/` 开头。使用第 5 节的 `dc` 和已加载的镜像摘要。
+旧 web 仍在线时，执行下面的分步切换。先把 `RESOURCE_TEST_PATH` 设为已有测试资料的逻辑路径，以 `/` 开头。使用第 6 节的 `dc` 和已加载的镜像摘要。
 
 ```bash
 export CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -421,12 +415,17 @@ dc up -d --no-deps --no-build --pull never cron
 
 按[发布验收说明](release-validation.md)核对服务健康、镜像、重启次数、队列和日志。检查首页、登录、课程、资料、下载和管理功能。检查 gateway 产物包含两个提交号，已启用的旧资料链接仅跳转一次。
 
-从 `CUTOVER_STARTED_AT` 开始记录。后台切换且即时验收通过后连续观察至少 15 分钟，确认后台任务可推进、未出现异常重启或持续 5xx。单实例替换可能短暂中断，`--wait` 只验证健康状态。
+从 `CUTOVER_STARTED_AT` 开始记录。维护中先运行 `python3 deploy/verify_release.py all --loopback-only` 并核对后台任务，再恢复入口。后台及公网恢复后运行 `python3 deploy/verify_release.py all`，即时验收通过后运行 `python3 deploy/verify_release.py observe` 连续观察至少 15 分钟。同时检查任务进度和错误日志，确认未出现异常重启或持续 5xx。单实例替换可能短暂中断，`--wait` 只验证健康状态。
 
 ## 12. 回滚边界
 
 发布前记录旧/新提交与镜像、快照目录、实际待执行迁移、旧代码兼容性、数据转换影响，
 以及每个失败阶段的恢复方案。不能仅凭执行过 `migrate` 命令就决定恢复整库；该命令可能无事可做。
+
+应用回退前按第 7 节核对 `old_dc` 的目标版本、配置、站点摘要和实际容器。重新登录后可从
+[目标版本加载步骤](registry-images.md#加载目标版本和发布前检查)恢复环境。旧版没有加载脚本时，
+在新版已加载的 Shell 中通过 `old_dc` 操作，按旧版实际服务清单检查。若两个版本共用 Django
+静态目录，确认旧应用所需的静态文件仍兼容；有变化时按旧版的静态快照或构建产物同步恢复。
 
 | 已发生的变化 | 恢复方式与前提 |
 | --- | --- |

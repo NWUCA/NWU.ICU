@@ -3,8 +3,8 @@
 ## 部署方式
 
 - 首次安装按[服务器部署指南](../README.md#服务器部署)准备域名、证书、Docker、数据库卷和持久目录。将前后端仓库放在同一父目录中。
-- 更新时可使用 [GitHub Actions 预构建镜像](registry-images.md)，按[日常更新速查](quick-update.md)部署固定版本。涉及维护、入口切换或回滚时使用[生产发布手册](production-runbook.md)。
-- 宿主机 Nginx 或 OpenResty 代理到 gateway 的回环端口，默认 `127.0.0.1:18080`。前端与 `/api/` 共用域名。外层代理使用独立的 Docker 桥接网络时，按[共享网络说明](openresty.md)配置。
+- 已有站点的日常更新从[日常更新速查](quick-update.md)开始。按其中的链接完成[配套镜像发布和迁移前检查](registry-images.md)，再分阶段[验收与观察](release-validation.md)。涉及维护、入口切换或回滚时使用[生产发布手册](production-runbook.md)。
+- 宿主机 Nginx 或 OpenResty 代理到 gateway 的回环端口，默认 `127.0.0.1:18080`。前端与 `/api/` 共用域名。速查中的自动检查适用于该回环端口方案。外层代理使用独立的 Docker 桥接网络时，按[共享网络说明](openresty.md)配置和验证入口。
 - 将真实凭据、服务器路径和发布记录保存在仓库之外。部署前核对数据库、资料和备份目录，避免覆盖已有配置。
 
 ## 开发环境
@@ -82,7 +82,7 @@ BACKUP_ROOT=/var/backups/example/daily
 UMAMI_DATABASE=umami
 ```
 
-脚本从所选容器读取 `POSTGRES_USER` 和 `POSTGRES_DB`。统计库默认叫 `umami`，使用其他名称时设置为实际库名。只有在没有统计库的站点才明确填写 `UMAMI_DATABASE=`。两库中的任一备份或校验失败时，本次目录会保留为 `.incomplete_*`。
+脚本从所选容器读取 `POSTGRES_USER` 和 `POSTGRES_DB`。统计库默认叫 `umami`，使用其他名称时设置为实际库名。只有在没有统计库的站点才明确填写 `UMAMI_DATABASE=`。两库中的任一备份或校验失败时，本次目录会保留为 `.incomplete_*`。目录名沿用源端本地时间，归档通过完整读取检查后，脚本将 UTC 时间写入 `metadata.txt` 的 `created_at`，并将该文件纳入校验清单。
 
 从后端目录安装并验证 systemd 任务。已有任务升级时先准备上述私有配置，保留原来的备份目标和目录。
 
@@ -98,6 +98,8 @@ systemctl list-timers --all nwuicu-db-backup.timer
 
 定时器默认每天按主机时间 04:00 运行，错过的任务会补跑。确认新目录中每个库都有快照和对象清单，在该目录执行 `sha256sum -c SHA256SUMS`。脚本不自动删除历史备份，需监控磁盘余量。
 
+源端备份和异地下载各有独立的排他锁。若同一任务已在运行，新调用会记录锁冲突并以 `75` 退出。此时没有执行本次备份或下载，应检查正在运行的任务，等它结束后重试。发布前遇到锁冲突应暂停发布，重新生成并校验本次快照后再继续。
+
 [单独导出脚本](../backSql.sh)读取相同的 `DB_CONTAINER` 和 `BACKUP_ROOT` 环境变量，仅导出指定的用户、课程和评价表。导出文件包含用户数据，须私有保存。发布前仍需完整快照。
 
 ### 异地备份主机
@@ -108,9 +110,14 @@ systemctl list-timers --all nwuicu-db-backup.timer
 BACKUP_SSH_HOST=reader@backup.example.com
 BACKUP_REMOTE_DIR=/var/backups/example/daily
 BACKUP_LOCAL_DIR=/var/backups/example/replica
+BACKUP_MAX_AGE_HOURS=36
 ```
 
 `BACKUP_REMOTE_DIR` 应与源端 `BACKUP_ROOT` 一致。远端路径仅使用字母、数字、斜线、点、下划线和连字符。默认使用 SSH 客户端配置，必要时设置 `BACKUP_SSH_IDENTITY` 指定密钥文件路径。私钥和配置均保留在主机上。
+
+下载脚本校验最新完整目录的单库或双库清单，再检查备份时间。即使本地已有同名副本，每次也会重新校验。`BACKUP_MAX_AGE_HOURS` 默认 36，接受 1 到 999999 的十进制整数。超过时限会在标准错误中报告备份目录、实际年龄和上限，以非零状态退出。时间无效、重复或晚于当前时间也会报错。失败时不会发布新副本，已有备份保留。
+
+请保持两台主机时钟同步。脚本按 `created_at` 中的时区偏移量计算实际间隔。仅当旧备份缺少该字段时，脚本才通过 SSH 在源端用 GNU `date` 按源端本地时区解析目录名。受限 SSH 账号需允许这项只读操作。
 
 ```bash
 install -m 0755 deploy/nas-download-latest-db-backup /usr/local/sbin/nas-download-latest-db-backup
@@ -121,4 +128,4 @@ install -m 0755 deploy/nas-download-latest-db-backup /usr/local/sbin/nas-downloa
 )
 ```
 
-验证 `BACKUP_LOCAL_DIR/backups/` 下的副本和清单后，按需安装[系统 cron 示例](nas-nwuicu-db-backup.cron)到 `/etc/cron.d/nwuicu-backup-download`，权限 `0644`。示例按下载主机时间 04:30 执行，按源端完成时间和两端时区调整。下载脚本只选择已完成的时间戳目录，支持单库与双库清单，校验失败时不会发布新副本。
+验证 `BACKUP_LOCAL_DIR/backups/` 下的副本和清单后，按需安装[系统 cron 示例](nas-nwuicu-db-backup.cron)到 `/etc/cron.d/nwuicu-backup-download`，权限 `0644`。示例按下载主机时间 04:30 执行，按源端完成时间和两端时区调整。将脚本的非零退出状态和标准错误接入现有告警。新鲜度只在任务执行时检查，若需要在过期后尽快收到告警，可缩短下载检查间隔。

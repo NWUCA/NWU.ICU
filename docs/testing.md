@@ -2,63 +2,73 @@
 
 ## 前端
 
-在前端仓库根目录安装锁定的依赖并运行检查。
+在前端仓库根目录运行 `pnpm check`。首次使用或锁文件变更后先运行 `pnpm install --frozen-lockfile`。检查包括类型检查、ESLint、Vitest 和生产构建。
 
-```sh
-pnpm install --frozen-lockfile
-pnpm check
+前端 CI 还会验证网关启动时的站点配置和下载访问记录。要在本地复现，先完成前端构建，再在有 Docker 的 Linux 或 WSL 中进入前端仓库根目录执行。
+
+```bash
+python3 scripts/test_gateway_bootstrap.py
+python3 scripts/test_download_observation.py
 ```
-
-检查包括类型检查、ESLint、Vitest 和生产构建。
 
 ## 后端
 
-在提供 Docker Engine、Compose 和 Bash 的 Linux 或 WSL 环境中，从后端仓库根目录执行。测试数据库默认使用回环端口 `55432`。端口已被占用时先确认占用者，避免中断其他测试。
-
-### 检查开发环境
-
-先查看开发栈，保留运行状态供测试后核对。若开发栈使用了额外的配置文件或项目名，检查时也要使用原参数。
+在有 Docker Engine、Compose、Bash 和 `ss` 的 Linux 或 WSL 环境中，从后端仓库根目录执行。
 
 ```bash
-docker compose version
-RESOURCE_STORAGE_HOST_PATH="${RESOURCE_STORAGE_HOST_PATH:-./resource-storage}" docker compose -f docker-compose.yaml ps
+bash scripts/test.sh
 ```
 
-### 运行隔离测试
+脚本在同一个临时容器中依次运行 Django 系统检查、缺失迁移检查和 `pytest -q -rs`。可在命令后追加 pytest 参数，例如 `bash scripts/test.sh test_project/test_assessment`。发布前运行不带参数的完整检查。
 
-在独立的子 Shell 中执行以下命令。全局 `--env-file .env.test` 让 Compose 为 PostgreSQL 和 Django 使用相同的测试配置。每次生成独立项目名，隔离容器、网络和测试卷。不要在已载入生产或开发数据库变量的 Shell 中运行测试。
+### 隔离与退出
+
+- 首次 `docker compose ps --all` 会检查 Docker Engine 是否可连接。连接失败时脚本直接退出。测试结束后再次执行，比较开发栈容器名称、ID、状态和健康情况。
+- 使用原开发环境执行。若启动时另传了 `-p`、`-f` 或 `--env-file`，用对应的 `COMPOSE_PROJECT_NAME`、`COMPOSE_FILE` 或 `COMPOSE_ENV_FILES` 指定原配置。不要在已加载生产变量的终端运行。
+- 测试库使用回环端口 `55432`，端口被占用时等待原任务结束。每次生成独立的 `nwuicu-test-<UUID>` 项目。测试命令固定传入 `--env-file .env.test` 和两份 Compose 文件，避免数据库和测试容器使用不同凭据。凭据异常时检查环境后重跑，保留旧卷。
+- 正常退出、测试失败或按 Ctrl+C 时，脚本只停止本次测试项目的 `db`，保留数据卷并复查开发栈。测试失败、清理失败或开发栈变化都会返回非零状态。无需执行 `docker compose down`。
+
+### 如何判断结果
+
+系统检查应无问题，迁移检查应报告 `No changes detected`，pytest 应无失败或错误。`settings.test` 清空 Telegram 凭据，`conftest.py` 模拟通知发送。
+
+查看 `SKIPPED` 的原因。常规容器以普通用户运行且不带 Docker CLI，[首次安装测试](../deploy/tests/test_first_install_guard.py)中的 root 用例和[镜像部署配置测试](../deploy/tests/test_registry_compose.py)可能跳过。其他跳过项需单独核对。
+
+### 部署专项检查
+
+改动部署流程时，可直接运行下面的命令。它先执行完整常规检查，再用两个临时容器补测上述用例。已经跑过完整检查时，可在末尾追加 `deploy/tests` 缩小常规检查范围。
+
+```bash
+bash scripts/test.sh --deploy-checks
+```
+
+仅在本地可信代码和 Linux Docker 环境中使用。两个补测容器都只读挂载源码，首个容器以 root 运行使用模拟命令的安装保护用例，第二个以普通用户只读挂载本机 Docker CLI 和 Compose 插件，执行配置解析。无需挂载 Docker 套接字。确认常规检查之后的两组补测均报告 `OK`，无额外跳过。
+
+[后端 CI](../.github/workflows/ci.yml) 还对变更文件执行 pre-commit，并单独测试和编译 Linux ZIP 传输服务。
+
+### 中断与恢复
+
+如果终端被强制关闭导致清理未执行，核对脚本打印的测试项目名，确认测试已结束后再手动停止该项目的数据库。
+
+```bash
+read -r -p '本次测试项目全名 ' project
+[[ "$project" =~ ^nwuicu-test-[0-9a-f-]{36}$ ]] &&
+  ENV_FILE=.env.test docker compose --env-file .env.test -p "$project" \
+    -f docker-compose.yaml -f docker-compose.test.yaml stop db
+```
+
+如果误影响了原本运行的开发数据库，先核对原开发项目名、配置和数据卷，使用原开发参数恢复。以下适用于默认开发栈。若环境和 `.env` 均未配置资料目录，先执行 `export RESOURCE_STORAGE_HOST_PATH="$PWD/resource-storage"`。原本已停止的开发栈保持停止。
 
 ```bash
 (
   set -eu
-  project="nwuicu-test-$(date +%Y%m%d%H%M%S)-$$-$RANDOM"
-  test_dc() {
-    docker compose --env-file .env.test -p "$project" \
-      -f docker-compose.yaml -f docker-compose.test.yaml "$@"
-  }
-  printf 'Test project %s\n' "$project"
-  trap 'test_dc stop db' EXIT
-  test_dc run --rm test
-  test_dc run --rm test python manage.py makemigrations --check --dry-run
-  test_dc run --rm test python manage.py check
+  docker compose up -d --wait --wait-timeout 90 db
+  docker compose ps --all
+  address=$(docker compose port web 8000)
+  status=$(curl -sS -o /dev/null -w '%{http_code}' "http://$address/api/user/csrf/")
+  printf 'HTTP %s\n' "$status"
+  test "$status" = 200
 )
 ```
 
-Pytest 应全部通过，迁移检查应报告 `No changes detected`，Django 系统检查应无问题。
-`settings.test` 清空 Telegram 凭据，`conftest.py` 模拟通知发送，测试无需真实通知账号。
-
-退出时只停止本次测试项目的 `db`，保留测试卷。再次运行开发环境检查命令，对比测试前后的服务状态。
-
-### 常见问题
-
-- 数据库认证失败时，检查全局 `--env-file`、同一组 Compose 文件和项目名。若测试卷使用了旧凭据，重新生成唯一项目名，保留旧卷。
-- 测试中断后如需手动停止测试数据库，使用输出的测试项目名和相同的 Compose 参数执行 `stop db`。禁止把测试覆盖文件用于开发项目。
-- 如果测试误改了正在运行的开发数据库，先确认原项目名、配置和数据卷，再用原开发参数恢复 `db`。以下示例适用于默认开发配置。
-
-```bash
-docker compose -f docker-compose.yaml up -d db
-docker compose -f docker-compose.yaml ps
-curl -fsS -o /dev/null -w 'HTTP %{http_code}\n' http://127.0.0.1:8000/api/user/csrf/
-```
-
-确认数据库健康，原先运行的服务恢复，开发接口返回 HTTP 200。若资料发布进程在数据库恢复后仍因连接失败而重启，检查日志并按需执行 `docker compose -f docker-compose.yaml restart resource-worker`。
+确认数据库为 `healthy`，原先运行的 `web`、`cron`、`resource-worker`、`archive-worker` 均恢复运行，CSRF 接口返回 HTTP 200。若某个进程仍反复重启，先查看该服务日志，按需单独重启该服务并复查。
