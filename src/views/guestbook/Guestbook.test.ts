@@ -113,6 +113,34 @@ beforeEach(() => {
 afterEach(() => { app?.unmount(); app = undefined; container.remove(); vi.restoreAllMocks() })
 
 describe('guestbook page flows', () => {
+  it('reads ten empty discussions in one request and shows the first reply without fetching an empty page', async () => {
+    session.userInfo.value = { id: 7 }
+    session.isLoggedIn.value = true
+    mockRead(async () => pageResponse(Array.from({ length: 10 }, (_, index) => entry(index + 1))))
+    const reply = entry(11, { root_id: 1, parent_id: 1, content: '<p>第一条回复</p>' })
+    vi.mocked(api.post).mockResolvedValueOnce({ status: 201, content: { entry: reply } } as never)
+    saveGuestbookDraft(7, 1, { content: reply.content, anonymous: false, updatedAt: '' })
+
+    await mountPage('/guestbook')
+    expect(api.get).toHaveBeenCalledOnce()
+    expect(container.querySelector('#guestbook-10')).not.toBeNull()
+    buttonWithText('回复').click()
+    await nextTick()
+    await vi.dynamicImportSettled()
+    await flush()
+    const editor = container.querySelector('textarea')!
+    expect(editor.value).toBe(reply.content)
+    expect(document.activeElement).toBe(editor)
+    editor.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flush()
+
+    expect(container.querySelector('#guestbook-11')?.textContent).toContain('第一条回复')
+    expect(container.querySelector('#guestbook-1')?.textContent).toContain('1 条回复')
+    expect(container.textContent).not.toContain('加载回复')
+    expect(api.get).toHaveBeenCalledOnce()
+    expect(loadGuestbookDraft(7, 1)).toBeNull()
+  })
+
   it('loads guestbook entries and replies, then changes pages without dropping other queries', async () => {
     const child = entry(2, { root_id: 1, parent_id: 1, content: '<p>留言回复</p>' })
     mockRead(async request => {
@@ -176,6 +204,8 @@ describe('guestbook page flows', () => {
       ? pageResponse([entry(request.query?.page === 2 ? 11 : 1)], 20, 2, request.query?.page ?? 1)
       : defaultRead(request))
     const router = await mountPage('/guestbook?compose=1&page=2&source=profile')
+    await vi.dynamicImportSettled()
+    await flush()
     const dialog = container.querySelector('[role="dialog"]')!
     expect(dialog).not.toBeNull()
     expect(router.currentRoute.value.query).toEqual({ page: '2', source: 'profile' })
@@ -228,6 +258,8 @@ describe('guestbook page flows', () => {
     session.isLoggedIn.value = true
     mockRead(async request => request.url === '/api/announcements/' ? pageResponse([]) : defaultRead(request))
     const router = await mountPage('/guestbook?compose=1&source=profile')
+    await vi.dynamicImportSettled()
+    await flush()
     expect(container.querySelector('[role="dialog"]')).not.toBeNull()
 
     await router.push('/announcements?source=profile')

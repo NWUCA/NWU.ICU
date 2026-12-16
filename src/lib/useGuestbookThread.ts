@@ -8,7 +8,11 @@ export function createGuestbookThread(fetchReplies: (id: number, page: number) =
   const entries = reactive<Record<number, GuestbookEntry>>({})
   const branches = reactive<Record<number, Branch>>({})
   const branch = (id: number): Branch => {
-    if (!branches[id]) branches[id] = { ids: [], page: 0, maxPage: 1, loading: false, expanded: false, collapsed: false }
+    if (!branches[id]) {
+      // A known leaf is complete, even when its first reply is appended locally.
+      const maxPage = entries[id]?.children_count === 0 ? 0 : 1
+      branches[id] = { ids: [], page: 0, maxPage, loading: false, expanded: false, collapsed: false }
+    }
     return branches[id]
   }
   let generation = 0
@@ -39,7 +43,12 @@ export function createGuestbookThread(fetchReplies: (id: number, page: number) =
   }
   const reveal = (path: GuestbookEntry[]) => {
     for (const entry of path) attach(entry)
-    for (const entry of path) if (entry.parent_id !== null) branch(entry.parent_id).expanded = true
+    for (const entry of path) {
+      if (entry.parent_id !== null) branch(entry.parent_id).expanded = true
+      // A newer context can reveal siblings of a reply on a previously empty branch.
+      const state = branches[entry.id]
+      if (state?.maxPage === 0 && entry.children_count > state.ids.length) state.maxPage = 1
+    }
   }
   const load = async (id: number) => {
     const state = branch(id)

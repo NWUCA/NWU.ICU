@@ -55,6 +55,17 @@ describe('guestbook discussion state', () => {
     expect(thread.branch(12).expanded).toBe(true)
   })
 
+  it('allows loading newly discovered siblings when the original discussion had no replies', async () => {
+    const thread = createGuestbookThread(async () => ({ results: [entry(2), entry(3)], max_page: 1 }))
+    thread.reset(entry(1, null))
+    await thread.loadAll(1)
+    expect(thread.branch(1).ids).toEqual([])
+    thread.reveal([{ ...entry(1, null), children_count: 2 }, entry(3)])
+    expect(thread.branch(1).ids).toEqual([3])
+    await thread.load(1)
+    expect(thread.branch(1).ids).toEqual([2, 3])
+  })
+
   it('retains loaded children, collapsed state, and newly posted replies across pagination', async () => {
     const thread = createGuestbookThread(async () => ({ results: [entry(2), entry(3)], max_page: 1 }))
     thread.reset({ ...entry(1, null), children_count: 1, reply_count: 1 })
@@ -72,7 +83,7 @@ describe('guestbook discussion state', () => {
   it('ignores in-flight results from a previous discussion', async () => {
     let resolve!: (value: { results: GuestbookEntry[]; max_page: number }) => void
     const thread = createGuestbookThread(() => new Promise(done => { resolve = done }))
-    thread.reset(entry(1, null))
+    thread.reset({ ...entry(1, null), children_count: 1 })
     const pending = thread.load(1)
     thread.reset(entry(50, null))
     resolve({ results: [entry(2)], max_page: 1 })

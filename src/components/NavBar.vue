@@ -59,8 +59,9 @@
   </header>
   
   <!-- Modals -->  
-  <LoginModal 
-    :isOpen="showLoginPopup" 
+  <LoginModal
+    v-if="showLoginPopup"
+    :isOpen="showLoginPopup"
     @close="showLoginPopup = false"
     @loginSuccess="handleLoginSuccess"
   />
@@ -70,7 +71,7 @@
 
 <script setup lang="ts">
 import { siteConfig } from '@/lib/siteConfig'
-import { computed, ref, onMounted, onUnmounted } from 'vue'
+import { computed, defineAsyncComponent, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useUser } from '@/lib/useUser'
 import { useShadcnToast } from '@/lib/useShadcnToast'
@@ -83,8 +84,9 @@ import NavMenu from '@/components/navbar/NavMenu.vue'
 import ActionButtons from '@/components/navbar/ActionButtons.vue'
 import UserMenu from '@/components/navbar/UserMenu.vue'
 import MobileMenu from '@/components/navbar/MobileMenu.vue'
-import LoginModal from '@/components/navbar/LoginModal.vue'
-import SearchModal from '@/components/search/SearchModal.vue'
+
+const LoginModal = defineAsyncComponent(() => import('@/components/navbar/LoginModal.vue'))
+const SearchModal = defineAsyncComponent(() => import('@/components/search/SearchModal.vue'))
 
 type UserProfile = APILogin['response']
 const route = useRoute()
@@ -97,12 +99,6 @@ const { isLoggedIn, logout, userInfo, isLoading, fetchUserInfo } = useUser()
 // Modal states
 const showLoginPopup = ref(false)
 const showSearchModal = ref(false)
-
-// Responsive design
-const pageWidth = ref(window.innerWidth)
-const onPageWidthUpdate = () => {
-  pageWidth.value = window.innerWidth
-}
 
 // Event handlers
 const handleLoginSuccess = async (data: UserProfile) => {
@@ -166,15 +162,6 @@ const menuOptions = [
     path: '/about',
   },
 ]
-
-// Event listeners for responsive design
-onMounted(() => {
-  window.addEventListener('resize', onPageWidthUpdate)
-})
-
-onUnmounted(() => {
-  window.removeEventListener('resize', onPageWidthUpdate)
-})
 </script>
 
 <style scoped>

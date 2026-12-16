@@ -126,7 +126,7 @@ describe('announcement page flows', () => {
     const router = await mountPage('/blog/91')
     expect(router.currentRoute.value.name).toBe('announcementDetail')
     expect(api.get).toHaveBeenCalledWith({ url: '/api/announcements/:id/', params: { id: 91 } })
-    expect(api.get).toHaveBeenCalledWith(expect.objectContaining({ url: '/api/announcements/:id/replies/', params: { id: 91 } }))
+    expect(api.get).toHaveBeenCalledOnce()
     expect(container.querySelector('#guestbook-91')?.textContent).toContain('公告正文 91')
     const back = [...container.querySelectorAll('a')].find(link => link.textContent?.includes('返回公告栏'))!
     expect(back.getAttribute('href')).toBe('/announcements')

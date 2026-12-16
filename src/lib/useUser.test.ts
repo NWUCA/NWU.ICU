@@ -30,9 +30,49 @@ afterEach(() => {
   app?.unmount(); app = undefined
   container?.remove(); container = undefined
   useUser(false).logout()
+  vi.restoreAllMocks()
 })
 
 describe('shared unread counts', () => {
+  it('skips the unread endpoint until a profile confirms a signed-in user', async () => {
+    useUser(false).logout()
+    const pending = deferred()
+    vi.mocked(api.get).mockReturnValueOnce(pending.promise)
+    const request = useUser(false).fetchUserInfo()
+    expect(api.get).toHaveBeenCalledExactlyOnceWith({ url: '/api/user/profile/' })
+    pending.resolve({ status: 401 } as never)
+    await request
+    expect(api.get).toHaveBeenCalledOnce()
+  })
+
+  it('combines overlapping background refreshes but allows an explicit read refresh', async () => {
+    const counts = deferred()
+    vi.mocked(api.get).mockReturnValueOnce(counts.promise).mockResolvedValueOnce(response(0))
+    const { fetchUnreadCount } = useUser(false)
+    const pending = fetchUnreadCount({ background: true })
+    await fetchUnreadCount({ background: true })
+    expect(api.get).toHaveBeenCalledOnce()
+    counts.resolve(response(2))
+    await pending
+    await fetchUnreadCount({ background: true })
+    expect(api.get).toHaveBeenCalledOnce()
+    await fetchUnreadCount()
+    expect(api.get).toHaveBeenCalledTimes(2)
+    expect(useUser(false).userInfo.value?.unread.total).toBe(0)
+  })
+
+  it('defers counts for a hidden tab and refreshes after it becomes visible', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 200, content: profile } as never)
+      .mockResolvedValueOnce(response(3))
+    const user = useUser(false)
+    await user.fetchUserInfo()
+    expect(api.get).toHaveBeenCalledExactlyOnceWith({ url: '/api/user/profile/' })
+    hidden.mockReturnValue(false)
+    await user.fetchUnreadCount({ background: true })
+    expect(user.userInfo.value?.unread.total).toBe(3)
+  })
+
   it.each([503, 403])('retains identity when the profile returns %s', async status => {
     vi.mocked(api.get).mockResolvedValue({ status } as never)
     await useUser(false).fetchUserInfo()
@@ -118,16 +158,17 @@ describe('shared unread counts', () => {
   })
 
   it('keeps a newer read refresh when a slower profile refresh finishes', async () => {
-    const profileResponse = deferred(), oldUnread = deferred(), latestUnread = deferred()
+    const profileResponse = deferred(), latestUnread = deferred()
+    useUser(false).login({ ...profile, unread: unread(7) })
     vi.mocked(api.get)
       .mockReturnValueOnce(profileResponse.promise)
-      .mockReturnValueOnce(oldUnread.promise)
       .mockReturnValueOnce(latestUnread.promise)
     const profileRequest = useUser(false).fetchUserInfo()
     const latestRequest = useUser(false).fetchUnreadCount()
-    profileResponse.resolve({ status: 200, content: profile } as never)
-    oldUnread.resolve(response(7)); await profileRequest
     latestUnread.resolve(response(0)); await latestRequest
+    profileResponse.resolve({ status: 200, content: profile } as never)
+    await profileRequest
+    expect(api.get).toHaveBeenCalledTimes(2)
     expect(useUser(false).userInfo.value?.unread.total).toBe(0)
   })
 

@@ -48,9 +48,10 @@
 import { ThumbsUp, MessageSquare, Users, Bell, PanelLeftClose, PanelLeftOpen } from 'lucide-vue-next'
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
 import LoadError from '@/components/common/LoadError.vue'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useUser } from '@/lib/useUser'
+import { useVisiblePolling } from '@/lib/useVisiblePolling'
 
 const { isLoggedIn, isLoading, userInfo, fetchUnreadCount, profileError, fetchUserInfo } = useUser()
 const route = useRoute()
@@ -64,19 +65,15 @@ const navLinks = [
   { to: '/message/likes', icon: ThumbsUp, text: '收到的赞', name: 'like' },
   { to: '/message/system', icon: Bell, text: '系统通知', name: 'system' },
 ] as const
-let intervalId: ReturnType<typeof setInterval> | undefined
-let active = true
+// The profile request supplies the first count when authentication finishes.
 let isPollingUnread = false
-const pollUnreadCount = async () => {
-  if (!active || !isLoggedIn.value || isPollingUnread) return
+useVisiblePolling(async () => {
+  if (!isLoggedIn.value || isPollingUnread) return
   isPollingUnread = true
-  try { await fetchUnreadCount() }
+  try { await fetchUnreadCount({ background: true }) }
   finally { isPollingUnread = false }
-}
-watch(isLoggedIn, loggedIn => { if (loggedIn) void pollUnreadCount() }, { immediate: true })
+}, 15_000)
 onMounted(() => {
   if (window.innerWidth < 768) isSidebarOpen.value = false
-  intervalId = setInterval(pollUnreadCount, 3000)
 })
-onUnmounted(() => { active = false; clearInterval(intervalId) })
 </script>

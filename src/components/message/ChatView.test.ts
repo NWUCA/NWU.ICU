@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref, type App, type Ref } from 'vue'
 import ChatView from './ChatView.vue'
+import * as messageCursor from '@/lib/messageCursor'
 import type { APIUserMessageDetail, APIUserMessageList } from '@/types/api/messages/inbox'
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), error: vi.fn() }))
@@ -81,6 +82,70 @@ afterEach(() => {
 })
 
 describe('conversation identity and asynchronous requests', () => {
+  it('waits until visible to open a conversation and leaves an idle history untouched', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    mocks.get.mockResolvedValueOnce(detail()).mockResolvedValue(detail([]))
+    await mount()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(mocks.get).not.toHaveBeenCalled()
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flush()
+    expect(mocks.get).toHaveBeenCalledOnce()
+    expect(read).toHaveBeenCalledOnce()
+    const merge = vi.spyOn(messageCursor, 'mergeByMessageId')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+    expect(merge).not.toHaveBeenCalled()
+    expect(read).toHaveBeenCalledOnce()
+    expect(container.textContent).toContain('message 10')
+  })
+
+  it('does not read or advance a hidden conversation and catches up on return', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const inFlight = deferred<ReturnType<typeof detail>>()
+    mocks.get.mockResolvedValueOnce(detail()).mockReturnValueOnce(inFlight.promise)
+      .mockResolvedValueOnce(detail([item(11), item(12)]))
+    await mount()
+    await vi.advanceTimersByTimeAsync(5000)
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    inFlight.resolve(detail([item(11)], true))
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+    expect(read).toHaveBeenCalledOnce()
+    expect(container.textContent).not.toContain('message 11')
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flush()
+    expect(mocks.get).toHaveBeenCalledTimes(3)
+    expect(mocks.get).toHaveBeenLastCalledWith({ url: '/api/message/user/:id', params: { id: 2 }, query: { after_id: 10 } })
+    expect(container.textContent).toContain('message 11')
+    expect(container.textContent).toContain('message 12')
+    expect(mocks.post).toHaveBeenLastCalledWith({ url: '/api/message/user/:id/read/', params: { id: 2 }, query: { through_message_id: 12 } })
+  })
+
+  it('does not overlap slow initialization and retries a hidden first page on return', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const initial = deferred<ReturnType<typeof detail>>()
+    mocks.get.mockReturnValueOnce(initial.promise).mockResolvedValueOnce(detail([item(11)]))
+    await mount()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(mocks.get).toHaveBeenCalledOnce()
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    initial.resolve(detail())
+    await flush()
+    expect(mocks.post).not.toHaveBeenCalled()
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flush()
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+    expect(mocks.get).toHaveBeenLastCalledWith({ url: '/api/message/user/:id', params: { id: 2 }, query: {} })
+    expect(container.textContent).toContain('message 11')
+    expect(mocks.post).toHaveBeenCalledOnce()
+  })
+
   it('shows an actionable error instead of an empty conversation when initial loading fails', async () => {
     mocks.get.mockRejectedValueOnce(new Error('offline'))
     await mount()

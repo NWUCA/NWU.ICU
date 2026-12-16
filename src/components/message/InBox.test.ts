@@ -52,9 +52,31 @@ afterEach(() => {
   app = undefined
   container.remove()
   vi.useRealTimers()
+  vi.restoreAllMocks()
 })
 
 describe('inbox conversation refresh', () => {
+  it('polls every 15 seconds while visible, resumes once and cleans up on unmount', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    await mount()
+    await vi.advanceTimersByTimeAsync(14_999)
+    expect(mocks.get).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flush()
+    expect(mocks.get).toHaveBeenCalledTimes(3)
+    app!.unmount()
+    app = undefined
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(mocks.get).toHaveBeenCalledTimes(3)
+  })
+
   it('updates the target on query navigation, ignores old profile responses and handles close/back', async () => {
     const router = await mount()
     let finishOld!: (value: unknown) => void
@@ -98,7 +120,7 @@ describe('inbox conversation refresh', () => {
     await flush()
     let finish!: (result: ReturnType<typeof list>) => void
     mocks.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    await vi.advanceTimersByTimeAsync(5000)
+    await vi.advanceTimersByTimeAsync(15_000)
     rows()[1].click()
     await flush()
     finish(list(' refreshed'))

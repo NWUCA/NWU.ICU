@@ -57,6 +57,7 @@ afterEach(() => {
   container.remove()
   document.body.style.overflow = originalBodyOverflow
   vi.useRealTimers()
+  vi.restoreAllMocks()
 })
 
 describe('message layout authentication refresh', () => {
@@ -64,11 +65,34 @@ describe('message layout authentication refresh', () => {
     let finish!: () => void
     mocks.fetchUnreadCount.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
     await mountLayout()
-    await vi.advanceTimersByTimeAsync(9000)
+    await vi.advanceTimersByTimeAsync(30_000)
     expect(mocks.fetchUnreadCount).toHaveBeenCalledOnce()
     finish(); await Promise.resolve()
-    await vi.advanceTimersByTimeAsync(3000)
+    await vi.advanceTimersByTimeAsync(15_000)
     expect(mocks.fetchUnreadCount).toHaveBeenCalledTimes(2)
+  })
+
+  it('stops unread polling in hidden tabs and resumes only once per return', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    await mountLayout()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(mocks.fetchUnreadCount).not.toHaveBeenCalled()
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await nextTick()
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(mocks.fetchUnreadCount).toHaveBeenCalledOnce()
+    expect(mocks.fetchUnreadCount).toHaveBeenCalledWith({ background: true })
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(mocks.fetchUnreadCount).toHaveBeenCalledOnce()
+    app!.unmount()
+    app = undefined
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(mocks.fetchUnreadCount).toHaveBeenCalledOnce()
   })
 
   it('uses shared unread counts and polls without an extra local count', async () => {
@@ -78,7 +102,9 @@ describe('message layout authentication refresh', () => {
     await nextTick()
     expect(container.querySelectorAll('nav a')[3]?.textContent).toContain('4')
     expect(mocks.fetchUnreadCount).toHaveBeenCalledOnce()
-    await vi.advanceTimersByTimeAsync(3000)
+    await vi.advanceTimersByTimeAsync(14_999)
+    expect(mocks.fetchUnreadCount).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
     expect(mocks.fetchUnreadCount).toHaveBeenCalledTimes(2)
 
     mocks.userInfo.value = { unread: { unread: { user: 0, reply: 0, like: 0, system: 0 } } }
@@ -117,7 +143,7 @@ describe('message layout authentication refresh', () => {
     expect(container.textContent).not.toContain('需要登录')
   })
 
-  it('starts unread refresh when authentication succeeds and skips polls after logout', async () => {
+  it('lets login supply the first count and skips polls after logout', async () => {
     mocks.isLoggedIn.value = false
     mocks.isLoading.value = true
     await mountLayout()
@@ -125,12 +151,14 @@ describe('message layout authentication refresh', () => {
     mocks.isLoggedIn.value = true
     mocks.isLoading.value = false
     await nextTick()
+    expect(mocks.fetchUnreadCount).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(15_000)
     expect(mocks.fetchUnreadCount).toHaveBeenCalledOnce()
     expect(container.querySelector('[data-message-shell]')).not.toBeNull()
 
     mocks.isLoggedIn.value = false
     await nextTick()
-    await vi.advanceTimersByTimeAsync(6000)
+    await vi.advanceTimersByTimeAsync(30_000)
     expect(mocks.fetchUnreadCount).toHaveBeenCalledOnce()
     expect(container.querySelector('[data-message-shell]')).toBeNull()
   })
@@ -141,7 +169,7 @@ describe('message layout authentication refresh', () => {
     const login = container.querySelector<HTMLAnchorElement>('a[href^="/login"]')!
     expect(login).not.toBeNull()
     expect(container.querySelector('[data-message-shell]')).toBeNull()
-    await vi.advanceTimersByTimeAsync(6000)
+    await vi.advanceTimersByTimeAsync(30_000)
     expect(mocks.fetchUnreadCount).not.toHaveBeenCalled()
 
     await new Promise<void>(resolve => {

@@ -108,12 +108,13 @@
 <script setup lang="ts">
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
 import LoadError from '@/components/common/LoadError.vue'
-import { ref, reactive, watch, onMounted, nextTick, useTemplateRef, computed, onUnmounted } from 'vue'
+import { ref, reactive, watch, nextTick, useTemplateRef, computed, onUnmounted } from 'vue'
 import { useDebounceFn } from '@vueuse/core'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { api } from '@/lib/requests'
 import { APIUserMessageDetail, APIUserMessageList } from '@/types/api/messages/inbox'
 import { useUser } from '@/lib/useUser'
+import { useVisiblePolling } from '@/lib/useVisiblePolling'
 import { ArrowLeft, Send, Loader2, Clock, CalendarIcon, InboxIcon } from 'lucide-vue-next'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import Time from '@/components/tinyComponents/Time.vue'
@@ -138,7 +139,6 @@ const newMessage = computed({
   set: (content: string) => drafts.set(props.chatTarget.chatter.id, content),
 })
 const messageContainer = useTemplateRef('messageContainer')
-const fetchInterval = ref<number | null>(null)
 const isSending = computed(() => sending.has(props.chatTarget.chatter.id))
 const isLoadingMore = ref(false)
 const hasMoreMessages = ref(true)
@@ -156,6 +156,7 @@ const isCurrent = (context: ConversationContext) => active
   && context.generation === conversationGeneration
 
 const mergeMessages = (items: APIUserMessageDetail['response']['results']) => {
+  if (!items.length) return
   messageList.value = mergeByMessageId(messageList.value, items)
 }
 
@@ -175,6 +176,8 @@ const markRead = async (context: ConversationContext, throughMessageId: number) 
 }
 
 const loadInitMessages = async (context: ConversationContext) => {
+  if (isFetchingNew.value) return
+  isFetchingNew.value = true
   isLoading.value = true
   loadError.value = ''
   try {
@@ -183,7 +186,8 @@ const loadInitMessages = async (context: ConversationContext) => {
       params: { id: context.id },
       query: {},
     })
-    if (!isCurrent(context)) return
+    // If hidden during the request, leave the first page pending until visible.
+    if (!isCurrent(context) || document.hidden) return
     if (isMissingConversation(resp)) {
       // Opening a profile's message link before either user has sent a message is an empty chat.
       hasMoreMessages.value = false
@@ -206,11 +210,14 @@ const loadInitMessages = async (context: ConversationContext) => {
       throw new Error('Failed to fetch messages')
     }
   } catch (e) {
-    if (!isCurrent(context)) return
+    if (!isCurrent(context) || document.hidden) return
     loadError.value = '消息加载失败，请重试'
     console.error('Error fetching messages:', e)
   } finally {
-    if (isCurrent(context)) isLoading.value = false
+    if (isCurrent(context)) {
+      isFetchingNew.value = false
+      if (!document.hidden) isLoading.value = false
+    }
   }
 }
 
@@ -252,7 +259,7 @@ const fetchOldMessage = async () => {
 }
 
 const loadOnScroll = useDebounceFn((context: ConversationContext) => {
-  if (!isCurrent(context) || !messageContainer.value) return
+  if (!isCurrent(context) || document.hidden || !messageContainer.value) return
   
   // If scrolled to top (with a threshold), load older messages
   if (messageContainer.value.scrollTop < 100 && hasMoreMessages.value) {
@@ -285,7 +292,7 @@ const fetchNewMessages = async () => {
       hasMoreMessages.value = response.content.has_more
     } else {
       const drained = await drainAfterCursor(initialCursor, async afterId => {
-        if (!isCurrent(context)) throw new Error('Conversation changed')
+        if (!isCurrent(context) || document.hidden) throw new Error('Conversation inactive')
         const response = await api.get({
           url: '/api/message/user/:id',
           params: { id: context.id },
@@ -298,7 +305,8 @@ const fetchNewMessages = async () => {
       incoming = drained.results
       cursor = drained.cursor
     }
-    if (!isCurrent(context)) return
+    // Keep the cursor unchanged so a background response is read on return.
+    if (!isCurrent(context) || document.hidden) return
     mergeMessages(incoming)
     afterCursor.value = cursor
     if (cursor > initialCursor) {
@@ -308,7 +316,7 @@ const fetchNewMessages = async () => {
       await markRead(context, cursor)
     }
   } catch (e) {
-    if (isCurrent(context)) console.error('Error fetching new messages:', e)
+    if (isCurrent(context) && !document.hidden) console.error('Error fetching new messages:', e)
   } finally {
     if (isCurrent(context)) isFetchingNew.value = false
   }
@@ -404,20 +412,18 @@ watch(
     isLoadingMore.value = false
     isFetchingNew.value = false
     afterCursor.value = 0
-    void loadInitMessages(currentContext())
+    if (!document.hidden) void loadInitMessages(currentContext())
   },
-  { immediate: true, flush: 'sync' },
+  { flush: 'sync' },
 )
 
-onMounted(() => {
-  fetchInterval.value = setInterval(fetchNewMessages, 5000) as unknown as number
-})
+useVisiblePolling(() => {
+  if (isLoading.value) return loadInitMessages(currentContext())
+  return fetchNewMessages()
+}, 5000)
 
 onUnmounted(() => {
   active = false
   conversationGeneration += 1
-  if (fetchInterval.value) {
-    clearInterval(fetchInterval.value)
-  }
 })
 </script>

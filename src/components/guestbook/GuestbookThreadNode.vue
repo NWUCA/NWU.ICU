@@ -42,15 +42,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, defineAsyncComponent } from 'vue'
 import { CirclePlus } from 'lucide-vue-next'
 import GuestbookEntryCard from './GuestbookEntryCard.vue'
-import GuestbookReplyComposer from './GuestbookReplyComposer.vue'
 import Time from '@/components/tinyComponents/Time.vue'
 import type { GuestbookThread } from '@/lib/useGuestbookThread'
 import type { DiscussionBoard, GuestbookEntry, APIReportGuestbook } from '@/types/api/guestbook'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 
+const GuestbookReplyComposer = defineAsyncComponent(() => import('./GuestbookReplyComposer.vue'))
 defineOptions({ name: 'GuestbookThreadNode' })
 const props = withDefaults(defineProps<{
   entryId: number

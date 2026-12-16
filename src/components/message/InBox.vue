@@ -51,10 +51,11 @@
 </template>
 <script setup lang="ts">
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
-import { ref, watch, onMounted, computed, onUnmounted } from 'vue'
+import { ref, watch, computed, onUnmounted } from 'vue'
 import ChatView from './ChatView.vue'
 import { api } from '@/lib/requests'
 import { useShadcnToast } from '@/lib/useShadcnToast'
+import { useVisiblePolling } from '@/lib/useVisiblePolling'
 import { useRoute, useRouter } from 'vue-router'
 import { APIUserMessageList } from '@/types/api/messages/inbox'
 import { RefreshCw, MessageSquare, ChevronLeft, ChevronRight } from 'lucide-vue-next'
@@ -102,6 +103,7 @@ const fetchMessages = async (page: number = 1) => {
     loadError.value = '获取消息失败，请重试'
   } finally {
     isFetchingMessages.value = false
+    if (active) loading.value = false
   }
 }
 
@@ -157,8 +159,6 @@ const finalMessages = computed(() => {
   return result
 })
 
-const fetchInterval = ref<number | null>(null)
-
 watch(() => route.query.talkTo, async (target, _oldTarget, onCleanup) => {
   let current = true
   onCleanup(() => { current = false })
@@ -189,17 +189,6 @@ watch(() => route.query.talkTo, async (target, _oldTarget, onCleanup) => {
   }
 }, { immediate: true })
 
-onMounted(async () => {
-  await fetchMessages()
-  if (!active) return
-  loading.value = false
-  fetchInterval.value = setInterval(() => fetchMessages(currentPage.value), 5000) as unknown as number
-})
-
-onUnmounted(() => {
-  active = false
-  if (fetchInterval.value) {
-    clearInterval(fetchInterval.value)
-  }
-})
+useVisiblePolling(() => fetchMessages(currentPage.value), 15_000)
+onUnmounted(() => { active = false })
 </script>
