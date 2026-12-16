@@ -232,4 +232,4 @@ dc ps
 
 ## 反馈与贡献
 
-使用问题可在站内留言板反馈，代码问题和改进建议可提交 issue 或 PR。参与开发前请阅读[测试要求](docs/testing.md)。
+使用问题可在站内留言板反馈，代码问题和改进建议可提交 issue 或 PR。参与开发前请阅读[测试要求](docs/testing.md)，并安装[提交前隐私检查](docs/privacy-check.md)。
