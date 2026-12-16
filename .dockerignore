@@ -48,4 +48,5 @@ server-backups
 **/*.dump.*
 **/*.sql
 **/*.sql.*
+**/*.zip
 **/*.md
