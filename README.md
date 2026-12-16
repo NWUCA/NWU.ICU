@@ -76,4 +76,4 @@ gateway 用 `resource-reader` 从只读挂载 `/srv/resources` 发送已授权�
 
 ## 反馈与贡献
 
-使用问题可在站内留言板反馈，代码问题和改进建议可提交 issue 或 PR。
+使用问题可在站内留言板反馈，代码问题和改进建议可提交 issue 或 PR。参与开发前请安装[提交前隐私检查](docs/privacy-check.md)。

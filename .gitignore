@@ -18,10 +18,42 @@ coverage
 *.local.md
 /deployment-records/
 /server-backups/
+
+# Local credentials and deployment files, including release-images.env and site-bootstrap.env
+.npmrc
+.npmrc.*
+!.npmrc.example
+.ssh/
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+id_ecdsa_sk
+id_ed25519_sk
+*.key
+*.pem
+*.ppk
+*.p12
+*.pfx
+.pgpass
+docker-compose.server.yaml
+docker-compose.server.yml
+.env
 *.env
-*.dump
+*.env.*
 .env.*
+!*.env.example
+!*.env.sample
 !.env.*.example
+
+# Database exports and compressed copies
+*.sqlite3
+*.backup
+*.backup.*
+*.dump
+*.dump.*
+*.sql
+*.sql.*
 
 /cypress/videos/
 /cypress/screenshots/
@@ -38,8 +70,6 @@ coverage
 
 *.tsbuildinfo
 
-# For private npm
-.npmrc
 .aider*
 
 # windsurf rules

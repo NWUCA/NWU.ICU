@@ -25,6 +25,10 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+      - name: Check tracked files for private data
+        run: |
+          python3 scripts/check_privacy.py --all
+          python3 scripts/check_privacy_test.py
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
