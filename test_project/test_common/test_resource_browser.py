@@ -302,10 +302,13 @@ class ResourceBrowserTests(TestCase):
             )
             self.addCleanup(self.close_response, response)
             self.assertEqual(response.status_code, 206)
+            self.assertEqual(response['Cache-Control'], 'private, no-store')
             self.assertEqual(b''.join(response.streaming_content), b'2345')
 
             wrong_mode = {**query, 'inline': '1'}
-            rejected = ResourceFileView.as_view()(self.factory.get(parsed.path, wrong_mode))
+            rejected = ResourceFileView.as_view()(
+                self.factory.get(parsed.path, wrong_mode, HTTP_IF_NONE_MATCH=response['ETag'])
+            )
             self.assertEqual(rejected.status_code, 429)
             self.assertEqual(rejected.data['contents']['captcha_scope'], 'resource_download')
 
@@ -328,7 +331,9 @@ class ResourceBrowserTests(TestCase):
                     self.factory.post('/api/resources/file/authorize/', {'path': path}, format='json')
                 )
             url = auth.data['contents']['url']
-            response = ResourceFileView.as_view()(self.factory.get(url, HTTP_RANGE='bytes=1-'))
+            response = ResourceFileView.as_view()(
+                self.factory.get(url, HTTP_RANGE='bytes=1-', HTTP_IF_NONE_MATCH='*')
+            )
             self.assertEqual(response.status_code, 403)
             self.assertEqual(response.data['errors'][0]['err_code'], 'download_ticket_expired')
             self.assertNotIn('Retry-After', response)
@@ -462,6 +467,49 @@ class ResourceBrowserTests(TestCase):
                 self.assertEqual(b''.join(response.streaming_content), expected)
                 self.assertEqual(int(response['Content-Length']), len(expected))
 
+    def test_public_revalidation_precedes_range_handoff_and_download_statistics(self):
+        initial = self.download(inline='1')
+        etag, modified = initial['ETag'], initial['Last-Modified']
+        old_date = 'Thu, 01 Jan 1970 00:00:01 GMT'
+        self.assertEqual(initial['Cache-Control'], 'private, no-cache')
+        for accel in (False, True):
+            with self.subTest(accel=accel), override_settings(RESOURCE_DOWNLOAD_X_ACCEL=accel):
+                for headers in (
+                    {'HTTP_IF_NONE_MATCH': etag},
+                    {'HTTP_IF_MODIFIED_SINCE': modified},
+                    {'HTTP_IF_NONE_MATCH': '"old", W/' + etag, 'HTTP_RANGE': 'bytes=999-'},
+                    {'HTTP_IF_NONE_MATCH': '*', 'HTTP_RANGE': 'bytes=2-5'},
+                    {'HTTP_IF_NONE_MATCH': etag, 'HTTP_IF_MODIFIED_SINCE': modified},
+                    {'HTTP_IF_NONE_MATCH': etag, 'HTTP_IF_MODIFIED_SINCE': old_date},
+                ):
+                    with self.subTest(headers=headers), patch(
+                        'common.file.resource_browser.record_download'
+                    ) as record:
+                        response = self.download(**headers)
+                        self.assertEqual(response.status_code, 304)
+                        self.assertEqual(response.content, b'')
+                        for name in ('Cache-Control', 'ETag', 'Last-Modified'):
+                            self.assertEqual(response[name], initial[name])
+                        for name in ('X-Accel-Redirect', 'Content-Range', 'X-NWU-Download-Trace'):
+                            self.assertNotIn(name, response)
+                        record.assert_not_called()
+
+    def test_stale_etag_overrides_matching_date_and_keeps_if_range_semantics(self):
+        initial = self.download()
+        headers = {'HTTP_IF_NONE_MATCH': '"old"', 'HTTP_IF_MODIFIED_SINCE': initial['Last-Modified']}
+        self.assertEqual(self.download(**headers).status_code, 200)
+        for validator in (initial['ETag'], initial['Last-Modified']):
+            part = self.download(HTTP_RANGE='bytes=2-5', HTTP_IF_RANGE=validator, **headers)
+            self.assertEqual(part.status_code, 206)
+            self.assertEqual(part['Cache-Control'], 'private, no-cache')
+            self.assertEqual(b''.join(part.streaming_content), b'2345')
+        full = self.download(HTTP_RANGE='bytes=2-5', HTTP_IF_RANGE='"old"', **headers)
+        self.assertEqual(full.status_code, 200)
+        self.assertEqual(b''.join(full.streaming_content), b'0123456789')
+        invalid = self.download(HTTP_RANGE='bytes=99-', **headers)
+        self.assertEqual(invalid.status_code, 416)
+        self.assertEqual(invalid['Cache-Control'], 'private, no-store')
+
     def test_invalid_ranges(self):
         for requested in ['bytes=100-', 'bytes=-0', 'bytes=7-2', 'bytes=1-2,4-5', 'bad', 'bytes=-']:
             with self.subTest(range=requested):
@@ -487,8 +535,9 @@ class ResourceBrowserTests(TestCase):
         self.assertEqual(invalid.status_code, 416)
         self.assertNotIn('X-Accel-Redirect', invalid)
         ResourceAccessRule.objects.create(path='/课程.2026', mode='admin')
-        denied = self.download(path)
+        denied = self.download(path, HTTP_IF_NONE_MATCH=response['ETag'])
         self.assertEqual(denied.status_code, 404)
+        self.assertEqual(denied['Cache-Control'], 'private, no-store')
         self.assertNotIn('X-Accel-Redirect', denied)
 
     def test_preview_is_allowlisted(self):

@@ -77,11 +77,6 @@ class LegacyResourceRedirectView(APIView):
 
 
 class LegacyResourceFileView(ResourceFileView):
-    def finalize_response(self, request, response, *args, **kwargs):
-        response = super().finalize_response(request, response, *args, **kwargs)
-        response['Cache-Control'] = 'private, no-store'
-        return response
-
     def check_download_access(self, request, path, inline):
         # Old clients cannot POST to authorize first. Apply the same quota/captcha
         # policy here, after inherited disk and ACL checks, on every request.

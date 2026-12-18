@@ -139,6 +139,18 @@ class LegacyResourceTests(TestCase):
         mounted = self.redirect('/d/local' + old)
         self.assertEqual(direct['Location'], mounted['Location'])
 
+    def test_public_legacy_head_and_preview_revalidate_without_opening_a_transfer(self):
+        url = '/api/resources/file/legacy/?' + urlencode({'path': self.path, 'inline': '1'})
+        first = self.client.head(url)
+        self.assertEqual(first['Cache-Control'], 'private, no-cache')
+        for method in (self.client.get, self.client.head):
+            result = method(url, HTTP_IF_NONE_MATCH=first['ETag'])
+            self.assertEqual(result.status_code, 304)
+            self.assertEqual(result.content, b'')
+            self.assertEqual(result['Cache-Control'], 'private, no-cache')
+            self.assertEqual(result['ETag'], first['ETag'])
+            self.assertEqual(result['Last-Modified'], first['Last-Modified'])
+
     def test_historical_college_file_links_reach_bytes_in_one_hop(self):
         # Fixed migration contract, independent of the production JSON: removing
         # an alias must fail this regression instead of silently shrinking it.
@@ -238,11 +250,15 @@ class LegacyResourceTests(TestCase):
         old = '/【3】学院课程/物理学院/' + self.filename
         ResourceAccessRule.objects.create(path=self.folder, mode='login')
         for kind in ('d', 'p'):
-            self.assertIn(self.follow_file(old, kind).status_code, (401, 403))
+            denied = self.follow_file(old, kind, HTTP_IF_NONE_MATCH='*')
+            self.assertIn(denied.status_code, (401, 403))
+            self.assertEqual(denied['Cache-Control'], 'private, no-store')
         user = get_user_model().objects.create_user(username='legacy-reader', password='test-password')
         self.client.force_login(user)
         for kind in ('d', 'p'):
-            self.assertEqual(self.follow_file(old, kind).status_code, 200)
+            allowed = self.follow_file(old, kind)
+            self.assertEqual(allowed.status_code, 200)
+            self.assertEqual(allowed['Cache-Control'], 'private, no-store')
         ResourceAccessRule.objects.filter(path=self.folder).update(mode='admin')
         for kind in ('d', 'p'):
             self.assertEqual(self.follow_file(old, kind).status_code, 404)
@@ -251,9 +267,11 @@ class LegacyResourceTests(TestCase):
         config = deepcopy(settings.API_RATE_LIMITS)
         config['resource_download'].update(enabled=True, anonymous='1/hour', dedupe_ttl=300)
         with override_settings(API_RATE_LIMITS=config):
-            self.assertEqual(self.follow_file(self.path).status_code, 200)
+            first = self.follow_file(self.path)
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first['Cache-Control'], 'private, no-store')
             self.assertEqual(self.follow_file(self.path, 'p', HTTP_RANGE='bytes=2-5').status_code, 206)
-            blocked = self.follow_file(self.folder + '/second.txt')
+            blocked = self.follow_file(self.folder + '/second.txt', HTTP_IF_NONE_MATCH='*')
             self.assertEqual(blocked.status_code, 429)
             self.assertEqual(blocked.json()['contents']['captcha_scope'], 'resource_download')
             # The normal endpoint still requires its actor-bound authorization ticket.

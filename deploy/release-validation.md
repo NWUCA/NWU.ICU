@@ -139,6 +139,7 @@ docker logs --since 5m "$(dc ps -q gateway)" 2>/dev/null | grep '^{"event":"reso
 ```
 
 - 外层记录的 `layer=edge` 表示已向客户端发送的数据。内层记录 `layer=gateway` 用于定位差异。内层为每条请求生成独立的 `request_id`，外层从上游响应取得相同标识，并在公网响应中去掉两个内部观测头。外层直接拒绝请求或未收到响应头时使用自己的标识，可能没有配对记录。不要把两层字节数相加。
+- 在文件和旧版文件记录中，`if_none_match` 和 `if_modified_since` 只标明是否携带非空条件头。`revalidation` 为 `none` 时没有这两个条件头，带条件时按最终状态分别记录 `not_modified`（304）、`transfer`（200 或 206）或 `other`（含拒绝和错误）。传输状态不代表文件有过修改或已发全。304 没有正文，可能没有用途和关联标识。`bingbot_ua` 只表示 UA 中含有 Bingbot 标识，不能验证身份。外层需按专项变更同步更新 `download-observation-http.conf` 才有这些字段，旧日志中的缺失值应视作未知。
 - 用 `mode` 区分预览、附件与 ZIP。观察 206 时，将 `body_bytes_sent` 与**该段**的 `content_length` 对照，并检查 `response_range` 的起止与文件总长。HEAD 不传正文，响应缺少声明长度、分块编码或版本不确定时，不推断文件完整。两层下载代理关闭动态 gzip。`completion=OK` 是 Nginx 的请求完成标记，不能证明用户保存成功。
 - 短期 `trace` 与授权分离。由浏览器点击或 ZIP 领取记录产生的关联标识才适合做跨段观察。合并同一文件版本的区间时去除重叠部分。缺少可靠标识的旧链接、超出关联时间窗口的后续请求和无法确认版本的响应均保留为未知。
 - 下载位置的结构化访问日志替代该位置的通用访问日志，不记录 URL、路径、票据、原始请求头、IP、UA 或 Referer。Gunicorn 默认脱敏下载访问记录。Nginx 的原生 `error_log` 仍可能含有请求信息，预期限流消息使用 info 级别；不要为日常观察开启 info/debug 或导出原始错误日志。
@@ -164,7 +165,8 @@ docker logs --since 6h "$PROXY_CONTAINER" 2>/dev/null | python3 deploy/download_
 | --- | --- |
 | 旧地址（可选） | 三个旧站的 HTTP、HTTPS 地址均一次 301 到主站。目录和资料页最终返回 200，`/d/[local/]` 与 `/p/[local/]` 最终到 `/api/resources/file/legacy/`，后者含 `inline=1`。核对目标文件、权限和下面的断点续传条件。 |
 | 断点续传 | 普通文件与旧版下载 URL 的 `Range: bytes=0-1023` GET 均返回 206 和 `Content-Range: bytes 0-1023/<总长度>`。响应体恰好 1024 字节，SHA-256 与源文件前 1024 字节一致。携带当前 ETag 的 `If-Range` 可续传，过期 ETag 返回完整样本及 200，越界 Range 返回 416。 |
-| 权限和预览 | 公共样本可下载。仅登录可见的样本对匿名请求返回 401 或 403，普通用户能读取。仅资料管理员可见的样本对普通用户返回 404，有权限的账号能读取。外部请求 gateway 的 `/_protected/resources/` 下的文件返回 404。PDF 预览保留 `inline`，HTML 作为附件，文件响应带有 `private, no-store`。 |
+| 公开文件复验 | 下载授权关闭时，公开文件的新旧下载和预览地址均返回 `private, no-cache`。GET、HEAD 使用当前 ETag 的 `If-None-Match` 或单独使用当前 `If-Modified-Since` 返回无正文的 304，保留 ETag、Last-Modified 和缓存策略。过期 ETag 与当前日期同时发送应返回 200，有效 Range 则返回 206。 |
+| 权限和预览 | 仅登录可见的样本对匿名请求返回 401 或 403，普通用户能读取。仅资料管理员可见的样本对普通用户返回 404，有权限的账号能读取。携带条件头仍须通过目录权限、票据或旧链接配额检查。受限、启用下载授权或带票据的文件使用 `private, no-store`。外部请求 gateway 的 `/_protected/resources/` 下的文件返回 404。PDF 预览保留 `inline`，HTML 作为附件。 |
 | ZIP | 使用主站有权访问的测试领取记录，确认现行和兼容 ZIP 路径的单段续传返回正确的 206 和字节。在隔离环境检查两种 URL 合计并发上限为 2、满额返回 429、名额在请求结束后释放，并确认清理任务保留活动下载直到文件锁释放。 |
 
 测试下载可能计入业务统计。发布记录只保存状态码、长度、哈希和验收结果，不收录签名 URL、Cookie 或响应正文。

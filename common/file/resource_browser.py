@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 from django.conf import settings
 from django.http import FileResponse, Http404, HttpResponse, StreamingHttpResponse
+from django.utils.cache import get_conditional_response
 from django.utils.http import content_disposition_header, http_date
 from rest_framework import serializers
 from rest_framework.exceptions import APIException, ValidationError
@@ -367,12 +368,19 @@ def stream_range(source, start, length):
 class ResourceFileView(APIView):
     permission_classes = [AllowAny]
 
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        if response.status_code not in (200, 206, 304):
+            response['Cache-Control'] = 'private, no-store'
+        return response
+
     def check_download_access(self, request, path, inline):
         require_resource_ticket(request, path, inline)
 
     def get(self, request):
         target, path = resolve_resource(request.query_params.get('path', '/'))
-        ResourceAccess(request.user).require(path)
+        access = ResourceAccess(request.user)
+        access.require(path)
         if not target.is_file():
             raise Http404
         inline = request.query_params.get('inline') == '1' and target.suffix.lower() in INLINE_TYPES
@@ -387,8 +395,26 @@ class ResourceFileView(APIView):
             if inline
             else (mimetypes.guess_type(target.name)[0] or 'application/octet-stream')
         )
-        modified = http_date(stat.st_mtime)
+        modified_at = stat.st_mtime_ns // 1_000_000_000
+        modified = http_date(modified_at)
         etag = f'"{stat.st_mtime_ns:x}-{size:x}"'
+        # Recheck the live ACL and ticket/quota above on every request. Evaluate
+        # validators before Range, opening the file, counting it or handing it to nginx.
+        revalidate = (
+            access.mode(path) == 'public'
+            and not download_gate_enabled()
+            and 'access' not in request.query_params
+        )
+        cache_control = 'private, no-cache' if revalidate else 'private, no-store'
+        if revalidate:
+            conditional = get_conditional_response(request, etag=etag, last_modified=modified_at)
+            if conditional is not None:
+                if conditional.status_code == 304:
+                    conditional['ETag'] = etag
+                    conditional['Last-Modified'] = modified
+                    conditional['Cache-Control'] = cache_control
+                return conditional
+
         trace = download_trace(
             request, kind='preview' if inline else 'attachment', resource=path, version=etag
         )
@@ -439,7 +465,7 @@ class ResourceFileView(APIView):
         response['ETag'] = etag
         response['X-Content-Type-Options'] = 'nosniff'
         response['Content-Security-Policy'] = "sandbox; default-src 'none'"
-        response['Cache-Control'] = 'private, no-store'
+        response['Cache-Control'] = cache_control
         if request.method == 'GET' and request.query_params.get('inline') != '1' and start == 0:
             record_download(request, path)
         return response
