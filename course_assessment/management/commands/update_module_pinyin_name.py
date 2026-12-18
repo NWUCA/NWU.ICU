@@ -1,9 +1,7 @@
 from django.core.management.base import BaseCommand
-from soupsieve.util import lower
-
-from course_assessment.models import Teacher, Course, Review
-from pypinyin import lazy_pinyin
 from django.db import transaction
+
+from course_assessment.models import Course, Review, Teacher
 
 
 class Command(BaseCommand):
@@ -13,7 +11,7 @@ class Command(BaseCommand):
         parser.add_argument('module_name', type=str, help='module name')
 
     def handle(self, *args, **options):
-        module_name = lower(options['module_name'])
+        module_name = options['module_name'].lower()
         module_dict = {
             'teacher': Teacher,
             'course': Course,
@@ -29,15 +27,13 @@ class Command(BaseCommand):
         updated = 0
 
         with transaction.atomic():
-            for item in items:
-                if module_name=='review':
-                    pinyin = ''.join(lazy_pinyin(item.content))
-                else:
-                    pinyin = ''.join(lazy_pinyin(item.name))
-                item.pinyin = pinyin
-                item.save()
+            for item in items.iterator():
+                # The same pre_save handlers as normal writes populate this field.
+                item.save(update_fields=['pinyin'])
                 updated += 1
                 if updated % 100 == 0:
                     self.stdout.write(f'Updated {updated}/{total} {module_name}')
 
-        self.stdout.write(self.style.SUCCESS(f'Successfully updated pinyin for {updated} {module_name}'))
+        self.stdout.write(
+            self.style.SUCCESS(f'Successfully updated pinyin for {updated} {module_name}')
+        )

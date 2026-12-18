@@ -19,10 +19,12 @@ def when_ready(server):
     if not server.cfg.preload_app:
         return
 
-    import pypinyin  # noqa: F401 - share the dictionary only in Web workers
     from django.db import connections
     from django.urls import resolve
 
+    from course_assessment.pinyin import get_backend
+
+    get_backend()  # Share the selected dictionary before forking.
     if enabled('GUNICORN_WARM_URLS'):
         resolve('/api/user/csrf/')  # Import URL modules without running a view.
     connections.close_all()

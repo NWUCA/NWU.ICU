@@ -3,7 +3,7 @@ WORKDIR /src
 COPY deploy/zip-transfer/ ./
 RUN go test ./... && CGO_ENABLED=0 go build -trimpath -o /zip-transfer .
 
-FROM python:3.11-slim
+FROM python:3.11-slim AS python-base
 
 WORKDIR /app
 
@@ -45,6 +45,27 @@ RUN python -c "import hashlib, ssl; import certifi; \
     assert all(certs and not certs.intersection(blocked) for certs in roots.values()), {name: sorted(certs.intersection(blocked)) for name, certs in roots.items()}; \
     print('CA trust verified: emSign G3 and AAA roots absent from system and certifi stores')"
 
+FROM python-base AS pinyin-tables
+COPY native/pinyin/make_tables.py /src/make_tables.py
+RUN python /src/make_tables.py
+
+FROM rust:1.90.0-slim-bookworm@sha256:64232e656c058f4468e8d024e990acff04f0fd5a5c0a88a574dc37773d7325c9 AS pinyin-build
+WORKDIR /src
+ENV PYO3_NO_PYTHON=1
+COPY native/pinyin/Cargo.toml native/pinyin/Cargo.lock ./
+COPY native/pinyin/src/ src/
+RUN cargo fetch --locked
+COPY --from=pinyin-tables /src/tables/ tables/
+RUN cargo build --release --frozen
+
+# CI imports the same artifact as the runtime image.
+FROM scratch AS pinyin-extension
+COPY --from=pinyin-build /src/target/release/libnwu_pinyin.so /nwu_pinyin.abi3.so
+
+FROM python-base AS runtime
+# Keep the native module outside /app so local and test source mounts cannot hide it.
+COPY --from=pinyin-extension /nwu_pinyin.abi3.so /opt/venv/lib/python3.11/site-packages/
+RUN python -c "import nwu_pinyin as p; assert p.to_pinyin('重庆银行') == 'chongqingyinhang'; assert p.get_search_highlight_ranges('西北大学', 'xibei') == [(0, 2)]"
 COPY --from=transfer-build /zip-transfer /zip-transfer
 COPY . .
 

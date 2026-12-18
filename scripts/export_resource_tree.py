@@ -5,10 +5,26 @@ import os
 import posixpath
 import re
 import stat
+import sys
 import tempfile
 from datetime import datetime, timezone
 from importlib.util import find_spec
 from pathlib import Path
+
+# The script can also be copied to storage hosts without the rest of the repository.
+_root = Path(__file__).resolve().parent.parent
+_in_project = bool(__package__) or (_root / 'course_assessment' / 'pinyin.py').is_file()
+if _in_project:
+    if not __package__:
+        sys.path.insert(0, str(_root))
+    from course_assessment.pinyin import to_pinyin
+else:
+
+    def to_pinyin(text):
+        from pypinyin import lazy_pinyin
+
+        return ''.join(lazy_pinyin(text))
+
 
 # Change this marker whenever the stable search ordering changes. Older
 # exporters can still produce unmarked DFS indexes without installing Django.
@@ -17,10 +33,8 @@ SEARCH_ORDER = 'pinyin-natural-path-v1'
 
 def resource_name_key(entry):
     """Give directory listings and indexed searches the same natural order."""
-    from pypinyin import lazy_pinyin
-
     name = entry['name']
-    parts = re.split(r'([0-9]+)', ''.join(lazy_pinyin(name)).casefold())
+    parts = re.split(r'([0-9]+)', to_pinyin(name).casefold())
     natural = tuple(int(part) if i % 2 else part for i, part in enumerate(parts))
     return entry['type'] != 'directory', natural, name.casefold(), name
 
@@ -182,7 +196,7 @@ def main():
     args = parse_args()
     payload = build_resource_tree(args.root, source=args.source)
     # The standalone export script also runs on storage hosts with only stdlib.
-    if find_spec('pypinyin') is not None:
+    if find_spec('pypinyin') is not None or (_in_project and find_spec('nwu_pinyin') is not None):
         order_search_index(payload)
     write_json_atomically(payload, args.output)
     summary = payload['summary']

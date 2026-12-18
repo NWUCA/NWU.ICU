@@ -39,7 +39,9 @@ class ResourceBrowserTests(TestCase):
         payload = add_resource_file_entries([entry('/乙/试卷2.pdf'), entry('/甲/试卷2.pdf')])
         query = {'q': '试卷', 'sort': 'size'}
         user = AnonymousUser()
-        with patch('pypinyin.lazy_pinyin', side_effect=AssertionError('search re-sorted the index')):
+        with patch(
+            'scripts.export_resource_tree.to_pinyin', side_effect=AssertionError('index re-sorted')
+        ):
             expected = search_resource_page(query, user)
             # Location first, then stable name and path for equal sizes.
             self.assertEqual(

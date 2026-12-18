@@ -118,8 +118,13 @@ jobs:
         run: uv run --frozen python manage.py check
       - name: Check for missing migrations
         run: uv run --frozen python manage.py makemigrations --check --dry-run
-      - name: Run all tests
-        run: uv run --frozen pytest
+      - name: Build the Docker pinyin extension
+        run: docker build --target pinyin-extension --output "type=local,dest=$RUNNER_TEMP/pinyin" .
+      - name: Run all tests with Rust and check the Python fallback
+        run: |
+          export PYTHONPATH="$RUNNER_TEMP/pinyin"
+          PINYIN_BACKEND=rust uv run --frozen pytest
+          PINYIN_BACKEND=python uv run --frozen pytest test_project/test_assessment/test_pinyin.py
       - name: Test and compile the Linux ZIP transfer service
         run: docker build --target build deploy/zip-transfer
 

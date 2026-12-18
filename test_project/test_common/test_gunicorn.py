@@ -15,6 +15,7 @@ class GunicornStartupTests(SimpleTestCase):
             patch('gc.disable', side_effect=lambda: calls.append('disable')),
             patch('gc.freeze', side_effect=lambda: calls.append('freeze')),
             patch('gc.enable', side_effect=lambda: calls.append('enable')),
+            patch('course_assessment.pinyin.get_backend', side_effect=lambda: calls.append('pinyin')),
             patch('django.urls.resolve', side_effect=calls.append),
             patch('django.db.connections.close_all', side_effect=lambda: calls.append('close')),
         ):
@@ -30,7 +31,7 @@ class GunicornStartupTests(SimpleTestCase):
             self.hooks(
                 GUNICORN_PRELOAD_APP='true', GUNICORN_GC_FREEZE='true', GUNICORN_WARM_URLS='true'
             ),
-            ['disable', '/api/user/csrf/', 'close', 'freeze', 'fork', 'enable'],
+            ['disable', 'pinyin', '/api/user/csrf/', 'close', 'freeze', 'fork', 'enable'],
         )
 
     def test_memory_optimizations_can_be_disabled_independently(self):
@@ -40,9 +41,9 @@ class GunicornStartupTests(SimpleTestCase):
         )
         self.assertEqual(
             self.hooks(GUNICORN_PRELOAD_APP='true', GUNICORN_GC_FREEZE='0', GUNICORN_WARM_URLS='true'),
-            ['/api/user/csrf/', 'close', 'fork'],
+            ['pinyin', '/api/user/csrf/', 'close', 'fork'],
         )
         self.assertEqual(
             self.hooks(GUNICORN_PRELOAD_APP='true', GUNICORN_GC_FREEZE='true', GUNICORN_WARM_URLS='0'),
-            ['disable', 'close', 'freeze', 'fork', 'enable'],
+            ['disable', 'pinyin', 'close', 'freeze', 'fork', 'enable'],
         )

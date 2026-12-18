@@ -23,6 +23,17 @@ bash scripts/test.sh
 
 脚本在同一个临时容器中依次运行 Django 系统检查、缺失迁移检查和 `pytest -q -rs`。可在命令后追加 pytest 参数，例如 `bash scripts/test.sh test_project/test_assessment`。发布前运行不带参数的完整检查。
 
+### 拼音实现
+
+测试容器默认使用 `PINYIN_BACKEND=rust`，扩展缺失时测试会失败。修改拼音逻辑或升级词典时，在同一终端依次验证两种实现。
+
+```bash
+PINYIN_BACKEND=rust bash scripts/test.sh --deploy-checks
+PINYIN_BACKEND=python bash scripts/test.sh --deploy-checks
+```
+
+[拼音测试](../test_project/test_assessment/test_pinyin.py)逐条对比 pypinyin 的单字与词组，检查混合文本高亮、按需加载、自动回退、资料排序和新建及编辑后的搜索结果。调整 pypinyin 版本时需一并检查 [生成脚本](../native/pinyin/make_tables.py) 的版本校验和 Rust 分词规则。CI 从 Docker 的 `pinyin-extension` 阶段导出同一扩展，强制使用 Rust 跑全套测试，再使用 Python 跑拼音专项测试。
+
 ### 隔离与退出
 
 - 首次 `docker compose ps --all` 会检查 Docker Engine 是否可连接。连接失败时脚本直接退出。测试结束后再次执行，比较开发栈容器名称、ID、状态和健康情况。

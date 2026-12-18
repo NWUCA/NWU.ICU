@@ -28,6 +28,10 @@ archive-cache
 
 .venv
 .uv-cache
+native/pinyin/target
+native/pinyin/tables
+**/*.so
+**/*.pyd
 .pytest_cache
 __pycache__
 *.py[cod]
