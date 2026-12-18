@@ -4,6 +4,8 @@ from threading import Event, Thread
 from urllib.parse import urlsplit
 
 TRACE = "1" + "b" * 31
+ETAG = '"private-validator"'
+MODIFIED = "Sat, 24 Apr 2021 15:36:28 GMT"
 ZIP = "dddddddd-dddd-4ddd-aaaa-dddddddddddd"
 gate = Event()
 
@@ -67,7 +69,16 @@ class Handler(BaseHTTPRequestHandler):
                 slow = "&slow=1" if "slow=1" in uri.query else ""
                 self.send_header("X-Accel-Redirect", f"/_protected/archives/{ZIP}.zip?nwu_trace={TRACE}{slow}")
             else:
-                self.send_response(200)
+                # The application answers a hit before issuing X-Accel-Redirect.
+                tag = self.headers.get("If-None-Match")
+                hit = tag == ETAG if tag else self.headers.get("If-Modified-Since") == MODIFIED
+                self.send_response(304 if hit else 200)
+                self.send_header("ETag", ETAG)
+                self.send_header("Cache-Control", "private, no-cache")
+                if hit:
+                    self.send_header("Last-Modified", MODIFIED)
+                    self.end_headers()
+                    return
                 mode = "inline" if "inline=1" in uri.query else "attachment"
                 self.send_header("Content-Disposition", f'{mode}; filename="private-fixture.pdf"')
                 self.send_header("X-Accel-Redirect", "/_protected/resources/private-fixture.pdf?nwu_trace=" + TRACE)

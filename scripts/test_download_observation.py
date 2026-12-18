@@ -142,6 +142,43 @@ class TestObservation(unittest.TestCase):
             for sensitive in ("private-fixture.pdf","private-ticket","private-cookie","private-agent",ZIP,FAKE):
                 self.assertNotIn(sensitive,stdout)
 
+    def test_conditional_requests_and_resume(self):
+        path = "/api/resources/file/?path=private-fixture.pdf"
+        tag = '"private-validator"'
+        date = "Sat, 24 Apr 2021 15:36:28 GMT"
+        for target in filter(None, (self.gateway, self.edge)):
+            for headers, status, data, outcome in (
+                ({"If-None-Match": tag}, 304, b"", "not_modified"),
+                ({"If-Modified-Since": date}, 304, b"", "not_modified"),
+                ({"If-None-Match": tag, "If-Modified-Since": date, "Range": "bytes=1-3"},
+                 304, b"", "not_modified"),
+                ({"If-None-Match": '"stale"', "If-Modified-Since": date}, 200, b"abcdefghij", "transfer"),
+                ({"If-None-Match": '"stale"', "If-Range": tag, "Range": "bytes=1-3"},
+                 206, b"bcd", "transfer"),
+                ({"If-Range": '"stale"', "Range": "bytes=1-3"}, 200, b"abcdefghij", "none"),
+            ):
+                with self.subTest(layer=target, headers=headers):
+                    (code, h, body), row = self.observe(
+                        target, path, **headers, **{"User-Agent": "private-agent (Bingbot/2.0)"}
+                    )
+                    self.assertEqual((code, body), (status, data))
+                    self.assertEqual(h.get_all("ETag"), [tag])
+                    self.assertEqual(h.get_all("Cache-Control"), ["private, no-cache"])
+                    self.assertEqual(row["body_bytes_sent"], len(data))
+                    self.assertIs(row["if_none_match"], "If-None-Match" in headers)
+                    self.assertIs(row["if_modified_since"], "If-Modified-Since" in headers)
+                    self.assertIs(row["bingbot_ua"], True)
+                    self.assertEqual(row["revalidation"], outcome)
+                    if code == 304:
+                        self.assertEqual(h["Last-Modified"], date)
+                        self.assertIsNone(h.get("Content-Range"))
+            (code, _, _), row = self.observe(target, path + "&denied", **{"If-None-Match": tag})
+            self.assertEqual((code, row["revalidation"]), (403, "other"))
+            self.assertIs(row["bingbot_ua"], False)
+            logs = docker("logs", target)
+            for private in ("private-validator", "private-agent", date, "stale"):
+                self.assertNotIn(private, logs)
+
     def test_legacy_links_reach_the_main_site_in_one_hop(self):
         targets = [self.gateway]
         if self.edge and SITE_CONF.exists():
