@@ -1,5 +1,5 @@
-# See https://pre-commit.com for more information
-# See https://pre-commit.com/hooks.html for more hooks
+# The frontend has its own lint and build checks in pnpm check.
+exclude: ^frontend/
 repos:
 -   repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.2.0
@@ -7,8 +7,8 @@ repos:
     -   id: trailing-whitespace
     -   id: end-of-file-fixer
     -   id: check-yaml
-        # Compose !reset tags are checked by deploy/tests/test_registry_compose.py.
-        exclude: ^deploy/docker-compose\.(server\.registry\.example|proxy-network)\.yaml$
+        # Compose !reset tags are checked by backend/deploy/tests/test_registry_compose.py.
+        exclude: ^backend/deploy/docker-compose\.(server\.registry\.example|proxy-network)\.yaml$
     -   id: check-added-large-files
 
 - repo: https://github.com/PyCQA/flake8
@@ -29,5 +29,5 @@ repos:
   rev: 5.13.2
   hooks:
     - id: isort
-      args: ["--profile", "black", "--filter-files"]
+      args: ["--profile", "black", "--filter-files", "--src", "backend"]
       exclude: migrations

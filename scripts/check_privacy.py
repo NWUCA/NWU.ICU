@@ -28,6 +28,19 @@ PRIVATE_FILE = re.compile(
     r'docker-compose\.server\.ya?ml|.*\.(?:pem|key|ppk|p12|pfx|local\.md)|'
     r'.*\.(?:dump|backup|sql|sqlite3)(?:\..*)?)$'
 )
+BACKEND_DATA_DIRS = {
+    'media',
+    'resource-storage',
+    'archive-cache',
+    'backup',
+    'sql',
+    'staticfiles',
+    'logs',
+}
+DEFAULT_AVATARS = {
+    'backend/media/uploads/annoymous_avatar.jpg',
+    'backend/media/uploads/default_avatar.jpg',
+}
 TOKEN = re.compile(
     r'(?<![\w-])(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[\w]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|'
     r'(?:sk-|glpat-|xox[baprs]-|npm_|pypi-)[\w-]{20,}|\d{7,12}:[\w-]{32,}|'
@@ -96,10 +109,22 @@ def private_path(path):
         return True
     if {'.ssh', 'server-backups', 'deployment-records'}.intersection(relative.parts):
         return True
-    if str(relative) in ('settings/production.py', 'settings/development.py'):
+    if relative.parent.name == 'settings' and relative.name in ('production.py', 'development.py'):
+        return True
+    # Git leaves ignored files at the former backend root during an in-place upgrade.
+    parts = relative.parts
+    backend = parts[0] == 'backend'
+    local = parts[1:] if backend else parts
+    if local and local[0] in BACKEND_DATA_DIRS:
+        return path not in DEFAULT_AVATARS
+    if local == ('crontab',) or (
+        len(local) == 2 and local[0] == 'data' and local[1].startswith('resource_directories.json')
+    ):
+        return True
+    if relative.name.endswith('.zip') and not path.startswith('frontend/'):
         return True
     name = relative.name
-    if str(relative) == '.env.test' or name == '.npmrc.example':
+    if str(relative) == 'backend/.env.test' or name == '.npmrc.example':
         return False
     if '.env' in name and name.endswith(('.example', '.sample')):
         return False

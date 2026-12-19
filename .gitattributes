@@ -1,6 +1,11 @@
-# These scripts run in Linux, including from a Windows checkout mounted in WSL.
+# Keep shell inputs and Linux build dependencies identical in Windows and WSL.
 *.sh text eol=lf
-deploy/nwuicu-db-backup text eol=lf
-deploy/nas-download-latest-db-backup text eol=lf
-deploy/pull-release-images text eol=lf
-deploy/prepare-site-bootstrap text eol=lf
+.env.* text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.lock text eol=lf
+Cargo.toml text eol=lf
+*.rs text eol=lf
+*.go text eol=lf
+go.mod text eol=lf
+package.json text eol=lf

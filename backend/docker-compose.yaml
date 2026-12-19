@@ -1,0 +1,153 @@
+# Preserve the original development project and volume names after the move.
+name: nwuicu
+
+services:
+  web:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - ${ENV_FILE:-.env}
+    command: bash -c "
+      python manage.py migrate &&
+      python manage.py create_super_user &&
+      python manage.py create_init_avatar &&
+      python manage.py createcachetable &&
+      python manage.py init_school &&
+      python manage.py update_semester &&
+      python manage.py collectstatic --noinput &&
+      gunicorn settings.wsgi:application --bind 0.0.0.0:8000 --workers $${GUNICORN_WORKERS:-3} --timeout $${GUNICORN_TIMEOUT:-60} --access-logfile - --error-logfile -"
+    volumes:
+      - archive-cache:/app/archive-cache
+      - ${MEDIA_STORAGE_HOST_PATH:-./media}:/app/media
+      - ${RESOURCE_INDEX_HOST_PATH:-./data}:/app/data
+      - ${RESOURCE_STORAGE_HOST_PATH:?请在.env中配置AList本地存储物理目录}:/resource-storage
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    environment:
+      - DJANGO_SETTINGS_MODULE=settings.settings
+      - SECRET_KEY=${SECRET_KEY}
+      - EMAIL_HOST=${EMAIL_HOST}
+      - EMAIL_PORT=${EMAIL_PORT}
+      - EMAIL_HOST_USER=${EMAIL_HOST_USER}
+      - EMAIL_HOST_PASSWORD=${EMAIL_HOST_PASSWORD}
+      - DB_NAME=${DB_NAME}
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_HOST=db
+      - DB_PORT=5432
+      - UNIVERSITY_MAIL_SUFFIX=${UNIVERSITY_MAIL_SUFFIX}
+      - UNIVERSITY_TEACHER_MAIL_SUFFIX=${UNIVERSITY_TEACHER_MAIL_SUFFIX}
+      - UNIVERSITY_STUDENT_MAIL_SUFFIX=${UNIVERSITY_STUDENT_MAIL_SUFFIX}
+      - UNIVERSITY_CHINESE_NAME=${UNIVERSITY_CHINESE_NAME}
+      - UNIVERSITY_ENGLISH_NAME=${UNIVERSITY_ENGLISH_NAME}
+      - UNIVERSITY_ENGLISH_ABBREVIATION_NAME=${UNIVERSITY_ENGLISH_ABBREVIATION_NAME}
+      - WEBSITE_NAME=${WEBSITE_NAME}
+      - RESOURCE_STORAGE_ROOT=/resource-storage
+      - GUNICORN_WORKERS=${GUNICORN_WORKERS:-3}
+      - GUNICORN_TIMEOUT=${GUNICORN_TIMEOUT:-60}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - app-network
+
+  db:
+    image: abcfy2/zhparser:17
+    restart: unless-stopped
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    environment:
+      - POSTGRES_DB=${DB_NAME}
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - app-network
+
+  cron:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - ${ENV_FILE:-.env}
+    command: bash -c "
+      printf '0 0 * * * cd /app && python manage.py update_semester\n15 3 * * * cd /app && python manage.py clean_approved_resource_uploads\n30 3 * * * cd /app && python manage.py clean_expired_resource_uploads\n' > /app/crontab &&
+      supercronic /app/crontab"
+    volumes:
+      - ${MEDIA_STORAGE_HOST_PATH:-./media}:/app/media
+      - ${RESOURCE_INDEX_HOST_PATH:-./data}:/app/data
+      - ${RESOURCE_STORAGE_HOST_PATH:?请在.env中配置AList本地存储物理目录}:/resource-storage:ro
+    environment:
+      - DJANGO_SETTINGS_MODULE=settings.settings
+      - SECRET_KEY=${SECRET_KEY}
+      - DB_NAME=${DB_NAME}
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_HOST=db
+      - DB_PORT=5432
+      - RESOURCE_STORAGE_ROOT=/resource-storage
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - app-network
+
+  resource-worker:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - ${ENV_FILE:-.env}
+    command: python scripts/run_resource_worker.py
+    volumes:
+      - ${MEDIA_STORAGE_HOST_PATH:-./media}:/app/media
+      - ${RESOURCE_INDEX_HOST_PATH:-./data}:/app/data
+      - ${RESOURCE_STORAGE_HOST_PATH:?请在.env中配置AList本地存储物理目录}:/resource-storage
+    environment:
+      - DJANGO_SETTINGS_MODULE=settings.settings
+      - SECRET_KEY=${SECRET_KEY}
+      - DB_NAME=${DB_NAME}
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_HOST=db
+      - DB_PORT=5432
+      - RESOURCE_STORAGE_ROOT=/resource-storage
+      - ADMIN_PUBLIC_URL=${ADMIN_PUBLIC_URL:-https://nwu.icu}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - app-network
+
+  archive-worker:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - ${ENV_FILE:-.env}
+    command: python -m scripts.run_archive_worker
+    cpus: "${RESOURCE_ARCHIVE_CPU_LIMIT:-0.5}"
+    mem_limit: ${RESOURCE_ARCHIVE_MEMORY_LIMIT:-256m}
+    volumes:
+      - archive-cache:/app/archive-cache
+      - ${RESOURCE_STORAGE_HOST_PATH:?请配置资料目录}:/resource-storage:ro
+    environment:
+      DJANGO_SETTINGS_MODULE: settings.settings
+      DB_HOST: db
+      DB_PORT: 5432
+      RESOURCE_STORAGE_ROOT: /resource-storage
+      RESOURCE_ARCHIVE_CACHE_ROOT: /app/archive-cache
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - app-network
+
+volumes:
+  archive-cache:
+  pgdata:
+
+networks:
+  app-network:
+    driver: bridge

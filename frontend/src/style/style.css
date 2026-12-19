@@ -1,0 +1,159 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --ui-background: #fafafa;
+    --ui-surface: #ffffff;
+    --ui-surface-muted: #f4f4f5;
+    --ui-text-primary: #09090b;
+    --ui-text-secondary: #52525b;
+    --ui-text-tertiary: #71717a;
+    --ui-text-muted: #a1a1aa;
+    --ui-border: #e4e4e7;
+    --ui-border-strong: #d4d4d8;
+    --ui-accent: #18181b;
+    --ui-link: #18181b;
+    --ui-accent-hover: #27272a;
+    --ui-focus: #a1a1aa;
+    --ui-accent-rgb: 24 24 27;
+    --ui-link-rgb: 24 24 27;
+    --ui-tertiary-rgb: 113 113 122;
+    --ui-custom-border-rgb: 228 228 231;
+    --ui-custom-gray-rgb: 161 161 170;
+    --ui-table-border-width: 1px;
+    --ui-table-heading-weight: 500;
+    --ui-table-selection: rgb(161 161 170 / 0.18);
+    --ui-table-resize-handle: #a1a1aa;
+    --ui-neutral-50: 250 250 250;
+    --ui-neutral-100: 244 244 245;
+    --ui-neutral-200: 228 228 231;
+    --ui-neutral-300: 212 212 216;
+    --ui-neutral-400: 161 161 170;
+    --ui-neutral-500: 113 113 122;
+    --ui-neutral-600: 82 82 91;
+    --ui-neutral-700: 63 63 70;
+    --ui-neutral-800: 39 39 42;
+    --ui-neutral-900: 24 24 27;
+    --ui-neutral-950: 9 9 11;
+    --ui-blue-50: 239 246 255;
+    --ui-blue-100: 219 234 254;
+    --ui-blue-200: 191 219 254;
+    --ui-blue-300: 147 197 253;
+    --ui-blue-400: 96 165 250;
+    --ui-blue-500: 59 130 246;
+    --ui-blue-600: 37 99 235;
+    --ui-blue-700: 29 78 216;
+    --ui-blue-800: 30 64 175;
+    --ui-blue-900: 30 58 138;
+    --ui-blue-950: 23 37 84;
+    color: var(--ui-text-primary);
+    background: var(--ui-background);
+    font-family:
+      -apple-system,
+      BlinkMacSystemFont,
+      "SF Pro Text",
+      "SF Pro Display",
+      "Helvetica Neue",
+      Arial,
+      sans-serif;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html {
+    background: var(--ui-background);
+    scrollbar-gutter: stable;
+  }
+
+  body {
+    min-width: min(320px, 100%);
+    min-height: 100vh;
+    background: var(--ui-background);
+    color: var(--ui-text-primary);
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+
+  button,
+  a {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ui-focus);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .btn-primary {
+    @apply inline-flex min-h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-secondary {
+    @apply inline-flex min-h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 py-2 text-sm font-medium text-zinc-950 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-ghost {
+    @apply inline-flex min-h-10 items-center justify-center gap-2 rounded-md px-3 py-2 text-sm font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2;
+  }
+
+  .btn-danger {
+    @apply inline-flex min-h-10 items-center justify-center gap-2 rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .surface-card {
+    @apply rounded-xl border border-zinc-200 bg-white shadow-sm;
+  }
+
+  .text-link {
+    @apply text-zinc-950 underline-offset-4 transition-colors hover:text-zinc-700 hover:underline;
+  }
+}
+.animate__animated {
+  animation-duration: 1s;
+  animation-fill-mode: both;
+}
+
+@keyframes rubberBand {
+  from {
+    transform: scale3d(1, 1, 1);
+  }
+
+  30% {
+    transform: scale3d(1.25, 0.75, 1);
+  }
+
+  40% {
+    transform: scale3d(0.75, 1.25, 1);
+  }
+
+  50% {
+    transform: scale3d(1.15, 0.85, 1);
+  }
+
+  65% {
+    transform: scale3d(0.95, 1.05, 1);
+  }
+
+  75% {
+    transform: scale3d(1.05, 0.95, 1);
+  }
+
+  to {
+    transform: scale3d(1, 1, 1);
+  }
+}
+
+.animate__rubberBand {
+  animation-name: rubberBand;
+}

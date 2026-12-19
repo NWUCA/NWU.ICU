@@ -1,48 +1,25 @@
-name: Backend CI
+name: CI
 
 on:
   push:
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: backend-ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  group: checks-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
   cancel-in-progress: true
 
 env:
   PYTHON_VERSION: '3.11'
   UV_VERSION: '0.13.4'
-  DJANGO_SETTINGS_MODULE: settings.test
-  SECRET_KEY: github-actions-only-secret-key
-  DEBUG: 'True'
-  ALLOWED_HOSTS: localhost,127.0.0.1,testserver
-  DB_NAME: nwuicu_test
-  DB_USER: postgres
-  DB_PASSWORD: postgres
-  DB_HOST: 127.0.0.1
-  DB_PORT: '5432'
-  UNIVERSITY_MAIL_SUFFIX: nwu.edu.cn
-  UNIVERSITY_TEACHER_MAIL_SUFFIX: nwu.edu.cn
-  UNIVERSITY_STUDENT_MAIL_SUFFIX: stumail.nwu.edu.cn
-  UNIVERSITY_CHINESE_NAME: 西北大学
-  UNIVERSITY_ENGLISH_NAME: Northwest University
-  UNIVERSITY_ENGLISH_ABBREVIATION_NAME: NWU
-  DEFAULT_SUPER_USER_ID: '2147483000'
-  DEFAULT_SUPER_USER_USERNAME: ci_admin
-  DEFAULT_SUPER_USER_PASSWORD: ci-only-password
-  DEFAULT_SUPER_USER_EMAIL: ci-admin@example.com
-  DEFAULT_USER_AVATAR_FILE_NAME: default_avatar.jpg
-  DEFAULT_USER_AVATAR_UUID: c3fd49e2-87ce-4980-9719-ac745774b6d3
-  ANONYMOUS_USER_AVATAR_FILE_NAME: anonymous_avatar.jpg
-  ANONYMOUS_USER_AVATAR_UUID: c3fd49e2-87ce-4980-9719-ac745774b6d2
-  RESOURCES_WEBSITE_URL: https://resources.example.com
 
 jobs:
   lint:
-    name: Lint
+    name: Privacy and pre-commit
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -50,6 +27,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -58,31 +36,83 @@ jobs:
         run: |
           python scripts/check_privacy.py --all
           python scripts/check_privacy_test.py
+      - name: Test the release image checks
+        run: python scripts/verify_gateway_test.py
+      - name: Test Windows startup and storage safeguards
+        run: |
+          command -v pwsh
+          python -B scripts/test_start_windows.py -v
       - name: Install uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - name: Install locked dependencies
-        run: uv sync --frozen --all-groups
+        run: uv sync --project backend --frozen --all-groups
       - name: Check changed files with pre-commit
         env:
           BASE_COMMIT: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         shell: bash
         run: |
           set -euo pipefail
-          # Existing files have historical formatting debt. New changes must pass all hooks.
-          if [[ -z "$BASE_COMMIT" || "$BASE_COMMIT" =~ ^0+$ ]]; then
-            BASE_COMMIT=$(git rev-parse --verify HEAD^ 2>/dev/null || git hash-object -w -t tree /dev/null)
+          # New branches and manual releases can contain more than one commit.
+          if [[ -z "$BASE_COMMIT" || "$BASE_COMMIT" =~ ^0+$ ]] ||
+             ! git cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null; then
+            BASE_COMMIT=$(git merge-base HEAD "refs/remotes/origin/$DEFAULT_BRANCH" || true)
+            if [[ -z "$BASE_COMMIT" || "$BASE_COMMIT" == "$GITHUB_SHA" ]]; then
+              # For a release already on the default branch, cover changes since
+              # the monorepo move without reformatting unchanged legacy sources.
+              move=$(git log -1 --first-parent --format=%H --diff-filter=A HEAD -- backend/pyproject.toml)
+              BASE_COMMIT=$(git rev-parse --verify "$move^" 2>/dev/null || git hash-object -w -t tree /dev/null)
+            fi
           fi
-          git diff --name-only --diff-filter=ACMR -z "$BASE_COMMIT" HEAD > "$RUNNER_TEMP/changed-files"
+          # During the move into backend/, ignore only byte-for-byte renames.
+          # Later diffs still check renames, including changes to file extensions.
+          filter=ACMRT
+          if git cat-file -e "$BASE_COMMIT:pyproject.toml" 2>/dev/null &&
+             ! git cat-file -e "$BASE_COMMIT:backend/pyproject.toml" 2>/dev/null; then
+            filter=ACMT
+          fi
+          git diff --find-renames=100% --name-only --diff-filter="$filter" -z "$BASE_COMMIT" HEAD \
+            -- . ':(exclude)frontend/' > "$RUNNER_TEMP/changed-files"
           mapfile -d '' files < "$RUNNER_TEMP/changed-files"
           if ((${#files[@]})); then
-            uv run --frozen pre-commit run --files "${files[@]}" --show-diff-on-failure
+            uv run --project backend --frozen pre-commit run --files "${files[@]}" --show-diff-on-failure
           fi
 
   test:
-    name: Test
+    name: Backend tests
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DJANGO_SETTINGS_MODULE: settings.test
+      SECRET_KEY: github-actions-only-secret-key
+      DEBUG: 'True'
+      ALLOWED_HOSTS: localhost,127.0.0.1,testserver
+      DB_NAME: nwuicu_test
+      DB_USER: postgres
+      # These values belong only to this runner's disposable database.
+      DB_PASSWORD: ${{ format('{0}-{1}-{2}', github.run_id, github.run_attempt, github.sha) }}
+      DB_HOST: 127.0.0.1
+      DB_PORT: '5432'
+      UNIVERSITY_MAIL_SUFFIX: nwu.edu.cn
+      UNIVERSITY_TEACHER_MAIL_SUFFIX: nwu.edu.cn
+      UNIVERSITY_STUDENT_MAIL_SUFFIX: stumail.nwu.edu.cn
+      UNIVERSITY_CHINESE_NAME: 西北大学
+      UNIVERSITY_ENGLISH_NAME: Northwest University
+      UNIVERSITY_ENGLISH_ABBREVIATION_NAME: NWU
+      DEFAULT_SUPER_USER_ID: '2147483000'
+      DEFAULT_SUPER_USER_USERNAME: ci_admin
+      DEFAULT_SUPER_USER_PASSWORD: ci-only-password
+      DEFAULT_SUPER_USER_EMAIL: ci-admin@example.com
+      DEFAULT_USER_AVATAR_FILE_NAME: default_avatar.jpg
+      DEFAULT_USER_AVATAR_UUID: c3fd49e2-87ce-4980-9719-ac745774b6d3
+      ANONYMOUS_USER_AVATAR_FILE_NAME: anonymous_avatar.jpg
+      ANONYMOUS_USER_AVATAR_UUID: c3fd49e2-87ce-4980-9719-ac745774b6d2
+      RESOURCES_WEBSITE_URL: https://resources.example.com
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
@@ -92,7 +122,7 @@ jobs:
         env:
           POSTGRES_DB: nwuicu_test
           POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
+          POSTGRES_PASSWORD: ${{ format('{0}-{1}-{2}', github.run_id, github.run_attempt, github.sha) }}
         ports:
           - 5432:5432
         options: >-
@@ -103,6 +133,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -112,6 +144,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - name: Install locked dependencies
         run: uv sync --frozen --all-groups
       - name: Run Django system checks
@@ -128,52 +161,33 @@ jobs:
       - name: Test and compile the Linux ZIP transfer service
         run: docker build --target build deploy/zip-transfer
 
-  publish:
-    name: Publish backend image
-    needs: [lint, test]
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+  frontend:
+    name: Frontend and gateway tests
+    defaults:
+      run:
+        working-directory: frontend
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write
+    timeout-minutes: 20
     steps:
-      - name: Check out the tested commit
+      - name: Check out repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
-      - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Resolve image name
-        id: release
+          node-version: '22'
+      - name: Enable locked pnpm version
         run: |
-          source .env.production.example
-          printf 'repository=ghcr.io/%s\n' "${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-          printf 'upload_uid=%s\nupload_gid=%s\n' "$UPLOAD_UID" "$UPLOAD_GID" >> "$GITHUB_OUTPUT"
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Build and publish backend
-        id: image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.release.outputs.repository }}:sha-${{ github.sha }}
-          build-args: |
-            UPLOAD_UID=${{ steps.release.outputs.upload_uid }}
-            UPLOAD_GID=${{ steps.release.outputs.upload_gid }}
-            BACKEND_COMMIT=${{ github.sha }}
-            BACKEND_GITHUB_URL=https://github.com/${{ github.repository }}
-          cache-from: type=gha,scope=backend
-          cache-to: type=gha,mode=max,scope=backend
-      - name: Record the published image
+          corepack enable
+          corepack prepare pnpm@9.10.0 --activate
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck, lint, test and build
+        run: pnpm check
+      - name: Verify gateway configuration bootstrap
+        run: python3 scripts/test_gateway_bootstrap.py
+      - name: Verify download access records in the gateway
         env:
-          IMAGE: ${{ steps.release.outputs.repository }}
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          printf '### Backend image ready\n\n`%s@%s`\n\nNo production deployment was performed.\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          NWU_EDGE_DOWNLOAD_CONF: ${{ github.workspace }}/backend/deploy/openresty-downloads.locations.conf
+        run: python3 scripts/test_download_observation.py
