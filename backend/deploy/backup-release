@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# One private rollback set per release. Course resources have a separate backup schedule.
+set -euo pipefail
+umask 077
+: "${BACKUP_DIR:?}" "${DB_CONTAINER:?}" "${ENV_FILE:?}"
+: "${RESOURCE_STORAGE_HOST_PATH:?}" "${MEDIA_STORAGE_HOST_PATH:?}" "${STATIC_STORAGE_HOST_PATH:?}"
+[[ "$BACKUP_DIR" == /* && "$ENV_FILE" == /* && -f "$ENV_FILE" ]] || exit 1
+resources=$(realpath -e -- "$RESOURCE_STORAGE_HOST_PATH")
+backup=$(realpath -m -- "$BACKUP_DIR")
+[[ -d "$resources" && "$resources" != / && "$backup/" != "$resources/"* ]] || exit 1
+for source in "$MEDIA_STORAGE_HOST_PATH" "$STATIC_STORAGE_HOST_PATH"; do
+  source=$(realpath -e -- "$source")
+  if [[ ! -d "$source" || "$source" == / || "$resources/" == "$source/"* ||
+        "$source/" == "$resources/"* || "$backup/" == "$source/"* ]]; then
+    echo 'Check separation of media, static, snapshot and resource directories.' >&2
+    exit 1
+  fi
+done
+mkdir -m 0700 -- "$backup"
+BACKUP_ROOT="$backup" bash "$(dirname "$0")/nwuicu-db-backup"
+checksums=("$backup"/*/SHA256SUMS)
+[[ ${#checksums[@]} == 1 && -s "${checksums[0]}" ]]
+(cd "$(dirname "${checksums[0]}")" && sha256sum -c SHA256SUMS)
+
+role=$(docker exec "$DB_CONTAINER" printenv POSTGRES_USER)
+docker exec "$DB_CONTAINER" pg_dumpall -U "${role:?}" --roles-only > "$backup/roles.sql"
+test -s "$backup/roles.sql"
+install -m 0600 -- "$ENV_FILE" "$backup/target.env"
+install -m 0600 -- "${OLD_ENV_FILE:-$ENV_FILE}" "$backup/previous.env"
+tar -C "$MEDIA_STORAGE_HOST_PATH" -cf "$backup/media.tar" .
+tar -C "$STATIC_STORAGE_HOST_PATH" -cf "$backup/static.tar" .
+(
+  cd "$backup"
+  tar -tf media.tar >/dev/null
+  tar -tf static.tar >/dev/null
+  sha256sum roles.sql target.env previous.env media.tar static.tar > SHA256SUMS
+  sha256sum -c SHA256SUMS
+)

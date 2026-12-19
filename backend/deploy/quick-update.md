@@ -1,34 +1,31 @@
 # 日常更新速查
 
-适用于使用预构建镜像、gateway 只发布回环端口、域名和端口保持不变的站点。更新前确认迁移与旧版应用和后台任务兼容。未知兼容性、长时间锁表、批量重写数据或入口调整，按[生产发布手册](production-runbook.md)安排维护窗口。
+这里按顺序列出从检出到观察结束的命令。适用于已有六个应用服务、站点配置片段和 PostgreSQL 的单仓站点。宿主机 Nginx 或使用 host 网络的 OpenResty 转发到 gateway 的 `127.0.0.1:18080`，端口可配置。日常发布不改动外层代理，不重启数据库，不执行 `docker compose down`，不删除旧镜像、发布、备份和卷。
 
-本流程需要现有项目的 `web` 容器和运行正常的 PostgreSQL。空白主机按[首次安装指南](first-install.md)操作。仅用基础 Compose 完成首装的站点，先按[首次转入常规更新](first-install.md#首次转入常规更新)准备旧版覆盖文件、固定镜像、环境和站点摘要。缺少可验证的回滚方案时，不能直接执行日常更新，应按[维护窗口流程](production-runbook.md#7-更新前备份与维护)处理。
-
-第一次从独立 API 入口迁移时先看[单端口切换](production-runbook.md#首次切换单端口)。首次启用资料下载网关时按[下载切换步骤](production-runbook.md#首次启用资料下载网关)发布。普通更新保持外层代理不变。
+[首次安装](first-install.md)、[首次转入更新](first-install.md#首次转入常规更新)、旧分仓、独立 cleaner 交接、首次启用下载网关或有非兼容迁移的发布，使用[生产手册](production-runbook.md)。旧代码与新数据库、任务格式的兼容性未知，或有大批量改写、长时间锁表时，停止在线更新并安排维护。
 
 ## 1. 创建发布目录
 
-先在本地按[测试说明](../../docs/testing.md)验证前后端，确认工作区干净、目标提交已推送。按[镜像发布说明](registry-images.md#2-在-github-发布一组固定版本)核对手动发布成功记录、完整提交号和两个镜像摘要。在服务器的 Bash 中设置以下变量，同一终端按顺序执行。任何一步失败都先停止发布。
+确认本地检查、目标提交的 CI 和镜像发布工作流已通过。使用全新 Bash 会话，在私有终端设置下表变量。不要打开命令跟踪。逐段执行，失败时停止并按第 6 节恢复。
 
-| 变量 | 值 |
+| 变量 | 取值 |
 | --- | --- |
-| `OLD` | 根据正在运行的服务核对的旧发布根目录，兼容旧分仓目录。首装转入时使用已准备的旧版回滚目录 |
-| `RELEASE_ROOT` | 存放各版本的私有目录，使用已创建的绝对路径，独立于当前发布 |
-| `ENV_FILE` | 生产环境文件的绝对路径，保留原项目名、数据库卷和存储路径 |
-| `OLD_ENV_FILE` | 配置变化时必填，指向变更前的私有配置副本 |
-| `RELEASE_COMMIT` | 本次发布的 40 位小写 Git 提交号，前后端共用 |
-| `GATEWAY_REF` | 发布摘要中的完整 gateway 镜像引用，包含 `@sha256:` |
-| `DB_CONTAINER`、`SNAPSHOT_ROOT` | 已核对的数据库容器及私有快照根目录 |
-| `UMAMI_DATABASE` | 统计库名，默认为 `umami`。未使用统计库时显式设为空字符串 |
-
-首次从分仓版升级时，先在仓库外保存旧配置并设置 `OLD_ENV_FILE`，再按[镜像与来源配置](registry-images.md#自定义仓库和运行配置)更新目标配置中的仓库 URL 和镜像包名。保留旧发布的两个检出目录、镜像清单和覆盖文件，以便[回滚](production-runbook.md#12-回滚边界)。
+| `RELEASE_COMMIT`、`BACKEND_REF`、`GATEWAY_REF` | 同一次成功发布 Summary 的完整提交号和两个带 `@sha256:` 的镜像引用 |
+| `OLD`、`RELEASE_ROOT` | 从当前容器核对的旧发布目录、已创建的发布根目录，均为绝对路径 |
+| `ENV_FILE`、`OLD_ENV_FILE` | 新配置的绝对路径，权限 0600。配置变更前先另存旧配置并指定旧文件路径，未变可省略后者 |
+| `DB_CONTAINER`、`SNAPSHOT_ROOT` | 已核对的数据库容器名或 ID，私有快照根目录的真实绝对路径，在新旧发布之外，组和其他用户不可写 |
+| `UMAMI_DATABASE` | 默认 `umami`，仅在确认未启用时显式设为空串 |
+| `PROXY_CONTAINER`、`DOWNLOAD_EDGE_LOG_FILE`、`DOWNLOAD_ACCESS_LOG_FILE` | 两个文件分别为宿主机上的外层下载 JSONL、主站 Nginx combined 访问日志绝对路径。任一留空则读取对应代理容器的标准输出，需指定容器名或 ID |
+| `RESOURCE_TEST_PATH` | 在私有终端指定从资料根开始、以 `/` 开头的已有公开非空文件路径。只有[确认没有资料的空站](README.md#资料目录预检与备份)可以留空 |
 
 ```bash
 set -euo pipefail
-: "${OLD:?}" "${RELEASE_ROOT:?}" "${ENV_FILE:?}"
+umask 077
+: "${OLD:?}" "${RELEASE_ROOT:?}" "${ENV_FILE:?}" "${DB_CONTAINER:?}" "${SNAPSHOT_ROOT:?}"
 [[ "${RELEASE_COMMIT:?}" =~ ^[0-9a-f]{40}$ ]]
-: "${DB_CONTAINER:?}" "${SNAPSHOT_ROOT:?}"
-export ENV_FILE DB_CONTAINER
+[[ "$OLD" == /* && "$RELEASE_ROOT" == /* && "$ENV_FILE" == /* && "$SNAPSHOT_ROOT" == /* ]]
+export ENV_FILE DB_CONTAINER OLD_ENV_FILE RESOURCE_TEST_PATH
+export UMAMI_DATABASE="${UMAMI_DATABASE-umami}"
 export BACKEND_COMMIT="$RELEASE_COMMIT" FRONTEND_COMMIT="$RELEASE_COMMIT"
 RELEASE_ID="$(date +%Y%m%d_%H%M%S)_${RELEASE_COMMIT:0:12}"
 RELEASE="$RELEASE_ROOT/$RELEASE_ID"
@@ -36,20 +33,49 @@ mkdir -m 0750 -- "$RELEASE"
 git clone --no-checkout https://github.com/NWUCA/NWU.ICU.git "$RELEASE"
 git -C "$RELEASE" checkout --detach "$RELEASE_COMMIT"
 test "$(git -C "$RELEASE" rev-parse HEAD)" = "$RELEASE_COMMIT"
-changes=$(git -C "$RELEASE" status --porcelain)
-test -z "$changes"
 test -f "$RELEASE/frontend/Dockerfile"
-test -f "$RELEASE/backend/docker-compose.production.yaml"
 cd "$RELEASE/backend"
 ```
 
-`$RELEASE` 是本次唯一的 Git 根目录。后续命令从 `$RELEASE/backend` 执行，覆盖文件和镜像清单位于上一级。自建站使用自己的单仓克隆地址。不要修改旧发布目录。
+自建站改为自己的单仓地址。不要在正在运行的目录执行 `git pull`。记录 `RELEASE` 和 `RELEASE_ID`。
 
 ## 2. 拉取并验证固定镜像
 
-按[镜像发布说明第 3 节](registry-images.md#3-服务器拉取并固定镜像)拉取镜像、合并覆盖文件、加载 `deploy/release-compose.sh` 并运行 `python3 deploy/verify-release-compose.py`。确认六个服务精确匹配目标镜像、web 只启动 Gunicorn、回环端口正确、目标数据库容器和卷与现网一致。媒体、静态文件、索引、资料目录和归档卷也须通过挂载与读写模式核对。修正配置后重新加载并预检，不移动资料目录。
+使用已配置的镜像读取权限。私有包首次登录时通过标准输入传入只读凭据，指定 `docker login ghcr.io --username "$GHCR_USER" --password-stdin`。以下命令只在新发布目录运行一次。
 
-首次从基础 Compose 转入时，再执行 `old_dc config --quiet` 和 `old_dc ps -a`。核对项目和容器 ID 与现网一致，确认回滚配置指向已保留的旧镜像、旧站点片段和原数据库卷，且不会重复迁移或初始化。检查失败就停止，不能用首装命令代替回滚。
+```bash
+: "${BACKEND_REF:?}" "${GATEWAY_REF:?}"
+test ! -e ../release-images.env
+bash deploy/pull-release-images --env-file "$ENV_FILE" \
+  "$BACKEND_COMMIT" "$FRONTEND_COMMIT" "$GATEWAY_REF" > ../release-images.env.tmp
+mv -- ../release-images.env.tmp ../release-images.env
+test ! -e ../docker-compose.server.yaml
+cp deploy/docker-compose.server.registry.example.yaml ../docker-compose.server.yaml
+```
+
+对照 `$OLD/docker-compose.server.yaml`，在新覆盖文件中逐项保留必要的挂载、运行参数和健康检查。维持项目名、数据库卷、应用网络、资料路径和端口。确认 web 仅启动 Gunicorn，六个应用服务禁止构建和自动拉取。Compose 需支持 `!reset`（2.24.4 及以上）。
+
+```bash
+source deploy/release-compose.sh
+test "$BACKEND_IMAGE" = "$BACKEND_REF"
+test "$GATEWAY_IMAGE" = "$GATEWAY_REF"
+python3 deploy/verify-release-compose.py
+old_dc config --quiet
+old_dc ps -a
+dc ps -a
+```
+
+确认两边对应同一项目和现有容器。预检以 root 或与应用相同的 UID/GID 在 Docker 宿主机上执行。预检核对镜像、回环端口、数据库和挂载，按应用身份检查资料目录权限并试读真实文件。缺挂载、应有资料却为空或无权读取时先查明原因，不创建、搬移或修改资料目录来通过检查。
+
+```bash
+release_init
+rollback_check
+python3 deploy/verify_release.py baseline
+free -h
+df -h "$SNAPSHOT_ROOT" "$RELEASE"
+```
+
+保存输出的 `RELEASE_STATE_FILE` 路径。`release_init` 仅执行一次，自动保存旧网关 ID、镜像和挂载。回退预检会核对旧镜像仍在本机、旧配置、站点摘要及数据库。基线检查在旧 web 运行期间完成。另记录外层代理和已启用统计服务的容器 ID、启动时间及重启次数。
 
 ## 3. 检查迁移与备份
 
@@ -58,47 +84,103 @@ dc run --rm --no-deps web python manage.py showmigrations --plan
 dc run --rm --no-deps web python manage.py check --deploy --fail-level ERROR
 ```
 
-按[更新前备份与维护](production-runbook.md#7-更新前备份与维护)备份业务库和已启用的统计库，确认完整读取、对象清单和 SHA-256 校验通过。仅更新前端或配置也要备份。核对[回滚条件](production-runbook.md#12-回滚边界)，保存[服务基线](release-validation.md#六个服务固定镜像与重启基线)、[队列状态](release-validation.md#后台任务)和主机资源指标。
+逐项审查待执行迁移及回退条件。确认可在线更新、备份空间足够后再继续。即使只更新前端或配置也要执行本次备份。
+
+```bash
+release_begin backup
+bash deploy/backup-release
+release_done backup
+```
+
+检查 `$BACKUP_DIR` 的完整业务库和已启用统计库、自定义格式快照的完整读取结果、对象清单和 SHA-256。脚本还保存角色、配置、媒体上传和静态文件。课程网盘资料按独立计划备份，含隐藏回收站。存储迁移、批量改写或删除前另做专项快照。
 
 ## 4. 迁移和切换
 
+逐步记录开始和成功。迁移失败时核对数据库实际状态，不自动恢复数据库，不重复执行首装初始化。
+
 ```bash
+release_begin migrate
 dc run --rm --no-deps web python manage.py migrate --noinput
+release_done migrate
+release_begin static
 dc run --rm --no-deps web python manage.py collectstatic --noinput
 bash deploy/prepare-site-bootstrap
 source ../site-bootstrap.env
-CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-export CUTOVER_STARTED_AT
+release_done static
+```
+
+站点配置变化时同样生成新摘要，同时更新 web 与 gateway。开始切换之前保存日志起点。`release_begin core` 自动记录 UTC 时间，`switch_core` 暂停新下载，等待在途响应完成，先更新 zip-transfer，再更新 web 和 gateway。旧网关无暂停能力时两次检查空闲，仍可能有新请求进入，无法接受该风险时走维护流程。
+
+```bash
+python3 deploy/verify_release_logs.py start
+release_begin core
 switch_core
 python3 deploy/verify_release.py core
+python3 deploy/verify_release_logs.py check
+release_done core
 ```
 
-`switch_core` 先[等待在途下载结束](production-runbook.md#等待在途下载结束)，再依次切换 zip-transfer 和 web、gateway。首次从不支持暂停下载的旧版升级时，选择低流量时段，严格要求无新下载时走维护窗口。等待超时或检查失败时停止，不要跳过检查直接替换容器。
-
-先确认核心服务健康、接口与静态资源正确。按[后台任务检查](release-validation.md#后台任务)确认没有仍在执行的发布、打包或清理任务。旧版有独立清理服务时先[交接旧 cleaner](production-runbook.md#交接旧-cleaner)，再切换后台服务。
+确认回环和公网的页面、同源 API、静态资源、站点配置与版本都正确。检查正在执行的发布、打包、通知和清理任务，待到期队列与活动任务排空后切换两个 worker。
 
 ```bash
-dc up -d --no-deps --no-build --pull never resource-worker archive-worker
-dc ps -a resource-worker archive-worker
+python3 deploy/verify_release.py queues --idle
+release_begin workers
+dc up -d --no-deps --no-build --pull never --wait resource-worker archive-worker
+python3 deploy/verify_release.py workers
+release_done workers
+dc top cron
 ```
 
-确认两个 worker 稳定、队列正常，单独核对[定时任务的时区和清理范围](production-runbook.md#启动新后台服务)。确认无正在执行的旧 cron 子任务后切换。
+确认旧 cron 无正在执行的子任务。核对 `Asia/Shanghai` 时区下 00:00 补齐学期、03:15 清理已批准投稿临时文件、03:30 清理过期投稿的范围，确认可执行后单独切换。
 
 ```bash
-dc up -d --no-deps --no-build --pull never cron
+release_begin cron
+dc up -d --no-deps --no-build --pull never --wait cron
 python3 deploy/verify_release.py all
+python3 deploy/verify_release_logs.py check
+release_done cron
 ```
-
-普通更新不重复初始化管理员或业务数据，不执行 `docker compose down`，不重启数据库，不删除历史发布和卷。
 
 ## 5. 验收
 
-按[发布验收说明](release-validation.md)完成浏览器、[真实资料下载和断点续传](release-validation.md#资料下载验收)、队列及近期日志检查。旧资料域名的自动检查只验证第一跳，仍需核对最终文件。即时检查通过后执行至少 15 分钟的[持续观察](release-validation.md#持续观察)。
+浏览器检查登录、课程、资料页、管理入口和页脚版本。在授权样本上检查普通文件、预览和 ZIP，验证 `Range: bytes=0-1023` 返回 206、区间、长度和 SHA-256 与源文件一致。验证续传、权限拒绝与旧域名最终下载。自动检查只覆盖旧域名第一跳。缺少账号或样本应记录未测项，不能将无下载样本当作传输成功。
+
+即时验收通过后，保持观察至少 15 分钟。发生异常时保留现场，先执行日志检查再决定如何恢复。
 
 ```bash
-python3 deploy/verify_release.py observe
+release_begin observe
+if ! python3 deploy/verify_release.py observe; then
+  python3 deploy/verify_release_logs.py check || true
+  exit 1
+fi
+python3 deploy/verify_release_logs.py check
+python3 deploy/verify_release.py queues
+dc ps -a
+free -h
+df -h "$SNAPSHOT_ROOT" "$RELEASE"
 ```
 
-无论观察是否通过，都要保留从 `CUTOVER_STARTED_AT` 起的错误统计，复查队列、数据库和主机资源，在仓库外记录结果与未测项。失败时按[回滚边界](production-runbook.md#12-回滚边界)处理。
+对照代理、统计服务与主机资源基线，在私有终端运行 `dc logs --since "$CUTOVER_STARTED_AT" resource-worker archive-worker cron zip-transfer`，复查后台错误和下载异常。日志文件轮转、读取失败、缺失时段或无法识别的状态须单独核查。确认后在仓库外记录结果。
 
-重新登录后按[加载目标版本和发布前检查](registry-images.md#加载目标版本和发布前检查)重新加载目标发布，恢复记录的切换时间。站点配置变化时重新生成摘要并重建 gateway。
+```bash
+release_done observe
+release_status
+```
+
+## 6. SSH 中断后恢复
+
+在新的 Bash 中指定本次的 `RELEASE` 和 `RELEASE_STATE_FILE`。后者为快照根目录内的 `<RELEASE_ID>.state.json`。只读取本次运维人员创建的私有记录。
+
+```bash
+set -euo pipefail
+umask 077
+cd "${RELEASE:?}/backend"
+source deploy/release-compose.sh --resume "${RELEASE_STATE_FILE:?}"
+release_status
+dc ps -a
+```
+
+- 尚未执行 `release_init` 时，核对已有清单和覆盖文件，从第 2 节加载配置处继续。尚未保存验收基线时，须在旧服务仍完整运行时完成 `rollback_check` 和 `baseline`。已保留的基线及日志偏移不可覆盖。
+- `RELEASE_PENDING=0` 表示 `RELEASE_PHASE` 是下一阶段。仍处于切换前时重新运行 `python3 deploy/verify-release-compose.py`，核对数据库、挂载与镜像，服务器本地构建时追加 `--local-build`。若已到 `complete`，无需重复执行。
+- `RELEASE_PENDING=1` 时先确认原进程是否仍在运行。按阶段核对快照校验、迁移计划、静态片段、实际容器和验收结果。确认该阶段已成功且验收通过才执行 `release_done "$RELEASE_PHASE"`。确认尚未生效且可安全重试才执行 `release_retry "$RELEASE_PHASE"`，然后从对应的 `release_begin` 继续。已开始的观察要重新完整计时。
+- 旧网关可能仍暂停下载，先按[暂停恢复步骤](production-runbook.md#等待在途下载结束)核实。新版加载失败、应用已部分切换或数据库不兼容时，按[回滚边界](production-runbook.md#12-回滚边界)处置。不要直接重跑迁移或切换。

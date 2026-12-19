@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import os
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -82,6 +83,9 @@ elif 'pg_restore' in args:
         print('TOC ' + archive)
     else:
         raise AssertionError(args)
+elif 'pg_dumpall' in args:
+    assert '--roles-only' in args
+    print('roles')
 else:
     raise AssertionError(args)
 ''',
@@ -89,6 +93,38 @@ else:
         self.env['BACKUP_ROOT'] = str(self.root / 'daily')
         self.env['BACKUP_LOCK_FILE'] = str(self.root / 'backup.lock')
         return self.run_script('nwuicu-db-backup')
+
+    def test_release_snapshot_preserves_both_databases_uploads_and_config_without_course_files(self):
+        self.assertEqual(self.producer().returncode, 0)
+        backup = self.root / 'release'
+        for name in ('media', 'static', 'resources'):
+            directory = self.root / name
+            directory.mkdir()
+            (directory / name).write_text(name)
+            prefix = 'RESOURCE' if name == 'resources' else name.upper()
+            self.env[prefix + '_STORAGE_HOST_PATH'] = str(directory)
+        config = self.root / 'config'
+        config.write_text('target')
+        old = self.root / 'previous'
+        old.write_text('old')
+        self.env.update(BACKUP_DIR=str(backup), ENV_FILE=str(config), OLD_ENV_FILE=str(old))
+        result = self.run_script('backup-release')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(list(backup.glob('*/*.dump'))), 2)
+        self.assertEqual((backup / 'previous.env').read_text(), 'old')
+        self.assertEqual((backup / 'target.env').read_text(), 'target')
+        self.assertEqual((backup / 'roles.sql').read_text().strip(), 'roles')
+        self.assertTrue((backup / 'SHA256SUMS').is_file())
+        self.assertEqual(backup.stat().st_mode & 0o077, 0)
+        self.assertEqual(len(list(backup.glob('*.tar'))), 2)
+        for name in ('media', 'static'):
+            with tarfile.open(backup / (name + '.tar')) as archive:
+                self.assertEqual([m.name for m in archive if m.isfile()], ['./' + name])
+        self.assertNotEqual(self.run_script('backup-release').returncode, 0)
+        for source in (self.root, self.root / 'resources'):
+            self.env.update(BACKUP_DIR=str(self.root / 'unsafe'), MEDIA_STORAGE_HOST_PATH=str(source))
+            self.assertNotEqual(self.run_script('backup-release').returncode, 0)
+            self.assertFalse((self.root / 'unsafe').exists())
 
     def test_missing_destination_and_database_fail_before_export(self):
         self.env.pop('DB_CONTAINER')

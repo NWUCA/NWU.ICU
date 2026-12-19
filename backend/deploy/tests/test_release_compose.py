@@ -18,12 +18,23 @@ class ReleaseComposeTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        self.resources = self.root / 'private-resources'
+        self.resources.mkdir()
+        self.sample = self.resources / 'sample.pdf'
+        self.sample.write_bytes(b'private data')
+        self.uid, self.gid = os.geteuid() or 10001, os.getegid() or 10001
+        if os.geteuid() == 0:
+            os.chown(self.resources, self.uid, self.gid)
+            os.chown(self.sample, self.uid, self.gid)
         self.current = self.release('current', 'a', BACKEND, GATEWAY)
         self.env = {
             'PATH': str(self.root) + ':' + os.environ['PATH'],
             'ENV_FILE': str(self.current.parent / 'config.env'),
             'DB_CONTAINER': 'selected',
             'SITE_BOOTSTRAP_SHA256': 'f' * 64,
+            'RESOURCE_TEST_PATH': '/sample.pdf',
+            'MEDIA_STORAGE_HOST_PATH': '/private/media',
+            'STATIC_STORAGE_HOST_PATH': '/private/static',
         }
         git = self.root / 'git'
         git.write_text(
@@ -68,6 +79,7 @@ else:
         self.services['gateway'].update(
             image=GATEWAY,
             ports=[dict(host_ip='127.0.0.1', published='18080', target=80, protocol='tcp')],
+            networks={'app-network': {}, 'archive-transfer': {}},
         )
         self.services['web'].update(
             command=['bash', '-c', 'exec gunicorn settings.wsgi:application --workers ${WORKERS:-3}'],
@@ -79,7 +91,8 @@ else:
         }
 
         def bind(path, target, read_only=False):
-            return dict(type='bind', source=f'/private/{path}', target=target, read_only=read_only)
+            source = str(self.resources) if path == 'resources' else f'/private/{path}'
+            return dict(type='bind', source=source, target=target, read_only=read_only)
 
         archive = dict(type='volume', source='archive-cache', target='/app/archive-cache')
         for service in ('web', 'cron', 'resource-worker'):
@@ -113,9 +126,7 @@ else:
                 dict(Type='bind', Destination='/app/media', Source='/private/media', RW=True),
                 dict(Type='bind', Destination='/app/data', Source='/private/index', RW=True),
                 dict(Type='bind', Destination='/app/staticfiles', Source='/private/static', RW=True),
-                dict(
-                    Type='bind', Destination='/resource-storage', Source='/private/resources', RW=True
-                ),
+                dict(Type='bind', Destination='/resource-storage', Source=str(self.resources), RW=True),
                 dict(
                     Type='volume',
                     Destination='/app/archive-cache',
@@ -145,15 +156,16 @@ else:
         (cwd / 'deploy').mkdir(parents=True)
         frontend = directory / ('new_nwu_icu_frontend' if split else 'frontend')
         frontend.mkdir()
-        shutil.copy(DEPLOY / 'load-config.sh', cwd / 'deploy')
-        shutil.copy(DEPLOY / 'release-compose.sh', cwd / 'deploy')
-        shutil.copy(DEPLOY / 'wait-gateway-idle.sh', cwd / 'deploy')
+        for script in (*DEPLOY.glob('*.sh'), *DEPLOY.glob('*.py')):
+            shutil.copy(script, cwd / 'deploy')
         (cwd / '.env.production.example').touch()
         (cwd / 'docker-compose.production.yaml').touch()
         (directory / 'docker-compose.server.yaml').touch()
         (directory / 'config.env').write_text(
             f'COMPOSE_PROJECT_NAME={name}\nGATEWAY_PORT=18080\n'
             'DB_NAME=business\nPOSTGRES_VOLUME_NAME=live\n'
+            f'RESOURCE_STORAGE_HOST_PATH={self.resources}\n'
+            f'UPLOAD_UID={self.uid}\nUPLOAD_GID={self.gid}\n'
         )
         commit = digit * 40
         (directory / 'commit').write_text(commit)
@@ -198,13 +210,24 @@ else:
     def test_cutover_pauses_only_the_old_gateway_and_aborts_on_busy_or_failed_service(self):
         command = """
 source deploy/release-compose.sh
+export RELEASE_STATE_DIR="$PWD" RESOURCE_STORAGE_HOST_PATH=/source RESOURCE_TEST_PATH=/sample
+if [[ $failure == wrong ]]; then OLD_GATEWAY_ID=other; fi
+if [[ $failure == earlier ]]; then
+    OLD_GATEWAY_ID=gateway OLD_GATEWAY_STARTED_AT=earlier OLD_GATEWAY_RESTARTS=0
+fi
 dc() {
     case "$*" in
         'ps -q gateway')
-            if [[ $failure == replaced && -f changed ]]; then echo replacement; else echo gateway; fi ;;
+            if [[ $failure == missing && ! -f changed ]]; then return 0; fi
+            if [[ $failure == replaced && -f changed || $failure == swap && -f zipped ]]; then
+                echo replacement
+            else echo gateway; fi ;;
         'ps -q web') if [[ -f changed ]]; then echo new; else echo old; fi ;;
-        up*zip-transfer) echo zip; [[ $failure != zip ]] ;;
+        up*zip-transfer) echo zip; touch zipped; [[ $failure != zip ]] ;;
         up*'web gateway') echo web; touch changed ;;
+        up*gateway) echo gateway ;;
+        up*web) echo web; touch changed ;;
+        'exec -T --user resource-reader gateway test -r /srv/resources/sample') echo sample ;;
         'exec -T gateway nginx -t') echo validate ;;
         'exec -T gateway nginx -s reload') echo reload ;;
         *) return 99 ;;
@@ -212,27 +235,59 @@ dc() {
 }
 docker() {
     case "$*" in
+        'inspect --type container --format '*Mounts*) echo '/source false' ;;
+        'inspect --type container --format '*)
+            if [[ $failure == restart && -f waited ]]; then echo 'running new 0'
+            elif [[ $failure == count && -f zipped ]]; then echo 'running old 1'
+            elif [[ $failure == stopped && -f zipped ]]; then echo 'exited old 0'
+            else echo 'running old 0'; fi ;;
         'exec gateway grep -Fq '*) [[ $failure != legacy ]] ;;
-        'exec gateway mkdir /run/nwuicu-drain-downloads') echo pause ;;
-        'exec -i gateway sh -s') echo wait; [[ $failure != busy ]] ;;
+        'exec gateway mkdir /run/nwuicu-drain-downloads') echo pause; [[ $failure != existing ]] ;;
+        'exec gateway stat -c %d:%i:%Z /run/nwuicu-drain-downloads')
+            if [[ $failure == cleared && -f zipped ]]; then return 1
+            elif [[ $failure == another && -f zipped ]]; then echo new
+            else echo ours; fi ;;
+        'exec -i gateway sh -s') echo wait; touch waited; [[ $failure != busy ]] ;;
         'exec gateway rmdir /run/nwuicu-drain-downloads') echo resume ;;
         *) return 99 ;;
     esac
 }
-switch_core
+switch_core ${option:-}
 """
-        for failure, expected in (
-            ('busy', 'pause wait resume'),
-            ('zip', 'pause wait zip resume'),
-            ('legacy', 'wait zip web validate reload'),
-            ('replaced', 'pause wait zip web'),
-            ('none', 'pause wait zip web validate reload resume'),
+        for failure, option, ok, expected in (
+            ('missing', '', False, ''),
+            ('missing', '--allow-missing', True, 'zip web'),
+            ('wrong', '', False, ''),
+            ('earlier', '', False, ''),
+            ('existing', '', False, 'pause'),
+            ('busy', '', False, 'pause wait resume'),
+            ('zip', '', False, 'pause wait zip resume'),
+            ('restart', '', False, 'pause wait'),
+            ('count', '', False, 'pause wait zip'),
+            ('stopped', '', False, 'pause wait zip'),
+            ('swap', '', False, 'pause wait zip'),
+            ('cleared', '', False, 'pause wait zip'),
+            ('another', '', False, 'pause wait zip'),
+            ('legacy', '', True, 'wait zip wait web validate reload'),
+            ('replaced', '', True, 'pause wait zip web'),
+            ('none', '', True, 'pause wait zip web validate reload resume'),
+            (
+                'none',
+                '--first-download',
+                True,
+                'pause wait zip gateway sample web validate reload resume',
+            ),
         ):
-            with self.subTest(failure=failure):
-                (self.current / 'changed').unlink(missing_ok=True)
-                result = self.shell(f'failure={failure}\n' + command)
-                self.assertEqual(result.returncode == 0, failure not in ('busy', 'zip'), result.stderr)
+            with self.subTest(failure=failure, option=option):
+                for name in ('changed', 'zipped', 'waited', 'download-windows'):
+                    (self.current / name).unlink(missing_ok=True)
+                result = self.shell(f'failure={failure} option={option}\n' + command)
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
                 self.assertEqual(result.stdout.split(), expected.split(), result.stderr)
+                if 'wait' in expected:
+                    window = (self.current / 'download-windows').read_text().split()
+                    self.assertLessEqual(int(window[0]), int(window[1]))
+                    self.assertEqual('paused' in window, 'pause' in expected)
 
     def test_reload_exports_manifests_and_old_release_cannot_inherit_new_values(self):
         old = self.release('old', 'b', 'old-backend', 'old-gateway', split=True).parent
@@ -296,6 +351,37 @@ switch_core
         for db in ('pg', ''):
             result = self.check(**{'ps --all -q db': db})
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_gateway_rejects_unexpected_networks_and_network_mode(self):
+        gateway = self.services['gateway']
+        for key, value in (
+            ('network_mode', 'host'),
+            ('networks', {'app-network': {}}),
+            ('networks', {**gateway['networks'], 'extra': {}}),
+        ):
+            with self.subTest(key=key, value=value):
+                previous = gateway.copy()
+                gateway[key] = value
+                result = self.check()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Gateway', result.stderr)
+                gateway.clear()
+                gateway.update(previous)
+
+    def test_unreadable_sample_blocks_preflight_even_with_correct_mounts(self):
+        self.sample.chmod(0)
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('RESOURCE_TEST_PATH', result.stderr)
+
+    def test_backup_cannot_follow_stale_env_paths_behind_a_server_override(self):
+        for key in ('MEDIA_STORAGE_HOST_PATH', 'STATIC_STORAGE_HOST_PATH'):
+            previous = self.env[key]
+            self.env[key] = '/wrong'
+            result = self.check()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(key, result.stderr)
+            self.env[key] = previous
 
     def test_changed_bind_or_archive_source_rejected_even_when_all_new_services_agree(self):
         for mount in self.web['Mounts']:

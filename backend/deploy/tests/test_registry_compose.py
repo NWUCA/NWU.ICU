@@ -18,7 +18,7 @@ GATEWAY_IMAGE = 'ghcr.io/nwuca/nwu.icu-gateway@sha256:' + 'b' * 64
 @unittest.skipUnless(shutil.which('docker'), 'Docker Compose CLI is required for config validation')
 class RegistryComposeTests(unittest.TestCase):
     def assert_single_gateway(self, config, port):
-        self.assertNotIn('proxy-network', config['networks'])
+        self.assertEqual(set(config['networks']), {'app-network', 'archive-transfer'})
         for name, service in config['services'].items():
             with self.subTest(service=name):
                 if name != 'gateway':
@@ -159,14 +159,12 @@ class RegistryComposeTests(unittest.TestCase):
             next(m['source'] for m in services['web']['volumes'] if m['target'] == '/resource-storage'),
         )
 
-    def test_custom_project_network_uid_and_volume_are_read_from_configuration(self):
+    def test_custom_project_uid_and_volume_are_read_from_configuration(self):
         env_file = ROOT / '.env.production.example'
         env = {
             **os.environ,
             'ENV_FILE': str(env_file),
             'COMPOSE_PROJECT_NAME': 'campus-example',
-            'PROXY_NETWORK_NAME': 'campus-proxy',
-            'GATEWAY_NETWORK_ALIAS': 'campus-gateway',
             'UPLOAD_UID': '12001',
             'UPLOAD_GID': '12002',
             'POSTGRES_VOLUME_NAME': 'campus-existing-db',
@@ -188,18 +186,6 @@ class RegistryComposeTests(unittest.TestCase):
         base = self.config(command, env)
         self.assertEqual(base['name'], 'campus-example')
         self.assert_single_gateway(base, '19080')
-        bridge = self.config(
-            command + ['-f', str(ROOT / 'deploy/docker-compose.proxy-network.yaml')], env
-        )
-        self.assertEqual(bridge['networks']['proxy-network']['name'], 'campus-proxy')
-        self.assertFalse(any(service.get('ports') for service in bridge['services'].values()))
-        self.assertEqual(
-            set(bridge['services']['gateway']['networks']),
-            {'app-network', 'archive-transfer', 'proxy-network'},
-        )
-        self.assertIn(
-            'campus-gateway', bridge['services']['gateway']['networks']['proxy-network']['aliases']
-        )
         self.assertEqual(base['services']['web']['build']['args']['UPLOAD_UID'], '12001')
         self.assertEqual(base['services']['web']['build']['args']['UPLOAD_GID'], '12002')
         for name in ('web', 'zip-transfer', 'gateway'):

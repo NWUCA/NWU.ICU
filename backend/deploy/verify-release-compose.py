@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from release_docker import dc, docker, inspect_containers
+from verify_resource_storage import verify_resource_storage
 
 SERVICES = ('web', 'gateway', 'cron', 'resource-worker', 'archive-worker', 'zip-transfer')
 DATA_DIR = '/var/lib/postgresql/data'
@@ -72,6 +73,12 @@ def verify_services(config, local_build):
     require(
         bindings == [('gateway', '127.0.0.1', env['GATEWAY_PORT'], 80, 'tcp')],
         'Unexpected published ports.',
+    )
+    gateway = services['gateway']
+    require(
+        'network_mode' not in gateway
+        and set(gateway.get('networks', {})) == {'app-network', 'archive-transfer'},
+        'Gateway must join only the application and archive transfer networks.',
     )
     for name in SERVICES:
         service = services[name]
@@ -148,6 +155,21 @@ def verify_database(config):
         'Existing web does not belong to the target project.',
     )
     verify_storage(config, web)
+    # The release backup reads these two binds from the host. An override must
+    # never make us archive a different directory from the live application.
+    for target, setting in (
+        ('/app/media', 'MEDIA_STORAGE_HOST_PATH'),
+        ('/app/staticfiles', 'STATIC_STORAGE_HOST_PATH'),
+    ):
+        mount = next(m for m in web['Mounts'] if m['Destination'] == target)
+        require(
+            Path(os.environ[setting]) == Path(mount['Source']),
+            f'{setting} differs from the live backup source.',
+        )
+    verify_live_database(config, db)
+
+
+def verify_live_database(config, db):
     state = db['State']
     require(
         state['Status'] == 'running' and state.get('Health', {}).get('Status', 'healthy') == 'healthy',
@@ -198,6 +220,7 @@ def main():
         config = json.loads(dc('config', '--format', 'json'))
         verify_services(config, args.local_build)
         verify_database(config)
+        verify_resource_storage(config)
     except RuntimeError as error:
         print(f'Release preflight failed: {error}', file=sys.stderr)
         return 1

@@ -1,6 +1,6 @@
 # 生产发布手册
 
-本手册适用于已安装的站点。首次安装见[安装与配置指南](first-install.md)，兼容旧结构的常规更新见[日常更新速查](quick-update.md)。涉及停服、数据库恢复或入口切换时，先确定维护窗口和回滚条件。
+本手册适用于已安装的站点。首次安装见[安装与配置指南](first-install.md)，现有单仓站点的常规更新直接执行[日常更新速查](quick-update.md)。涉及停服、数据库恢复或入口切换时，先确定维护窗口和回滚条件。
 
 ## 1. 部署条件
 
@@ -36,7 +36,7 @@ git rev-parse HEAD
 
 ## 4. 创建不可变发布目录
 
-使用[日常更新速查第 1 节](quick-update.md#1-创建发布目录)设置变量并将固定提交检出到 `$RELEASE`。前后端分别位于 `frontend/` 与 `backend/`，后续命令从 `$RELEASE/backend` 执行。选择服务器构建时无需设置 `GATEWAY_REF`。每次都新建目录，不在运行中的发布目录执行 `git pull`。保留旧发布的配置和镜像摘要，供回滚使用。
+使用[日常更新速查第 1 节](quick-update.md#1-创建发布目录)设置变量并将固定提交检出到 `$RELEASE`。前后端分别位于 `frontend/` 与 `backend/`，后续命令从 `$RELEASE/backend` 执行。选择服务器构建时无需设置 `BACKEND_REF` 和 `GATEWAY_REF`。每次都新建目录，不在运行中的发布目录执行 `git pull`。保留旧发布的配置和镜像摘要，供回滚使用。
 
 首次从分仓版升级时，先保存旧配置并设置 `OLD_ENV_FILE`，再按[镜像与来源配置](registry-images.md#自定义仓库和运行配置)核对目标配置中的两个 URL 和包名。原有发布目录和数据库卷保持不变。
 
@@ -84,6 +84,8 @@ volumes:
 
 ## 6. 加载镜像和运行配置
 
+先在私有终端导出 `RESOURCE_TEST_PATH`，指定课程网盘中已有的公开非空文件，路径以 `/` 开头。只有[确实为空的站点](README.md#资料目录预检与备份)可留空。以 root 或与应用相同的 UID/GID 在 Docker 宿主机执行预检，核对实际目录、挂载来源和访问模式，以应用与 resource-reader 共同的 UID/GID 验证目录读写及遍历权限、读取样本字节。不遍历整盘、创建文件或修改权限。
+
 使用预构建镜像时，按[镜像发布说明第 3 节](registry-images.md#3-服务器拉取并固定镜像)拉取配套摘要、创建覆盖文件并加载目标版本。首次运行一次性容器前执行[发布前检查](registry-images.md#加载目标版本和发布前检查)，确认六个服务的镜像与清单一致，且现有项目、数据库、持久卷、启动命令和端口正确。检查失败就停止发布。重新登录时从目标版本重新加载并复查。
 
 ### 本地构建的配置加载与预检
@@ -102,7 +104,7 @@ source deploy/release-compose.sh --local-build
 python3 deploy/verify-release-compose.py --local-build
 ```
 
-脚本会加载已有的 `site-bootstrap.env`，并定义 `dc` 和 `old_dc`。**已经构建过镜像的发布无需再运行下方构建命令**。重新登录后核对本地镜像 ID 与发布记录是否一致。若已开始切换，恢复原来的 `CUTOVER_STARTED_AT`，再从中断步骤继续或按[第 12 节](#12-回滚边界)回退。不要重跑已完成的迁移。
+脚本会加载已有的 `site-bootstrap.env`，并定义 `dc` 和 `old_dc`。**已经构建过镜像的发布无需再运行下方构建命令**。重新登录后核对本地镜像 ID 与发布记录是否一致。已初始化发布状态时，按[断线恢复](quick-update.md#6-ssh-中断后恢复)加载本次记录和原始切换时间，或按[第 12 节](#12-回滚边界)回退。不要重跑已完成的迁移。
 
 ### 可选的服务器构建
 
@@ -116,6 +118,22 @@ dc build --build-arg FRONTEND_COMMIT="$FRONTEND_COMMIT" \
 ```
 
 所有后端服务使用同一个后端镜像。用 `docker image inspect --format '{{.Id}}' "$BACKEND_IMAGE" "$GATEWAY_IMAGE"` 记录两个镜像的 ID，核对覆盖文件中的镜像标签、端口和存储后再继续。构建失败时保持旧服务运行。
+
+### 保存发布现场
+
+完成预检并备齐镜像后，在原服务仍正常运行、尚未停写时执行一次。变量按[速查第 1 节](quick-update.md#1-创建发布目录)设置。快照根目录使用已创建的私有物理路径，位于所有发布目录之外。按后续命令中的阶段名记录进度，不重复初始化。
+
+```bash
+umask 077
+old_dc config --quiet
+old_dc ps -a
+release_init
+python3 deploy/verify_release.py baseline
+```
+
+有旧站点片段和六服务的单仓发布还须运行 `rollback_check`。旧分仓、不同服务布局或不支持当前队列查询的版本须先按原版本演练回退，在维护窗口处理，不能将不匹配的基线用于自动回滚。
+
+保存 `$RELEASE_STATE_FILE` 和新目录位置。私有 JSON 记录版本、路径、配置校验值、旧容器与挂载、阶段和首次切换时间，不保存配置内容。备份目录为 `$BACKUP_DIR`，验收记录在 `$RELEASE_STATE_DIR`。SSH 中断后按[断线恢复](quick-update.md#6-ssh-中断后恢复)核对现场。未完成的阶段不会自动重试。
 
 ## 7. 更新前备份与维护
 
@@ -161,22 +179,14 @@ old_dc ps -a
 `UMAMI_DATABASE` 默认为 `umami`。使用其他统计库名时显式设置。仅在确认未使用统计库时设置 `export UMAMI_DATABASE=''`。不要因备份出错而跳过已启用的统计库。
 
 ```bash
-set -euo pipefail
-umask 077
-export DB_CONTAINER="${DB_CONTAINER:?请指定已核对的数据库容器}"
-export UMAMI_DATABASE="${UMAMI_DATABASE-umami}"
-BACKUP_DIR="${SNAPSHOT_ROOT:?请指定私有备份根目录}/${RELEASE_ID:?}"
-mkdir -m 700 -- "$BACKUP_DIR"
-BACKUP_ROOT="$BACKUP_DIR" bash deploy/nwuicu-db-backup
-snapshots=("$BACKUP_DIR"/*/SHA256SUMS)
-test "${#snapshots[@]}" -eq 1
-test -s "${snapshots[0]}"
-(cd "$(dirname "${snapshots[0]}")" && sha256sum -c SHA256SUMS)
+release_begin backup
+bash deploy/backup-release
+release_done backup
 ```
 
-[备份脚本](nwuicu-db-backup)为每个库生成 `pg_dump -Fc` 快照，通过 `pg_restore --file=/dev/null` 完整读取，生成 `pg_restore --list` 对象清单和 SHA-256。任一步失败都应停止发布，保留失败现场。备份目录不可复用。
+[发布备份脚本](backup-release)在 `$BACKUP_DIR` 保存角色、变更前后配置、上传文件和静态文件。它调用[数据库备份脚本](nwuicu-db-backup)，为每个库生成 `pg_dump -Fc` 快照，经 `pg_restore --file=/dev/null` 完整读取并保存对象清单和 SHA-256。任一步失败立即停止，保留不完整目录，不复用已有备份目录。角色文件和环境配置含敏感信息，限制访问，传输后再次校验，禁止提交到仓库。
 
-另外备份生产配置、数据库角色、上传文件和已发布资料。快照不包含角色和权限，恢复时需指定目标所有者。快照和对象清单仅保存在受控位置，传输后再次校验。切勿将访问数据、密钥或备份提交到仓库。
+日常发布只检查课程网盘挂载、权限与实际样本，不复制已发布资料。独立定期备份整个资料目录，包含 `.nwuicu-management/` 中的回收站，并演练恢复。迁移存储、批量改写或删除前先停写，制作资料专项快照，记录与业务库的对应时间点。
 
 ## 8. 迁移和核心启动
 
@@ -193,14 +203,18 @@ dc run --rm --no-deps web python manage.py check --deploy --fail-level ERROR
 通过一次性容器迁移，避免失败时因 restart policy 循环执行：
 
 ```bash
+release_begin migrate
 dc run --rm --no-deps web python manage.py migrate --noinput
+release_done migrate
 ```
 
 日常更新只收集静态文件，不重复创建管理员、初始化学院或改写学期：
 
 ```bash
+release_begin static
 dc run --rm --no-deps web python manage.py collectstatic --noinput
 bash deploy/prepare-site-bootstrap && source ../site-bootstrap.env || exit 1
+release_done static
 ```
 
 `create_super_user`、`create_init_avatar`、`createcachetable`、`init_school` 和
@@ -212,24 +226,32 @@ bash deploy/prepare-site-bootstrap && source ../site-bootstrap.env || exit 1
 首次启用资料下载网关，请按[首次切换步骤](#首次启用资料下载网关)准备入口并切换核心服务。入口已配置的日常发布使用以下命令。
 
 ```bash
-CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-export CUTOVER_STARTED_AT
+python3 deploy/verify_release_logs.py start
+release_begin core
 switch_core
 ```
 
 ### 等待在途下载结束
 
-第 6 节加载的 [`switch_core`](release-compose.sh) 在当前 gateway 容器内创建临时目录 `/run/nwuicu-drain-downloads`，让新增普通文件、ZIP 和续传请求暂时收到 503 和 `Retry-After: 15`。已开始的响应继续传输，页面和其他 API 仍可使用。旧版 gateway 没有这个开关时只检测连接，检查后仍可能出现新下载。首次升级选低流量时段，必须杜绝这个时间差时按第 7 节阻断入口再切换。
+第 6 节加载的 [`switch_core`](release-compose.sh) 在当前 gateway 容器内创建临时目录 `/run/nwuicu-drain-downloads`，让新增普通文件、ZIP 和续传请求暂时收到 503 和 `Retry-After: 15`。已开始的响应继续传输，页面和其他 API 仍可使用。旧版 gateway 没有这个开关时，在更新 zip-transfer 前和更新核心服务前分别检查空闲，仍可能出现新下载。首次升级选低流量时段，必须杜绝这个时间差时按第 7 节阻断入口再切换。
 
-[连接检查](wait-gateway-idle.sh)只统计内层网关 80 端口的连接数，涵盖普通文件、ZIP 和其他请求。约每秒检查一次，连续两次空闲才继续。其他长连接也会延迟切换。约 5 分钟仍未空闲、读取失败或网关身份变化时停止，保留旧服务，复核已执行的迁移和流量后重试。不要强行停掉传输服务。
+[连接检查](wait-gateway-idle.sh)只统计内层网关 80 端口的连接数，涵盖普通文件、ZIP 和其他请求。约每秒检查一次，连续两次空闲才继续。其他长连接也会延迟切换。排空后、zip-transfer 就绪后分别核对旧网关容器 ID、运行状态、启动时间、重启次数和本次暂停目录的身份。约 5 分钟仍未空闲、读取失败、原地重启或暂停标记丢失时停止下一步，核对已发生的迁移与容器替换后再决定是否重试。不要强行停掉传输服务。
 
 检查通过后依次启动 zip-transfer 和 web、gateway。新版本的 Go 服务收到终止信号后最多等待 5 分钟，内层 Nginx 使用 SIGQUIT 平滑退出，容器停止宽限期为 330 秒。复用 gateway 而 web 已重建时，脚本检查并平滑重载内层 Nginx，重新解析 web 地址。普通更新保持外层代理不变。
 
-脚本退出时会解除复用的旧网关上的暂停。发布终端异常中断时，先核对容器 ID、服务健康和是否仍有切换任务，确认需要恢复的就是该旧网关后，执行 `docker exec "$OLD_GATEWAY_ID" rmdir /run/nwuicu-drain-downloads` 并复查下载。网关重启也会清理该空目录。
+脚本只清理同一次启动、同一旧网关上自己创建的暂停目录。正常退出时把排空时间窗口写入 `$RELEASE_STATE_DIR/download-windows`，网关重启也会清理空目录。若 SSH 中断，先恢复状态，检查是否仍有切换进程，核对下列结果与 `verification.json` 中的 `before.gateway` 一致。
+
+```bash
+test "$(dc ps -q gateway)" = "${OLD_GATEWAY_ID:?}"
+docker inspect --type container --format '{{.Id}} {{.RestartCount}} {{.State.StartedAt}} {{.State.Status}}' "$OLD_GATEWAY_ID"
+docker exec "$OLD_GATEWAY_ID" test -d /run/nwuicu-drain-downloads
+```
+
+只有在确认没有切换进程、旧服务健康且标记属于本次操作后，才执行 `docker exec "$OLD_GATEWAY_ID" rmdir /run/nwuicu-drain-downloads` 并复查下载。缺少完整排空时间记录时，不能将 503 自动归类为计划内暂停。
 
 按[发布验收说明](release-validation.md)检查回环入口、静态资源与同源 API。维护期间运行
 `python3 deploy/verify_release.py core --loopback-only`，保持公网 503。在线更新运行
-`python3 deploy/verify_release.py core`，同时验证公网。通过后再切换后台进程。
+`python3 deploy/verify_release.py core`，同时验证公网，再执行 `python3 deploy/verify_release_logs.py check`。维护期间将计划内的公网 503 与实际故障分开核查并保留记录。两种情况下都要在验收通过后执行 `release_done core`，再切换后台进程。
 
 ## 9. OpenResty / Nginx 配置
 
@@ -344,24 +366,18 @@ python3 deploy/verify-release-http.py --site "$FRONTEND_URL"
 1. 用 `docker exec "$PROXY_CONTAINER" openresty -T` 核对宿主机挂载源、`http` 的 include 目录及主站 `server`。按[站点代理](#站点代理)加载同版限流和日志配置，每份只加载一次。
 2. 在主站使用[下载路由配置](openresty-downloads.locations.conf)替换原下载 location。若已有 `location ^~ /api/`，改为 `location /api/`，避免跳过下载正则。确认普通文件、旧版文件和两种 ZIP 下载路径都走 `127.0.0.1:18080`。配置检查并重载后，在线切换时先确认主站仍能提供已知文件的 206 响应。
 
-旧 web 仍在线时，执行下面的分步切换。先把 `RESOURCE_TEST_PATH` 设为已有测试资料的逻辑路径，以 `/` 开头。使用第 6 节的 `dc` 和已加载的镜像摘要。
+旧 web 仍在线、已有测试文件时执行下面的命令。指定第 6 节核对过的 `RESOURCE_TEST_PATH`。空站采用第 8 节联合启动，不传 `--first-download`。同样执行[排空检查](#等待在途下载结束)，随后依次更新 zip-transfer 和 gateway，确认 `/srv/resources` 只读挂载、来源正确且 resource-reader 能读样本，再更新 web 并重新加载内层 Nginx。
 
 ```bash
-export CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-dc up -d --no-deps --no-build --pull never --wait --wait-timeout 120 zip-transfer
-dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 gateway
-docker inspect "$(dc ps -q gateway)" --format '{{range .Mounts}}{{if eq .Destination "/srv/resources"}}{{.Source}} rw={{.RW}}{{end}}{{end}}'
-dc exec -T --user resource-reader gateway test -r "/srv/resources${RESOURCE_TEST_PATH:?请设置测试资料路径}"
+python3 deploy/verify_release_logs.py start
+release_begin core
+switch_core --first-download
+python3 deploy/verify_release.py core
+python3 deploy/verify_release_logs.py check
+release_done core
 ```
 
-确认上面的挂载来源等于 web 使用的 `RESOURCE_STORAGE_HOST_PATH`、输出含 `rw=false` 且读取检查成功，再切换 web。gateway 使用固定名称 `web:8000`。替换 web 后平滑重载内层 Nginx，让它重新解析容器地址。
-
-```bash
-dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web
-dc exec -T gateway nginx -t && dc exec -T gateway nginx -s reload
-```
-
-若处于第 7 节的停写维护窗口，保持主站与旧资料入口返回 503，按第 8 节的联合启动命令恢复 web 和 gateway，再检查同一挂载与本机 gateway 下载。按第 10 节恢复后台服务和公网入口。两种流程都按[资料下载验收](release-validation.md#资料下载验收)检查字节、权限和旧链接跳转。
+若已按第 7 节停止 web，保持主站与旧资料入口返回 503，改用第 8 节的联合启动方式恢复 web 和 gateway，验证回环入口后按第 10 节恢复后台服务和公网。两种流程均须按[资料下载验收](release-validation.md#资料下载验收)核对字节、权限和旧链接跳转。
 
 回滚到旧应用前按第 12 节确认数据库兼容性。新 web 已接管时，先从旧发布恢复 web，再恢复旧 gateway。撤销外层规则时，一起还原主站的下载 location 和全局限额配置，执行 `openresty -t` 并平滑重载，重新验证主站下载与旧资料链接。
 
@@ -402,13 +418,17 @@ with (root / ".maintenance.lock").open("a+b") as lock:
 
 新版本的传输服务只接入与 gateway 共享的独立内部网络，只读挂载归档卷，不加载生产环境文件。临时退回 Django 传输时将 `RESOURCE_ARCHIVE_X_ACCEL=false` 传给新发布的 Compose，重建 web 后让 gateway 重新解析 web 地址。
 
-生成站点配置片段后，后续创建 gateway 或回滚时须先加载目标发布的 `site-bootstrap.env`。不含该机制的旧版先 unset SITE_BOOTSTRAP_SHA256。修改公开站点配置后重新生成并重建 gateway，确认首页内嵌配置正确且没有逐页回源。
+生成站点配置片段后，后续创建 gateway 或回滚时须先加载目标发布的 `site-bootstrap.env`。不含该机制的旧版先 unset SITE_BOOTSTRAP_SHA256。修改公开站点配置后重新生成摘要，按核心切换流程更新 web 和 gateway，确认首页内嵌配置正确且没有逐页回源。
 
 按 [发布验收说明](release-validation.md) 保存队列基线；确认核心接口通过后启动投稿和归档 worker。
 维护发布先保持公网 503，验证后台恢复和待处理任务，再恢复入口配置；验证失败继续维护。
 
 ```bash
-dc up -d --no-deps --no-build --pull never resource-worker archive-worker
+python3 deploy/verify_release.py queues --idle
+release_begin workers
+dc up -d --no-deps --no-build --pull never --wait resource-worker archive-worker
+python3 deploy/verify_release.py workers
+release_done workers
 ```
 
 cron 使用镜像内版本化的 `/app/deploy/nwuicu.crontab`，生产时区为 `Asia/Shanghai`：
@@ -422,7 +442,8 @@ cron 使用镜像内版本化的 `/app/deploy/nwuicu.crontab`，生产时区为 
 后两项可能删除符合条件的临时文件，应单独确认后再启动：
 
 ```bash
-dc up -d --no-deps --no-build --pull never cron
+release_begin cron
+dc up -d --no-deps --no-build --pull never --wait cron
 ```
 
 ### 定时备份
@@ -433,27 +454,42 @@ dc up -d --no-deps --no-build --pull never cron
 
 按[发布验收说明](release-validation.md)核对服务健康、镜像、重启次数、队列和日志。检查首页、登录、课程、资料、下载和管理功能。确认 gateway 产物包含本次完整提交号，前后端版本均指向该提交，已启用的旧资料链接仅跳转一次。
 
-从 `CUTOVER_STARTED_AT` 开始记录。维护中先运行 `python3 deploy/verify_release.py all --loopback-only` 并核对后台任务，再恢复入口。后台及公网恢复后运行 `python3 deploy/verify_release.py all`，即时验收通过后运行 `python3 deploy/verify_release.py observe` 连续观察至少 15 分钟。同时检查任务进度和错误日志，确认未出现异常重启或持续 5xx。单实例替换可能短暂中断，`--wait` 只验证健康状态。
+`release_begin core` 自动保存 `CUTOVER_STARTED_AT`。维护期间先运行 `python3 deploy/verify_release.py all --loopback-only` 并核对后台任务，再恢复入口。维护期间的 503 需按实际时间段单独复核，不能作为暂停下载豁免。维护发布遇到这些 503 时保留失败统计，核实每一条都符合维护安排且恢复后无异常，再人工确认阶段完成。日常发布依次执行以下命令，完整步骤及失败处理见[日常更新速查](quick-update.md#5-验收)。
+
+```bash
+python3 deploy/verify_release.py all
+python3 deploy/verify_release_logs.py check
+release_done cron
+release_begin observe
+python3 deploy/verify_release.py observe
+python3 deploy/verify_release_logs.py check
+release_done observe
+```
+
+持续观察至少 15 分钟。观察失败同样要检查日志。单实例替换可能短暂中断，`--wait` 只验证健康状态。
 
 ## 12. 回滚边界
 
 发布前记录旧/新提交与镜像、快照目录、实际待执行迁移、旧代码兼容性、数据转换影响，
 以及每个失败阶段的恢复方案。不能仅凭执行过 `migrate` 命令就决定恢复整库；该命令可能无事可做。
 
-重新登录后，先在新 Bash 会话中按**本次发布**的镜像来源恢复新版环境。
+### 恢复原发布记录
 
-- 从镜像仓库拉取的版本按[清单加载与预检](registry-images.md#加载目标版本和发布前检查)操作，复用已有的 `release-images.env`。
-- 服务器本地构建的版本仅执行[本地构建的配置加载与预检](#本地构建的配置加载与预检)。加载脚本和预检命令都要指定 `--local-build`，无需重新构建。
-
-然后将 `OLD` 设为已核对的旧发布根目录。配置有变化时，将 `OLD_ENV_FILE` 指向变更前的私有配置副本。按第 7 节核对旧项目、容器、挂载、站点摘要及镜像，确认数据库兼容后再决定是否切换。
+在切换前用 `release_init` 保存现网基线，保留打印出的状态文件路径。中断后先确认原命令、旧会话和其他发布任务都已结束。检查在途下载和[暂停标记](#等待在途下载结束)，记录失败现场与已执行的迁移。若新版 web 缺失、异常，或新版配置无法加载，可从**本次新发布**的后端目录进入只供回滚的独立 Bash 会话。指定原有状态文件，不重新初始化。若资料试读路径仅在新版配置中设置，先在当前终端导出同一 `RESOURCE_TEST_PATH`。回滚专用会话只加载原版本的配置。
 
 ```bash
+set -euo pipefail
+cd "${RELEASE:?请指定本次新发布目录}/backend"
+source deploy/release-compose.sh --resume-rollback "${RELEASE_STATE_FILE:?请指定原状态文件的绝对路径}"
+release_status
 old_dc config --quiet
 old_dc ps -a
+rollback_check
 ```
 
-在新版已加载的 Shell 中通过 `old_dc` 操作，按旧版实际服务清单检查。分仓版继续使用原镜像、原包名和各自的提交号，不使用单仓拉取脚本重配旧清单。若两个版本共用 Django
-静态目录，确认旧应用所需的静态文件仍兼容；有变化时按旧版的静态快照或构建产物同步恢复。
+`rollback_check` 仅做只读核对。旧配置、镜像清单和站点片段在独立环境中加载，使用原网关的站点摘要、实际镜像 ID 和切换前 web 的挂载。再次核对项目、数据库容器、卷、网络别名、资料与核心启动命令。无需启动新版 web 或重新运行新版迁移。旧环境发生变化或检查失败时暂停，核对原配置和快照。两个版本共用静态目录时还要确认旧静态资源仍兼容，有变化时从旧静态快照或对应构建产物恢复。
+
+下列分阶段命令适用于有站点片段和六个服务的单仓版本。分仓版、缺少基线或使用不同服务布局的发布，保持维护，按原版本手册和已演练方案逐项恢复。用 `old_dc` 查看旧项目和服务，使用旧镜像、旧包名和各自的提交号，按旧版验收命令复查。不要用新版 `dc`、新版提交号或当前发布的验收基线替代。
 
 | 已发生的变化 | 恢复方式与前提 |
 | --- | --- |
@@ -461,6 +497,25 @@ old_dc ps -a
 | 已应用迁移，但验证过旧代码兼容当前结构和数据 | 可保留当前数据库，仅回退应用；兼容性须包含所有旧 worker/cleaner |
 | 旧代码不兼容，但有已演练且不会丢失所需数据的逆迁移 | 进入维护、排空并停止全部写入者，保留失败现场快照后，按指定迁移目标回退并验收；不自动猜测目标 |
 | 不可逆、数据已损坏，或没有验证过的兼容回退路径 | 保持维护，评估向前修复或恢复快照；数据库恢复须单独确认 |
+
+### 仅回退应用
+
+确认数据库、任务格式和业务数据均兼容旧代码，且旧配置、静态资源、镜像检查通过后，才能执行以下命令。`--db-compatible` 表示已经完成人工核对。命令不会修改数据库结构或恢复备份。先保证入口、请求和队列满足第 7 节约束。若尚未替换服务，先核实是否确实需要回退。
+
+```bash
+rollback_begin --db-compatible
+rollback_core
+# 核心验收通过后，检查队列、上传、打包和清理任务是否已排空。
+rollback_workers
+# 检查两个 worker 的运行和任务进度。核对旧版 cron 的时区、命令及正在运行的子任务。
+rollback_cron
+# 完整验收、恢复公网后再运行，连续观察至少 15 分钟。
+rollback_verify
+```
+
+每条命令单独执行，核对结果后继续。维护期间为前三条服务切换命令分别追加 `--loopback-only`。确认后台及回环均正常后恢复入口，再运行 `rollback_verify`。回滚使用 `$RELEASE_STATE_DIR/rollback/` 下的独立验收基线。在旧环境内依次排空下载、切换 ZIP 传输和核心服务、切换 worker、最后切换 cron。网关完全缺失时才允许直接重建，若存在停止的网关，先核对故障原因与暂停标记。按第 11 节复核实际下载、队列、浏览器和日志。
+
+重登后按上述方式恢复状态。若 `RELEASE_PENDING=0`，只执行 `RELEASE_PHASE` 指定的下一步。若为 `1`，先根据容器、镜像、日志和验收结果逐项判断是否已完成。确认该阶段和验收均完成时执行 `release_done "$RELEASE_PHASE"`。确认可安全重试时执行 `release_retry "$RELEASE_PHASE"`，再调用对应的回滚命令。切勿直接重跑 `rollback_begin`、已完成的迁移或未经检查的切换。
 
 恢复快照会丢失快照时刻之后的写入。决定恢复前必须记录恢复点、损失窗口和需保留的新数据，
 并核对数据库与 media、已发布资源、归档缓存的一致性；数据库快照不包含这些文件。

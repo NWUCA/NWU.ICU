@@ -1,5 +1,6 @@
 # These scripts run in Linux, including from a Windows checkout mounted in WSL.
 *.sh text eol=lf
+deploy/backup-release text eol=lf
 deploy/nwuicu-db-backup text eol=lf
 deploy/nas-download-latest-db-backup text eol=lf
 deploy/pull-release-images text eol=lf

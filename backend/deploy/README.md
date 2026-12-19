@@ -4,7 +4,7 @@
 
 - 首次安装按[安装与配置指南](first-install.md)准备域名、证书、Docker、数据库卷和持久目录。每个发布检出一个固定提交，`backend/` 与 `frontend/` 共用同一版本。除非另有说明，部署命令从 `backend/` 执行。
 - 已有站点的日常更新从[日常更新速查](quick-update.md)开始。按其中的链接完成[配套镜像发布和迁移前检查](registry-images.md)，再分阶段[验收与观察](release-validation.md)。涉及维护、入口切换或回滚时使用[生产发布手册](production-runbook.md)。
-- 宿主机 Nginx 或 OpenResty 代理到 gateway 的回环端口，默认 `127.0.0.1:18080`。前端与 `/api/` 共用域名。速查中的自动检查适用于该回环端口方案。外层代理使用独立的 Docker 桥接网络时，按[共享网络说明](openresty.md)配置和验证入口。
+- 宿主机 Nginx 或使用 host 网络的 OpenResty [代理到 gateway 的回环端口](production-runbook.md#站点代理)，默认 `127.0.0.1:18080`。前端与 `/api/` 共用域名。
 - 将真实凭据、服务器路径和发布记录保存在仓库之外。部署前核对数据库、资料和备份目录，避免覆盖已有配置。
 
 ## 开发环境
@@ -93,7 +93,17 @@ Docker 构建时从 `uv.lock` 锁定的 pypinyin 词典生成查找表，按 `Ca
 
 生产使用 `DISABLE_FILE_UPLOAD_CHMOD=False`，新文件模式为 `0640`，目录为 `0750`。对照 `UPLOAD_UID` 和 `UPLOAD_GID` 检查挂载权限。多个服务共享资料时，通过共享组或 ACL 授予所需权限。
 
-定期备份 PostgreSQL、生产配置、`MEDIA_STORAGE_HOST_PATH` 和 `RESOURCE_STORAGE_HOST_PATH`，包括回收站目录。资料索引可以重建。定期在隔离环境演练恢复。每次更新还须单独执行[更新前备份](production-runbook.md#7-更新前备份与维护)。
+定期备份 PostgreSQL、生产配置和 `MEDIA_STORAGE_HOST_PATH` 中的上传文件，在隔离环境演练恢复。每次更新还须执行[更新前备份](production-runbook.md#7-更新前备份与维护)，包括业务库、已启用的统计库、角色、配置、上传文件和静态文件。
+
+### 资料目录预检与备份
+
+每次发布在 Docker 所在的 Linux 宿主机执行[发布前检查](registry-images.md#加载目标版本和发布前检查)。仅在私有终端设置 `RESOURCE_TEST_PATH`，例如 `export RESOURCE_TEST_PATH='/示例/验收.pdf'`。改为从资料根开始的真实公开文件路径，保留开头的 `/`，不加宿主机目录前缀，不做 URL 编码。建议选用内容已知且超过 1024 字节的小型文件，便于后续[验证断点续传](release-validation.md#资料下载验收)。不要将真实路径提交到仓库或写进公开日志。
+
+脚本核对 `RESOURCE_STORAGE_HOST_PATH` 指向的实际目录、旧 web 挂载和目标服务的读写模式，包括 gateway 的只读挂载。以 root 运行时，探测进程切换到应用和 gateway 的 `resource-reader` 共用的 `UPLOAD_UID` 和 `UPLOAD_GID`，检查根目录可读、可写、可遍历，沿指定路径试读一个字节。样本须是非空普通文件，路径不能经过符号链接、隐藏目录或 `README.md`。预检不创建文件、不修改权限、不复制资料。
+
+仅空站可留空 `RESOURCE_TEST_PATH`。脚本确认根目录为空或仅有真实的 `.nwuicu-management/` 目录后，报告没有可试读的文件。已有资料的站点遇到目录为空、样本丢失或权限异常时停止发布，核对底层存储是否已正确挂载，不要新建空目录替代原挂载。
+
+独立安排整个 `RESOURCE_STORAGE_HOST_PATH` 的定期备份，包含隐藏的 `.nwuicu-management/` 及其回收站，保留目录权限并定期演练恢复。迁移存储、批量移动、改写或删除前先停写，制作专项快照并记录对应的业务库备份时间点。资料索引可以重建。下方数据库定时器只备份数据库。
 
 ## 定时备份和异地副本
 

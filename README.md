@@ -16,14 +16,16 @@
 
 ### 首次安装
 
-1. [准备服务器](backend/deploy/first-install.md#1-准备服务器), 安装 Docker Engine, Buildx, Compose, Git 和 OpenSSL, 配置域名与 HTTPS 证书.
+1. [准备服务器](backend/deploy/first-install.md#1-准备服务器), 安装 Docker Engine, Buildx, Compose, Git, OpenSSL 和 Python 3.9 或以上版本, 配置域名与 HTTPS 证书.
 2. [检出指定提交](backend/deploy/first-install.md#2-获取前后端代码), 将 `backend/.env.production.example` 复制为 `backend/.env.production`. 按[配置清单](backend/deploy/first-install.md#3-填写配置)填写数据库, 邮件, 域名和存储路径. `DEPLOY_ROOT` 指向包含 `backend/` 和 `frontend/` 的仓库根目录.
-3. [构建并启动服务](backend/deploy/first-install.md#4-构建并启动). 将宿主机 Nginx 或 OpenResty 的[反向代理](backend/deploy/first-install.md#5-接入域名和-https)指向 `http://127.0.0.1:18080`, 主站与 `/api/` 共用这个入口.
+3. [构建并启动服务](backend/deploy/first-install.md#4-构建并启动). 在宿主机 Nginx 或使用 host 网络的 OpenResty 上配置[反向代理](backend/deploy/first-install.md#5-接入域名和-https), 将主站和 `/api/` 转发到 `http://127.0.0.1:18080`.
 4. [建立资料索引并绑定管理员 Passkey](backend/deploy/first-install.md#6-导入资料与启用管理), 然后[检查首页, 接口和资料下载](backend/deploy/first-install.md#7-检查是否部署成功).
 
 ### 日常更新
 
 1. 在 GitHub Actions 手动运行 [Publish release images](.github/workflows/release.yml). 成功后按[镜像发布说明](backend/deploy/registry-images.md#2-在-github-发布一组固定版本)保存提交号和两个镜像的完整引用 (含 `@sha256:`). 镜像面向 `linux/amd64`, 发布后需在服务器上单独执行更新.
-2. 按[日常更新速查](backend/deploy/quick-update.md)创建独立发布目录, 拉取并核验镜像, 检查迁移计划, 数据库卷和存储挂载. 迁移前[备份并校验](backend/deploy/production-runbook.md#7-更新前备份与维护)业务库和已启用的统计库, 另行备份配置, 上传文件及资料.
+2. 按[日常更新速查](backend/deploy/quick-update.md)创建独立发布目录, 核验配套镜像和旧版回滚条件, 检查数据库卷, 存储挂载及迁移计划. 迁移前[备份并校验](backend/deploy/production-runbook.md#7-更新前备份与维护)业务库和已启用的统计库, 保存角色, 配置, 上传文件和静态文件.
 3. [分阶段切换服务](backend/deploy/quick-update.md#4-迁移和切换). 先启动 `zip-transfer`, 再切换 `web` 和 `gateway`. 核心验收通过后切换两个 worker, 最后确认清理任务并单独切换 `cron`.
 4. 按[发布验收说明](backend/deploy/release-validation.md)核对前端版本, 同源 API, 下载, 队列和容器状态. 即时验收通过后连续观察至少 15 分钟. 需要停写或回滚时按[生产发布手册](backend/deploy/production-runbook.md)操作.
+
+[已发布资料](backend/deploy/README.md#资料目录预检与备份)每次更新只核对挂载来源和权限, 试读一个已有文件. 另行定期备份整个目录及隐藏回收站, 在迁移存储或批量修改资料前制作专项快照.

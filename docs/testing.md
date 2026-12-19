@@ -30,7 +30,7 @@ python3 scripts/browser-resume/run.py
 
 后两项也是[手动发布](../.github/workflows/release.yml)前的联调检查。ZIP 测试默认从同一仓库的 `backend/deploy/zip-transfer/` 构建服务。浏览器测试还需 Node.js 和 Chromium，使用独立数据库和合成附件，详见[断点续传说明](../frontend/scripts/browser-resume/README.md)。
 
-网关联调会在普通文件和 ZIP 传输中途暂停新下载，检查在途响应能否传完、连接未结束时切换检查能否按时退出，以及恢复后的 Range 请求。后端的发布脚本测试另用模拟 Docker 命令检查切换顺序、失败即停和解除暂停。
+网关联调会在普通文件和 ZIP 传输中途暂停新下载，检查在途响应能否传完、连接未结束时切换检查能否按时退出，以及恢复后的 Range 请求。后端的发布脚本测试另用模拟 Docker 命令检查切换顺序、同一 ID 的网关重启、暂停目录丢失、替换和失败清理。
 
 ## 后端
 
@@ -78,6 +78,8 @@ PINYIN_BACKEND=python bash scripts/test.sh --deploy-checks
 ```bash
 bash scripts/test.sh --deploy-checks
 ```
+
+常规检查里的 `deploy/tests` 使用临时目录、合成日志和模拟容器，验证回环入口、资料试读、备份范围、中断后恢复、分阶段回滚、队列、站点摘要及下载中断识别。[队列集成测试](../backend/test_project/test_common/test_release_queue_probe.py)在隔离数据库执行与发布验收相同的 ORM 查询。缩小检查时用 `bash scripts/test.sh --deploy-checks deploy/tests test_project/test_common/test_release_queue_probe.py` 覆盖两部分。
 
 仅在本地可信代码和 Linux Docker 环境中使用。两个补测容器都只读挂载源码，首个容器以 root 运行使用模拟命令的安装保护用例，第二个以普通用户只读挂载本机 Docker CLI 和 Compose 插件，执行配置解析。无需挂载 Docker 套接字。确认常规检查之后的两组补测均报告 `OK`，无额外跳过。
 

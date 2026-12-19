@@ -1,6 +1,6 @@
 # 发布验收与观察
 
-在目标发布的 `$RELEASE/backend` 目录执行，先按[发布手册](production-runbook.md#6-加载镜像和运行配置)加载目标环境、镜像和提交号。下列命令由[日常更新速查](quick-update.md)按阶段调用，已完成的检查无需重复执行。脚本只读检查，失败后立即停止切换并按下文核对现场。
+在目标发布的 `$RELEASE/backend` 目录执行。按[日常更新速查](quick-update.md)加载目标环境、镜像和提交号，用 `release_init` 建立本轮状态。验收工具只读查询业务数据，把容器与队列的阶段记录写到私有文件 `$RELEASE_STATE_DIR/verification.json`。下列命令已由速查按阶段调用。检查失败时停止切换，保留现场和原始基线。
 
 ```bash
 set -euo pipefail
@@ -12,11 +12,21 @@ test -n "$SITE_HOST"
 
 | 时机 | 命令 | 自动检查 |
 | --- | --- | --- |
+| 停写及替换服务前，旧 web 仍运行 | `python3 deploy/verify_release.py baseline` | 固定项目、发布目录和提交，记录数据库、旧服务和队列 |
 | 核心切换后 | `python3 deploy/verify_release.py core` | web、gateway、zip-transfer，回环与公网完整 HTTP 检查 |
-| 两个 worker 和 cron 切换后 | `python3 deploy/verify_release.py all` | 六个应用服务，回环与公网完整 HTTP 检查 |
+| 两个 worker 切换后，切换 cron 前 | `python3 deploy/verify_release.py workers` | 已通过验收的核心服务、两个 worker 和到期积压，无 HTTP 请求 |
+| cron 切换后 | `python3 deploy/verify_release.py all` | 六个应用服务，回环与公网完整 HTTP 检查 |
 | 即时验收通过后 | `python3 deploy/verify_release.py observe` | 持续观察至少 15 分钟，结束时再完整检查一次 |
 
-完整检查会核对首页实际加载的 JS 包含本次完整提交号。`FRONTEND_COMMIT`、`BACKEND_COMMIT` 均应等于当前单仓 HEAD。用浏览器确认页脚只显示一个“版本”链接，显示提交号前八位，目标地址含完整提交号。单独排查 HTTP 时可执行 `python3 deploy/verify-release-http.py --site "$FRONTEND_URL" --commits "$FRONTEND_COMMIT" "$BACKEND_COMMIT"`。
+完整检查会核对首页实际加载的 JS 包含本次完整提交号。`FRONTEND_COMMIT`、`BACKEND_COMMIT` 均应等于当前单仓 HEAD。用浏览器确认页脚只显示一个“版本”链接，显示提交号前八位，目标地址含完整提交号。
+
+切换前用 `source ../site-bootstrap.env` 加载本次[站点配置摘要](site-bootstrap.md)。核心切换后的验收会比对网关容器环境、`/run/nwuicu-site-bootstrap/fragment.html` 和已加载的摘要。即使 Django 回退接口可用，缺少固定片段也会失败。完整 HTTP 检查还会验证首页和 `/manage` 各有一个匹配摘要的 JSON 节点，响应含 `Cache-Control: no-store`，当前片段在 `/static/.site-bootstrap/` 下返回 404。单独排查 HTTP 时执行以下命令。
+
+```bash
+python3 deploy/verify-release-http.py --site "$FRONTEND_URL" \
+  --commits "$FRONTEND_COMMIT" "$BACKEND_COMMIT" --bootstrap-sha256 "$SITE_BOOTSTRAP_SHA256"
+```
+
 首页、主要 HTML 路由、同源 CSRF 和学院接口须为 200，`/media/` 须为 404。
 校验 JSON 结构、CSRF token 和学院列表，读取首页引用的实际 JS/CSS 并检查状态、类型和非空内容。
 主站 3xx、以 HTML 代替 JS/CSS、返回错误 JSON 都会失败。
@@ -26,7 +36,7 @@ test -n "$SITE_HOST"
 这些请求不跟随跳转，不消耗真实资料下载额度。实际文件验收见[资料下载验收](#资料下载验收)。
 在浏览器中另行打开登录、课程详情、`/manage` 和资料浏览页面，检查渲染、控制台及网络请求。投稿和管理员操作使用专用的测试账号和数据。
 
-维护期间公网保持 503，先用 `python3 deploy/verify_release.py core --loopback-only`，后台切换后用 `python3 deploy/verify_release.py all --loopback-only`。这两条命令只访问本机 gateway，按目标域名设置 Host，同时覆盖已启用的旧资料别名。解除维护后再执行 `all` 检查公网，确认通过再开始观察。
+维护期间公网保持 503，先用 `python3 deploy/verify_release.py core --loopback-only`。两个 worker 切换后照常执行 `workers`，切换 cron 后用 `python3 deploy/verify_release.py all --loopback-only`。带 `--loopback-only` 的命令只访问本机 gateway，按目标域名设置 Host，同时覆盖已启用的旧资料别名。解除维护后再执行 `all` 检查公网，确认通过再开始观察。
 
 ### 公网 HSTS
 
@@ -89,26 +99,33 @@ done
 docker inspect --type container --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' "$DB_CONTAINER"
 ```
 
-`core` 和 `all` 会核对容器所属项目、服务集合、镜像、回环端口、运行状态、OOM 和健康检查，打印容器 ID、重启次数和启动时间。新建容器重启数应为零；未重建服务可以有历史计数，但观察期不能增加，容器 ID 不能意外变化。
+`baseline` 仅执行一次。中断后按[日常更新速查](quick-update.md)恢复原状态目录，核对已完成阶段。基线遗失或内容不符时停止并核实，切勿用切换后的状态覆盖旧基线。[应用回退](production-runbook.md#12-回滚边界)使用独立的 `rollback/` 子目录。回退脚本仅在需要时以 `baseline --rollback` 允许原应用异常或缺失，仍检查数据库，恢复核心服务后才取得队列基线。
+
+`core`、`workers` 和 `all` 核对容器所属项目、服务集合、镜像、回环端口、运行状态、OOM 和健康检查，打印容器 ID、重启次数及启动时间。新建容器重启数必须为零，复用容器可保留历史计数。每个阶段按首次通过验收的服务身份继续比较，替换或重启已经通过的服务会阻断后续步骤。各阶段还核对数据库容器身份和健康。检查仅覆盖采样时能看到的 OOM 标记和重启证据，仍须复查主机与容器日志。
 后台没有 healthcheck，不能用 `running` 代替下面的队列验证。
 
 ## 后台任务
 
-切换前、切换后和观察结束均保存以下只读统计，不输出用户内容或通知载荷：
+`baseline`、核心及后台服务验收、观察开始和结束时都会读取队列摘要。单独复查时执行以下命令，不打印用户内容或通知载荷。
 
 ```bash
-dc exec -T web python manage.py shell <<'PY'
-from django.db.models import Count
-from common.file.models import ResourcePublishJob, ResourceNotificationOutbox
-from common.archive_models import ResourceArchive, ResourceArchiveNotice
-for model in (ResourcePublishJob, ResourceNotificationOutbox, ResourceArchive):
-    print(model.__name__, list(model.objects.values('status').annotate(count=Count('pk')).order_by('status')))
-print('pending_archive_notices', ResourceArchiveNotice.objects.count())
-PY
+python3 deploy/verify_release.py queues
 ```
 
-维护中 web 已停止时，用 Runbook 的 `old_dc run --rm --no-deps -T web python manage.py shell`
-执行同一段查询；恢复后使用新发布的 `dc exec`。不得用会消费任务或修改状态的命令代替查询。
+切换 worker 前执行 `python3 deploy/verify_release.py queues --idle`，有活动或到期任务就停下等待。维护中 web 已停止且已确认目标代码兼容当前数据库时，追加 `--one-off`，通过 `dc run --rm --no-deps -T web` 执行同一只读查询。目标代码不兼容旧库时，在迁移前用旧镜像查询下列摘要并人工检查，勿用消费任务或清理命令代替。
+
+```bash
+old_dc run --rm --no-deps -T web python manage.py shell -c \
+  "$(cat deploy/release_queue_probe.py)
+print(queue_snapshot())"
+```
+
+| 摘要字段 | 判断方法 |
+| --- | --- |
+| `due`、`oldest_due` | 已到期且尚未领取的任务数与最早到期时间。`workers` 阶段若某个队列较 `core` 增长，先查进度，再重试验收。观察结束仍有在开始时已到期的待领取任务也会失败。 |
+| `future`、`next_scheduled`、`retry` | 未来调度数、下次到期时间和重试总数。未到期的重试不阻断 `--idle`。归档通知未启用时仍显示数量，不参与排空判断。 |
+| `active`、`stale` | 处理中和超时任务。发布或通知锁超过 15 分钟、归档心跳超过打包时限加 30 秒、排队超过配置时限，均须查因。 |
+| `failed`、`new_failures` | 当前保留的失败总数与从基线开始可识别的新增失败。阶段验收发现新增失败就停止。独立 `queues` 命令只展示当前快照。归档表没有失败时间，私有基线保存失败归档编号的单向摘要，逐项比对，避免清理历史任务抵消新失败。两次采样间已经清理的失败任务仍需对照日志。 |
 
 - 停写前检查发布/通知的 `processing`、归档的 `running/cancelling`，以及所有可执行待处理队列。
   还需检查 cron/cleaner 子任务和正在访问文件的进程；这些活动不能只靠上述状态计数推断。
@@ -131,12 +148,18 @@ PY
 
 内外层下载位置使用 JSON 访问日志，默认输出到各自容器的标准输出。两层都安装[下载网关配置](production-runbook.md#站点代理)后再核对。外层变更按首次配置或专项变更执行，先备份涉及的站点配置，检查 `openresty -t` 后再受控重载。日常应用发布仍保持 OpenResty 不变。回滚外层配置时一并恢复站点模板和 `http` 级 include。
 
-在授权的测试下载后只查看脱敏记录。若代理以容器运行，将 `PROXY_CONTAINER` 设为实际容器名或 ID。宿主机代理使用对应的访问日志。以下示例不读取错误流。
+运行 `release_init` 前指定宿主机上的 `DOWNLOAD_EDGE_LOG_FILE`（外层下载专用 JSONL）和 `DOWNLOAD_ACCESS_LOG_FILE`（主站 Nginx combined 访问日志）。某项未设置时，改读 `PROXY_CONTAINER` 对应的标准输出，须确认该输出覆盖本站，且不混入其他站点。应用检查通过 `dc logs` 读取当前 web 和 gateway。旧容器重建后其 stdout 可能不可用，优先使用连续覆盖整个窗口的外层记录。
 
 ```bash
-docker logs --since 5m "$PROXY_CONTAINER" 2>/dev/null | grep '^{"event":"resource_download"' | tail -5
-docker logs --since 5m "$(dc ps -q gateway)" 2>/dev/null | grep '^{"event":"resource_download"' | tail -5
+# 只在第一次 release_begin core 之前执行，保存文件起点。
+python3 deploy/verify_release_logs.py start
+# 在核心验收、完整验收、观察结束或失败时分别执行。
+python3 deploy/verify_release_logs.py check
 ```
+
+命令只打印计数和问题类别。文件从记录的位置开始读取，容器按 `CUTOVER_STARTED_AT` 筛选。外层下载、主站访问与应用访问的 5xx 计数分别展示，不能相加。仅在记录的暂停窗口内且有 `pause_retry=true` 的下载 503 单列。该标记代表响应为 503 且携带 `Retry-After: 15`。旧代理未加载新版日志格式时按未知故障处理，需另行核实。日常更新不为增加日志字段重载外层代理。
+
+脚本核对外层文件和 ZIP 的 GET 响应，检查传输长度、完成标记、206 区间和切换期间的 499。附件、ZIP 短传或暂停窗口内预览中断需排查。窗口外的预览取消单独统计。没有下载样本会明确提示，需用有授权的文件补验。无法识别普通访问样本、日志读取失败或检测到轮转时检查失败，保留原始偏移并补查归档。容器日志和原地截断后重新增长的文件可能缺少历史记录，另行核对轮转时间。
 
 - 外层记录的 `layer=edge` 表示已向客户端发送的数据。内层记录 `layer=gateway` 用于定位差异。内层为每条请求生成独立的 `request_id`，外层从上游响应取得相同标识，并在公网响应中去掉两个内部观测头。外层直接拒绝请求或未收到响应头时使用自己的标识，可能没有配对记录。不要把两层字节数相加。
 - 在文件和旧版文件记录中，`if_none_match` 和 `if_modified_since` 只标明是否携带非空条件头。`revalidation` 为 `none` 时没有这两个条件头，带条件时按最终状态分别记录 `not_modified`（304）、`transfer`（200 或 206）或 `other`（含拒绝和错误）。传输状态不代表文件有过修改或已发全。304 没有正文，可能没有用途和关联标识。`bingbot_ua` 只表示 UA 中含有 Bingbot 标识，不能验证身份。外层需按专项变更同步更新 `download-observation-http.conf` 才有这些字段，旧日志中的缺失值应视作未知。
@@ -150,7 +173,11 @@ docker logs --since 5m "$(dc ps -q gateway)" 2>/dev/null | grep '^{"event":"reso
 需要统计下载是否发全时，可在后端发布目录运行下面的只读命令。筛选外层日志可以避免把同一响应统计两遍。
 
 ```bash
-docker logs --since 6h "$PROXY_CONTAINER" 2>/dev/null | python3 deploy/download_report.py
+if [[ -n "${DOWNLOAD_EDGE_LOG_FILE:-}" ]]; then
+  python3 deploy/download_report.py < "$DOWNLOAD_EDGE_LOG_FILE"
+else
+  docker logs --since 6h "$PROXY_CONTAINER" 2>/dev/null | python3 deploy/download_report.py
+fi
 ```
 
 `whole_response` 表示单个响应按声明长度发全。`complete_segment` 只表示一段发全。对于带点击标识的附件、预览或同一领取记录的 ZIP，脚本按版本与总长合并区间。连接中断时只计该响应实际发出的前缀，再与后续 206 的范围核对。覆盖从首字节到末字节才计入 `full_byte_coverage_*`。这仍然不能证明浏览器已保存文件。授权前的 429 可以计数，但不能凭时间猜测它和某个后续成功请求属于同一个人。
@@ -161,7 +188,7 @@ docker logs --since 6h "$PROXY_CONTAINER" 2>/dev/null | python3 deploy/download_
 
 记录 [`switch_core` 等待下载](production-runbook.md#等待在途下载结束)的起止时间。检查外层下载日志中跨越切换时刻的普通文件和 ZIP，逐条核对已发字节和后续续传区间。仅在确认旧网关正在暂停新下载时，将该窗口内带 `Retry-After: 15` 的暂停响应单独计数。仍需排查在途响应提前结束、恢复下载后持续出现的 503 和其他异常。不能仅凭没有 5xx 判定下载完成。
 
-使用已知内容且超过 1024 字节的小型测试资料。维护期间通过 `127.0.0.1:$GATEWAY_PORT` 验证本机 gateway，传入目标域名的 `Host` 和 `X-Forwarded-Proto: https`。公网恢复后复验主站。启用旧资料兼容时同时检查三个旧域名。
+使用已知内容且超过 1024 字节的小型测试资料，可复用符合条件的 `RESOURCE_TEST_PATH`。空站没有样本时记录下载未测。维护期间通过 `127.0.0.1:$GATEWAY_PORT` 验证本机 gateway，传入目标域名的 `Host` 和 `X-Forwarded-Proto: https`。公网恢复后复验主站。启用旧资料兼容时同时检查三个旧域名。
 
 | 项目 | 通过条件 |
 | --- | --- |
@@ -175,18 +202,21 @@ docker logs --since 6h "$PROXY_CONTAINER" 2>/dev/null | python3 deploy/download_
 
 ### 持续观察
 
-在第一次 `up` 前记录并保存 `CUTOVER_STARTED_AT`（UTC）。各阶段的完整 HTTP 检查和人工验收通过后，执行以下命令。
+`release_begin core` 会在首次切换前持久保存 `CUTOVER_STARTED_AT`（UTC）。各阶段的完整 HTTP 检查和人工验收通过后，执行以下命令。
 
 ```bash
 python3 deploy/verify_release.py observe
+python3 deploy/verify_release_logs.py check
 ```
 
-脚本用单调时钟计时至少 900 秒，每 30 秒访问公网首页、学院接口和 CSRF，核对六个容器状态。请求慢时跳过错过的采样点，避免集中补发。观察结束时复验回环及公网完整 HTTP、版本和容器。任一检查失败或容器 ID、启动时间、重启次数变化时立即返回非零。排除故障后重新验收并完整观察。
+观察开始前必须通过公网 `all` 检查，脚本先与已保存的六服务记录比对。用单调时钟计时至少 900 秒，每 30 秒访问公网首页、学院接口和 CSRF，核对六个容器状态。请求慢时跳过错过的采样点，避免集中补发。结束时复验回环及公网完整 HTTP、版本、容器和队列。任一检查失败或容器 ID、启动时间、重启次数变化时返回非零。排除故障后重新验收并完整观察。
 
 无论结果如何，都要复查[后台任务](#后台任务)，核对数据库、统计库、代理、主机内存、Swap 和磁盘与基线的变化。在私有终端核对切换以来的应用及代理错误日志。若日志已轮转，标记未覆盖的时间段。
 
 ```bash
-dc logs --since "${CUTOVER_STARTED_AT:?请恢复本次切换时间}" web gateway resource-worker cron archive-worker zip-transfer
+python3 deploy/verify_release_logs.py check
+# 仅限私有终端，人工核查后台异常，勿将原始日志复制到发布记录。
+dc logs --since "${CUTOVER_STARTED_AT:?请恢复本次切换时间}" resource-worker cron archive-worker zip-transfer
 ```
 
 观察期间出现非预期状态、OOM、重启增长、迁移错误或持续 5xx，判定未通过；保留现场，

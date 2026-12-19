@@ -7,7 +7,7 @@
 ## 1. 准备服务器
 
 - 按 [Docker 官方说明](https://docs.docker.com/engine/install/debian/)安装 Docker Engine、Buildx 和 Compose 插件。
-- 安装 Git 和 OpenSSL，确认服务器可以访问 GitHub 和镜像仓库。
+- 安装 Git、OpenSSL 和 Python 3.9 或以上版本，确认服务器可以访问 GitHub 和镜像仓库。
 - 将站点域名解析到服务器，准备 HTTPS 证书和负责续期的 Nginx 或 OpenResty。
 - 开放 HTTP、HTTPS 和所需的 SSH 端口，数据库无需向公网开放。
 - 为数据库、资料和备份预留磁盘空间。
@@ -97,12 +97,11 @@ install -d -o "$UPLOAD_UID" -g "$UPLOAD_GID" -m 0750 \
 | `BACKEND_IMAGE_REPOSITORY`、`GATEWAY_IMAGE_REPOSITORY` | 两个不同的[镜像包名](registry-images.md#自定义仓库和运行配置) |
 | `DEPLOY_ROOT` | 首次安装的单仓根目录绝对路径 |
 | `COMPOSE_PROJECT_NAME` | Compose 项目名 |
-| `PROXY_NETWORK_NAME`、`GATEWAY_NETWORK_ALIAS` | 可选的 Docker 共享网络模式使用的代理网络和网关别名 |
 | `UPLOAD_UID`、`UPLOAD_GID` | 应用镜像中的用户与资料目录权限 |
 | `GATEWAY_PORT` | 应用唯一的宿主机回环端口，默认 `18080` |
 | `POSTGRES_VOLUME_NAME` | 使用 registry 覆盖模板时的既有数据库卷 |
 
-公开配置随页面返回。修改站点名称、导航或统计设置后，使用目标配置重新生成[公开配置片段](site-bootstrap.md)，加载其摘要并重建 gateway。配置中不包含数据库密码、邮件密码或服务端密钥。
+公开配置随页面返回。修改站点名称、导航或统计设置后，使用目标配置重新生成[公开配置片段](site-bootstrap.md)，加载其摘要并更新 web 和 gateway。配置中不包含数据库密码、邮件密码或服务端密钥。
 
 更改 UID/GID 后需重建后端和 gateway 镜像并调整已有目录权限。使用 GitHub Actions 构建时，在 [backend/.env.production.example](../.env.production.example) 中同步这两个公开构建值，不应放入任何服务器密钥。
 
@@ -110,7 +109,7 @@ install -d -o "$UPLOAD_UID" -g "$UPLOAD_GID" -m 0750 \
 
 健康检查会读取 `FRONTEND_URL`，无需另外修改检查域名。
 
-在后端目录定义后续使用的 Compose 命令。仅当外层代理在独立的 Docker 桥接网络中时，先按[共享网络说明](openresty.md)准备网络并给 `dc` 追加网络覆盖文件。
+在后端目录定义后续使用的 Compose 命令。仅 gateway 发布宿主机回环端口。
 
 ```bash
 export ENV_FILE="$(pwd)/.env.production"
@@ -200,10 +199,10 @@ dc ps
 
 部署使用配套版本的完整配置，保留密码、项目名、数据库卷和存储路径。已有站点首次启用资料下载网关时，先准备代理和只读挂载，再启用后端的文件转交功能。见[首次切换步骤](production-runbook.md#首次启用资料下载网关)。
 
-首次安装完成后，保留部署目录、配置和提交号。更新使用独立发布目录及固定版本，先备份，再检查迁移，最后切换服务。
+首次安装完成后，保留部署目录、配置和提交号。更新使用独立发布目录及固定版本。先预检挂载和旧版回滚条件，检查迁移计划，再备份并完成校验，然后执行迁移和服务切换。
 
-- 数据库使用 `pg_dump` 备份，验证备份能被 `pg_restore` 读取，并保存 SHA-256 校验值。
-- 同时备份环境配置、上传文件和已发布资料。资料目录中的 `.nwuicu-management/` 包含回收站内容，需要一并保存。
+- 每次更新按[更新前备份](production-runbook.md#7-更新前备份与维护)使用 `pg_dump` 完整备份业务库和已启用的统计库，验证 `pg_restore` 能读取归档，保存对象清单及 SHA-256 校验值，同时备份角色、配置、上传文件和静态文件。
+- [已发布资料](README.md#资料目录预检与备份)每次只核对目录、挂载和权限，并试读 `RESOURCE_TEST_PATH` 指定的已有文件。空站可以留空，脚本会核对实际目录。另行定期备份资料及隐藏回收站，存储迁移或批量变更前制作专项快照。
 - 先更新并验证 `web`、`gateway`，再处理投稿、打包和清理任务。替换后台服务前，检查活动任务是否完成。
 - 保留旧版本与备份。回退代码前确认它兼容当前数据库，恢复数据库会丢失备份之后的写入。
 - 不使用 `docker compose down` 更新，不删除持久卷，也不重复执行首次安装流程。
@@ -217,7 +216,7 @@ dc ps
 1. 记录当前提交、各服务实际使用的镜像 ID、项目名、网络、数据库卷、端口和挂载。保留旧镜像和静态文件，在仓库外保存旧环境文件，设为 `OLD_ENV_FILE`。
 2. 在独立目录检出该旧提交，将 `OLD` 指向此目录。按[服务器覆盖文件](production-runbook.md#5-服务器-compose-override)准备 `$OLD/docker-compose.server.yaml`，逐项固定旧镜像并核对对应 ID，复用原卷和挂载，确保 `web` 只启动 Gunicorn。不要修改运行中的首装目录。
 3. 核对旧 gateway 的 `SITE_BOOTSTRAP_SHA256` 和静态目录中[对应片段](site-bootstrap.md)的实际摘要，将匹配的 `SITE_BOOTSTRAP_SHA256=<摘要>` 保存至 `$OLD/site-bootstrap.env`。保留旧片段，不能代入新版本的摘要。
-4. 按[回滚边界](production-runbook.md#12-回滚边界)确认数据库兼容性并在隔离环境演练回退。加载新发布后，按[日常更新速查第 2 节](quick-update.md#2-拉取并验证固定镜像)核对 `old_dc` 的目标，再按后续步骤检查迁移、备份并切换服务。
+4. 按[回滚边界](production-runbook.md#12-回滚边界)确认数据库兼容性并在隔离环境演练回退。加载新发布后，按[日常更新速查第 2 节](quick-update.md#2-拉取并验证固定镜像)核对 `old_dc` 的目标，保存发布现场并运行 `rollback_check` 和基线检查，再按后续步骤检查迁移、备份并切换服务。
 
 无法确认回滚路径时，停止在线更新，按[维护窗口流程](production-runbook.md#7-更新前备份与维护)安排停写、备份和恢复方案。未验证恢复方案前不要迁移或切换服务。
 

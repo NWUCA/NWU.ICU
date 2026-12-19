@@ -142,6 +142,19 @@ class TestObservation(unittest.TestCase):
             for sensitive in ("private-fixture.pdf","private-ticket","private-cookie","private-agent",ZIP,FAKE):
                 self.assertNotIn(sensitive,stdout)
 
+    def test_pause_retry_logged_at_both_hops(self):
+        gate = "/run/nwuicu-drain-downloads"
+        path = "/api/resources/file/?denied"
+        docker("exec", self.gateway, "mkdir", gate)
+        try:
+            for target in (self.gateway, self.edge):
+                (code, headers, _), row = self.observe(target, path)
+                self.assertEqual((code, headers["Retry-After"]), (503, "15"))
+                self.assertIs(row["pause_retry"], True)
+        finally:
+            docker("exec", self.gateway, "rmdir", gate)
+        self.assertIs(self.observe(self.edge, path)[1]["pause_retry"], False)
+
     def test_conditional_requests_and_resume(self):
         path = "/api/resources/file/?path=private-fixture.pdf"
         tag = '"private-validator"'
