@@ -2,14 +2,14 @@
 
 ## 部署方式
 
-- 首次安装按[安装与配置指南](first-install.md)准备域名、证书、Docker、数据库卷和持久目录。将前后端仓库放在同一父目录中。
+- 首次安装按[安装与配置指南](first-install.md)准备域名、证书、Docker、数据库卷和持久目录。每个发布检出一个固定提交，`backend/` 与 `frontend/` 共用同一版本。除非另有说明，部署命令从 `backend/` 执行。
 - 已有站点的日常更新从[日常更新速查](quick-update.md)开始。按其中的链接完成[配套镜像发布和迁移前检查](registry-images.md)，再分阶段[验收与观察](release-validation.md)。涉及维护、入口切换或回滚时使用[生产发布手册](production-runbook.md)。
 - 宿主机 Nginx 或 OpenResty 代理到 gateway 的回环端口，默认 `127.0.0.1:18080`。前端与 `/api/` 共用域名。速查中的自动检查适用于该回环端口方案。外层代理使用独立的 Docker 桥接网络时，按[共享网络说明](openresty.md)配置和验证入口。
 - 将真实凭据、服务器路径和发布记录保存在仓库之外。部署前核对数据库、资料和备份目录，避免覆盖已有配置。
 
 ## 开发环境
 
-后端按 [.env.sample](../.env.sample) 配置数据库和存储路径，启动方式见[资料目录配置](resource-browser.md#开发环境)。测试使用[隔离测试流程](../docs/testing.md)。
+后端按 [.env.sample](../.env.sample) 配置数据库和存储路径，启动方式见[资料目录配置](resource-browser.md#开发环境)。测试使用[隔离测试流程](../../docs/testing.md)。
 
 Windows 绑定挂载的权限由宿主机文件系统决定。调试时可将 [.env.windows.example](../.env.windows.example) 复制为 `.env.windows`，前端使用相应的 `.env.windows.local`。模板用 `DISABLE_FILE_UPLOAD_CHMOD=True` 跳过 Linux 文件模式设置。若 PowerShell 可直接调用 Docker CLI，可从后端目录执行以下命令。
 
@@ -17,7 +17,7 @@ Windows 绑定挂载的权限由宿主机文件系统决定。调试时可将 [.
 pwsh -File ./scripts/start-windows.ps1
 ```
 
-可加 `-SkipFrontend` 只启动后端。如果 Docker CLI 在 WSL 中，从对应发行版的后端目录运行 Compose，前端在前端仓库执行 `pnpm dev`。
+可加 `-SkipFrontend` 只启动后端。如果 Docker CLI 在 WSL 中，从对应发行版的 `backend/` 目录运行 Compose，前端在 Windows 的 `frontend/` 目录执行 `pnpm dev`。
 
 ## 可选的首次安装脚本
 
@@ -27,7 +27,7 @@ pwsh -File ./scripts/start-windows.ps1
 sudo bash scripts/deploy-production.sh --fresh-install .env.production
 ```
 
-脚本创建持久目录、构建镜像、启动服务、初始化数据库、生成站点配置并检查服务和目录权限。证书及[外层代理](production-runbook.md#站点代理)需单独配置。脚本拒绝在已部署的环境中运行。安装中断时先核对已完成的步骤，保留已有容器和卷。
+脚本检查 `backend/` 和 `frontend/` 属于同一份干净的 Git 检出，按当前 HEAD 构建两个镜像。它会创建持久目录、启动服务、初始化数据库、生成站点配置并检查服务和目录权限。证书及[外层代理](production-runbook.md#站点代理)需单独配置。脚本拒绝在已部署的环境中运行。安装中断时先核对已完成的步骤，保留已有容器和卷。
 
 ## 管理员 Passkey
 
@@ -56,7 +56,7 @@ dc exec web python manage.py admin_passkey_enroll "${ADMIN_USERNAME:?请指定�
 生产请求会经过两层代理：
 
 - 宿主机 Nginx / OpenResty 负责域名、TLS，并代理到 `127.0.0.1:18080`；
-- `new_nwu_icu_frontend/nginx/default.conf`：内部提供前端并转发 API。
+- [frontend/nginx/default.conf](../../frontend/nginx/default.conf) 在内部提供前端并转发 API。
 
 两层都必须保留相同的上传和超时策略，按[站点代理](production-runbook.md#站点代理)
 分路径设置请求体上限，关闭请求缓冲并把上传代理超时设为 300 秒。

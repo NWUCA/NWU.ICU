@@ -1,3 +1,6 @@
+# Preserve the original development project and volume names after the move.
+name: nwuicu
+
 services:
   web:
     build: .

@@ -10,7 +10,7 @@ fi
 shift
 
 backend_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-env_file="${1:-${backend_root}/.env.production}"
+env_file="$(realpath -m "${1:-${backend_root}/.env.production}")"
 compose_file="${backend_root}/docker-compose.production.yaml"
 
 for command_name in docker grep install realpath; do
@@ -57,7 +57,7 @@ if [[ ! -f "${env_file}" ]]; then
   exit 2
 fi
 
-if grep -q 'CHANGE_ME' "${env_file}"; then
+if grep -Eq '^[[:space:]]*(export[[:space:]]+)?[[:alnum:]_]+=.*CHANGE_ME' "${env_file}"; then
   echo "${env_file} still contains CHANGE_ME placeholders." >&2
   exit 2
 fi
@@ -66,6 +66,22 @@ set -a
 # shellcheck disable=SC1090
 source "${env_file}"
 set +a
+
+# Build both components from the same checkout, including on a fresh host.
+repo_root="$(realpath "$backend_root/..")"
+if [[ "$(git -C "$backend_root" rev-parse --show-toplevel)" != "$repo_root" ||
+      "$(git -C "$repo_root/frontend" rev-parse --show-toplevel)" != "$repo_root" ]]; then
+  echo 'A single checkout containing backend/ and frontend/ is required.' >&2
+  exit 2
+fi
+revision="$(git -C "$repo_root" rev-parse HEAD)"
+changes="$(git -C "$repo_root" status --porcelain)"
+if [[ ! "$revision" =~ ^[0-9a-f]{40}$ || -n "$changes" ||
+      "$BACKEND_GITHUB_URL" != "$FRONTEND_GITHUB_URL" ]]; then
+  echo 'Check the Git revision, working tree and monorepo URLs before installation.' >&2
+  exit 2
+fi
+export BACKEND_COMMIT="$revision" FRONTEND_COMMIT="$revision"
 
 : "${MEDIA_STORAGE_HOST_PATH:?missing MEDIA_STORAGE_HOST_PATH}"
 : "${STATIC_STORAGE_HOST_PATH:?missing STATIC_STORAGE_HOST_PATH}"

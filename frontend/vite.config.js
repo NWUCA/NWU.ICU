@@ -28,19 +28,14 @@ const readGitCommit = (directory) => {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   const backendApiUrl = env.VITE_BACKEND_API_URL || 'https://nwu.icu'
-  const frontendCommit = process.env.VITE_FRONTEND_COMMIT
-    || env.VITE_FRONTEND_COMMIT
-    || readGitCommit(process.cwd())
-    || 'unknown'
-  const backendCommit = process.env.VITE_BACKEND_COMMIT
-    || env.VITE_BACKEND_COMMIT
-    || readGitCommit(fileURLToPath(new URL('../NWU.ICU', import.meta.url)))
-    || 'unknown'
+  const frontendOverride = process.env.VITE_FRONTEND_COMMIT || env.VITE_FRONTEND_COMMIT
+  const backendOverride = process.env.VITE_BACKEND_COMMIT || env.VITE_BACKEND_COMMIT
+  const revision = frontendOverride || backendOverride || readGitCommit(fileURLToPath(new URL('..', import.meta.url))) || 'unknown'
 
   return {
     define: {
-      'import.meta.env.VITE_FRONTEND_COMMIT': JSON.stringify(frontendCommit),
-      'import.meta.env.VITE_BACKEND_COMMIT': JSON.stringify(backendCommit),
+      'import.meta.env.VITE_FRONTEND_COMMIT': JSON.stringify(frontendOverride || revision),
+      'import.meta.env.VITE_BACKEND_COMMIT': JSON.stringify(backendOverride || revision),
     },
     plugins: [
       {

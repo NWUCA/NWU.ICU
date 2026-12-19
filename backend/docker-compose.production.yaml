@@ -1,9 +1,11 @@
 name: ${COMPOSE_PROJECT_NAME:-nwuicu}
 
 x-backend-service: &backend-service
-  build:
+  build: &backend-build
     context: .
     args:
+      BACKEND_COMMIT: ${BACKEND_COMMIT:-unknown}
+      BACKEND_GITHUB_URL: ${BACKEND_GITHUB_URL:-}
       UPLOAD_UID: ${UPLOAD_UID:-10001}
       UPLOAD_GID: ${UPLOAD_GID:-10001}
   restart: unless-stopped
@@ -92,11 +94,7 @@ services:
       - ${RESOURCE_STORAGE_HOST_PATH:?set RESOURCE_STORAGE_HOST_PATH}:/resource-storage:ro
 
   zip-transfer:
-    build:
-      context: .
-      args:
-        UPLOAD_UID: ${UPLOAD_UID:-10001}
-        UPLOAD_GID: ${UPLOAD_GID:-10001}
+    build: *backend-build
     command: ["/zip-transfer"]
     restart: unless-stopped
     read_only: true
@@ -125,9 +123,11 @@ services:
     environment:
       SITE_BOOTSTRAP_SHA256: ${SITE_BOOTSTRAP_SHA256:-}
     build:
-      context: ../new_nwu_icu_frontend
+      context: ../frontend
       dockerfile: Dockerfile
       args:
+        FRONTEND_COMMIT: ${FRONTEND_COMMIT:-unknown}
+        BACKEND_COMMIT: ${BACKEND_COMMIT:-unknown}
         FRONTEND_GITHUB_URL: ${FRONTEND_GITHUB_URL:-}
         BACKEND_GITHUB_URL: ${BACKEND_GITHUB_URL:-}
         UPLOAD_UID: ${UPLOAD_UID:-10001}

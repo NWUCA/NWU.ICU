@@ -22,12 +22,19 @@ git --version
 
 ## 2. 获取前后端代码
 
-在空目录中克隆两个仓库，保持它们位于同一层级。
+选择已推送且通过检查的提交，将 40 位小写提交号设为 `RELEASE_COMMIT`。下例在空白主机上将整个仓库检出到 `/opt/nwuicu`。若已有站点，请先看[更新与备份](#更新与备份)。
 
 ```bash
-git clone https://github.com/NWUCA/NWU.ICU.git
-git clone https://github.com/MooWantFree/new_nwu_icu_frontend.git
-cd NWU.ICU
+set -euo pipefail
+[[ "${RELEASE_COMMIT:?}" =~ ^[0-9a-f]{40}$ ]]
+RELEASE=/opt/nwuicu
+test ! -e "$RELEASE"
+git clone --no-checkout https://github.com/NWUCA/NWU.ICU.git "$RELEASE"
+cd "$RELEASE"
+git checkout --detach "$RELEASE_COMMIT"
+test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+test -f frontend/Dockerfile
+cd backend
 cp .env.production.example .env.production
 chmod 600 .env.production
 openssl rand -base64 48
@@ -37,7 +44,7 @@ openssl rand -base64 48
 
 ## 3. 填写配置
 
-编辑 `.env.production`，替换全部 `CHANGE_ME` 占位值，将 `DEPLOY_ROOT` 改为两个仓库所在目录的绝对路径，再逐项检查下表中的设置。
+编辑 `backend/.env.production`，替换全部 `CHANGE_ME` 占位值，将 `DEPLOY_ROOT` 改为包含 `backend/` 和 `frontend/` 的单仓根目录绝对路径，再逐项检查下表中的设置。
 
 | 配置项 | 填写内容 |
 | --- | --- |
@@ -86,9 +93,9 @@ install -d -o "$UPLOAD_UID" -g "$UPLOAD_GID" -m 0750 \
 | `SITE_NAVIGATION_LINKS` | 首页导航，格式为单引号包裹的 JSON 数组，例如 `'[{"label":"校园门户","url":"https://portal.example.com"}]'` |
 | `ANALYTICS_WEBSITE_ID`、`ANALYTICS_DOMAINS` | 统计站点 ID 与允许统计的域名列表。ID 留空则关闭统计 |
 | `SENTRY_DSN` | 错误上报地址，留空则关闭 |
-| `FRONTEND_GITHUB_URL`、`BACKEND_GITHUB_URL` | 版本链接及镜像来源校验 |
-| `BACKEND_IMAGE_REPOSITORY`、`GATEWAY_IMAGE_REPOSITORY` | 拉取预构建镜像的仓库 |
-| `DEPLOY_ROOT` | 前后端仓库所在目录的绝对路径 |
+| `FRONTEND_GITHUB_URL`、`BACKEND_GITHUB_URL` | 两者均为 `https://github.com/NWUCA/NWU.ICU`，供版本链接和镜像来源校验使用 |
+| `BACKEND_IMAGE_REPOSITORY`、`GATEWAY_IMAGE_REPOSITORY` | 两个不同的[镜像包名](registry-images.md#自定义仓库和运行配置) |
+| `DEPLOY_ROOT` | 首次安装的单仓根目录绝对路径 |
 | `COMPOSE_PROJECT_NAME` | Compose 项目名 |
 | `PROXY_NETWORK_NAME`、`GATEWAY_NETWORK_ALIAS` | 可选的 Docker 共享网络模式使用的代理网络和网关别名 |
 | `UPLOAD_UID`、`UPLOAD_GID` | 应用镜像中的用户与资料目录权限 |
@@ -97,7 +104,7 @@ install -d -o "$UPLOAD_UID" -g "$UPLOAD_GID" -m 0750 \
 
 公开配置随页面返回。修改站点名称、导航或统计设置后，使用目标配置重新生成[公开配置片段](site-bootstrap.md)，加载其摘要并重建 gateway。配置中不包含数据库密码、邮件密码或服务端密钥。
 
-更改 UID/GID 后需重建后端镜像并调整已有目录权限。使用 GitHub Actions 构建时，在后端仓库的 `.env.production.example` 中同步这两个公开构建值。前端仓库同名模板中的镜像仓库和后端仓库地址用于 CI 配对构建，不应放入任何服务器密钥。
+更改 UID/GID 后需重建后端和 gateway 镜像并调整已有目录权限。使用 GitHub Actions 构建时，在 [backend/.env.production.example](../.env.production.example) 中同步这两个公开构建值，不应放入任何服务器密钥。
 
 ## 4. 构建并启动
 
@@ -108,7 +115,7 @@ install -d -o "$UPLOAD_UID" -g "$UPLOAD_GID" -m 0750 \
 ```bash
 export ENV_FILE="$(pwd)/.env.production"
 source deploy/load-config.sh
-cd "$DEPLOY_ROOT/NWU.ICU"
+cd "$DEPLOY_ROOT/backend"
 export COMPOSE_PARALLEL_LIMIT=1
 
 dc() {
@@ -120,11 +127,13 @@ dc config --quiet
 
 重新登录服务器后，进入后端目录，再次加载配置并定义 `dc` 函数。已有服务器覆盖文件时，在 `dc` 中追加对应的 `-f` 参数。
 
-构建前后端镜像时，将本次代码版本写入前端。
+在同一终端中检查本次提交和工作区。重新登录后须先恢复已核对的 `RELEASE_COMMIT`，再构建镜像。两个版本参数使用同一个完整提交号。
 
 ```bash
-BACKEND_COMMIT=$(git rev-parse HEAD)
-FRONTEND_COMMIT=$(git -C ../new_nwu_icu_frontend rev-parse HEAD)
+test "$(git rev-parse HEAD)" = "${RELEASE_COMMIT:?}"
+changes=$(git -C .. status --porcelain)
+test -z "$changes"
+export BACKEND_COMMIT="$RELEASE_COMMIT" FRONTEND_COMMIT="$RELEASE_COMMIT"
 
 dc build web cron resource-worker archive-worker zip-transfer
 dc build \
@@ -147,7 +156,7 @@ dc ps
 dc logs --tail 100 web gateway resource-worker archive-worker zip-transfer
 ```
 
-服务器构建内存不足时，可改用 [GitHub Actions 构建与镜像发布](registry-images.md)。核对所用项目名和数据卷名。
+服务器构建内存不足时，先解决构建资源问题并核对已创建的容器和卷。[预构建镜像的服务器更新流程](registry-images.md#3-服务器拉取并固定镜像)仅适用于已有站点。`verify-release-compose.py` 需要通过现有 `web` 容器核对项目身份，并检查正在运行的 PostgreSQL 及其数据卷。空白主机不能直接套用这套流程，也不要跳过预检。
 
 ## 5. 接入域名和 HTTPS
 
@@ -199,6 +208,19 @@ dc ps
 - 保留旧版本与备份。回退代码前确认它兼容当前数据库，恢复数据库会丢失备份之后的写入。
 - 不使用 `docker compose down` 更新，不删除持久卷，也不重复执行首次安装流程。
 
-已有站点更新见[日常更新速查](quick-update.md)，迁移与回滚见[生产发布手册](production-runbook.md)。需要自动备份时，参照[定时备份和异地副本](README.md#定时备份和异地副本)配置。
+### 首次转入常规更新
+
+第 4 节和首次安装脚本都通过环境变量将站点摘要传给 gateway。它们不会创建发布根目录下的 `docker-compose.server.yaml` 和 `site-bootstrap.env`，`old_dc` 无法直接使用首装目录回滚。重新执行首装的 `web` 启动命令还会运行迁移和业务初始化，不能用它恢复旧服务。
+
+首次更新前，先为**当前运行版本**准备可验证的回滚目录。
+
+1. 记录当前提交、各服务实际使用的镜像 ID、项目名、网络、数据库卷、端口和挂载。保留旧镜像和静态文件，在仓库外保存旧环境文件，设为 `OLD_ENV_FILE`。
+2. 在独立目录检出该旧提交，将 `OLD` 指向此目录。按[服务器覆盖文件](production-runbook.md#5-服务器-compose-override)准备 `$OLD/docker-compose.server.yaml`，逐项固定旧镜像并核对对应 ID，复用原卷和挂载，确保 `web` 只启动 Gunicorn。不要修改运行中的首装目录。
+3. 核对旧 gateway 的 `SITE_BOOTSTRAP_SHA256` 和静态目录中[对应片段](site-bootstrap.md)的实际摘要，将匹配的 `SITE_BOOTSTRAP_SHA256=<摘要>` 保存至 `$OLD/site-bootstrap.env`。保留旧片段，不能代入新版本的摘要。
+4. 按[回滚边界](production-runbook.md#12-回滚边界)确认数据库兼容性并在隔离环境演练回退。加载新发布后，按[日常更新速查第 2 节](quick-update.md#2-拉取并验证固定镜像)核对 `old_dc` 的目标，再按后续步骤检查迁移、备份并切换服务。
+
+无法确认回滚路径时，停止在线更新，按[维护窗口流程](production-runbook.md#7-更新前备份与维护)安排停写、备份和恢复方案。未验证恢复方案前不要迁移或切换服务。
+
+需要自动备份时，参照[定时备份和异地副本](README.md#定时备份和异地副本)配置。
 
 资料权限、目录说明和管理操作见[资料浏览说明](resource-browser.md)。

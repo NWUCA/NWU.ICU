@@ -2,20 +2,24 @@
 
 ## 前端
 
-在前端仓库根目录运行 `pnpm check`。首次使用或锁文件变更后先运行 `pnpm install --frozen-lockfile`。检查包括类型检查、ESLint、Vitest 和生产构建。
+在 `frontend/` 运行 `pnpm check`。首次使用或锁文件变更后先运行 `pnpm install --frozen-lockfile`。检查包括类型检查、ESLint、Vitest 和生产构建。
 
-前端 CI 还会验证网关启动时的站点配置和下载访问记录。要在本地复现，先完成前端构建，再在有 Docker 的 Linux 或 WSL 中进入前端仓库根目录执行。
+前端 CI 还会验证网关启动时的站点配置和下载访问记录。要在本地复现，先完成前端构建，再在有 Docker 的 Linux 或 WSL 中进入 `frontend/` 执行。
 
 ```bash
 python3 scripts/test_gateway_bootstrap.py
 python3 scripts/test_download_observation.py
+python3 scripts/zip-transfer/gateway_integration.py
+python3 scripts/browser-resume/run.py
 ```
+
+后两项也是[手动发布](../.github/workflows/release.yml)前的联调检查。ZIP 测试默认从同一仓库的 `backend/deploy/zip-transfer/` 构建服务。浏览器测试还需 Node.js 和 Chromium，使用独立数据库和合成附件，详见[断点续传说明](../frontend/scripts/browser-resume/README.md)。
 
 ## 后端
 
 后端应用要求 Python 3.11.5 或更高的 3.x 版本。使用下方 Docker 流程时，镜像会提供所需的 Python 环境。
 
-在有 Docker Engine、Compose、Bash 和 `ss` 的 Linux 或 WSL 环境中，从后端仓库根目录执行。
+在有 Docker Engine、Compose、Bash 和 `ss` 的 Linux 或 WSL 环境中，从 `backend/` 执行。
 
 ```bash
 bash scripts/test.sh
@@ -45,7 +49,7 @@ PINYIN_BACKEND=python bash scripts/test.sh --deploy-checks
 
 系统检查应无问题，迁移检查应报告 `No changes detected`，pytest 应无失败或错误。`settings.test` 清空 Telegram 凭据，`conftest.py` 模拟通知发送。
 
-查看 `SKIPPED` 的原因。常规容器以普通用户运行且不带 Docker CLI，[首次安装测试](../deploy/tests/test_first_install_guard.py)中的 root 用例和[镜像部署配置测试](../deploy/tests/test_registry_compose.py)可能跳过。其他跳过项需单独核对。
+查看 `SKIPPED` 的原因。常规容器以普通用户运行且不带 Docker CLI，[首次安装测试](../backend/deploy/tests/test_first_install_guard.py)中的 root 用例和[镜像部署配置测试](../backend/deploy/tests/test_registry_compose.py)可能跳过。其他跳过项需单独核对。
 
 ### 部署专项检查
 
@@ -70,7 +74,7 @@ read -r -p '本次测试项目全名 ' project
     -f docker-compose.yaml -f docker-compose.test.yaml stop db
 ```
 
-如果误影响了原本运行的开发数据库，先核对原开发项目名、配置和数据卷，使用原开发参数恢复。以下适用于默认开发栈。若环境和 `.env` 均未配置资料目录，先执行 `export RESOURCE_STORAGE_HOST_PATH="$PWD/resource-storage"`。原本已停止的开发栈保持停止。
+如果误影响了原本运行的开发数据库，先核对原开发项目名、配置和数据卷，使用原开发参数恢复。以下适用于默认开发栈。若环境和 `.env` 均未配置资料目录，先执行 `export RESOURCE_STORAGE_HOST_PATH="$PWD/resource-storage"`。原本已停止的开发栈保持停止。在全新检出目录执行测试时，缺少本地 `.env` 则仅在只读状态查询中使用测试模板的默认值。
 
 ```bash
 (

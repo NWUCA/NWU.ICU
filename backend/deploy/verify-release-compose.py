@@ -126,6 +126,11 @@ def main():
     parser.add_argument('--local-build', action='store_true')
     args = parser.parse_args()
     try:
+        require(
+            os.environ['BACKEND_COMMIT'] == os.environ['FRONTEND_COMMIT']
+            and re.fullmatch(r'[0-9a-f]{40}', os.environ['BACKEND_COMMIT']),
+            'Both images must use the same full monorepo commit.',
+        )
         if not args.local_build:
             verify_manifest()
         config = json.loads(dc('config', '--format', 'json'))

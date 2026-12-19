@@ -14,19 +14,21 @@ source "$(dirname "${BASH_SOURCE[0]}")/load-config.sh"
 backend_commit=$1
 frontend_commit=$2
 [[ "$backend_commit" =~ ^[0-9a-f]{40}$ ]] || fail 'Backend commit must be a full lowercase SHA.'
-[[ "$frontend_commit" =~ ^[0-9a-f]{40}$ ]] || fail 'Frontend commit must be a full lowercase SHA.'
+[[ "$frontend_commit" == "$backend_commit" ]] || fail 'Both images must use the same monorepo commit.'
 
 backend_repository=${BACKEND_IMAGE_REPOSITORY:?Set BACKEND_IMAGE_REPOSITORY in the env file}
 gateway_repository=${GATEWAY_IMAGE_REPOSITORY:?Set GATEWAY_IMAGE_REPOSITORY in the env file}
 backend_source=${BACKEND_GITHUB_URL:?Set BACKEND_GITHUB_URL in the env file}
 gateway_source=${FRONTEND_GITHUB_URL:?Set FRONTEND_GITHUB_URL in the env file}
+[[ "$backend_source" == "$gateway_source" ]] || fail 'Set both GitHub URLs to the monorepo URL.'
+[[ "$backend_repository" != "$gateway_repository" ]] || fail 'Use separate backend and gateway image repositories.'
 for repository in "$backend_repository" "$gateway_repository"; do
   [[ "$repository" =~ ^[a-z0-9][a-z0-9./_-]+$ ]] || fail 'Invalid image repository.'
 done
 gateway_ref="$gateway_repository:sha-$frontend_commit-backend-$backend_commit"
 if [[ $# == 3 ]]; then
   gateway_ref=$3
-  [[ "$gateway_ref" == "$gateway_repository@"* && "${gateway_ref#*@}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Gateway digest must belong to the frontend GHCR repository.'
+  [[ "$gateway_ref" == "$gateway_repository@"* && "${gateway_ref#*@}" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Gateway digest must belong to the configured gateway repository.'
 fi
 
 label() { docker image inspect "$1" --format "{{ index .Config.Labels \"$2\" }}"; }

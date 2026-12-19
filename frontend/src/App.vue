@@ -8,12 +8,11 @@
         </div>
         <footer v-if="!isManagement && !isMessagePage" class="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 px-4 py-5 text-center text-xs text-zinc-500">
           <span>{{ siteConfig.footer_start_year ? `${siteConfig.footer_start_year}-` : '' }}{{ new Date().getFullYear() }} {{ siteConfig.site_name }}</span>
-          <span aria-hidden="true">·</span>
-          <a v-if="frontendCommitUrl" :href="frontendCommitUrl" :title="`前端完整提交：${frontendCommit}`" target="_blank" rel="noopener noreferrer" class="hover:text-gray-700 hover:underline">前端 {{ shortCommit(frontendCommit) }}</a>
-          <span v-else :title="`前端完整提交：${frontendCommit}`">前端 {{ shortCommit(frontendCommit) }}</span>
-          <span aria-hidden="true">·</span>
-          <a v-if="backendCommitUrl" :href="backendCommitUrl" :title="`后端完整提交：${backendCommit}`" target="_blank" rel="noopener noreferrer" class="hover:text-gray-700 hover:underline">后端 {{ shortCommit(backendCommit) }}</a>
-          <span v-else :title="`后端完整提交：${backendCommit}`">后端 {{ shortCommit(backendCommit) }}</span>
+          <template v-for="{ label, url, commit } in versions" :key="label">
+            <span aria-hidden="true">·</span>
+            <a v-if="url" :href="url" :title="commit" target="_blank" rel="noopener noreferrer" class="hover:text-gray-700 hover:underline">{{ label }} {{ shortCommit(commit) }}</a>
+            <span v-else :title="commit">{{ label }} {{ shortCommit(commit) }}</span>
+          </template>
         </footer>
       </div>
     </div>
@@ -52,8 +51,14 @@ const commitUrl = (repositoryUrl: string, commit: string) => {
     return ''
   }
 }
-const frontendCommitUrl = computed(() => commitUrl(siteConfig.frontend_repository_url, frontendCommit))
-const backendCommitUrl = computed(() => commitUrl(siteConfig.backend_repository_url, backendCommit))
+const versions = computed(() => {
+  const frontend = { label: '前端', url: commitUrl(siteConfig.frontend_repository_url, frontendCommit), commit: frontendCommit }
+  const backend = { label: '后端', url: commitUrl(siteConfig.backend_repository_url, backendCommit), commit: backendCommit }
+  if (frontendCommit === backendCommit && frontend.url === backend.url) {
+    return [{ ...frontend, label: '版本' }]
+  }
+  return [frontend, backend]
+})
 const shortCommit = (commit: string) => commit === 'unknown' ? 'unknown' : commit.slice(0, 8)
 </script>
 

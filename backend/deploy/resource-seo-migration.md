@@ -6,7 +6,7 @@
 
 ## 前后端交付顺序
 
-按[发布手册](production-runbook.md)核对配套版本、迁移计划、备份和回退条件。
+按[发布手册](production-runbook.md)核对同一提交构建的两个镜像、迁移计划、备份和回退条件。
 
 1. 部署支持 HTML 和 sitemap 的后端，再部署对应前端 gateway。
 2. 前端构建在原有 hashed assets 外生成 `resource-entry.js` 和 `resource-entry.css`。它们引用同一份前端产物；gateway 对稳定入口使用 `no-cache`，hashed assets 保持长期缓存。
@@ -16,7 +16,7 @@
 
 ## 旧域名切换
 
-单端口版本通过前端仓库的 `nginx/snippets/legacy-resource-server.conf` 接收旧站请求。
+单端口版本通过 [frontend/nginx/snippets/legacy-resource-server.conf](../../frontend/nginx/snippets/legacy-resource-server.conf) 接收旧站请求。
 服务器上的 [旧站 location 片段](resour-redirect.locations.conf) 只转发原始路径和 Host。
 已有 OpenResty 直接改写到 `/api/resources/legacy-redirect/` 的方式仍然可用。
 先发布并验收新 gateway 对旧域名的处理，再替换外层片段，回退时先恢复旧片段。
@@ -46,7 +46,7 @@
 - 删除文件为 404；存储离线或索引缺失返回 503；私有文件不出现在匿名文档、bootstrap 或 sitemap 中。
 - sitemap 每页只包含规范资料页面 URL，XML 可解析；未修改资料不人为更新 lastmod。
 - 全站访问时间线、课程、登录、资料、设置与错误页，标题只有一个 ` - NWU.ICU` 后缀；跨页面切换不会保留旧资料的 canonical/noindex。
-- 前端执行 `pnpm check`；后端按 `docs/testing.md` 使用唯一隔离 Compose 项目，完整测试并检查 migrations 和 Django 配置。
+- 在 `frontend/` 执行 `pnpm check`。后端按[测试说明](../../docs/testing.md)使用唯一隔离 Compose 项目，完整测试并检查 migrations 和 Django 配置。
 
 上线后提交新 sitemap，使用搜索平台 URL 检查确认渲染内容，记录新旧站合计搜索点击量、收录变化及重定向错误。搜索平台提交和线上 OpenResty 切换需要在实际部署阶段完成。
 

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND_IMAGE = 'ghcr.io/nwuca/nwu.icu@sha256:' + 'a' * 64
-GATEWAY_IMAGE = 'ghcr.io/moowantfree/new_nwu_icu_frontend@sha256:' + 'b' * 64
+GATEWAY_IMAGE = 'ghcr.io/nwuca/nwu.icu-gateway@sha256:' + 'b' * 64
 
 
 @unittest.skipUnless(shutil.which('docker'), 'Docker Compose CLI is required for config validation')
@@ -125,6 +125,8 @@ class RegistryComposeTests(unittest.TestCase):
             'POSTGRES_VOLUME_NAME': 'campus-existing-db',
             'BACKEND_PORT': '19000',
             'GATEWAY_PORT': '19080',
+            'BACKEND_COMMIT': 'a' * 40,
+            'FRONTEND_COMMIT': 'a' * 40,
             'BACKEND_IMAGE': BACKEND_IMAGE,
             'GATEWAY_IMAGE': GATEWAY_IMAGE,
         }
@@ -153,6 +155,18 @@ class RegistryComposeTests(unittest.TestCase):
         )
         self.assertEqual(base['services']['web']['build']['args']['UPLOAD_UID'], '12001')
         self.assertEqual(base['services']['web']['build']['args']['UPLOAD_GID'], '12002')
+        for name in ('web', 'zip-transfer', 'gateway'):
+            with self.subTest(name=name):
+                build = base['services'][name]['build']
+                context = ROOT.parent / 'frontend' if name == 'gateway' else ROOT
+                self.assertEqual(Path(build['context']), context)
+                self.assertEqual(build['args']['BACKEND_COMMIT'], 'a' * 40)
+                self.assertEqual(
+                    build['args']['BACKEND_GITHUB_URL'], 'https://github.com/NWUCA/NWU.ICU'
+                )
+        gateway_args = base['services']['gateway']['build']['args']
+        self.assertEqual(gateway_args['FRONTEND_COMMIT'], 'a' * 40)
+        self.assertEqual(gateway_args['FRONTEND_GITHUB_URL'], gateway_args['BACKEND_GITHUB_URL'])
         self.assertEqual(
             base['services']['web']['healthcheck']['test'], ['CMD', 'python', 'scripts/healthcheck.py']
         )

@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 
 $backendRoot = Split-Path -Parent $PSScriptRoot
 $workspaceRoot = Split-Path -Parent $backendRoot
-$frontendRoot = Join-Path $workspaceRoot 'new_nwu_icu_frontend'
+$frontendRoot = Join-Path $workspaceRoot 'frontend'
 $backendEnv = Join-Path $backendRoot '.env.windows'
 $frontendEnv = Join-Path $frontendRoot '.env.windows.local'
 
@@ -14,11 +14,11 @@ if (-not (Test-Path -LiteralPath $backendEnv)) {
     $existingEnv = Join-Path $backendRoot '.env'
     if (Test-Path -LiteralPath $existingEnv) {
         Copy-Item -LiteralPath $existingEnv -Destination $backendEnv
-        Write-Host 'Created NWU.ICU/.env.windows from the existing environment to preserve database credentials and mounts.'
+        Write-Host 'Created backend/.env.windows from the existing environment to preserve database credentials and mounts.'
     }
     else {
         Copy-Item -LiteralPath (Join-Path $backendRoot '.env.windows.example') -Destination $backendEnv
-        Write-Host 'Created NWU.ICU/.env.windows from the safe local template.'
+        Write-Host 'Created backend/.env.windows from the safe local template.'
     }
 }
 
@@ -79,12 +79,12 @@ Set-EnvDefault -Path $backendEnv -Name 'RESOURCE_STORAGE_HOST_PATH' -Value './re
 Set-EnvDefault -Path $backendEnv -Name 'RESOURCE_STORAGE_ROOT' -Value '/resource-storage'
 
 if (-not (Test-Path -LiteralPath $frontendRoot)) {
-    throw "Frontend repository not found at $frontendRoot"
+    throw "Frontend directory not found at $frontendRoot"
 }
 
 if (-not (Test-Path -LiteralPath $frontendEnv)) {
     Copy-Item -LiteralPath (Join-Path $frontendRoot '.env.windows.example') -Destination $frontendEnv
-    Write-Host 'Created new_nwu_icu_frontend/.env.windows.local.'
+    Write-Host 'Created frontend/.env.windows.local.'
 }
 
 New-Item -ItemType Directory -Force -Path (Join-Path $backendRoot 'media') | Out-Null

@@ -25,7 +25,7 @@ ALTER DATABASE umami SET timezone TO 'UTC';
 
 按照 [环境模板](.env.umami.example)创建私有配置，将绝对路径存入 `UMAMI_ENV_FILE`。只填写 `UMAMI_` 变量，限制为所有者可读写。镜像使用固定版本或摘要，数据库 URL 中的密码需进行 URI 编码。两个密钥分别用 `openssl rand -hex 32` 生成。
 
-从后端仓库根目录运行。独立部署需要先确认主应用的网络已存在。
+从 `backend/` 目录运行。独立部署需要先确认主应用的网络已存在。
 
 ```bash
 umami_dc() {
@@ -61,5 +61,5 @@ ssh -N -L 13000:127.0.0.1:13000 "${SSH_DESTINATION:?请指定 SSH 目标}"
 ## 接入与验证
 
 1. 在主站配置中设置 `ANALYTICS_WEBSITE_ID` 和 `ANALYTICS_DOMAINS`，按[首屏配置说明](site-bootstrap.md)发布。
-2. 通过 gateway 的 `/_site/client.js` 与 `/_site/api/send` 验证脚本加载、页面切换上报和管理页排除规则。详见[前端统计说明](https://github.com/MooWantFree/new_nwu_icu_frontend/blob/master/docs/analytics.md)。
+2. 通过 gateway 的 `/_site/client.js` 与 `/_site/api/send` 验证脚本加载、页面切换上报和管理页排除规则。详见[前端统计说明](../../frontend/docs/analytics.md)。
 3. 观察启动迁移、事件写入和查询期间的内存占用，按实际负载调整容器上限。升级前将统计库纳入[完整备份](production-runbook.md#7-更新前备份与维护)，升级涉及数据库迁移时先暂停统计写入。

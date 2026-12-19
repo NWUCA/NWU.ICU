@@ -53,9 +53,6 @@ docker-compose.server.yml
 !README.md
 !deploy/
 !deploy/*.md
-!docs/testing.md
-!docs/privacy-check.md
-!/AGENTS.md
 *.local.md
 /deployment-records/
 /server-backups/

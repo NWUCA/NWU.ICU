@@ -17,7 +17,7 @@ with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.p
     GATEWAY_IMAGE='nginx',
     GATEWAY_PORT='18080',
     FRONTEND_COMMIT='a' * 40,
-    BACKEND_COMMIT='b' * 40,
+    BACKEND_COMMIT='a' * 40,
     FRONTEND_URL='https://example.org',
 )
 class ReleaseTests(unittest.TestCase):
@@ -60,6 +60,13 @@ class ReleaseTests(unittest.TestCase):
         dc.return_value = 'web gateway'
         with self.assertRaises(RuntimeError):
             release.containers(release.CORE)
+
+    @patch.object(release.subprocess, 'run')
+    def test_mismatched_monorepo_revisions_fail_before_http(self, run):
+        with patch.dict(os.environ, BACKEND_COMMIT='b' * 40):
+            with self.assertRaisesRegex(RuntimeError, 'same full monorepo commit'):
+                release.http()
+        run.assert_not_called()
 
     @patch.object(release.subprocess, 'run')
     def test_maintenance_never_probes_the_public_site(self, run):

@@ -112,7 +112,7 @@ def run(backend, legacy_expiry=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", type=Path, default=HERE.parents[2] / "NWU.ICU")
+    parser.add_argument("--backend", type=Path, default=HERE.parents[2] / "backend")
     parser.add_argument("--legacy-expiry", action="store_true", help="For older backends with captcha_required on expiry")
     args = parser.parse_args()
     run(args.backend, args.legacy_expiry)

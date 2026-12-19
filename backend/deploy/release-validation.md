@@ -1,6 +1,6 @@
 # 发布验收与观察
 
-在目标发布的后端目录执行，先按[发布手册](production-runbook.md#6-加载镜像和运行配置)加载目标环境、镜像和提交号。下列命令由[日常更新速查](quick-update.md)按阶段调用，已完成的检查无需重复执行。脚本只读检查，失败后立即停止切换并按下文核对现场。
+在目标发布的 `$RELEASE/backend` 目录执行，先按[发布手册](production-runbook.md#6-加载镜像和运行配置)加载目标环境、镜像和提交号。下列命令由[日常更新速查](quick-update.md)按阶段调用，已完成的检查无需重复执行。脚本只读检查，失败后立即停止切换并按下文核对现场。
 
 ```bash
 set -euo pipefail
@@ -16,7 +16,7 @@ test -n "$SITE_HOST"
 | 两个 worker 和 cron 切换后 | `python3 deploy/verify_release.py all` | 六个应用服务，回环与公网完整 HTTP 检查 |
 | 即时验收通过后 | `python3 deploy/verify_release.py observe` | 持续观察至少 15 分钟，结束时再完整检查一次 |
 
-完整检查会核对首页实际加载的 JS 包含前后端两个完整提交号。单独排查 HTTP 时可执行 `python3 deploy/verify-release-http.py --site "$FRONTEND_URL" --commits "$FRONTEND_COMMIT" "$BACKEND_COMMIT"`。
+完整检查会核对首页实际加载的 JS 包含本次完整提交号。`FRONTEND_COMMIT`、`BACKEND_COMMIT` 均应等于当前单仓 HEAD。用浏览器确认页脚只显示一个“版本”链接，显示提交号前八位，目标地址含完整提交号。单独排查 HTTP 时可执行 `python3 deploy/verify-release-http.py --site "$FRONTEND_URL" --commits "$FRONTEND_COMMIT" "$BACKEND_COMMIT"`。
 首页、主要 HTML 路由、同源 CSRF 和学院接口须为 200，`/media/` 须为 404。
 校验 JSON 结构、CSRF token 和学院列表，读取首页引用的实际 JS/CSS 并检查状态、类型和非空内容。
 主站 3xx、以 HTML 代替 JS/CSS、返回错误 JSON 都会失败。

@@ -14,7 +14,7 @@ from mock_web import ARCHIVE, DISPOSITION
 
 TESTS = Path(__file__).resolve().parent
 FRONTEND = TESTS.parents[1]
-TRANSFER = FRONTEND.parent / 'NWU.ICU/deploy/zip-transfer'
+TRANSFER = FRONTEND.parent / 'backend/deploy/zip-transfer'
 NGINX = FRONTEND / 'nginx'
 RECEIPT = 'cc88f62e-7cc4-491c-980f-0fe9845d5525'
 PUBLIC = f'/api/resources/file/archives/{RECEIPT}/'

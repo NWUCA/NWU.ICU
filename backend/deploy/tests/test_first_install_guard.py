@@ -34,6 +34,8 @@ elif args[:2] == ['ps', '-a']:
 elif args[:2] == ['volume', 'ls']:
     print('nwuicu_archive-cache' if mode == 'volume' else '')
 elif mode == 'fresh' and args[0] == 'compose':
+    assert os.environ['BACKEND_COMMIT'] == os.environ['FRONTEND_COMMIT'] == 'a' * 40
+    assert Path(args[args.index('--env-file') + 1]).is_file()
     if args[-1] == 'publish_site_bootstrap':
         print('a' * 64)
 else:
@@ -71,10 +73,23 @@ else:
         install = self.root / 'install'
         install.write_text('#!/bin/sh\nexit 0\n')
         install.chmod(0o755)
+        git = self.root / 'git'
+        git.write_text(
+            '#!/bin/sh\n'
+            'case "$4" in\n'
+            '  --show-toplevel) echo "$REPO_ROOT" ;;\n'
+            '  HEAD) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n'
+            '  --porcelain) echo "${DIRTY:-}" ;;\n'
+            '  *) exit 2 ;;\n'
+            'esac\n'
+        )
+        git.chmod(0o755)
+        self.env['REPO_ROOT'] = str(SCRIPT.parents[2])
         template = SCRIPT.parents[1] / '.env.production.example'
         env_path = self.root / 'fresh.env'
         env_path.write_text(
-            template.read_text().replace('CHANGE_ME', 'test-only')
+            '# Remember to replace CHANGE_ME credentials before startup.\n'
+            + template.read_text().replace('CHANGE_ME', 'test-only')
             + '\nCOMPOSE_PROJECT_NAME=campus-example\n'
             + f'DEPLOY_ROOT={self.root}\n'
             + f'RESOURCE_STORAGE_HOST_PATH={self.root}\n'
@@ -82,8 +97,24 @@ else:
             + f'STATIC_STORAGE_HOST_PATH={self.root}/static\n'
             + f'RESOURCE_INDEX_HOST_PATH={self.root}/index\n'
         )
+        command = ['bash', str(SCRIPT), '--fresh-install', os.path.relpath(env_path)]
+        dirty = subprocess.run(
+            command,
+            env={**self.env, 'MODE': 'fresh', 'DIRTY': 'M frontend/src/App.vue'},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(dirty.returncode, 2)
+        self.assertIn('working tree', dirty.stderr)
+        env_path.write_text(env_path.read_text() + 'SECRET_KEY=CHANGE_ME\n')
+        unset = subprocess.run(
+            command, env={**self.env, 'MODE': 'fresh'}, capture_output=True, text=True
+        )
+        self.assertEqual(unset.returncode, 2)
+        self.assertIn('still contains CHANGE_ME placeholders', unset.stderr)
+        env_path.write_text(env_path.read_text().replace('SECRET_KEY=CHANGE_ME\n', ''))
         result = subprocess.run(
-            ['bash', str(SCRIPT), '--fresh-install', str(env_path)],
+            command,
             env={**self.env, 'MODE': 'fresh'},
             capture_output=True,
             text=True,

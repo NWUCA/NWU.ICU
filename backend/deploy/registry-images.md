@@ -1,41 +1,32 @@
 # GitHub 构建镜像，服务器主动拉取
 
-GitHub Actions 构建 Linux 镜像。服务器按固定摘要拉取后单独执行迁移和服务切换，CI 无需服务器 SSH 密钥。
+GitHub Actions 从同一提交构建后端和 gateway 两个 Linux 镜像。发布工作流只推送镜像。服务器按固定摘要拉取后单独执行迁移和服务切换，CI 无需服务器 SSH 密钥。
 
 ## 1. 首次配置 GitHub
 
-两个仓库启用 Actions，并允许工作流通过 `GITHUB_TOKEN` 写入 Packages。构建 job 已声明
-`contents: read` 与 `packages: write`，不需要另存镜像推送 token。
+在 [NWU.ICU](https://github.com/NWUCA/NWU.ICU) 启用 Actions，并允许发布任务通过 `GITHUB_TOKEN` 写入 Packages。检查任务使用只读权限，镜像发布任务声明 `contents: read` 与 `packages: write`，无需另存镜像推送 token。
 
-核对后端和 gateway 的仓库地址与 `BACKEND_IMAGE_REPOSITORY`、`GATEWAY_IMAGE_REPOSITORY` 一致。前端工作流需要后端包的读取权限。按项目需要选择包的可见性，私有包需另行授予工作流和服务器只读权限。服务器可通过 `docker login ghcr.io --password-stdin` 登录，凭据保存在仓库之外。
+核对两个包名和[生产环境配置](#自定义仓库和运行配置)。已有包须允许本仓库的发布工作流读写。按项目需要选择包的可见性，私有包需另行授予服务器只读权限。服务器可通过 `docker login ghcr.io --password-stdin` 登录，凭据保存在仓库之外。
 
 `.dockerignore` 排除真实 `.env`、本地 settings、数据库和上传文件；构建只接收公开提交号、
 仓库 URL 与配套镜像摘要，不接收生产密钥。
 
 ## 2. 在 GitHub 发布一组固定版本
 
-后端 `Backend CI`：
+普通 push 和 PR 由 [ci.yml](../../.github/workflows/ci.yml) 执行全仓隐私检查、后端代码检查、Django 测试与迁移检查，以及前端 `pnpm check`、网关与下载测试。日常检查不推送镜像。
 
-- push 到 `master` 后，Lint 与测试通过才构建并发布 `linux/amd64` 镜像。
-- pre-commit 检查变更文件，Django 测试和迁移检查覆盖整个项目。
-- `Run workflow` 可重建所选分支或 tag 的提交；仍先执行同一套检查。
-- 所选分支或 tag 必须包含新版 workflow；旧 ref 没有手动发布入口时先使用包含新版配置的 ref。
-- PR 只检查，不发布镜像。
-- 标签：`sha-<完整后端提交号>`，摘要显示在运行 Summary。
+1. 在 Actions 打开 [Publish release images](../../.github/workflows/release.yml)，选择 **Run workflow**，选定包含单仓工作流的分支或标签。无需另填后端提交号。
+2. 工作流对选定提交复用上述检查。通过后发布后端镜像，按摘要拉取并核对来源、提交号和 UID/GID，再执行 gateway 联调并发布 gateway 镜像。
+3. 确认整次运行成功，保存 Summary 中的提交号和两个完整镜像引用。将该提交号设为 `RELEASE_COMMIT`，带 `@sha256:` 的 gateway 引用设为 `GATEWAY_REF`。即使后端镜像已推送，gateway 失败也不得部署。
 
-前端 `Frontend CI`：
+下表中的 `<sha>` 均为同一个 40 位小写提交号。保留原有标签格式，两个包各有独立摘要。
 
-- 普通 push / PR 继续运行类型检查、Lint、测试和构建。
-- 发布时选择 **Run workflow**，选定前端分支或 tag，并填写 `backend_commit`（完整的
-  40 位小写后端 SHA）。该后端镜像必须已发布且前端工作流有读取权限。
-- 检查通过后拉取该后端镜像，核对后端 revision，再构建 gateway。
-- 标签：`sha-<完整前端提交号>-backend-<完整后端提交号>`。
-- gateway 静态文件包含两个完整提交号；镜像标签记录前端 revision、后端 commit 及
-  **配套后端镜像的固定摘要**。Summary 给出两个可部署的镜像摘要。
+| 镜像 | 发布标签 |
+| --- | --- |
+| 后端 | `ghcr.io/nwuca/nwu.icu:sha-<sha>` |
+| gateway | `ghcr.io/nwuca/nwu.icu-gateway:sha-<sha>-backend-<sha>` |
 
-因此后端更新后也要重新发布 gateway，才能准确显示新的后端版本。保留两个工作流的
-成功记录及 Summary；未发布成功的版本不能部署。目标平台为 `linux/amd64`，后端
-Dockerfile 的 Supercronic 二进制也只支持该平台。
+gateway 的 `FRONTEND_COMMIT` 与 `BACKEND_COMMIT` 构建参数使用同一提交。镜像元数据还记录配套后端镜像的固定摘要。即使只改了一端，也要整组发布。目标平台为 `linux/amd64`，后端 Dockerfile 的 Supercronic 二进制也只支持该平台。
 
 ## 3. 服务器拉取并固定镜像
 
@@ -44,7 +35,7 @@ Dockerfile 的 Supercronic 二进制也只支持该平台。
 
 ```bash
 set -euo pipefail
-cd "$RELEASE/NWU.ICU"
+cd "$RELEASE/backend"
 export ENV_FILE="${ENV_FILE:?请指定生产配置文件的绝对路径}"
 bash deploy/pull-release-images --env-file "$ENV_FILE" \
   "$BACKEND_COMMIT" "$FRONTEND_COMMIT" "${GATEWAY_REF:?请指定配套镜像摘要}" \
@@ -52,8 +43,8 @@ bash deploy/pull-release-images --env-file "$ENV_FILE" \
 mv ../release-images.env.tmp ../release-images.env
 ```
 
-不传第三个参数时，脚本按前后端提交对解析 gateway 标签。已记录摘要的正式发布应传第三个参数。
-脚本核对来源、平台、前后端提交与配套后端摘要，全部通过才输出 manifest。它不会构建、
+脚本保留两个提交号参数，值必须相同。省略第三个参数时按上述标签解析 gateway，正式发布应传入已记录的摘要。
+脚本核对来源、平台、提交号与配套后端摘要，全部通过才输出 manifest。它不会构建、
 启动或停止任何容器，也不修改生产配置。即使后端同一提交的标签被重新构建，服务器仍拉取
 gateway 绑定的那个后端摘要。拉取失败就停止，旧容器继续运行。
 
@@ -78,7 +69,7 @@ cp deploy/docker-compose.server.registry.example.yaml ../docker-compose.server.y
 
 ```bash
 set -euo pipefail
-cd "$RELEASE/NWU.ICU"
+cd "$RELEASE/backend"
 export ENV_FILE="${ENV_FILE:?请指定生产配置文件的绝对路径}"
 export DB_CONTAINER="${DB_CONTAINER:?请指定已核对的数据库容器}"
 source deploy/release-compose.sh
@@ -87,7 +78,7 @@ python3 deploy/verify-release-compose.py
 
 [加载脚本](release-compose.sh)使用目标版本的配置、`release-images.env` 和已有的
 `site-bootstrap.env`，导出提交号与摘要，并定义 `dc` 和 [`old_dc`](production-runbook.md#7-更新前备份与维护)。
-它核对两份仓库 HEAD 和已指定的预期提交。首次生成或更新站点片段后须再加载 `source ../site-bootstrap.env`。
+它核对单仓 HEAD、清单中的两个提交字段和已指定的预期提交。首次生成或更新站点片段后须再加载 `source ../site-bootstrap.env`。
 
 [发布前检查](verify-release-compose.py)只读取 Compose 配置和 Docker 状态。逐项比对六个服务的
 镜像摘要、拉取策略、web 启动命令、回环端口和项目身份，核对外部卷与正在运行的 PostgreSQL
@@ -100,14 +91,20 @@ python3 deploy/verify-release-compose.py
 
 ## 自定义仓库和运行配置
 
-拉取脚本通过 `--env-file` 选择服务器配置文件，读取 `BACKEND_IMAGE_REPOSITORY`、
-`GATEWAY_IMAGE_REPOSITORY`、`BACKEND_GITHUB_URL` 和 `FRONTEND_GITHUB_URL`。
-自定义仓库仍需通过提交号、来源标签和前后端配套摘要校验。
+拉取脚本通过 `--env-file` 读取生产配置。首次从分仓版升级时，先将原配置保存到私有位置并将 `OLD_ENV_FILE` 指向该副本。按下列值更新目标配置，确保旧的显式配置不会覆盖新模板的默认值。
+
+```dotenv
+BACKEND_GITHUB_URL=https://github.com/NWUCA/NWU.ICU
+FRONTEND_GITHUB_URL=https://github.com/NWUCA/NWU.ICU
+BACKEND_IMAGE_REPOSITORY=ghcr.io/nwuca/nwu.icu
+GATEWAY_IMAGE_REPOSITORY=ghcr.io/nwuca/nwu.icu-gateway
+```
+
+自建站将两个来源 URL 指向同一个 GitHub 仓库，使用发布工作流生成的两个不同包名。仍需通过提交号、来源标签和配套摘要校验。回滚分仓版本时沿用其原配置、镜像与提交记录，见[回滚边界](production-runbook.md#12-回滚边界)。
 
 服务器覆盖模板读取 `POSTGRES_VOLUME_NAME`，基础配置使用 `GATEWAY_PORT`，默认绑定 `127.0.0.1:18080`。
 将项目名、卷名和端口与现有容器及宿主机反代逐项比对。升级已有站点时沿用原数据库卷名。
 
-构建自己的镜像时，后端 CI 从 `.env.production.example` 读取 `UPLOAD_UID` 和
-`UPLOAD_GID`；前端 CI 从其仓库的同名文件读取 `BACKEND_IMAGE_REPOSITORY` 和
-`BACKEND_GITHUB_URL`。前端 CI 从配套后端镜像读取实际 UID/GID，用于 gateway 的
-`resource-reader` 用户，确保已发布的受限模式文件可以通过只读挂载发送。这些模板仅保存公开构建配置，不填入真实密码。
+构建自己的镜像时，发布工作流从 [backend/.env.production.example](../.env.production.example) 读取 `UPLOAD_UID` 和
+`UPLOAD_GID`，再从配套后端镜像核对实际 UID/GID，用于 gateway 的
+`resource-reader` 用户，确保已发布的受限模式文件可以通过只读挂载发送。模板仅保存公开构建配置，不填入真实密码。

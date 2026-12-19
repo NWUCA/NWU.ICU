@@ -7,22 +7,22 @@
 
 ## 开发环境
 
-在后端仓库根目录创建 `resource-storage/`，或选择已有资料目录。
-在后端 `.env` 中填写 Docker 所在主机可见的路径。相对路径以 Compose 文件所在目录为准。
+创建 `backend/resource-storage/`，或选择已有资料目录。
+在 `backend/.env` 中填写 Docker 所在主机可见的路径。相对路径以 Compose 文件所在目录为准。
 
 ```dotenv
 RESOURCE_STORAGE_HOST_PATH=./resource-storage
 RESOURCE_STORAGE_ROOT=/resource-storage
 ```
 
-从后端仓库根目录执行以下命令。
+从 `backend/` 目录执行以下命令。开发项目名沿用 `nwuicu`。
 
 ```sh
 docker compose up -d --build
 docker compose exec web python manage.py reindex_resources
 ```
 
-前端使用 `pnpm dev`，`.env.local` 中设置
+在 `frontend/` 目录执行 `pnpm dev`，`frontend/.env.local` 中设置
 `VITE_BACKEND_API_URL=http://127.0.0.1:8000`。不再需要 `VITE_RESOURCE_SERVICE_URL`。
 
 ## Linux 服务器

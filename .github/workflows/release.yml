@@ -1,0 +1,190 @@
+name: Publish release images
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  backend:
+    name: Publish backend
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.record.outputs.image }}
+      upload_uid: ${{ steps.release.outputs.upload_uid }}
+      upload_gid: ${{ steps.release.outputs.upload_gid }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Resolve image and file ownership
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          uid=$(sed -n 's/^UPLOAD_UID=//p' backend/.env.production.example)
+          gid=$(sed -n 's/^UPLOAD_GID=//p' backend/.env.production.example)
+          [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ ]]
+          {
+            printf 'repository=ghcr.io/%s\n' "${GITHUB_REPOSITORY,,}"
+            printf 'upload_uid=%s\nupload_gid=%s\n' "$uid" "$gid"
+          } >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build and publish backend
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ./backend
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.release.outputs.repository }}:sha-${{ github.sha }}
+          build-args: |
+            UPLOAD_UID=${{ steps.release.outputs.upload_uid }}
+            UPLOAD_GID=${{ steps.release.outputs.upload_gid }}
+            BACKEND_COMMIT=${{ github.sha }}
+            BACKEND_GITHUB_URL=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+      - name: Pin the backend by its published digest
+        id: record
+        env:
+          REPOSITORY: ${{ steps.release.outputs.repository }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'image=%s@%s\n' "$REPOSITORY" "$DIGEST" >> "$GITHUB_OUTPUT"
+
+  integration:
+    name: Test the published backend with the gateway
+    needs: backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      BACKEND_IMAGE: ${{ needs.backend.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify the published backend and file ownership
+        env:
+          UPLOAD_UID: ${{ needs.backend.outputs.upload_uid }}
+          UPLOAD_GID: ${{ needs.backend.outputs.upload_gid }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$BACKEND_IMAGE"
+          revision=$(docker image inspect "$BACKEND_IMAGE" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
+          source_url=$(docker image inspect "$BACKEND_IMAGE" --format '{{ index .Config.Labels "org.opencontainers.image.source" }}')
+          [[ "$revision" == "$GITHUB_SHA" && "$source_url" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" ]]
+          [[ "$(docker run --rm --entrypoint id "$BACKEND_IMAGE" -u)" == "$UPLOAD_UID" ]]
+          [[ "$(docker run --rm --entrypoint id "$BACKEND_IMAGE" -g)" == "$UPLOAD_GID" ]]
+      - name: Verify ZIP transfers with the published backend
+        env:
+          ZIP_TRANSFER_TEST_IMAGE: ${{ needs.backend.outputs.image }}
+        run: python3 scripts/zip-transfer/gateway_integration.py
+      - name: Verify downloads using the published proxy configuration
+        run: |
+          for fragment in openresty-downloads.locations.conf openresty-site.locations.conf resour-redirect.locations.conf; do
+            docker run --rm --entrypoint cat "$BACKEND_IMAGE" "/app/deploy/$fragment" > "$RUNNER_TEMP/$fragment"
+          done
+          export NWU_EDGE_DOWNLOAD_CONF="$RUNNER_TEMP/openresty-downloads.locations.conf"
+          python3 scripts/test_download_observation.py
+      - name: Resume an interrupted attachment in Chromium
+        env:
+          RESUME_TEST_BACKEND_IMAGE: ${{ needs.backend.outputs.image }}
+        run: python3 scripts/browser-resume/run.py --backend ../backend
+
+  gateway:
+    name: Publish gateway
+    needs: [backend, integration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Resolve gateway image
+        id: release
+        run: printf 'repository=ghcr.io/%s-gateway\n' "${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build and publish gateway
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ./frontend
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.release.outputs.repository }}:sha-${{ github.sha }}-backend-${{ github.sha }}
+          build-args: |
+            UPLOAD_UID=${{ needs.backend.outputs.upload_uid }}
+            UPLOAD_GID=${{ needs.backend.outputs.upload_gid }}
+            FRONTEND_COMMIT=${{ github.sha }}
+            BACKEND_COMMIT=${{ github.sha }}
+            FRONTEND_GITHUB_URL=${{ github.server_url }}/${{ github.repository }}
+            BACKEND_GITHUB_URL=${{ github.server_url }}/${{ github.repository }}
+            BACKEND_IMAGE=${{ needs.backend.outputs.image }}
+          cache-from: type=gha,scope=gateway
+          cache-to: type=gha,mode=max,scope=gateway
+      - name: Record the release pair
+        env:
+          BACKEND_IMAGE: ${{ needs.backend.outputs.image }}
+          GATEWAY_REPOSITORY: ${{ steps.release.outputs.repository }}
+          GATEWAY_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$GATEWAY_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            echo '### Images ready for server pull'
+            printf '\nCommit: `%s`\n' "$GITHUB_SHA"
+            printf '\nBackend: `%s`\n' "$BACKEND_IMAGE"
+            printf '\nGateway: `%s@%s`\n' "$GATEWAY_REPOSITORY" "$GATEWAY_DIGEST"
+            echo 'No production deployment was performed.'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -106,6 +106,12 @@ class ReleaseHTTPTests(unittest.TestCase):
         self.routes['/assets/app.css'] = (200, 'text/css', '/* ' + 'c' * 40 + ' */')
         self.assertNotEqual(self.run_check('--commits', frontend, 'c' * 40).returncode, 0)
 
+    def test_monorepo_commit_can_appear_once_in_served_javascript(self):
+        revision = 'a' * 40
+        self.routes['/assets/app.js'] = (200, 'text/javascript', f'let revision="{revision}"')
+        result = self.run_check('--commits', revision, revision)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_legacy_hosts_use_the_same_port_and_only_redirect_to_canonical_targets(self):
         old = quote('/【3】学院课程/物理学院/资料 #1%23.pdf')
         target = 'https://nwu.icu/api/resources/file/legacy/?' + urlencode(

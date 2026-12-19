@@ -6,9 +6,9 @@
 
 ## 运行
 
-需要 Docker Compose 2.24.4 或更新版本、Python 3.11+、Node 22+（或 20.16+）、Chrome 或 Chromium，以及匹配版本的后端源码。浏览器运行在普通用户环境中，不需要关闭 Chrome 沙箱。前后端配对 CI 在发布网关镜像前使用固定后端提交和镜像运行此测试。
+需要 Docker Compose 2.24.4 或更新版本、Python 3.11+、Node 22+（或 20.16+）、Chrome 或 Chromium，以及匹配版本的后端源码。浏览器运行在普通用户环境中，不需要关闭 Chrome 沙箱。发布工作流在构建网关前，使用同一提交的后端镜像运行此测试。
 
-在提供 Docker CLI 的 Linux 或 WSL 环境，从前端仓库运行下列命令。标准工作区的后端目录是相邻的 `NWU.ICU`，其他目录可使用 `--backend` 指定。
+在提供 Docker CLI 的 Linux 或 WSL 环境，从 `frontend/` 运行下列命令。默认后端目录是 `../backend/`，其他目录可使用 `--backend` 指定。
 
 ```sh
 python3 scripts/browser-resume/run.py

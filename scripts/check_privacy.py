@@ -96,10 +96,10 @@ def private_path(path):
         return True
     if {'.ssh', 'server-backups', 'deployment-records'}.intersection(relative.parts):
         return True
-    if str(relative) in ('settings/production.py', 'settings/development.py'):
+    if relative.parent.name == 'settings' and relative.name in ('production.py', 'development.py'):
         return True
     name = relative.name
-    if str(relative) == '.env.test' or name == '.npmrc.example':
+    if str(relative) == 'backend/.env.test' or name == '.npmrc.example':
         return False
     if '.env' in name and name.endswith(('.example', '.sample')):
         return False

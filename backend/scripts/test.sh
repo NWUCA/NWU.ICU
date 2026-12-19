@@ -4,6 +4,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # Preserve the development project's Compose files, name and env settings.
 dev_state() (
+    # A clean checkout has no private .env. Supply defaults only for this read-only query.
+    if [[ ! -e .env && -z ${ENV_FILE:-} && -z ${COMPOSE_ENV_FILES:-} ]]; then
+        export ENV_FILE=.env.test COMPOSE_ENV_FILES=.env.test
+    fi
     if [[ -z ${RESOURCE_STORAGE_HOST_PATH:-} && -z ${COMPOSE_ENV_FILES:-} ]] &&
         ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?RESOURCE_STORAGE_HOST_PATH[[:space:]]*=[[:space:]]*[^[:space:]#]' .env 2>/dev/null; then
         export RESOURCE_STORAGE_HOST_PATH="$PWD/resource-storage"
@@ -24,11 +28,11 @@ finish() {
     if after=$(dev_state); then
         printf '开发栈（测试后）\n%s\n' "${after:-无容器}"
         if [[ "$before" != "$after" ]]; then
-            echo '开发栈状态发生变化，请按 docs/testing.md 核对。' >&2
+            echo '开发栈状态发生变化，请按 ../docs/testing.md 核对。' >&2
             failed=1
         fi
     else
-        echo '无法核对测试后的开发栈，请按 docs/testing.md 检查。' >&2
+        echo '无法核对测试后的开发栈，请按 ../docs/testing.md 检查。' >&2
         failed=1
     fi
     exit "$((result ? result : failed))"

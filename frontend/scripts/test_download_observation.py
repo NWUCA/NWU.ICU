@@ -12,7 +12,7 @@ import uuid
 
 FRONT = Path(__file__).resolve().parents[1]
 NGINX = FRONT / "nginx"
-EDGE_CONF = Path(os.getenv("NWU_EDGE_DOWNLOAD_CONF", FRONT.parent / "NWU.ICU/deploy/openresty-downloads.locations.conf"))
+EDGE_CONF = Path(os.getenv("NWU_EDGE_DOWNLOAD_CONF", FRONT.parent / "backend/deploy/openresty-downloads.locations.conf"))
 SITE_CONF = EDGE_CONF.with_name("openresty-site.locations.conf")
 LEGACY_CONF = EDGE_CONF.with_name("resour-redirect.locations.conf")
 LEGACY_HOSTS = ("resour.nwu.icu", "resource.nwu.icu", "r.nwu.icu")
@@ -65,7 +65,7 @@ class TestObservation(unittest.TestCase):
                          + fragment(LEGACY_CONF) + "\n}")
             (root / "edge.conf").write_text(conf)
             cls.edge = start("edge", *common, "-v", f"{root}/edge.conf:/etc/nginx/conf.d/default.conf:ro", IMAGE)
-        elif os.environ.get("NWU_EDGE_DOWNLOAD_CONF"):
+        else:
             raise FileNotFoundError(EDGE_CONF)
         cls.ports = {c:int(docker("port", c, "80/tcp").rsplit(":",1)[1]) for c in (cls.gateway, cls.edge) if c}
         for container in cls.ports:

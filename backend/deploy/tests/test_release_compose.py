@@ -26,7 +26,21 @@ class ReleaseComposeTests(unittest.TestCase):
             'SITE_BOOTSTRAP_SHA256': 'f' * 64,
         }
         git = self.root / 'git'
-        git.write_text('#!/bin/sh\ncat ../commit\n')
+        git.write_text(
+            """#!/bin/sh
+case "$*" in
+  'rev-parse --show-toplevel') realpath .. ;;
+  '-C ../frontend rev-parse --show-toplevel')
+    test -d ../frontend || exit 1
+    if test -e ../frontend/.git; then realpath ../frontend; else realpath ..; fi ;;
+  'rev-parse HEAD') cat ../commit ;;
+  '-C ../new_nwu_icu_frontend rev-parse HEAD') cat ../new_nwu_icu_frontend/commit ;;
+  '-C .. status --porcelain --untracked-files=normal')
+    if test -f ../dirty; then echo ' M frontend/Dockerfile'; fi ;;
+  *) exit 1 ;;
+esac
+"""
+        )
         git.chmod(0o755)
         docker = self.root / 'docker'
         docker.write_text(
@@ -86,10 +100,12 @@ else:
             'NetworkSettings': {'Networks': {'app': {'Aliases': ['db']}}},
         }
 
-    def release(self, name, digit, backend, gateway):
+    def release(self, name, digit, backend, gateway, *, split=False):
         directory = self.root / name
-        cwd = directory / 'NWU.ICU'
+        cwd = directory / ('NWU.ICU' if split else 'backend')
         (cwd / 'deploy').mkdir(parents=True)
+        frontend = directory / ('new_nwu_icu_frontend' if split else 'frontend')
+        frontend.mkdir()
         shutil.copy(DEPLOY / 'load-config.sh', cwd / 'deploy')
         shutil.copy(DEPLOY / 'release-compose.sh', cwd / 'deploy')
         (cwd / '.env.production.example').touch()
@@ -101,8 +117,11 @@ else:
         )
         commit = digit * 40
         (directory / 'commit').write_text(commit)
+        frontend_commit = 'e' * 40 if split else commit
+        if split:
+            (frontend / 'commit').write_text(frontend_commit)
         (directory / 'release-images.env').write_text(
-            f'BACKEND_COMMIT={commit}\nFRONTEND_COMMIT={commit}\n'
+            f'BACKEND_COMMIT={commit}\nFRONTEND_COMMIT={frontend_commit}\n'
             f'BACKEND_IMAGE={backend}\nGATEWAY_IMAGE={gateway}\n'
         )
         return cwd
@@ -137,7 +156,7 @@ else:
         )
 
     def test_reload_exports_manifests_and_old_release_cannot_inherit_new_values(self):
-        old = self.release('old', 'b', 'old-backend', 'old-gateway').parent
+        old = self.release('old', 'b', 'old-backend', 'old-gateway', split=True).parent
         self.env.update(OLD=str(old), OLD_ENV_FILE=str(old / 'config.env'))
         (old / 'site-bootstrap.env').write_text('export SITE_BOOTSTRAP_SHA256=' + 'e' * 64)
         result = self.shell('source deploy/release-compose.sh; old_dc fixture; dc fixture')
@@ -146,10 +165,46 @@ else:
             result.stdout.splitlines(),
             ['old old-backend old-gateway ' + 'e' * 64, f'current {BACKEND} {GATEWAY} -'],
         )
+        (old / 'new_nwu_icu_frontend/commit').write_text('9' * 40)
+        result = self.shell('source deploy/release-compose.sh; old_dc fixture')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
         for filename in ('site-bootstrap.env', 'release-images.env', 'NWU.ICU/deploy/load-config.sh'):
             (old / filename).unlink()
         result = self.shell('source deploy/release-compose.sh; old_dc fixture')
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), 'old - - -')
+
+    def test_rollback_to_monorepo_loads_its_own_manifest_or_literal_override(self):
+        old = self.release('old', 'b', 'previous-app', 'previous-gateway').parent
+        self.env.update(OLD=str(old), OLD_ENV_FILE=str(old / 'config.env'))
+        result = self.shell('source deploy/release-compose.sh; old_dc fixture; dc fixture')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ['old previous-app previous-gateway -', f'current {BACKEND} {GATEWAY} -'],
+        )
+        (old / 'commit').write_text('9' * 40)
+        result = self.shell('source deploy/release-compose.sh; old_dc fixture')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        (old / 'release-images.env').unlink()
+        result = self.shell('source deploy/release-compose.sh; old_dc fixture')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'old - - -')
+
+    def test_new_release_requires_a_clean_shared_checkout_and_matching_manifest(self):
+        root = self.current.parent
+        for path in (root / 'dirty', root / 'frontend/.git'):
+            with self.subTest(path=path):
+                path.touch()
+                self.assertNotEqual(self.shell('source deploy/release-compose.sh').returncode, 0)
+                path.unlink()
+        manifest = root / 'release-images.env'
+        manifest.write_text(manifest.read_text().replace('FRONTEND_COMMIT=a', 'FRONTEND_COMMIT=f'))
+        self.assertNotEqual(self.shell('source deploy/release-compose.sh').returncode, 0)
+        manifest.unlink()
+        self.assertNotEqual(self.shell('source deploy/release-compose.sh').returncode, 0)
 
     def test_loader_rejects_wrong_plan_and_checkout(self):
         self.env['FRONTEND_COMMIT'] = '9' * 40

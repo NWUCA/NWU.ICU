@@ -61,8 +61,8 @@ def http(light=False, loopback_only=False):
         subprocess.run([*command, '--light', '--site', site], check=True)
         return
     commits = [os.environ['FRONTEND_COMMIT'], os.environ['BACKEND_COMMIT']]
-    if not all(re.fullmatch('[0-9a-f]{40}', commit) for commit in commits):
-        raise RuntimeError('Both full Git commits are required')
+    if commits[0] != commits[1] or not re.fullmatch('[0-9a-f]{40}', commits[0]):
+        raise RuntimeError('Both images must use the same full monorepo commit')
     command += ['--commits', *commits, '--site']
     loopback = 'http://127.0.0.1:' + os.environ['GATEWAY_PORT']
     subprocess.run([*command, loopback, '--host', host], check=True)

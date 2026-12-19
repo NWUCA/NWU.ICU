@@ -77,7 +77,7 @@ docker network connect "$PROXY_NETWORK_NAME" "${PROXY_CONTAINER:?请指定代理
 将下面内容合并到现有 OpenResty 配置，将示例域名替换为实际站点域名。证书路径按现有证书管理方案填写；如果 TLS 已在更外层
 终止，只保留对应的监听方式即可。主站日常管理使用 `/manage` 和 `/api/management/`。
 
-将配套前端的 `nginx/zip-download-limit.conf` 和 `nginx/snippets/download-observation-http.conf` 挂载到 OpenResty 容器内可读的位置，在 `http` 上下文各加载一次。为每个提供资料下载的站点加载同一份[下载 location 模板](openresty-downloads.locations.conf)。模板使用[公网 HSTS 策略](production-runbook.md#公网-hsts)定义的 `$nwuicu_edge_hsts`。宿主机代理保留模板内的回环上游。下例使用共享 Docker 网络，需在挂载的模板中将 `proxy_pass http://127.0.0.1:18080;` 替换为以下两行。
+将本次发布的 [frontend/nginx/zip-download-limit.conf](../../frontend/nginx/zip-download-limit.conf) 和 [frontend/nginx/snippets/download-observation-http.conf](../../frontend/nginx/snippets/download-observation-http.conf) 挂载到 OpenResty 容器内可读的位置，在 `http` 上下文各加载一次。为每个提供资料下载的站点加载同一份[下载 location 模板](openresty-downloads.locations.conf)。模板使用[公网 HSTS 策略](production-runbook.md#公网-hsts)定义的 `$nwuicu_edge_hsts`。宿主机代理保留模板内的回环上游。下例使用共享 Docker 网络，需在挂载的模板中将 `proxy_pass http://127.0.0.1:18080;` 替换为以下两行。
 
 ```nginx
 set $nwuicu_upstream http://nwuicu-gateway:80;

@@ -121,7 +121,7 @@ class PrivacyCheckTests(unittest.TestCase):
         self.assertNotIn(value, output)
 
     def test_templates_runtime_settings_and_known_test_values(self):
-        self.stage('.env.test', 'SECRET_KEY=test-only-' + 'secret-key-not-for-production')
+        self.stage('backend/.env.test', 'SECRET_KEY=test-only-' + 'secret-key-not-for-production')
         self.stage('.env.production.example', 'SECRET_KEY=CHANGE_ME')
         self.stage('deploy/.env.umami.example', 'APP_SECRET=CHANGE_ME')
         self.stage('settings.py', "SECRET_KEY = env('SECRET_KEY')")
@@ -130,6 +130,23 @@ class PrivacyCheckTests(unittest.TestCase):
         self.stage('db.example', 'postgresql://app:$' + '{DATABASE_PASSWORD}@db:5432/app')
         self.stage('README.md', 'https://example.org/ 127.0.0.1 /app/media')
         self.scan('--all')
+
+    def test_monorepo_paths_and_release_artifacts(self):
+        blocked = (
+            '.env.test',
+            'frontend/.env.test',
+            'backend/settings/production.py',
+            'backend/settings/development.py',
+            'docker-compose.server.yaml',
+            'site-bootstrap.env',
+            'release-images.env.tmp',
+        )
+        for name in blocked:
+            self.stage(name, '')
+        self.stage('backend/.env.test', 'DB_PASSWORD=' + 'x' * 32)
+        output = self.scan('--all', success=False)
+        self.assertEqual(output.count('private filename'), len(blocked))
+        self.assertIn('hardcoded credential', output)
 
     def test_utf16_and_binary_files(self):
         token = 'ghp_' + 'a' * 36

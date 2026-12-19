@@ -21,30 +21,29 @@ GHCR，服务器主动拉取。配置及固定提交发布步骤见 [镜像发�
 4. `STATIC_STORAGE_HOST_PATH` 只读挂载到 `/srv/django-static`；
 5. gateway 通过只读挂载 `/srv/resources` 发送 Django 已授权的普通资料，`/media/` 固定返回 404。
 
-更新前端时重新构建 gateway 镜像，静态文件随镜像发布。
-gateway 构建时必须注入本次前后端完整提交号，页脚据此显示实际构建版本。
-Actions 同时注入两个仓库 URL，使提交号链接到对应的 GitHub 提交页。
+每次发布在 GitHub Actions 手动运行一次 [release.yml](../../.github/workflows/release.yml)，从同一提交构建后端和 gateway。静态文件随镜像发布，工作流不自动部署。
+gateway 构建时将完整的 `RELEASE_COMMIT` 同时注入 `FRONTEND_COMMIT` 和 `BACKEND_COMMIT`。两个仓库 URL 也保持一致，页脚合并显示一个链接，指向该提交的 GitHub 页面。
 下文服务器本地构建是备用流程，默认镜像拉取流程不创建构建用 Swap。
 
 ## 3. 发布前检查
 
-按[测试说明](../docs/testing.md)验证前后端。从两个仓库的共同父目录检查 Git 状态。只发布已推送、工作区干净且通过检查的配套提交。
+按[测试说明](../../docs/testing.md)验证前后端。在单仓根目录检查 Git 状态。只发布已推送、工作区干净且通过检查的提交。将完整提交号与镜像发布记录逐字比对。
 
 ```sh
-git -C NWU.ICU status --short
-git -C NWU.ICU rev-parse HEAD
-git -C new_nwu_icu_frontend status --short
-git -C new_nwu_icu_frontend rev-parse HEAD
+git status --short
+git rev-parse HEAD
 ```
 
 ## 4. 创建不可变发布目录
 
-使用[日常更新速查第 1 节](quick-update.md#1-创建发布目录)设置变量并检出两个固定提交。选择服务器构建时无需设置 `GATEWAY_REF`。每次都新建目录，不在运行中的发布目录执行 `git pull`。保留旧发布的配置和镜像摘要，供回滚使用。
+使用[日常更新速查第 1 节](quick-update.md#1-创建发布目录)设置变量并将固定提交检出到 `$RELEASE`。前后端分别位于 `frontend/` 与 `backend/`，后续命令从 `$RELEASE/backend` 执行。选择服务器构建时无需设置 `GATEWAY_REF`。每次都新建目录，不在运行中的发布目录执行 `git pull`。保留旧发布的配置和镜像摘要，供回滚使用。
+
+首次从分仓版升级时，先保存旧配置并设置 `OLD_ENV_FILE`，再按[镜像与来源配置](registry-images.md#自定义仓库和运行配置)核对目标配置中的两个 URL 和包名。原有发布目录和数据库卷保持不变。
 
 ## 5. 服务器 Compose override
 
-仓库的 `docker-compose.production.yaml` 保存通用配置；每个发布目录根部另放
-`docker-compose.server.yaml`，指定镜像和既有数据库卷。回环端口由基础配置提供。
+仓库的 `backend/docker-compose.production.yaml` 保存通用配置。每个发布目录根部另放
+`docker-compose.server.yaml`，指定镜像和既有数据库卷。回环端口由基础配置提供。覆盖文件、`release-images.env` 与 `site-bootstrap.env` 均只在服务器上生成，禁止提交到 Git。
 
 默认使用 `deploy/docker-compose.server.registry.example.yaml`，先拉取并验证镜像，导入
 `release-images.env` 中的两个固定摘要。模板以 `!reset null` 去掉应用服务的 `build`，
@@ -55,7 +54,7 @@ git -C new_nwu_icu_frontend rev-parse HEAD
 ```yaml
 services:
   web:
-    image: nwuicu-web:<backend-short-sha>
+    image: nwuicu-web:<release-short-sha>
     # 即使备用构建也不在 web 重启时执行迁移或业务初始化。
     command: >-
       bash -c "exec gunicorn settings.wsgi:application --bind 0.0.0.0:8000
@@ -63,19 +62,19 @@ services:
       --access-logfile - --error-logfile -"
 
   cron:
-    image: nwuicu-web:<backend-short-sha>
+    image: nwuicu-web:<release-short-sha>
 
   resource-worker:
-    image: nwuicu-web:<backend-short-sha>
+    image: nwuicu-web:<release-short-sha>
 
   archive-worker:
-    image: nwuicu-web:<backend-short-sha>
+    image: nwuicu-web:<release-short-sha>
 
   zip-transfer:
-    image: nwuicu-web:<backend-short-sha>
+    image: nwuicu-web:<release-short-sha>
 
   gateway:
-    image: nwuicu-gateway:<backend-short-sha>-<frontend-short-sha>
+    image: nwuicu-gateway:<release-short-sha>
 
 volumes:
   pgdata:
@@ -93,7 +92,8 @@ volumes:
 
 ```bash
 set -euo pipefail
-cd "$RELEASE/NWU.ICU"
+cd "$RELEASE/backend"
+export BACKEND_COMMIT="${RELEASE_COMMIT:?请指定完整发布提交号}" FRONTEND_COMMIT="$RELEASE_COMMIT"
 export ENV_FILE="${ENV_FILE:?请指定生产配置文件}"
 export DB_CONTAINER="${DB_CONTAINER:?请指定已核对的数据库容器}"
 export BACKEND_IMAGE="${BACKEND_IMAGE:?请指定本地后端标签}"
@@ -129,7 +129,8 @@ dc build --build-arg FRONTEND_COMMIT="$FRONTEND_COMMIT" \
 4. 保持 PostgreSQL 运行，确认停写后再制作快照。若升级 Umami 并迁移其数据库，
    同时暂停 Umami 写入；否则不更换、不停止 Umami。
 
-第 6 节的加载脚本提供 `old_dc`。在当前发布的 Shell 中指定已核对的旧发布绝对路径 `OLD`。
+第 6 节的加载脚本提供 `old_dc`。在当前发布的 Shell 中将 `OLD` 指向已核对的旧发布根目录，使用绝对路径。
+脚本识别单仓版 `$OLD/backend` 和旧分仓版 `$OLD/NWU.ICU`。旧分仓版须保留同级的 `new_nwu_icu_frontend/` 和原有两个提交号。
 若配置有变化，必须把 `OLD_ENV_FILE` 指向旧版对应的私有配置副本，未变化时沿用 `ENV_FILE`。
 `old_dc` 在独立环境中切换到旧发布目录，读取旧配置和覆盖文件，按需加载旧镜像清单和站点摘要。
 不含这些清单的早期版本不会继承新摘要。先用 `old_dc ps -a` 与运行中的项目、容器 ID 核对。
@@ -265,8 +266,8 @@ if ($uri ~ ^/admin(/|$)) {
 
 ### 站点代理
 
-宿主机 Nginx 和使用 host 网络的 OpenResty 只需访问同一个上游。在 `http` 层加载前端仓库中的
-`nginx/zip-download-limit.conf`、`nginx/snippets/download-observation-http.conf` 和上面的 HSTS map。
+宿主机 Nginx 和使用 host 网络的 OpenResty 只需访问同一个上游。在 `http` 层加载本次发布的
+[frontend/nginx/zip-download-limit.conf](../../frontend/nginx/zip-download-limit.conf)、[frontend/nginx/snippets/download-observation-http.conf](../../frontend/nginx/snippets/download-observation-http.conf) 和上面的 HSTS map。
 在主站 HTTPS 的 `server` 内使用[主站代理模板](openresty-site.locations.conf)和[下载模板](openresty-downloads.locations.conf)。
 示例路径指代理进程可读的挂载路径。不要和已有的同名 location 重复加载。
 
@@ -413,7 +414,7 @@ dc up -d --no-deps --no-build --pull never cron
 
 ## 11. 验收与观察
 
-按[发布验收说明](release-validation.md)核对服务健康、镜像、重启次数、队列和日志。检查首页、登录、课程、资料、下载和管理功能。检查 gateway 产物包含两个提交号，已启用的旧资料链接仅跳转一次。
+按[发布验收说明](release-validation.md)核对服务健康、镜像、重启次数、队列和日志。检查首页、登录、课程、资料、下载和管理功能。确认 gateway 产物包含本次完整提交号，前后端版本均指向该提交，已启用的旧资料链接仅跳转一次。
 
 从 `CUTOVER_STARTED_AT` 开始记录。维护中先运行 `python3 deploy/verify_release.py all --loopback-only` 并核对后台任务，再恢复入口。后台及公网恢复后运行 `python3 deploy/verify_release.py all`，即时验收通过后运行 `python3 deploy/verify_release.py observe` 连续观察至少 15 分钟。同时检查任务进度和错误日志，确认未出现异常重启或持续 5xx。单实例替换可能短暂中断，`--wait` 只验证健康状态。
 
@@ -423,8 +424,8 @@ dc up -d --no-deps --no-build --pull never cron
 以及每个失败阶段的恢复方案。不能仅凭执行过 `migrate` 命令就决定恢复整库；该命令可能无事可做。
 
 应用回退前按第 7 节核对 `old_dc` 的目标版本、配置、站点摘要和实际容器。重新登录后可从
-[目标版本加载步骤](registry-images.md#加载目标版本和发布前检查)恢复环境。旧版没有加载脚本时，
-在新版已加载的 Shell 中通过 `old_dc` 操作，按旧版实际服务清单检查。若两个版本共用 Django
+[目标版本加载步骤](registry-images.md#加载目标版本和发布前检查)恢复新版环境，再指定 `OLD` 和对应的 `OLD_ENV_FILE`。回滚到分仓版或没有加载脚本的旧版时，
+在新版已加载的 Shell 中通过 `old_dc` 操作，按旧版实际服务清单检查。分仓版继续使用原镜像、原包名和各自的提交号，不使用单仓拉取脚本重配旧清单。若两个版本共用 Django
 静态目录，确认旧应用所需的静态文件仍兼容；有变化时按旧版的静态快照或构建产物同步恢复。
 
 | 已发生的变化 | 恢复方式与前提 |
