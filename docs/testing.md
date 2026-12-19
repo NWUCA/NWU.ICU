@@ -47,6 +47,7 @@ PINYIN_BACKEND=python bash scripts/test.sh --deploy-checks
 - 首次 `docker compose ps --all` 会检查 Docker Engine 是否可连接。连接失败时脚本直接退出。测试结束后再次执行，比较开发栈容器名称、ID、状态和健康情况。
 - 使用原开发环境执行。若启动时另传了 `-p`、`-f` 或 `--env-file`，用对应的 `COMPOSE_PROJECT_NAME`、`COMPOSE_FILE` 或 `COMPOSE_ENV_FILES` 指定原配置。不要在已加载生产变量的终端运行。
 - 测试库使用回环端口 `55432`，端口被占用时等待原任务结束。每次生成独立的 `nwuicu-test-<UUID>` 项目。测试命令固定传入 `--env-file .env.test` 和两份 Compose 文件，避免数据库和测试容器使用不同凭据。凭据异常时检查环境后重跑，保留旧卷。
+- pytest 将上传文件写入本次测试的临时目录，保留 Django 的文件权限检查，避免向开发环境的媒体目录写入测试图片。
 - 正常退出、测试失败或按 Ctrl+C 时，脚本只停止本次测试项目的 `db`，保留数据卷并复查开发栈。测试失败、清理失败或开发栈变化都会返回非零状态。无需执行 `docker compose down`。
 
 ### 如何判断结果

@@ -1,9 +1,20 @@
 from datetime import datetime
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pytest
+from django.test import override_settings
 
 from user.models import User
+
+
+@pytest.fixture(scope='session', autouse=True)
+def isolate_uploaded_files():
+    # Exercise Django's actual file modes without touching the developer's media bind mount.
+    with TemporaryDirectory(prefix='nwuicu-media-') as directory, override_settings(
+        MEDIA_ROOT=directory
+    ):
+        yield
 
 
 @pytest.fixture(scope='session', autouse=True)
