@@ -13,6 +13,7 @@ export type ResourceUploadFile = {
 
 export type ResourceUploadRequest = {
   id: number
+  client_request_id?: string | null
   uploaded_by: {
     id: number
     username: string
@@ -43,6 +44,7 @@ export type ResourceUploadRequest = {
 
 type ResourceUploadErrors =
   | ErrorNotLogin
+  | 'client_request_id'
   | 'directory'
   | 'files'
   | 'relative_paths'

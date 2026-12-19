@@ -135,6 +135,17 @@ describe('review semester initialization', () => {
     expect(button('发布评价').disabled).toBe(true)
   })
 
+  it('requires a new selection for a legacy review whose semester has no name', async () => {
+    mocks.get.mockResolvedValueOnce({ status: 200, content: { 2: '2026-春', 7: null, 9: '', 10: '  ' } })
+    await mount(review(7))
+    button('继续').click()
+    await flush()
+    const select = container.querySelector('select')!
+    expect([...select.options].map(option => option.value)).toEqual(['', '2'])
+    expect(select.value).toBe('')
+    expect(button('发布评价').disabled).toBe(true)
+  })
+
   it('continues to default a new review to the newest available semester', async () => {
     await mount(null)
     const editor = container.querySelector('textarea')!
@@ -146,6 +157,26 @@ describe('review semester initialization', () => {
     expect(container.querySelector('select')?.value).toBe('9')
     button('发布评价').click()
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({ semester: 9 }))
+  })
+
+  it('orders backfilled terms by year and season while submitting the original ID', async () => {
+    mocks.get.mockResolvedValueOnce({
+      status: 200, content: { 2: '2026-秋', 3: '2026-春', 9: '2025-秋', 10: '暑期课程' },
+    })
+    await mount(null)
+    const editor = container.querySelector('textarea')!
+    editor.value = 'new review'
+    editor.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    button('继续').click()
+    await flush()
+    const select = container.querySelector('select')!
+    expect([...select.options].slice(1).map(option => option.text)).toEqual([
+      '2026-秋', '2026-春', '2025-秋', '暑期课程',
+    ])
+    expect(select.value).toBe('2')
+    button('发布评价').click()
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ semester: 2 }))
   })
 
   it('restores an automatic draft and only clears it after explicit confirmation', async () => {

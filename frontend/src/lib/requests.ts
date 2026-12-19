@@ -1,7 +1,7 @@
 import { APIBase, MethodMap } from '@/types/api/base'
 import { RequestEndpoints } from '@/types/api'
 import { requestCaptchaProof } from '@/lib/captchaChallenge'
-import { requestSignal, UPLOAD_TIMEOUT_MS } from './requestSignal'
+import { requestSignal, UPLOAD_RESPONSE_TIMEOUT_MS, UPLOAD_TIMEOUT_MS } from './requestSignal'
 
 type APIResponse<T extends APIBase> = {
   message: T['message'] extends string ? T['message'] : string
@@ -100,18 +100,36 @@ async function request<T extends APIBase>({
           const xhr = new XMLHttpRequest()
           xhr.open(method, fullUrl)
           xhr.withCredentials = mergedOptions.credentials === 'include'
-          xhr.timeout = UPLOAD_TIMEOUT_MS
 
           // Copy headers from mergedOptions
           Object.entries(mergedOptions.headers || {}).forEach(([key, value]) => {
             xhr.setRequestHeader(key, value as string)
           })
 
-          // Track upload progress
-          xhr.upload.onprogress = event => onUploadProgress({
-            loaded: event.loaded,
-            total: event.lengthComputable ? event.total : undefined
-          })
+          // XHR.timeout caps the entire transfer, including time spent making progress.
+          // Bound stalls instead, then give the server a separate processing deadline.
+          let timer: ReturnType<typeof setTimeout>
+          let loaded = 0
+          const abort = () => xhr.abort()
+          const cleanup = () => {
+            clearTimeout(timer)
+            options?.signal?.removeEventListener('abort', abort)
+          }
+          const armTimeout = (processing = false) => {
+            clearTimeout(timer)
+            timer = setTimeout(() => {
+              reject(new Error(processing ? '服务器处理超时' : '上传长时间没有进展'))
+              xhr.abort()
+            }, processing ? UPLOAD_RESPONSE_TIMEOUT_MS : UPLOAD_TIMEOUT_MS)
+          }
+          xhr.upload.onprogress = event => {
+            if (event.loaded > loaded) {
+              loaded = event.loaded
+              armTimeout()
+            }
+            onUploadProgress({ loaded: event.loaded, total: event.lengthComputable ? event.total : undefined })
+          }
+          xhr.upload.onload = () => armTimeout(true)
 
           // Handle response
           xhr.onload = () => {
@@ -127,12 +145,16 @@ async function request<T extends APIBase>({
 
           xhr.onerror = () => reject(new Error('网络连接中断'))
           xhr.onabort = () => reject(new Error('上传已取消'))
-          xhr.ontimeout = () => reject(new Error('服务器处理超时'))
-          const abort = () => xhr.abort()
           if (options?.signal?.aborted) { reject(options.signal.reason); return }
           options?.signal?.addEventListener('abort', abort, { once: true })
-          xhr.onloadend = () => options?.signal?.removeEventListener('abort', abort)
-          xhr.send(query)
+          xhr.onloadend = cleanup
+          armTimeout()
+          try {
+            xhr.send(query)
+          } catch (err) {
+            cleanup()
+            reject(err)
+          }
         })
       }
 

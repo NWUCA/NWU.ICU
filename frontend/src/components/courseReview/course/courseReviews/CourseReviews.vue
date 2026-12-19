@@ -196,10 +196,12 @@ const semesterSelectorOptions = computed(() => [
     label: '全部学期',
     value: 'all',
   },
-  ...props.courseData.reviews.facets.semesters.map((it) => ({
-    label: `${it.semester__name} (${it.count})`,
-    value: String(it.semester_id),
-  })),
+  ...props.courseData.reviews.facets.semesters
+    .filter(it => it.semester__name?.trim())
+    .map((it) => ({
+      label: `${it.semester__name} (${it.count})`,
+      value: String(it.semester_id),
+    })),
 ])
 const updateSemester = (value: string | number | null) => {
   if (typeof value === 'string') semesterSelectorValue.value = value

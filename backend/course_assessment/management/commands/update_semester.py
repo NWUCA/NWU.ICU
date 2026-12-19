@@ -1,44 +1,39 @@
-import datetime
+from datetime import date
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
+from django.db import connection, transaction
 
 from course_assessment.models import Semeseter
 
 
 class Command(BaseCommand):
-    help = 'Updates the semester annually'
+    help = 'Add missing semesters without renaming existing ones.'
 
     def add_arguments(self, parser):
         parser.add_argument(
-            '--start_year',
-            type=int,
-            default=2017,
-            help='The starting year for the semester update'
+            '--start_year', type=int, default=2017, help='The starting year for the semester update'
         )
 
     def handle(self, *args, **options):
         start_year = options['start_year']
-        self.stdout.write(f'Starting to update semester...')
-        current_date = datetime.datetime.now()
-        current_year = current_date.year
-        current_month = current_date.month
-        semester_list = []
-        spring_semester_month = 3
-        autumn_semester_month = 7
-        for year in range(start_year, current_year + 1):
-            if year != current_year:
-                semester_list.append(f'{year}-春')
-                semester_list.append(f'{year}-秋')
-            else:
-                if current_month >= spring_semester_month:
-                    semester_list.append(f'{year}-春')
-                if current_month >= autumn_semester_month:
-                    semester_list.append(f'{year}-秋')
-        items = Semeseter.objects.all().order_by('id')
-        for item in items:
-            item.name = semester_list[0]
-            item.save()
-            semester_list.pop(0)
-        for i in semester_list:
-            Semeseter.objects.create(name=i)
-        self.stdout.write(f'Update semester successful!...')
+        today = date.today()
+        if not 1 <= start_year <= today.year:
+            raise CommandError(f'--start_year must be between 1 and {today.year}.')
+
+        expected = [
+            f'{year:04d}-{season}'
+            for year in range(start_year, today.year + 1)
+            for month, season in ((3, '春'), (7, '秋'))
+            if year < today.year or month <= today.month
+        ]
+        with transaction.atomic():
+            # Names are not unique. Serialize concurrent initialization and cron
+            # even on an empty table, while allowing ordinary reads.
+            if connection.vendor == 'postgresql':
+                table = connection.ops.quote_name(Semeseter._meta.db_table)
+                with connection.cursor() as cursor:
+                    cursor.execute(f'LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE')
+            existing = set(Semeseter.objects.values_list('name', flat=True))
+            missing = [Semeseter(name=name) for name in expected if name not in existing]
+            Semeseter.objects.bulk_create(missing)
+        self.stdout.write(f'Added {len(missing)} semesters.')

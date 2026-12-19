@@ -17,7 +17,7 @@ python -B scripts/test_start_windows.py -v
 
 ## 前端
 
-在 `frontend/` 运行 `pnpm check`。首次使用或锁文件变更后先运行 `pnpm install --frozen-lockfile`。检查包括类型检查、ESLint、Vitest 和生产构建。
+在 `frontend/` 运行 `pnpm check`。首次使用或锁文件变更后先运行 `pnpm install --frozen-lockfile`。检查包括类型检查、ESLint、开发代理配置测试、Vitest 和生产构建。
 
 前端 CI 还会验证网关启动时的站点配置和下载访问记录。要在本地复现，先完成前端构建，再在有 Docker 的 Linux 或 WSL 中进入 `frontend/` 执行。
 
@@ -29,6 +29,8 @@ python3 scripts/browser-resume/run.py
 ```
 
 后两项也是[手动发布](../.github/workflows/release.yml)前的联调检查。ZIP 测试默认从同一仓库的 `backend/deploy/zip-transfer/` 构建服务。浏览器测试还需 Node.js 和 Chromium，使用独立数据库和合成附件，详见[断点续传说明](../frontend/scripts/browser-resume/README.md)。
+
+网关联调会在普通文件和 ZIP 传输中途暂停新下载，检查在途响应能否传完、连接未结束时切换检查能否按时退出，以及恢复后的 Range 请求。后端的发布脚本测试另用模拟 Docker 命令检查切换顺序、失败即停和解除暂停。
 
 ## 后端
 

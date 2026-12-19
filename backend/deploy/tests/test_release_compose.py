@@ -77,13 +77,52 @@ else:
         self.services['db'] = {
             'volumes': [dict(type='volume', source='pgdata', target='/var/lib/postgresql/data')]
         }
+
+        def bind(path, target, read_only=False):
+            return dict(type='bind', source=f'/private/{path}', target=target, read_only=read_only)
+
+        archive = dict(type='volume', source='archive-cache', target='/app/archive-cache')
+        for service in ('web', 'cron', 'resource-worker'):
+            self.services[service]['volumes'] = [
+                bind('media', '/app/media'),
+                bind('index', '/app/data'),
+                bind('resources', '/resource-storage'),
+            ]
+        self.services['web']['volumes'].extend([bind('static', '/app/staticfiles'), archive])
+        self.services['gateway']['volumes'] = [
+            bind('static', '/srv/django-static', True),
+            bind('resources', '/srv/resources', True),
+        ]
+        self.services['archive-worker']['volumes'] = [
+            archive.copy(),
+            bind('resources', '/resource-storage', True),
+        ]
+        self.services['zip-transfer']['volumes'] = [dict(archive, read_only=True)]
         self.config = {
             'name': 'current',
             'networks': {'app-network': {'name': 'app'}},
-            'volumes': {'pgdata': {'external': True, 'name': 'live'}},
+            'volumes': {
+                'pgdata': {'external': True, 'name': 'live'},
+                'archive-cache': {'name': 'current_archive-cache'},
+            },
             'services': self.services,
         }
         self.web = {
+            'State': {'Status': 'exited'},
+            'Mounts': [
+                dict(Type='bind', Destination='/app/media', Source='/private/media', RW=True),
+                dict(Type='bind', Destination='/app/data', Source='/private/index', RW=True),
+                dict(Type='bind', Destination='/app/staticfiles', Source='/private/static', RW=True),
+                dict(
+                    Type='bind', Destination='/resource-storage', Source='/private/resources', RW=True
+                ),
+                dict(
+                    Type='volume',
+                    Destination='/app/archive-cache',
+                    Name='current_archive-cache',
+                    RW=True,
+                ),
+            ],
             'Config': {
                 'Labels': {
                     'com.docker.compose.project': 'current',
@@ -108,6 +147,7 @@ else:
         frontend.mkdir()
         shutil.copy(DEPLOY / 'load-config.sh', cwd / 'deploy')
         shutil.copy(DEPLOY / 'release-compose.sh', cwd / 'deploy')
+        shutil.copy(DEPLOY / 'wait-gateway-idle.sh', cwd / 'deploy')
         (cwd / '.env.production.example').touch()
         (cwd / 'docker-compose.production.yaml').touch()
         (directory / 'docker-compose.server.yaml').touch()
@@ -154,6 +194,45 @@ else:
             f'source deploy/release-compose.sh{mode}; '
             f'python3 -B "{DEPLOY}/verify-release-compose.py"{mode}'
         )
+
+    def test_cutover_pauses_only_the_old_gateway_and_aborts_on_busy_or_failed_service(self):
+        command = """
+source deploy/release-compose.sh
+dc() {
+    case "$*" in
+        'ps -q gateway')
+            if [[ $failure == replaced && -f changed ]]; then echo replacement; else echo gateway; fi ;;
+        'ps -q web') if [[ -f changed ]]; then echo new; else echo old; fi ;;
+        up*zip-transfer) echo zip; [[ $failure != zip ]] ;;
+        up*'web gateway') echo web; touch changed ;;
+        'exec -T gateway nginx -t') echo validate ;;
+        'exec -T gateway nginx -s reload') echo reload ;;
+        *) return 99 ;;
+    esac
+}
+docker() {
+    case "$*" in
+        'exec gateway grep -Fq '*) [[ $failure != legacy ]] ;;
+        'exec gateway mkdir /run/nwuicu-drain-downloads') echo pause ;;
+        'exec -i gateway sh -s') echo wait; [[ $failure != busy ]] ;;
+        'exec gateway rmdir /run/nwuicu-drain-downloads') echo resume ;;
+        *) return 99 ;;
+    esac
+}
+switch_core
+"""
+        for failure, expected in (
+            ('busy', 'pause wait resume'),
+            ('zip', 'pause wait zip resume'),
+            ('legacy', 'wait zip web validate reload'),
+            ('replaced', 'pause wait zip web'),
+            ('none', 'pause wait zip web validate reload resume'),
+        ):
+            with self.subTest(failure=failure):
+                (self.current / 'changed').unlink(missing_ok=True)
+                result = self.shell(f'failure={failure}\n' + command)
+                self.assertEqual(result.returncode == 0, failure not in ('busy', 'zip'), result.stderr)
+                self.assertEqual(result.stdout.split(), expected.split(), result.stderr)
 
     def test_reload_exports_manifests_and_old_release_cannot_inherit_new_values(self):
         old = self.release('old', 'b', 'old-backend', 'old-gateway', split=True).parent
@@ -217,6 +296,58 @@ else:
         for db in ('pg', ''):
             result = self.check(**{'ps --all -q db': db})
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_changed_bind_or_archive_source_rejected_even_when_all_new_services_agree(self):
+        for mount in self.web['Mounts']:
+            with self.subTest(target=mount['Destination']):
+                key = 'Name' if mount['Type'] == 'volume' else 'Source'
+                previous, mount[key] = mount[key], '/private/other'
+                result = self.check()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(mount['Destination'], result.stderr)
+                mount[key] = previous
+
+    def test_missing_read_only_or_wrong_type_existing_web_mount_rejected(self):
+        media = self.web['Mounts'].pop(0)
+        self.assertNotEqual(self.check().returncode, 0)
+        self.web['Mounts'].append(dict(media, RW=False))
+        self.assertNotEqual(self.check().returncode, 0)
+        self.web['Mounts'][-1] = dict(media, Type='volume')
+        self.assertNotEqual(self.check().returncode, 0)
+
+    def test_archive_can_be_introduced_only_when_no_old_archive_services_exist(self):
+        self.web['Mounts'].pop()
+        probe = 'ps --all -q archive-worker zip-transfer'
+        result = self.check(**{probe: ''})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.check(**{probe: 'worker'}).returncode, 0)
+
+    def test_each_target_service_must_use_the_shared_storage_and_expected_permissions(self):
+        self.config['volumes']['other'] = {'name': 'unrelated-archive'}
+        for service, target, change in (
+            ('web', '/app/media', {'read_only': True}),
+            ('cron', '/app/data', {'source': '/private/other'}),
+            ('resource-worker', '/resource-storage', {'read_only': True}),
+            ('archive-worker', '/resource-storage', {'read_only': False}),
+            ('archive-worker', '/app/archive-cache', {'source': 'other'}),
+            ('zip-transfer', '/app/archive-cache', {'read_only': False}),
+            ('gateway', '/srv/django-static', {'read_only': False}),
+            ('gateway', '/srv/resources', {'source': '/private/other'}),
+            ('gateway', '/srv/resources', {'read_only': False}),
+            ('gateway', '/srv/resources', {'type': 'volume'}),
+        ):
+            with self.subTest(service=service, target=target, change=change):
+                mount = next(m for m in self.services[service]['volumes'] if m['target'] == target)
+                original = mount.copy()
+                mount.update(change)
+                result = self.check()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(service, result.stderr)
+                self.assertIn(target, result.stderr)
+                mount.clear()
+                mount.update(original)
+        self.services['gateway']['volumes'].pop()
+        self.assertNotEqual(self.check().returncode, 0)
 
     def test_local_build_uses_the_explicit_image_pair(self):
         self.env.update(

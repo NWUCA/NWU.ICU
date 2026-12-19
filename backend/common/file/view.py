@@ -1,5 +1,6 @@
+import hashlib
+import json
 import logging
-import posixpath
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 
@@ -17,7 +18,12 @@ from settings.log import TelegramBotHandler
 from utils.utils import get_err_msg, return_response
 
 from .file_dedup import delete_storage_file_if_unreferenced, lock_file_hash
-from .models import ResourceUploadFile, ResourceUploadRequest, UploadedFile
+from .models import (
+    ResourceUploadFile,
+    ResourceUploadRequest,
+    ResourceUploadSubmission,
+    UploadedFile,
+)
 from .quota import (
     get_upload_quota,
     lock_upload_quota,
@@ -36,10 +42,11 @@ from .resource_directories import (
     get_cached_child_directories,
 )
 from .resource_notifications import queue_resource_upload_notifications
+from .resource_paths import upload_file_path
 from .serializers import (
     ResourceDirectorySerializer,
     ResourceUploadCreateSerializer,
-    ResourceUploadRequestSerializer,
+    ResourceUploadOwnerSerializer,
     UploadedFileSerializer,
 )
 
@@ -137,7 +144,7 @@ def enqueue_resource_upload_telegram_notification(upload_request, event='created
     )
 
 
-def validate_resource_upload_files(files, relative_paths, reserved_relative_paths=()):
+def validate_resource_upload_files(files, relative_paths, *, target_path, reserved_relative_paths=()):
     if relative_paths and len(relative_paths) != len(files):
         return None, {'relative_paths': get_err_msg('resource_upload_path_count_mismatch')}
 
@@ -148,26 +155,14 @@ def validate_resource_upload_files(files, relative_paths, reserved_relative_path
         if PurePosixPath(uploaded_file.name).suffix.lower() not in RESOURCE_UPLOAD_ALLOWED_EXTENSIONS:
             return None, {'files': get_err_msg('resource_upload_file_type_not_allowed')}
 
-        relative_path = str(relative_paths[index] if relative_paths else uploaded_file.name)
-        stripped_path = relative_path.strip()
-        if (
-            stripped_path != relative_path
-            or '\\' in relative_path
-            or '//' in relative_path
-            or any(ord(char) < 32 or ord(char) == 127 for char in relative_path)
-        ):
-            return None, {'relative_paths': get_err_msg('resource_upload_invalid_relative_path')}
-        normalized_path = posixpath.normpath(relative_path)
-        if (
-            normalized_path.startswith('/')
-            or normalized_path in {'.', '..'}
-            or any(part in {'', '.', '..'} for part in relative_path.split('/'))
-            or normalized_path != relative_path
-        ):
-            return None, {'relative_paths': get_err_msg('resource_upload_invalid_relative_path')}
-        normalized_paths.append(normalized_path)
+        normalized_paths.append(str(relative_paths[index] if relative_paths else uploaded_file.name))
 
     all_relative_paths = [*reserved_relative_paths, *normalized_paths]
+    try:
+        for relative_path in all_relative_paths:
+            upload_file_path(target_path, relative_path)
+    except ValueError:
+        return None, {'relative_paths': get_err_msg('resource_upload_invalid_relative_path')}
     if len(set(all_relative_paths)) != len(all_relative_paths):
         return None, {'relative_paths': get_err_msg('resource_upload_duplicate_path')}
     return normalized_paths, None
@@ -362,6 +357,17 @@ class ResourceUploadConfigView(APIView):
         )
 
 
+def upload_submission_fingerprint(target_path, creates_new_folder, files, relative_paths):
+    # Lengths delimit the bytes of each file. Hash before taking the user's quota lock.
+    manifest = [(path, file.name, file.size) for path, file in zip(relative_paths, files)]
+    digest = hashlib.sha256(json.dumps([target_path, creates_new_folder, manifest]).encode())
+    for file in files:
+        for chunk in file.chunks():
+            digest.update(chunk)
+        file.seek(0)
+    return digest.hexdigest()
+
+
 class ResourceUploadRequestView(APIView):
     parser_classes = (MultiPartParser, FormParser)
     permission_classes = [IsAuthenticated]
@@ -377,13 +383,12 @@ class ResourceUploadRequestView(APIView):
                     output_field=IntegerField(),
                 ),
             )
+            .select_related('submission', 'uploaded_by', 'reviewed_by')
             .prefetch_related('files')
             .order_by('status_order', '-created_at')
         )
         return return_response(
-            contents={
-                'upload_requests': ResourceUploadRequestSerializer(upload_requests, many=True).data
-            }
+            contents={'upload_requests': ResourceUploadOwnerSerializer(upload_requests, many=True).data}
         )
 
     def post(self, request):
@@ -404,7 +409,9 @@ class ResourceUploadRequestView(APIView):
         relative_paths = (
             request.data.getlist('relative_paths') if hasattr(request.data, 'getlist') else []
         )
-        normalized_paths, validation_errors = validate_resource_upload_files(files, relative_paths)
+        normalized_paths, validation_errors = validate_resource_upload_files(
+            files, relative_paths, target_path=serializer.validated_data['target_path']
+        )
         if not validation_errors:
             access = ResourceAccess(request.user)
             access.require(serializer.validated_data['target_path'])
@@ -420,8 +427,43 @@ class ResourceUploadRequestView(APIView):
                 errors=validation_errors,
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
+        client_request_id = serializer.validated_data.get('client_request_id')
+        creates_new_folder = bool(serializer.validated_data.get('new_folder_name'))
+        if client_request_id:
+            fingerprint = upload_submission_fingerprint(
+                serializer.validated_data['target_path'], creates_new_folder, files, normalized_paths
+            )
         with transaction.atomic():
             quota_user = lock_upload_quota(request.user)
+            # Concurrent retries wait here for the original transaction to commit. Replay
+            # before the quota check or a successful upload may use up its own allowance.
+            if client_request_id:
+                previous = (
+                    ResourceUploadSubmission.objects.filter(
+                        uploaded_by=quota_user, client_request_id=client_request_id
+                    )
+                    .select_related('upload_request')
+                    .first()
+                )
+                if previous:
+                    if previous.fingerprint != fingerprint:
+                        return return_response(
+                            errors={
+                                'client_request_id': {
+                                    'err_code': 'upload_submission_conflict',
+                                    'err_msg': '此提交编号已用于其他投稿，请重新选择文件。',
+                                }
+                            },
+                            status_code=status.HTTP_409_CONFLICT,
+                        )
+                    return return_response(
+                        contents={
+                            'upload_request': ResourceUploadOwnerSerializer(
+                                previous.upload_request
+                            ).data
+                        },
+                        status_code=status.HTTP_201_CREATED,
+                    )
             total_size = sum(uploaded_file.size for uploaded_file in files)
             if quota_would_be_exceeded(quota_user, total_size):
                 report_upload_quota_exceeded(quota_user, request.path, total_size)
@@ -429,13 +471,19 @@ class ResourceUploadRequestView(APIView):
                     errors=quota_error_response_data(),
                     status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 )
-            creates_new_folder = bool(serializer.validated_data.get('new_folder_name'))
             upload_request = ResourceUploadRequest.objects.create(
                 uploaded_by=quota_user,
                 target_path=serializer.validated_data['target_path'],
                 creates_new_folder=creates_new_folder,
                 total_size=total_size,
             )
+            if client_request_id:
+                ResourceUploadSubmission.objects.create(
+                    upload_request=upload_request,
+                    uploaded_by=quota_user,
+                    client_request_id=client_request_id,
+                    fingerprint=fingerprint,
+                )
             ResourceUploadFile.objects.bulk_create(
                 [
                     ResourceUploadFile(
@@ -450,11 +498,8 @@ class ResourceUploadRequestView(APIView):
             )
             # The outbox row belongs to the same transaction as the submission.
             queue_resource_upload_notifications(upload_request, event='created')
-        upload_request = ResourceUploadRequest.objects.prefetch_related('files').get(
-            pk=upload_request.pk
-        )
         return return_response(
-            contents={'upload_request': ResourceUploadRequestSerializer(upload_request).data},
+            contents={'upload_request': ResourceUploadOwnerSerializer(upload_request).data},
             status_code=status.HTTP_201_CREATED,
         )
 
@@ -552,6 +597,7 @@ class ResourceUploadRequestDetailView(APIView):
             normalized_paths, validation_errors = validate_resource_upload_files(
                 files,
                 relative_paths,
+                target_path=path_serializer.validated_data['target_path'],
                 reserved_relative_paths=[upload_file.relative_path for upload_file in kept_files],
             )
             if not validation_errors:
@@ -645,7 +691,7 @@ class ResourceUploadRequestDetailView(APIView):
             pk=upload_request.pk
         )
         return return_response(
-            contents={'upload_request': ResourceUploadRequestSerializer(upload_request).data},
+            contents={'upload_request': ResourceUploadOwnerSerializer(upload_request).data},
         )
 
 

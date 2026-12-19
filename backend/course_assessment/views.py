@@ -263,7 +263,7 @@ class CourseView(APIView):
                     'grade': review.grade,
                     'homework': review.homework,
                     'reward': review.reward,
-                    'semester': review.semester.name,
+                    'semester': str(review.semester),
                     'author': (
                         {
                             'id': 0,
@@ -352,7 +352,7 @@ class CourseView(APIView):
             'name': course.get_name(),
             'category': course.get_classification_display(),
             'teachers': teachers_data,
-            'semester': [semester.name for semester in course.semester.all()],
+            'semester': course.get_semester_names(),
             'school': course.school.get_name(),
             'like': {
                 'like': course.like_count,
@@ -371,7 +371,7 @@ class CourseView(APIView):
                 'results': reviews_data,
                 'facets': {
                     'semesters': list(
-                        Review.objects.filter(course_id=course_id)
+                        Review.objects.filter(course_id=course_id, semester__name__regex=r'\S')
                         .values('semester_id', 'semester__name')
                         .annotate(count=Count('id'))
                         .order_by('-semester__name')
@@ -471,7 +471,7 @@ class LatestReviewView(GenericAPIView):
                     'course': {
                         "name": review.course.get_name(),
                         "id": review.course.id,
-                        'semester': review.semester.name,
+                        'semester': str(review.semester),
                     },
                     'content': review.content,
                     "teachers": [
@@ -679,7 +679,7 @@ class TeacherView(GenericAPIView):
                     {
                         'course': {
                             'id': course.id,
-                            'semester': ",".join([semester.name for semester in course.semester.all()]),
+                            'semester': ",".join(course.get_semester_names()),
                             'code': course.course_code,
                             'name': course.get_name(),
                         },
@@ -795,7 +795,7 @@ class MyReviewView(GenericAPIView):
                     'course': {
                         "name": review_reply.review.course.get_name(),
                         "id": review_reply.review.course.id,
-                        'semester': review_reply.review.semester.name,
+                        'semester': str(review_reply.review.semester),
                     },
                     'reply': {'id': review_reply.id, 'content': review_reply.content},
                     'like': {'like': review_reply.like_count, 'dislike': review_reply.dislike_count},
@@ -811,11 +811,11 @@ class MyReviewView(GenericAPIView):
                 tmp_dict = {
                     'id': review.id,
                     'datetime': review.modify_time,
-                    'semester': review.semester.name,
+                    'semester': str(review.semester),
                     'course': {
                         "name": review.course.get_name(),
                         "id": review.course.id,
-                        'semester': review.semester.name,
+                        'semester': str(review.semester),
                     },
                     'like': {'like': review.like_count, 'dislike': review.dislike_count},
                     'content': {"current_content": review.content},
@@ -1093,10 +1093,7 @@ class SemesterView(APIView):
     permission_classes = [CustomPermission]
 
     def get(self, request):
-        semesters = Semeseter.objects.all()
-        semester_dict = {}
-        for semester in semesters:
-            semester_dict[semester.id] = semester.name
+        semester_dict = {term.id: name for term in Semeseter.objects.all() if (name := str(term))}
         return return_response(contents=semester_dict)
 
 

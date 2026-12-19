@@ -255,11 +255,18 @@ const metrics = [
   { ...reviewMetrics.reward, value: reward },
 ] as const
 
+// Historical terms can be added after newer ones. Keep IDs for drafts and submission.
+const semesterOrder = (name: string) => {
+  const match = /^(\d{4})-(春|秋)$/.exec(name)
+  return match ? Number(match[1]) * 2 + Number(match[2] === '秋') : 0
+}
+
 const semesterOptions = computed(() => {
   if (!semesterData.value) return []
   return Object.entries(semesterData.value)
-    .reverse()
+    .filter(([, name]) => name?.trim())
     .map(([key, value]) => ({ label: value, value: Number(key) }))
+    .sort((a, b) => semesterOrder(b.label) - semesterOrder(a.label) || b.value - a.value)
 })
 
 watch(semesterOptions, (options) => {

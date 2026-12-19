@@ -15,7 +15,7 @@ NWU.ICU 面向西北大学师生，提供课程评价、资料下载与投稿、
 
 ## 本地开发
 
-从仓库根目录进入 `frontend/`，使用 Node.js 22 和 pnpm 9。在首次运行时将 [.env.example](.env.example) 复制为 `.env.local`，检查 `VITE_BACKEND_API_URL` 指向本机开发后端。后端启动步骤见[开发环境](../backend/deploy/README.md#开发环境)。
+从仓库根目录进入 `frontend/`，使用 Node.js 22 和 pnpm 9。`pnpm dev` 默认将 API、资料页、robots.txt 和 sitemap.xml 代理到 `http://127.0.0.1:8000`。需要其他开发地址时，将 [.env.example](.env.example) 复制为 `.env.local` 并设置 `VITE_BACKEND_API_URL`。后端启动步骤见[开发环境](../backend/deploy/README.md#开发环境)。
 
 ```sh
 pnpm install --frozen-lockfile

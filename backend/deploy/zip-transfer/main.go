@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -184,6 +186,28 @@ func archiveHandler(root string) http.HandlerFunc {
 	}
 }
 
+// Keep archive locks until in-flight responses finish. The process must outlive
+// Serve returning ErrServerClosed while Shutdown waits for the handlers.
+func serve(ctx context.Context, s *http.Server, listener net.Listener, grace time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(listener) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		deadline, cancel := context.WithTimeout(context.Background(), grace)
+		defer cancel()
+		if err := s.Shutdown(deadline); err != nil {
+			_ = s.Close()
+			return err
+		}
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	}
+}
+
 func main() {
 	check := flag.Bool("healthcheck", false, "check the local transfer listener")
 	flag.Parse()
@@ -213,5 +237,13 @@ func main() {
 	}
 	s := http.Server{Addr: addr, Handler: archiveHandler(root), ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 * 1024}
-	log.Fatal(s.ListenAndServe())
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := serve(ctx, &s, listener, 5*time.Minute); err != nil {
+		log.Fatal(err)
+	}
 }

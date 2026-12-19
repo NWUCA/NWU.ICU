@@ -9,22 +9,26 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from django.http import Http404
 from django.db import transaction
+from django.http import Http404
 from django.utils import timezone
+from rest_framework import serializers
 from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.parsers import FormParser, MultiPartParser
-from rest_framework import serializers
 
 from common.file.resource_browser import entry_metadata, resolve_resource, resource_root
 from common.file.resource_directories import (
-    ResourceDirectoryCacheError, read_resource_directory_cache,
-    resource_directory_cache_lock, write_resource_directory_cache,
+    ResourceDirectoryCacheError,
+    read_resource_directory_cache,
+    resource_directory_cache_lock,
+    write_resource_directory_cache,
 )
+from common.file.resource_paths import visible_name
+from common.models import ResourceAuditEvent
 from scripts.export_resource_tree import build_resource_tree
 from utils.utils import format_file_size, return_response
+
 from .views import ManagementAPIView
-from common.models import ResourceAuditEvent
 
 logger = logging.getLogger('management.security')
 MAX_FILE_SIZE = 100 * 1024 * 1024
@@ -33,8 +37,13 @@ PRIVATE_DIRECTORY = '.nwuicu-management'
 
 
 def audit(request, action, path='', destination='', **detail):
-    ResourceAuditEvent.objects.create(actor=request.user.get_username(), action=action,
-                                     path=path, destination=destination, detail=detail)
+    ResourceAuditEvent.objects.create(
+        actor=request.user.get_username(),
+        action=action,
+        path=path,
+        destination=destination,
+        detail=detail,
+    )
 
 
 class FileConflict(APIException):
@@ -49,17 +58,21 @@ class FileOperationUnavailable(APIException):
 
 def version(path):
     stat = path.stat()
-    return hashlib.sha256(f'{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}'.encode()).hexdigest()
+    return hashlib.sha256(
+        f'{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}'.encode()
+    ).hexdigest()
 
 
 def file_metadata(target, path):
     return {**entry_metadata(target, path), 'version': version(target)}
 
 
-def directory(path):
+def directory(path, *, writable=False):
     physical, path = resolve_resource(path, allow_readme=True)
     if not physical.is_dir():
         raise ValidationError({'path': '请选择文件夹。'})
+    if writable and any(not visible_name(part) for part in path.split('/')):
+        raise ValidationError({'path': 'README.md 目录仅供清理，请选择其他目标目录。'})
     return physical, path
 
 
@@ -73,10 +86,14 @@ def checked_file(path, expected_version):
 
 
 def destination(folder, name):
-    if (not name or name.startswith('.') or name.endswith((' ', '.'))
-            or any(char in name for char in '/\\<>:"|?*')
-            or any(ord(char) < 32 for char in name)
-            or re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', name, re.I)):
+    if (
+        not name
+        or name.startswith('.')
+        or name.endswith((' ', '.'))
+        or any(char in name for char in '/\\<>:"|?*')
+        or any(ord(char) < 32 for char in name)
+        or re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', name, re.I)
+    ):
         raise ValidationError({'files': '文件名不合法或无法在 Windows 与 Linux 间通用。'})
     # Consistent no-overwrite behavior even on case-sensitive Linux storage.
     if any(child.name.casefold() == name.casefold() for child in folder.iterdir()):
@@ -88,7 +105,11 @@ def private_directory():
     root = resource_root()
     hidden = root / PRIVATE_DIRECTORY
     hidden.mkdir(exist_ok=True)
-    if hidden.is_symlink() or getattr(hidden, 'is_junction', lambda: False)() or hidden.resolve() != hidden:
+    if (
+        hidden.is_symlink()
+        or getattr(hidden, 'is_junction', lambda: False)()
+        or hidden.resolve() != hidden
+    ):
         raise FileOperationUnavailable()
     return hidden
 
@@ -118,8 +139,12 @@ def write_index(payload, *, removed=(), additions=()):
             if parent == '/':
                 break
             parent = posixpath.dirname(parent)
-    write_resource_directory_cache(paths, source=payload.get('source'), entries=list(entries.values()),
-                                   storage_root=str(resource_root()))
+    write_resource_directory_cache(
+        paths,
+        source=payload.get('source'),
+        entries=list(entries.values()),
+        storage_root=str(resource_root()),
+    )
 
 
 def move_without_overwrite(source, target):
@@ -161,15 +186,19 @@ class ResourceManagementView(ManagementAPIView):
 
     def handle_exception(self, error):
         if isinstance(error, (OSError, ResourceDirectoryCacheError)):
-            logger.exception('Resource file operation failed user_id=%s', getattr(self.request.user, 'pk', None))
+            logger.exception(
+                'Resource file operation failed user_id=%s', getattr(self.request.user, 'pk', None)
+            )
             error = FileOperationUnavailable()
         response = super().handle_exception(error)
         if isinstance(error, (FileConflict, FileOperationUnavailable, ValidationError, Http404)):
             detail = getattr(error, 'detail', '文件或目录不存在，请刷新后重试。')
             while isinstance(detail, (dict, list)):
                 detail = next(iter(detail.values())) if isinstance(detail, dict) else detail[0]
-            return return_response(errors={'files': {'err_code': 'resource_file_operation', 'err_msg': str(detail)}},
-                                   status_code=response.status_code)
+            return return_response(
+                errors={'files': {'err_code': 'resource_file_operation', 'err_msg': str(detail)}},
+                status_code=response.status_code,
+            )
         return response
 
 
@@ -187,11 +216,16 @@ class ManagementFileListView(ResourceManagementView):
                     entries.append(file_metadata(physical, virtual))
             except (Http404, ValidationError, FileNotFoundError):
                 continue
-        return return_response(contents={
-            'path': path,
-            'entries': sorted(entries, key=lambda item: (item['type'] != 'directory', item['name'].casefold())),
-            'max_file_size': MAX_FILE_SIZE, 'max_files': MAX_FILES,
-        })
+        return return_response(
+            contents={
+                'path': path,
+                'entries': sorted(
+                    entries, key=lambda item: (item['type'] != 'directory', item['name'].casefold())
+                ),
+                'max_file_size': MAX_FILE_SIZE,
+                'max_files': MAX_FILES,
+            }
+        )
 
 
 class ManagementFileUploadView(ResourceManagementView):
@@ -202,7 +236,7 @@ class ManagementFileUploadView(ResourceManagementView):
         files = request.FILES.getlist('files')
         if not files or len(files) > MAX_FILES or any(file.size > MAX_FILE_SIZE for file in files):
             raise ValidationError({'files': '每次上传 1–20 个文件，单个文件不能超过 100 MiB。'})
-        folder, virtual = directory(request.data.get('path', '/'))
+        folder, virtual = directory(request.data.get('path', '/'), writable=True)
         names = [file.name.casefold() for file in files]
         if len(names) != len(set(names)):
             raise FileConflict('本次上传包含同名文件。')
@@ -211,7 +245,9 @@ class ManagementFileUploadView(ResourceManagementView):
         staged, created = [], []
         try:
             for file in files:
-                with tempfile.NamedTemporaryFile(dir=private_directory(), prefix='upload-', delete=False) as output:
+                with tempfile.NamedTemporaryFile(
+                    dir=private_directory(), prefix='upload-', delete=False
+                ) as output:
                     staged.append((Path(output.name), file.name))
                     for chunk in file.chunks():
                         output.write(chunk)
@@ -222,7 +258,7 @@ class ManagementFileUploadView(ResourceManagementView):
                 os.chmod(staged[-1][0], 0o644)
             with resource_directory_cache_lock():
                 payload = read_index()
-                folder, virtual = directory(virtual)
+                folder, virtual = directory(virtual, writable=True)
                 try:
                     for temporary, name in staged:
                         final = destination(folder, name)
@@ -235,7 +271,9 @@ class ManagementFileUploadView(ResourceManagementView):
                     for final, _ in reversed(created):
                         final.unlink()
                     raise
-            logger.info('resource upload user_id=%s paths=%r', request.user.pk, [path for _, path in created])
+            logger.info(
+                'resource upload user_id=%s paths=%r', request.user.pk, [path for _, path in created]
+            )
             return return_response(contents={'uploaded': len(created)}, status_code=201)
         finally:
             for temporary, _ in staged:
@@ -264,7 +302,9 @@ class ManagementTrashView(ResourceManagementView):
                 entries.append({**record, 'id': trash_id, 'size': content.stat().st_size})
             except (Http404, ValueError, OSError):
                 continue
-        return return_response(contents={'entries': sorted(entries, key=lambda item: item['deleted_at'], reverse=True)})
+        return return_response(
+            contents={'entries': sorted(entries, key=lambda item: item['deleted_at'], reverse=True)}
+        )
 
 
 class ManagementFileActionView(ResourceManagementView):
@@ -277,14 +317,17 @@ class ManagementFileActionView(ResourceManagementView):
             payload = read_index()
             if data['action'] == 'restore':
                 record, manifest, source = trash_record(private_directory(), str(data['trash_id']))
-                parent, _ = directory(posixpath.dirname(record['path']) or '/')
+                parent, _ = directory(posixpath.dirname(record['path']) or '/', writable=True)
                 target = destination(parent, posixpath.basename(record['path']))
                 removed, additions = (), [(target, record['path'])]
             else:
                 source, path = checked_file(data['path'], data['version'])
                 removed = (path,)
                 if data['action'] in ('move', 'rename'):
-                    parent, virtual = directory(data['destination'] if data['action'] == 'move' else posixpath.dirname(path))
+                    folder = (
+                        data['destination'] if data['action'] == 'move' else posixpath.dirname(path)
+                    )
+                    parent, virtual = directory(folder, writable=True)
                     name = data['name'] if data['action'] == 'rename' else source.name
                     target = destination(parent, name)
                     additions = [(target, posixpath.join(virtual, name))]
@@ -293,8 +336,12 @@ class ManagementFileActionView(ResourceManagementView):
                     hidden = private_directory()
                     trash_id = str(uuid.uuid4())
                     manifest, target = hidden / f'{trash_id}.json', hidden / f'{trash_id}.data'
-                    record = {'path': path, 'name': source.name, 'deleted_at': timezone.now().isoformat(),
-                              'deleted_by': request.user.pk}
+                    record = {
+                        'path': path,
+                        'name': source.name,
+                        'deleted_at': timezone.now().isoformat(),
+                        'deleted_by': request.user.pk,
+                    }
                     with manifest.open('x', encoding='utf-8') as output:
                         json.dump(record, output, ensure_ascii=False)
                         output.flush()
@@ -307,8 +354,12 @@ class ManagementFileActionView(ResourceManagementView):
                     manifest.unlink(missing_ok=True)
                 raise
             try:
-                audit(request, data['action'], data.get('path') or record['path'],
-                      additions[0][1] if additions else '')
+                audit(
+                    request,
+                    data['action'],
+                    data.get('path') or record['path'],
+                    additions[0][1] if additions else '',
+                )
                 write_index(payload, removed=removed, additions=additions)
             except Exception:
                 move_without_overwrite(target, source)
@@ -321,6 +372,11 @@ class ManagementFileActionView(ResourceManagementView):
                     manifest.unlink()
                 except OSError:
                     logger.warning('Restored resource manifest cleanup failed: %s', manifest)
-            logger.info('resource %s user_id=%s path=%r destination=%r', data['action'], request.user.pk,
-                        data.get('path') or record['path'], additions[0][1] if additions else 'trash')
+            logger.info(
+                'resource %s user_id=%s path=%r destination=%r',
+                data['action'],
+                request.user.pk,
+                data.get('path') or record['path'],
+                additions[0][1] if additions else 'trash',
+            )
         return return_response(contents={'action': data['action']})

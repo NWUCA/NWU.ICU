@@ -2,6 +2,8 @@
 # Run inside the gateway before Nginx starts. An unconfigured/old installation
 # uses the live endpoint. Never keep a previous start's fragment on fallback.
 set -eu
+# A restart cannot retain downloads from a previous worker generation.
+if [ -d /run/nwuicu-drain-downloads ]; then rmdir /run/nwuicu-drain-downloads; fi
 directory=/run/nwuicu-site-bootstrap
 umask 022
 mkdir -p "$directory"

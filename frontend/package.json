@@ -10,7 +10,7 @@
     "typecheck": "vue-tsc --noEmit",
     "lint": "eslint src",
     "test": "vitest run",
-    "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm build"
+    "check": "pnpm typecheck && pnpm lint && node --test scripts/dev-proxy.test.mjs && pnpm test && pnpm build"
   },
   "dependencies": {
     "@sentry/vue": "^8.48.0",

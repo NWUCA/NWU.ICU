@@ -89,6 +89,40 @@ dc() {
     -f docker-compose.production.yaml -f ../docker-compose.server.yaml "$@")
 }
 
+# A subshell keeps cleanup traps local to this cutover. Do not start either
+# replacement while a gateway response (including a ZIP stream) is in flight.
+switch_core() (
+  set -euo pipefail
+  local web gateway current current_web gate=/run/nwuicu-drain-downloads
+  web=$(dc ps -q web) || return 1
+  gateway=$(dc ps -q gateway) || return 1
+  if [[ -n "$gateway" ]]; then
+    if docker exec "$gateway" grep -Fq "$gate" /etc/nginx/conf.d/default.conf; then
+      docker exec "$gateway" mkdir "$gate" || return 1
+      # On failure or reuse undo only the marker we created on the old gateway.
+      trap 'current=$(dc ps -q gateway) || exit 1
+            if [[ "$current" == "$gateway" ]]; then
+              docker exec "$gateway" rmdir "$gate" || exit 1
+            fi' EXIT
+    elif [[ $? -eq 1 ]]; then
+      echo 'Legacy gateway: checking idle connections without blocking new downloads.' >&2
+    else
+      return 1
+    fi
+    docker exec -i "$gateway" sh -s < "$release_backend_root/deploy/wait-gateway-idle.sh" || return 1
+    current=$(dc ps -q gateway) || return 1
+    [[ "$current" == "$gateway" ]] || return 1
+  fi
+  dc up -d --no-deps --no-build --pull never --timeout 330 --wait --wait-timeout 120 zip-transfer || return 1
+  dc up -d --no-deps --no-build --pull never --timeout 330 --wait --wait-timeout 180 web gateway || return 1
+  current=$(dc ps -q gateway) || return 1
+  current_web=$(dc ps -q web) || return 1
+  [[ -n "$current" && -n "$current_web" ]] || return 1
+  if [[ "$current" == "$gateway" && "$web" != "$current_web" ]]; then
+    dc exec -T gateway nginx -t && dc exec -T gateway nginx -s reload
+  fi
+)
+
 old_dc() {
   # Compose shell variables override --env-file. Preserve the Docker connection,
   # but never pass current-release settings or digests to the rollback target.

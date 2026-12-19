@@ -1,16 +1,77 @@
 import re
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from django.core.management import call_command
-from django.test import override_settings
+from django.core.management import CommandError, call_command
+from django.db import IntegrityError
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient, APITestCase
 
-from course_assessment.models import Course, Semeseter, Teacher
+from course_assessment.models import Course, Review, School, Semeseter, Teacher
 from course_assessment.serializer import AddCourseSerializer
 from test_project.common import create_user, login_user
+
+
+class SemesterUpdateTests(TestCase):
+    def update_semesters(self, month=7, start_year=2025):
+        with patch('course_assessment.management.commands.update_semester.date') as clock:
+            clock.today.return_value = date(2026, month, 1)
+            call_command('update_semester', start_year=start_year)
+
+    def test_backfill_preserves_ids_custom_names_and_course_links(self):
+        custom = Semeseter.objects.create(name='2024-2025 夏季')
+        autumn = Semeseter.objects.create(name='2026-秋')
+        spring = Semeseter.objects.create(name='2025-春')
+        course = Course.objects.create(
+            name='历史课程',
+            course_code='A',
+            classification='general',
+            school=School.objects.create(name='学院'),
+        )
+        course.semester.add(custom, autumn)
+        original = [(term.pk, term.name) for term in (custom, autumn, spring)]
+
+        self.update_semesters(start_year=2026)
+        self.update_semesters(start_year=2025)
+        rows = list(Semeseter.objects.order_by('pk').values_list('pk', 'name'))
+        self.assertEqual(rows[:3], original)
+        self.assertEqual([name for _, name in rows[3:]], ['2026-春', '2025-秋'])
+        self.assertEqual(list(course.semester.order_by('pk').values_list('pk', 'name')), original[:2])
+        self.update_semesters(start_year=2025)
+        self.assertEqual(list(Semeseter.objects.order_by('pk').values_list('pk', 'name')), rows)
+
+    def test_only_adds_spring_in_march_and_autumn_in_july(self):
+        expected = ['2025-春', '2025-秋']
+        for month in (2, 3, 6, 7):
+            with self.subTest(month=month):
+                if month == 3:
+                    expected.append('2026-春')
+                if month == 7:
+                    expected.append('2026-秋')
+                self.update_semesters(month=month)
+                self.assertEqual(
+                    list(Semeseter.objects.order_by('pk').values_list('name', flat=True)), expected
+                )
+
+    def test_invalid_start_year_leaves_existing_semesters_unchanged(self):
+        term = Semeseter.objects.create(name='保留学期')
+        for year in (0, -1, 2027):
+            with self.subTest(year=year), self.assertRaises(CommandError):
+                self.update_semesters(start_year=year)
+        self.assertEqual(list(Semeseter.objects.values_list('pk', 'name')), [(term.pk, term.name)])
+
+    def test_insert_failure_rolls_back_the_whole_backfill(self):
+        def fail_after_first(terms):
+            terms[0].save()
+            raise IntegrityError('Simulated interrupted backfill')
+
+        with patch.object(Semeseter.objects, 'bulk_create', side_effect=fail_after_first):
+            with self.assertRaises(IntegrityError):
+                self.update_semesters()
+        self.assertFalse(Semeseter.objects.exists())
 
 
 @override_settings(DEBUG=True)
@@ -30,25 +91,43 @@ class CourseTests(APITestCase):
         self.course_list_url = reverse('api:course_list')
         self.school_list_url = reverse('api:school')
 
-    def test_update_semester(self):
-        def season_generator():
-            while True:
-                yield "春"
-                yield "秋"
+    def test_unnamed_semesters_keep_their_links_but_are_not_listed_as_choices(self):
+        named = Semeseter.objects.get(name='2017-春')
+        hidden = [Semeseter.objects.create(name=name) for name in (None, '', ' \t')]
+        teacher = Teacher.objects.create(name='教师', school_id=1)
+        course = Course.objects.create(name='历史课程', school_id=1, classification='general')
+        course.teachers.add(teacher)
+        Review.objects.create(
+            course=course,
+            created_by=self.user,
+            semester=hidden[0],
+            content='历史评价',
+            rating=4,
+            difficulty=3,
+            grade=3,
+            homework=3,
+            reward=3,
+        )
+        course.semester.add(named, *hidden)
+        call_command('update_semester')
 
-        def start_year_generator(start_year):
-            while True:
-                yield str(start_year)
-                yield str(start_year)
-                start_year += 1
+        choices = self.client.get(reverse('api:semester')).json()['contents']
+        self.assertEqual(choices[str(named.id)], named.name)
+        for term in hidden:
+            self.assertNotIn(str(term.id), choices)
+            self.assertEqual(course.semester.get(pk=term.id).name, term.name)
 
-        start_year = 2015
-        call_command('update_semester', start_year=start_year)
-        semester = Semeseter.objects.all()
-        season = season_generator()
-        year = start_year_generator(start_year)
-        for i in semester:
-            self.assertEqual(i.name, f'{next(year)}-{next(season)}')
+        listing = self.client.get(self.course_list_url).data['contents']['results']
+        self.assertEqual(listing[0]['semester'], named.name)
+        teacher_data = self.client.get(reverse('api:teacher', args=[teacher.id])).data['contents']
+        self.assertEqual(teacher_data['course_list'][0]['course']['semester'], named.name)
+        detail = self.client.get(reverse('api:course', args=[course.id])).data['contents']
+        self.assertEqual(detail['semester'], [named.name])
+        self.assertEqual(detail['reviews']['facets']['semesters'], [])
+        self.assertEqual(detail['reviews']['results'][0]['semester'], '')
+        self.assertEqual(detail['request_user_review']['semester'], hidden[0].id)
+        timeline = self.client.get(reverse('api:latest_review')).data['contents']['results']
+        self.assertEqual(timeline[0]['course']['semester'], '')
 
     def test_add_teacher(self):
         teacher_name = 'testTeacher'

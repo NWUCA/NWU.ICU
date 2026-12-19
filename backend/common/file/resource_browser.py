@@ -26,13 +26,18 @@ from .download_trace import TRACE_HEADER, download_trace
 from .resource_access import ResourceAccess
 from .resource_directories import (
     ResourceDirectoryCacheError,
-    normalize_directory_path,
     read_resource_directory_cache,
 )
 from .resource_limits import (
     authorize_resource,
     download_gate_enabled,
     require_resource_ticket,
+)
+from .resource_paths import (
+    HiddenResourcePath,
+    normalize_visible_path,
+    resource_storage_path,
+    visible_name,
 )
 from .resource_statistics import record_download
 
@@ -57,42 +62,20 @@ def resource_root():
         raise ResourceUnavailable() from error
 
 
-def visible_name(name):
-    return not name.startswith('.') and name.casefold() != 'readme.md'
-
-
 def normalize_resource_path(raw_path, *, allow_readme=False):
     try:
-        raw = normalize_directory_path(raw_path)
+        return normalize_visible_path(raw_path, allow_readme=allow_readme)
+    except HiddenResourcePath:
+        raise Http404
     except ValueError:
         raise ValidationError({'path': '资料路径不合法。'})
-    parts = raw.split('/')
-    if any(':' in part or part.endswith((' ', '.')) for part in parts if part):
-        raise ValidationError({'path': '资料路径不合法。'})
-    if any(
-        part.startswith('.') or (not allow_readme and part.casefold() == 'readme.md')
-        for part in parts
-        if part
-    ):
-        raise Http404
-    return '/' + '/'.join(part for part in parts if part)
 
 
 def resolve_resource(raw_path, *, allow_readme=False):
     path = normalize_resource_path(raw_path, allow_readme=allow_readme)
-    parts = path.split('/')
     root = resource_root()
-    target = root
     try:
-        # Reject aliases (including Windows junctions), even when they point inside
-        # the tree: an alias must never expose a hidden README or private folder.
-        for part in parts:
-            if not part:
-                continue
-            target = target / part
-            if target.is_symlink() or getattr(target, 'is_junction', lambda: False)():
-                raise Http404
-        target = target.resolve(strict=True)
+        target = resource_storage_path(root, path).resolve(strict=True)
         target.relative_to(root)
         if any(part.startswith('.') for part in target.relative_to(root).parts):
             raise Http404

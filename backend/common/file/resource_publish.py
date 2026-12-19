@@ -1,19 +1,20 @@
-import posixpath
-import shutil
 import hashlib
 import logging
 import os
+import posixpath
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
 from django.conf import settings
 
-from common.file.resource_directories import (
-    add_resource_file_entries,
-    normalize_directory_path,
+from common.file.resource_directories import add_resource_file_entries
+from common.file.resource_paths import (
+    normalize_visible_path,
+    resource_storage_path,
+    upload_file_path,
 )
 from utils.utils import format_file_size
-
 
 logger = logging.getLogger(__name__)
 
@@ -41,22 +42,6 @@ def _get_storage_root():
     if not storage_root.is_dir():
         raise ResourcePublishError('资料存储根路径不是目录')
     return storage_root
-
-
-def _normalize_relative_file_path(path):
-    raw_path = str(path).strip()
-    normalized_path = posixpath.normpath(raw_path)
-    if (
-        '\\' in raw_path
-        or '//' in raw_path
-        or any(ord(char) < 32 or ord(char) == 127 for char in raw_path)
-        or normalized_path.startswith('/')
-        or normalized_path in {'', '.', '..'}
-        or any(part in {'', '.', '..'} for part in raw_path.split('/'))
-        or normalized_path != raw_path
-    ):
-        raise ResourcePublishError(f'投稿文件路径不合法：{path}')
-    return normalized_path
 
 
 def _ensure_directory(storage_root, directory, created_directories):
@@ -100,7 +85,7 @@ def publish_resource_upload(upload_request):
     """Publish staged files safely and idempotently into AList's local storage."""
     storage_root = _get_storage_root()
     try:
-        target_path = normalize_directory_path(upload_request.target_path)
+        target_path = normalize_visible_path(upload_request.target_path)
     except ValueError as error:
         raise ResourcePublishError('投稿目标目录不合法') from error
     if target_path == '/':
@@ -116,10 +101,14 @@ def publish_resource_upload(upload_request):
     published_directories = {target_path}
     try:
         # Check every requested destination before creating any visible file.
+        destinations = []
         for upload_file in upload_files:
-            relative_path = _normalize_relative_file_path(upload_file.relative_path)
-            virtual_path = normalize_directory_path(posixpath.join(target_path, relative_path))
-            destination = storage_root.joinpath(*virtual_path.lstrip('/').split('/'))
+            try:
+                virtual_path = upload_file_path(target_path, upload_file.relative_path)
+                destination = resource_storage_path(storage_root, virtual_path)
+            except ValueError as error:
+                raise ResourcePublishError(f'投稿文件路径不合法：{upload_file.relative_path}') from error
+            destinations.append((upload_file, virtual_path, destination))
             if destination.exists() or destination.is_symlink():
                 if not (
                     getattr(upload_file, 'published_path', '') == virtual_path
@@ -128,12 +117,10 @@ def publish_resource_upload(upload_request):
                     and _sha256_file(destination) == upload_file.content_hash
                 ):
                     raise ResourcePublishError(f'目标文件已存在，未覆盖：{virtual_path}')
-        for upload_file in upload_files:
-            relative_path = _normalize_relative_file_path(upload_file.relative_path)
-            virtual_path = normalize_directory_path(posixpath.join(target_path, relative_path))
+        for upload_file, virtual_path, destination in destinations:
+            relative_path = upload_file.relative_path
             virtual_parent = posixpath.dirname(virtual_path) or '/'
             published_directories.add(virtual_parent)
-            destination = storage_root.joinpath(*virtual_path.lstrip('/').split('/'))
             resolved_parent = _ensure_directory(
                 storage_root,
                 destination.parent,
@@ -174,7 +161,9 @@ def publish_resource_upload(upload_request):
                             output.write(chunk)
                         output.flush()
                         os.fsync(output.fileno())
-                    if temporary_destination.stat().st_size != getattr(upload_file, 'size', source_path.stat().st_size):
+                    if temporary_destination.stat().st_size != getattr(
+                        upload_file, 'size', source_path.stat().st_size
+                    ):
                         raise ResourcePublishError(f'发布后的文件大小不匹配：{relative_path}')
                     shutil.copystat(source_path, temporary_destination, follow_symlinks=False)
                     # Persist the recovery marker before the visible rename.  A worker
@@ -197,17 +186,19 @@ def publish_resource_upload(upload_request):
                 if hasattr(upload_file, 'save'):
                     upload_file.save(update_fields=('content_hash', 'published_path', 'published_at'))
                 stat_result = destination.stat()
-            published_entries.append({
-                'path': virtual_path,
-                'name': posixpath.basename(virtual_path),
-                'type': 'file',
-                'size': stat_result.st_size,
-                'size_display': format_file_size(stat_result.st_size),
-                'modified_at': datetime.fromtimestamp(
-                    stat_result.st_mtime,
-                    tz=timezone.utc,
-                ).isoformat(),
-            })
+            published_entries.append(
+                {
+                    'path': virtual_path,
+                    'name': posixpath.basename(virtual_path),
+                    'type': 'file',
+                    'size': stat_result.st_size,
+                    'size_display': format_file_size(stat_result.st_size),
+                    'modified_at': datetime.fromtimestamp(
+                        stat_result.st_mtime,
+                        tz=timezone.utc,
+                    ).isoformat(),
+                }
+            )
 
         add_resource_file_entries(
             published_entries,
@@ -236,5 +227,7 @@ def delete_resource_upload_staging_files(upload_request):
                 upload_file.save(update_fields=('file',))
         except Exception:
             all_deleted = False
-            logger.exception('Failed to delete staging file for resource upload file %s', upload_file.pk)
+            logger.exception(
+                'Failed to delete staging file for resource upload file %s', upload_file.pk
+            )
     return all_deleted

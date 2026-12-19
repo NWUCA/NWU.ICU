@@ -47,7 +47,7 @@ cd "$RELEASE/backend"
 
 ## 2. 拉取并验证固定镜像
 
-按[镜像发布说明第 3 节](registry-images.md#3-服务器拉取并固定镜像)拉取镜像、合并覆盖文件、加载 `deploy/release-compose.sh` 并运行 `python3 deploy/verify-release-compose.py`。确认六个服务精确匹配目标镜像、web 只启动 Gunicorn、回环端口正确、目标数据库容器和卷与现网一致后才可继续。修正配置后重新加载并预检。
+按[镜像发布说明第 3 节](registry-images.md#3-服务器拉取并固定镜像)拉取镜像、合并覆盖文件、加载 `deploy/release-compose.sh` 并运行 `python3 deploy/verify-release-compose.py`。确认六个服务精确匹配目标镜像、web 只启动 Gunicorn、回环端口正确、目标数据库容器和卷与现网一致。媒体、静态文件、索引、资料目录和归档卷也须通过挂载与读写模式核对。修正配置后重新加载并预检，不移动资料目录。
 
 首次从基础 Compose 转入时，再执行 `old_dc config --quiet` 和 `old_dc ps -a`。核对项目和容器 ID 与现网一致，确认回滚配置指向已保留的旧镜像、旧站点片段和原数据库卷，且不会重复迁移或初始化。检查失败就停止，不能用首装命令代替回滚。
 
@@ -67,19 +67,13 @@ dc run --rm --no-deps web python manage.py migrate --noinput
 dc run --rm --no-deps web python manage.py collectstatic --noinput
 bash deploy/prepare-site-bootstrap
 source ../site-bootstrap.env
-previous_web=$(dc ps -q web)
-previous_gateway=$(dc ps -q gateway)
 CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 export CUTOVER_STARTED_AT
-dc up -d --no-deps --no-build --pull never --wait --wait-timeout 120 zip-transfer
-dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web gateway
-if [[ "$previous_web" != "$(dc ps -q web)" && "$previous_gateway" == "$(dc ps -q gateway)" ]]; then
-  # 仅刷新复用的内层网关对 web 的地址解析。
-  dc exec -T gateway nginx -t
-  dc exec -T gateway nginx -s reload
-fi
+switch_core
 python3 deploy/verify_release.py core
 ```
+
+`switch_core` 先[等待在途下载结束](production-runbook.md#等待在途下载结束)，再依次切换 zip-transfer 和 web、gateway。首次从不支持暂停下载的旧版升级时，选择低流量时段，严格要求无新下载时走维护窗口。等待超时或检查失败时停止，不要跳过检查直接替换容器。
 
 先确认核心服务健康、接口与静态资源正确。按[后台任务检查](release-validation.md#后台任务)确认没有仍在执行的发布、打包或清理任务。旧版有独立清理服务时先[交接旧 cleaner](production-runbook.md#交接旧-cleaner)，再切换后台服务。
 

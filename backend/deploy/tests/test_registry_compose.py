@@ -74,6 +74,9 @@ class RegistryComposeTests(unittest.TestCase):
                 'BACKEND_IMAGE': BACKEND_IMAGE,
                 'GATEWAY_IMAGE': GATEWAY_IMAGE,
             }
+            # Test container variables take precedence over Compose's --env-file.
+            for line in env_file.read_text().splitlines():
+                env.pop(line.split('=', 1)[0], None)
             command = [
                 'docker',
                 'compose',
@@ -100,6 +103,20 @@ class RegistryComposeTests(unittest.TestCase):
             POSTGRES_VOLUME_NAME='nwuicu_pgdata',
         ):
             preflight['verify_services'](merged, local_build=False)
+        binds = {
+            '/app/media': 'media',
+            '/app/data': 'index',
+            '/app/staticfiles': 'static',
+            '/resource-storage': 'resources',
+        }
+        mounts = [
+            dict(Type='bind', Destination=target, Source=f'/tmp/nwuicu-config/{folder}', RW=True)
+            for target, folder in binds.items()
+        ]
+        mounts.append(
+            dict(Type='volume', Destination='/app/archive-cache', Name='nwuicu_archive-cache', RW=True)
+        )
+        preflight['verify_storage'](merged, {'Mounts': mounts})
         services = merged['services']
         for name in ['web', 'cron', 'resource-worker', 'archive-worker', 'zip-transfer', 'gateway']:
             with self.subTest(service=name):
@@ -113,6 +130,9 @@ class RegistryComposeTests(unittest.TestCase):
                 self.assertEqual(services[name]['networks'], base['services'][name]['networks'])
         self.assertEqual(services['db'], base['services']['db'])
         transfer = services['zip-transfer']
+        self.assertEqual(services['gateway']['stop_signal'], 'SIGQUIT')
+        for name in ('gateway', 'zip-transfer'):
+            self.assertIn(services[name]['stop_grace_period'], ('330s', '5m30s'))
         self.assertNotIn('archive-cleaner', services)
         self.assertEqual(transfer['command'], ['/zip-transfer'])
         self.assertFalse(transfer.get('ports'))

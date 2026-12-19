@@ -15,6 +15,8 @@ from mock_web import ARCHIVE, DISPOSITION
 TESTS = Path(__file__).resolve().parent
 FRONTEND = TESTS.parents[1]
 TRANSFER = FRONTEND.parent / 'backend/deploy/zip-transfer'
+WAIT_IDLE = TRANSFER.parent / 'wait-gateway-idle.sh'
+GATE = '/run/nwuicu-drain-downloads'
 NGINX = FRONTEND / 'nginx'
 RECEIPT = 'cc88f62e-7cc4-491c-980f-0fe9845d5525'
 PUBLIC = f'/api/resources/file/archives/{RECEIPT}/'
@@ -35,6 +37,8 @@ class GatewayTest(unittest.TestCase):
         root = Path(directory.name)
         root.chmod(0o755)
         cls.archive = root / f'{ARCHIVE}.zip'
+        cls.ordinary = root / 'ordinary' / 'file.bin'
+        cls.ordinary.parent.mkdir(mode=0o755)
         image = os.environ.get('ZIP_TRANSFER_TEST_IMAGE') or docker('build', '--quiet', str(TRANSFER))
         docker('network', 'create', suite)
         cls.addClassCleanup(docker, 'network', 'rm', suite)
@@ -52,7 +56,9 @@ class GatewayTest(unittest.TestCase):
         container(suite + '-web', '-v', f'{TESTS}/mock_web.py:/fixture.py:ro', 'python:3.11-slim',
                   'python', '/fixture.py', alias='web')
         gateway = suite + '-gateway'
+        cls.gateway = gateway
         container(gateway, '-p', '127.0.0.1::80',
+                  '-v', f'{cls.ordinary.parent}:/srv/resources:ro',
                   '-v', f'{NGINX}/default.conf:/etc/nginx/conf.d/default.conf:ro',
                   '-v', f'{NGINX}/zip-download-limit.conf:/etc/nginx/conf.d/00-zip-download-limit.conf:ro',
                   '-v', f'{NGINX}/snippets:/etc/nginx/snippets:ro',
@@ -110,6 +116,48 @@ class GatewayTest(unittest.TestCase):
                                          ('Content-Length', str(length)), ('ETag', f'"{ARCHIVE}"'),
                                          ('Accept-Ranges', 'bytes'), ('Last-Modified', MODIFIED)]:
                         self.assertEqual(headers.get_all(field), [value], field)
+
+    def test_cutover_drains_existing_file_and_zip_before_allowing_replacement(self):
+        def wait_idle(seconds):
+            return subprocess.run(
+                ['docker', 'exec', '-i', self.gateway, 'sh', '-s', '--', str(seconds)],
+                input=WAIT_IDLE.read_text(), text=True, capture_output=True, timeout=seconds + 10,
+            )
+
+        for path, source in (('/api/resources/file/ordinary/', self.ordinary), (PUBLIC, self.archive)):
+            with self.subTest(path=path):
+                size = 24 * 1024 * 1024
+                with source.open('wb') as output:
+                    output.write(b'start')
+                    output.seek(size - 3)
+                    output.write(b'end')
+                source.chmod(0o644)
+                client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+                try:
+                    client.request('GET', path + '?access=valid', headers={'Connection': 'close'})
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(5), b'start')
+                    docker('exec', self.gateway, 'mkdir', GATE)
+                    try:
+                        busy = wait_idle(1)
+                        self.assertNotEqual(busy.returncode, 0)
+                        self.assertIn('Gateway did not drain', busy.stderr)
+                        for url in (path, PUBLIC, ALIAS):
+                            code, headers, _ = self.fetch('GET', url + '?access=valid', Range='bytes=0-0')
+                            self.assertEqual(code, 503)
+                            self.assertEqual(headers.get('Retry-After'), '15')
+                            self.assertIn('no-store', headers.get('Cache-Control', ''))
+                        self.assertEqual(self.fetch('GET', '/api/user/csrf/')[0], 200)
+                        self.assertEqual(response.read(), bytes(size - 8) + b'end')
+                        idle = wait_idle(5)
+                        self.assertEqual(idle.returncode, 0, idle.stderr)
+                    finally:
+                        docker('exec', self.gateway, 'rmdir', GATE)
+                finally:
+                    client.close()
+                code, _, body = self.fetch('GET', path + '?access=valid', Range='bytes=-3')
+                self.assertEqual((code, body), (206, b'end'))
 
     def test_slow_downloads_hold_lock_and_leave_api_available(self):
         # Sparse file plus small client windows keep the transfers open without filling RAM/disk.

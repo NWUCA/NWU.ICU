@@ -100,6 +100,10 @@ def queue_resource_upload_notifications(upload_request, *, event, reviewer=None)
         )
         return
     if event == 'publish_failed':
+        # Manual retries reuse the same revision and job. Automatic retries share
+        # one persisted review timestamp and must produce just one alert.
+        if upload_request.reviewed_at is not None:
+            base_key += f':review:{upload_request.reviewed_at.isoformat(timespec="microseconds")}'
         _create_outbox(
             event_key=f'{base_key}:telegram',
             upload_request=upload_request,

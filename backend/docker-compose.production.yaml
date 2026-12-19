@@ -96,6 +96,7 @@ services:
   zip-transfer:
     build: *backend-build
     command: ["/zip-transfer"]
+    stop_grace_period: 330s
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -112,6 +113,8 @@ services:
       retries: 3
 
   gateway:
+    stop_signal: SIGQUIT
+    stop_grace_period: 330s
     # The host reverse proxy is the only public entry point.
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-18080}:80"

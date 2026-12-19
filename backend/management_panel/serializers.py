@@ -1,4 +1,5 @@
 from rest_framework import serializers
+
 from common.file.serializers import ResourceDirectorySerializer
 from guestbook.serializers import validate_announcement_rich_content
 
@@ -51,7 +52,9 @@ class AboutContentSerializer(serializers.Serializer):
 class ResourceReviewSerializer(serializers.Serializer):
     action = serializers.ChoiceField(choices=('approve', 'reject', 'retry'))
     expected_revision = serializers.IntegerField(min_value=1)
-    target_path = serializers.CharField(max_length=2048, required=False, allow_blank=True)
+    target_path = serializers.CharField(
+        max_length=2048, required=False, allow_blank=True, trim_whitespace=False
+    )
     reason = serializers.CharField(max_length=2000, required=False, allow_blank=True)
 
     def validate(self, attrs):

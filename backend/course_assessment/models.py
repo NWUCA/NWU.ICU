@@ -15,7 +15,7 @@ class Semeseter(models.Model):
     name = models.CharField(max_length=20, null=True, blank=True)
 
     def __str__(self):
-        return self.name
+        return (self.name or '').strip()
 
 
 class School(models.Model):
@@ -89,8 +89,12 @@ class Course(models.Model):
     def get_teachers(self):
         return ",".join([t.name for t in self.teachers.all()])
 
+    def get_semester_names(self):
+        # Keep historical links intact and reuse prefetched rows.
+        return [name for term in self.semester.all() if (name := str(term))]
+
     def get_semester(self):
-        return " ".join([t.name for t in self.semester.all()])
+        return " ".join(self.get_semester_names())
 
     def get_classification(self):
         return dict(self.classification_choices).get(self.classification)

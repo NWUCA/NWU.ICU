@@ -139,6 +139,20 @@ afterEach(() => {
 })
 
 describe('course review query state', () => {
+  it('omits unnamed legacy terms from the review filters', async () => {
+    const legacy = response()
+    legacy.content.reviews.facets.semesters.push({ semester_id: 8, semester__name: '  ', count: 3 })
+    mocks.get.mockResolvedValueOnce(legacy)
+    await mount()
+    const trigger = filterTrigger('学期')
+    trigger.focus()
+    await key(trigger, 'ArrowDown')
+    await vi.waitFor(() => {
+      const options = document.body.querySelectorAll('[data-shadcn-select-menu] [role="option"]')
+      expect([...options].map(item => item.textContent?.trim())).toEqual(['全部学期', '2026 秋 (10)'])
+    }, waitOptions)
+  })
+
   it('selects sorting by keyboard, preserves both filters and restores focus after Escape', async () => {
     mocks.get.mockResolvedValue(response(42, 2))
     const router = await mount('/review/course/42?source=directory&page=2&semester=7&rating=5')

@@ -360,7 +360,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import ShadcnModal from '@/components/common/ShadcnModal.vue'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import {
@@ -464,6 +464,10 @@ const quotaUsed = ref(0)
 const quotaRemaining = ref(1024 ** 3)
 let uploadHistoryRefreshTimer: ReturnType<typeof setInterval> | undefined
 let highlightTimer: ReturnType<typeof setTimeout> | undefined
+// A failed submission can be retried after switching back to its directory.
+// Replacing files invalidates all keys, even for the same name, size and timestamp.
+const requestIdsByTarget = new Map<string, string>()
+watch(selectedFiles, () => requestIdsByTarget.clear(), { flush: 'sync' })
 
 const acceptExtensions = computed(() => [...allowedExtensions.value].join(','))
 const totalSize = computed(() => selectedFiles.value.reduce((sum, item) => sum + item.file.size, 0))
@@ -606,7 +610,7 @@ const addFiles = (incoming: { file: File; relativePath?: string }[]) => {
     })
   }
 
-  selectedFiles.value = next
+  if (next.length !== initialCount) selectedFiles.value = next
   if (rejected.length) {
     const visible = rejected.slice(0, 2).join('；')
     fileError.value = rejected.length > 2 ? `${visible}；另有 ${rejected.length - 2} 个文件未添加` : visible
@@ -635,7 +639,7 @@ const confirmDirectorySelection = () => {
   if (!canConfirmDirectory.value || isSubmitting.value) return
   currentPath.value = directoryDraftPath.value
   createNewFolder.value = directoryDraftCreateNewFolder.value
-  newFolderName.value = directoryDraftNewFolderName.value.trim()
+  newFolderName.value = createNewFolder.value ? directoryDraftNewFolderName.value.trim() : ''
   targetConfirmed.value = true
   submitError.value = ''
   directoryModalOpen.value = false
@@ -877,6 +881,7 @@ const loadUploadHistory = async () => {
     uploadHistory.value = [...response.content.upload_requests].sort(
       (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
     )
+    return uploadHistory.value
   } catch {
     historyError.value = '暂时无法加载投稿记录'
   } finally {
@@ -906,6 +911,49 @@ const completeSubmission = async (uploadRequest: ResourceUploadRequest) => {
     behavior: 'smooth',
     block: 'center',
   })
+}
+
+const createUploadRequestId = () => {
+  const webCrypto = globalThis.crypto
+  if (typeof webCrypto?.randomUUID === 'function') return webCrypto.randomUUID()
+  if (typeof webCrypto?.getRandomValues !== 'function') return
+  // Older browsers expose getRandomValues without randomUUID. Set UUIDv4 version and variant.
+  const bytes = webCrypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
+}
+
+const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
+  try {
+    const response = await api.post({
+      url: '/api/upload/request/',
+      query: formData,
+      onUploadProgress: ({ loaded, total }) => {
+        if (total) {
+          uploadProgress.value = Math.min(100, Math.round((loaded / total) * 100))
+          if (loaded >= total) uploadStage.value = 'confirming'
+        }
+      },
+    })
+    if (response.status >= 400 && response.status < 500) {
+      submitError.value = getErrorMessage(response.errors, '提交失败，请检查文件后重试')
+      return
+    }
+    const submitted = response.content.upload_request
+    if (response.status !== 201 || !submitted || (submitted.client_request_id && submitted.client_request_id !== requestId)) {
+      throw new Error('无法确认投稿结果')
+    }
+    return submitted
+  } catch (error) {
+    // A proxy error or lost response can arrive after the server commits the upload.
+    const records = await loadUploadHistory()
+    const recovered = records?.find(item => item.client_request_id === requestId)
+    if (recovered) return recovered
+    const reason = error instanceof Error ? error.message : '无法确认投稿结果'
+    submitError.value = `${reason}。已保留所选文件，请稍后重试。`
+  }
 }
 
 const submitUpload = async () => {
@@ -938,7 +986,15 @@ const submitUpload = async () => {
     return
   }
 
+  const targetKey = JSON.stringify([currentPath.value, createNewFolder.value ? newFolderName.value : null])
+  const clientRequestId = requestIdsByTarget.get(targetKey) ?? createUploadRequestId()
+  if (!clientRequestId) {
+    submitError.value = '当前浏览器无法生成投稿编号，请升级或更换浏览器后重试。'
+    return
+  }
+  requestIdsByTarget.set(targetKey, clientRequestId)
   const formData = new FormData()
+  formData.append('client_request_id', clientRequestId)
   formData.append('target_path', currentPath.value)
   if (createNewFolder.value) formData.append('new_folder_name', newFolderName.value)
   selectedFiles.value.forEach((item) => {
@@ -950,46 +1006,14 @@ const submitUpload = async () => {
   uploadProgress.value = 0
   uploadStage.value = 'uploading'
   lastSubmittedRequest.value = null
-  const existingRequestIds = new Set(uploadHistory.value.map((item) => item.id))
   try {
-    const response = await api.post({
-      url: '/api/upload/request/',
-      query: formData,
-      onUploadProgress: ({ loaded, total }) => {
-        if (total) {
-          uploadProgress.value = Math.min(100, Math.round((loaded / total) * 100))
-          if (loaded >= total) uploadStage.value = 'confirming'
-        }
-      },
-    })
-    if (response.status !== 201) {
-      submitError.value = getErrorMessage(response.errors, '提交失败，请检查文件后重试')
-      return
-    }
+    const submitted = await submitOrRecoverUpload(formData, clientRequestId)
+    if (!submitted) return
     uploadProgress.value = 100
     resetSelectedFiles()
-    createNewFolder.value = false
-    newFolderName.value = ''
-    await completeSubmission(response.content.upload_request)
+    await completeSubmission(submitted)
     await loadUploadConfig()
-    message.success(`投稿 #${response.content.upload_request.id} 已提交，请等待管理员审核`)
-  } catch (error) {
-    await loadUploadHistory()
-    const recoveredRequest = uploadHistory.value.find(
-      (item) => !existingRequestIds.has(item.id) && item.target_path === finalTargetPath.value,
-    )
-    if (recoveredRequest) {
-      uploadProgress.value = 100
-      resetSelectedFiles()
-      createNewFolder.value = false
-      newFolderName.value = ''
-      await completeSubmission(recoveredRequest)
-      message.success(`投稿 #${recoveredRequest.id} 已提交，请等待管理员审核`)
-      return
-    }
-    submitError.value = error instanceof Error
-      ? `上传未完成：${error.message}，请稍后重试`
-      : '上传未完成，请稍后重试'
+    message.success(`投稿 #${submitted.id} 已提交，请等待管理员审核`)
   } finally {
     isSubmitting.value = false
     uploadStage.value = 'idle'

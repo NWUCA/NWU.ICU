@@ -12,28 +12,46 @@ from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 
-from common.models import ResourceAccessRule, ResourceAuditEvent, ResourceDownloadEvent
 from common.file.resource_access import ResourceAccess
 from common.file.resource_browser import read_directory_readme, resolve_resource
-from common.file.resource_directories import (resource_directory_cache_lock, read_resource_directory_cache,
-                                              ResourceDirectoryCacheError)
+from common.file.resource_directories import (
+    ResourceDirectoryCacheError,
+    read_resource_directory_cache,
+    resource_directory_cache_lock,
+)
+from common.models import ResourceAccessRule, ResourceAuditEvent, ResourceDownloadEvent
 from scripts.export_resource_tree import build_resource_tree
 from utils.utils import return_response
-from .resource_files import (ResourceManagementView, audit, directory, destination, version,
-                             read_index, write_index, private_directory, trash_record, FileConflict)
+
+from .resource_files import (
+    FileConflict,
+    ResourceManagementView,
+    audit,
+    destination,
+    directory,
+    private_directory,
+    read_index,
+    trash_record,
+    version,
+    write_index,
+)
 
 
 class OperationSerializer(serializers.Serializer):
     action = serializers.ChoiceField(choices=['mkdir', 'purge'])
     path = serializers.CharField(max_length=4096, default='/', trim_whitespace=False)
     name = serializers.CharField(max_length=255, required=False, trim_whitespace=False)
-    trash_ids = serializers.ListField(child=serializers.UUIDField(), max_length=10000, allow_empty=False, required=False)
+    trash_ids = serializers.ListField(
+        child=serializers.UUIDField(), max_length=10000, allow_empty=False, required=False
+    )
     confirmation = serializers.CharField(required=False)
 
     def validate(self, attrs):
         if attrs['action'] == 'mkdir' and not attrs.get('name'):
             raise serializers.ValidationError('请填写目录名称。')
-        if attrs['action'] == 'purge' and (not attrs.get('trash_ids') or attrs.get('confirmation') != '永久删除'):
+        if attrs['action'] == 'purge' and (
+            not attrs.get('trash_ids') or attrs.get('confirmation') != '永久删除'
+        ):
             raise serializers.ValidationError('请输入“永久删除”确认，并指定要删除的回收站文件。')
         return attrs
 
@@ -46,7 +64,7 @@ class ManagementResourceOperationsView(ResourceManagementView):
         with resource_directory_cache_lock():
             if data['action'] == 'mkdir':
                 with transaction.atomic():
-                    folder, path = directory(data['path'])
+                    folder, path = directory(data['path'], writable=True)
                     if data['name'].casefold() == 'readme.md':
                         raise ValidationError('readme.md 专用于目录说明，不能作为文件夹名。')
                     target = destination(folder, data['name'])
@@ -77,7 +95,10 @@ class ManagementResourceOperationsView(ResourceManagementView):
 
 
 def readme_file(folder, path):
-    matches = sorted((p for p in folder.iterdir() if p.name.casefold() == 'readme.md'), key=lambda p: (p.name != 'readme.md', p.name))
+    matches = sorted(
+        (p for p in folder.iterdir() if p.name.casefold() == 'readme.md'),
+        key=lambda p: (p.name != 'readme.md', p.name),
+    )
     if len(matches) > 1:
         raise FileConflict('此目录存在多个大小写不同的 README，请先整理为一个文件。')
     if matches:
@@ -99,8 +120,14 @@ class ManagementResourceReadmeView(ResourceManagementView):
         folder, path = directory(request.query_params.get('path', '/'))
         target = readme_file(folder, path)
         content, warning = read_directory_readme(folder)
-        return return_response(contents={'path': path, 'content': content, 'warning': warning,
-                                         'version': version(target) if target.exists() else ''})
+        return return_response(
+            contents={
+                'path': path,
+                'content': content,
+                'warning': warning,
+                'version': version(target) if target.exists() else '',
+            }
+        )
 
     @transaction.atomic
     def post(self, request):
@@ -111,7 +138,7 @@ class ManagementResourceReadmeView(ResourceManagementView):
         if len(raw) > 1024 * 1024:
             raise ValidationError('目录说明不能超过 1 MiB。')
         with resource_directory_cache_lock():
-            folder, path = directory(data['path'])
+            folder, path = directory(data['path'], writable=True)
             target = readme_file(folder, path)
             if (version(target) if target.exists() else '') != data['version']:
                 raise FileConflict('目录说明已被修改，请重新加载后编辑。')
@@ -122,7 +149,9 @@ class ManagementResourceReadmeView(ResourceManagementView):
             payload = read_index()
             temporary = None
             try:
-                with tempfile.NamedTemporaryFile(dir=private_directory(), prefix='readme-', delete=False) as output:
+                with tempfile.NamedTemporaryFile(
+                    dir=private_directory(), prefix='readme-', delete=False
+                ) as output:
                     temporary = Path(output.name)
                     output.write(raw)
                     output.flush()
@@ -143,7 +172,14 @@ class ManagementResourceReadmeView(ResourceManagementView):
             finally:
                 if temporary:
                     temporary.unlink(missing_ok=True)
-        return return_response(contents={'path': path, 'content': data['content'], 'warning': '', 'version': version(target)})
+        return return_response(
+            contents={
+                'path': path,
+                'content': data['content'],
+                'warning': '',
+                'version': version(target),
+            }
+        )
 
 
 class AccessSerializer(serializers.Serializer):
@@ -155,9 +191,14 @@ class ManagementResourceAccessView(ResourceManagementView):
     def get(self, request):
         _, path = directory(request.query_params.get('path', '/'))
         rule = ResourceAccessRule.objects.filter(path=path).first()
-        return return_response(contents={'path': path, 'mode': rule.mode if rule else 'public',
-                                         'effective': ResourceAccess(request.user).mode(path),
-                                         'rules': list(ResourceAccessRule.objects.order_by('path').values('path', 'mode'))})
+        return return_response(
+            contents={
+                'path': path,
+                'mode': rule.mode if rule else 'public',
+                'effective': ResourceAccess(request.user).mode(path),
+                'rules': list(ResourceAccessRule.objects.order_by('path').values('path', 'mode')),
+            }
+        )
 
     @transaction.atomic
     def post(self, request):
@@ -179,7 +220,9 @@ class ManagementResourceIndexView(ResourceManagementView):
             payload = read_resource_directory_cache()
         except ResourceDirectoryCacheError:
             payload = {}
-        return return_response(contents={'updated_at': payload.get('updated_at'), 'summary': payload.get('summary')})
+        return return_response(
+            contents={'updated_at': payload.get('updated_at'), 'summary': payload.get('summary')}
+        )
 
     @transaction.atomic
     def post(self, request):
@@ -207,10 +250,20 @@ class ManagementResourceAuditView(ResourceManagementView):
         if data['action']:
             events = events.filter(action=data['action'])
         if data['search']:
-            events = events.filter(Q(path__icontains=data['search']) | Q(destination__icontains=data['search']) | Q(actor__icontains=data['search']))
+            events = events.filter(
+                Q(path__icontains=data['search'])
+                | Q(destination__icontains=data['search'])
+                | Q(actor__icontains=data['search'])
+            )
         count = events.count()
         start = (data['page'] - 1) * 50
-        return return_response(contents={'count': count, 'page': data['page'], 'results': list(events.order_by('-id').values()[start:start + 50])})
+        return return_response(
+            contents={
+                'count': count,
+                'page': data['page'],
+                'results': list(events.order_by('-id').values()[start : start + 50]),
+            }
+        )
 
 
 class StatisticsQuerySerializer(serializers.Serializer):
@@ -244,26 +297,77 @@ class ManagementResourceStatisticsView(ResourceManagementView):
             events = events.filter(user_agent__icontains=data['ua'])
         if data['search']:
             events = events.filter(path__icontains=data['search'])
-        totals = events.aggregate(total=Count('id'), authenticated_total=Count('id', filter=Q(authenticated=True)),
-            unique_ips=Count('ip_address', distinct=True), unique_users=Count('user_id', distinct=True),
+        totals = events.aggregate(
+            total=Count('id'),
+            authenticated_total=Count('id', filter=Q(authenticated=True)),
+            unique_ips=Count('ip_address', distinct=True),
+            unique_users=Count('user_id', distinct=True),
             unique_uas=Count('user_agent', distinct=True, filter=~Q(user_agent='')),
             unknown_ip=Count('id', filter=Q(ip_address__isnull=True)),
             unknown_ua=Count('id', filter=Q(user_agent='')),
-            unknown_user=Count('id', filter=Q(authenticated=True, user_id__isnull=True)))
+            unknown_user=Count('id', filter=Q(authenticated=True, user_id__isnull=True)),
+        )
         totals['authenticated'] = totals.pop('authenticated_total')
         totals['guest'] = totals['total'] - totals['authenticated']
-        daily = {row['date']: row['count'] for row in events.annotate(date=TruncDate('created_at')).values('date').annotate(count=Count('id'))}
-        users = list(events.filter(user_id__isnull=False).values('user_id').annotate(count=Count('id'), latest_id=Max('id')).order_by('-count', 'user_id')[:50])
-        names = dict(ResourceDownloadEvent.objects.filter(id__in=[row['latest_id'] for row in users]).values_list('id', 'username'))
+        daily = {
+            row['date']: row['count']
+            for row in events.annotate(date=TruncDate('created_at'))
+            .values('date')
+            .annotate(count=Count('id'))
+        }
+        users = list(
+            events.filter(user_id__isnull=False)
+            .values('user_id')
+            .annotate(count=Count('id'), latest_id=Max('id'))
+            .order_by('-count', 'user_id')[:50]
+        )
+        names = dict(
+            ResourceDownloadEvent.objects.filter(
+                id__in=[row['latest_id'] for row in users]
+            ).values_list('id', 'username')
+        )
         for row in users:
             row['username'] = names[row.pop('latest_id')]
         page = data['page']
-        records = list(events.order_by('-id').values('id', 'path', 'created_at', 'ip_address', 'user_id', 'username',
-                                                    'user_agent', 'authenticated')[(page - 1) * 50:page * 50])
-        return return_response(contents={**totals, 'days': days,
-            'ips': list(events.filter(ip_address__isnull=False).values('ip_address').annotate(count=Count('id')).order_by('-count', 'ip_address')[:50]),
-            'users': users,
-            'uas': list(events.exclude(user_agent='').values('user_agent').annotate(count=Count('id')).order_by('-count', 'user_agent')[:50]),
-            'events': {'count': totals['total'], 'page': page, 'page_size': 50, 'results': records},
-            'daily': [{'date': start + timedelta(days=offset), 'count': daily.get(start + timedelta(days=offset), 0)} for offset in range(days)],
-            'files': list(events.values('path').annotate(count=Count('id')).order_by('-count', 'path')[:50])})
+        records = list(
+            events.order_by('-id').values(
+                'id',
+                'path',
+                'created_at',
+                'ip_address',
+                'user_id',
+                'username',
+                'user_agent',
+                'authenticated',
+            )[(page - 1) * 50 : page * 50]
+        )
+        return return_response(
+            contents={
+                **totals,
+                'days': days,
+                'ips': list(
+                    events.filter(ip_address__isnull=False)
+                    .values('ip_address')
+                    .annotate(count=Count('id'))
+                    .order_by('-count', 'ip_address')[:50]
+                ),
+                'users': users,
+                'uas': list(
+                    events.exclude(user_agent='')
+                    .values('user_agent')
+                    .annotate(count=Count('id'))
+                    .order_by('-count', 'user_agent')[:50]
+                ),
+                'events': {'count': totals['total'], 'page': page, 'page_size': 50, 'results': records},
+                'daily': [
+                    {
+                        'date': start + timedelta(days=offset),
+                        'count': daily.get(start + timedelta(days=offset), 0),
+                    }
+                    for offset in range(days)
+                ],
+                'files': list(
+                    events.values('path').annotate(count=Count('id')).order_by('-count', 'path')[:50]
+                ),
+            }
+        )

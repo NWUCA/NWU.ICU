@@ -13,7 +13,9 @@ class UploadedFile(models.Model):
     file_hash = models.CharField(max_length=64, null=True)
     file_name = models.CharField(max_length=256, null=True)
     file_size = models.IntegerField(null=True)
-    file_type = models.CharField(choices=[('avatar', 'Avatar'), ('file', 'File'), ('img', 'Image')], default='file')
+    file_type = models.CharField(
+        choices=[('avatar', 'Avatar'), ('file', 'File'), ('img', 'Image')], default='file'
+    )
     ref_count = models.IntegerField(default=0)
 
 
@@ -41,17 +43,25 @@ class ResourceUploadRequest(models.Model):
         (STATUS_PUBLISH_FAILED, '发布异常'),
     ]
 
-    uploaded_by = models.ForeignKey(User, on_delete=models.PROTECT, related_name='resource_upload_requests')
+    uploaded_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name='resource_upload_requests'
+    )
     target_path = models.TextField()
     creates_new_folder = models.BooleanField(default=False)
-    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True)
+    status = models.CharField(
+        max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True
+    )
     total_size = models.BigIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     revision = models.PositiveIntegerField(default=1)
     reviewed_at = models.DateTimeField(null=True, blank=True)
     reviewed_by = models.ForeignKey(
-        User, on_delete=models.SET_NULL, null=True, blank=True, related_name='reviewed_resource_upload_requests'
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reviewed_resource_upload_requests',
     )
     rejection_reason = models.TextField(blank=True)
     publish_error = models.TextField(blank=True)
@@ -68,8 +78,28 @@ class ResourceUploadRequest(models.Model):
         return f'#{self.pk} {self.uploaded_by.username} -> {self.target_path}'
 
 
+class ResourceUploadSubmission(models.Model):
+    """Keep retry keys separate so older web and worker releases can use the same schema."""
+
+    upload_request = models.OneToOneField(
+        ResourceUploadRequest, primary_key=True, on_delete=models.CASCADE, related_name='submission'
+    )
+    uploaded_by = models.ForeignKey(User, on_delete=models.CASCADE, related_name='+')
+    client_request_id = models.UUIDField()
+    fingerprint = models.CharField(max_length=64)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=('uploaded_by', 'client_request_id'), name='unique_resource_upload_submission'
+            ),
+        ]
+
+
 class ResourceUploadFile(models.Model):
-    upload_request = models.ForeignKey(ResourceUploadRequest, on_delete=models.CASCADE, related_name='files')
+    upload_request = models.ForeignKey(
+        ResourceUploadRequest, on_delete=models.CASCADE, related_name='files'
+    )
     file = models.FileField(upload_to='resource_uploads/%Y/%m/%d/')
     original_name = models.CharField(max_length=512)
     relative_path = models.TextField()
@@ -96,10 +126,14 @@ class ResourcePublishJob(models.Model):
         (STATUS_FAILED, '失败'),
     ]
 
-    upload_request = models.ForeignKey(ResourceUploadRequest, on_delete=models.CASCADE, related_name='publish_jobs')
+    upload_request = models.ForeignKey(
+        ResourceUploadRequest, on_delete=models.CASCADE, related_name='publish_jobs'
+    )
     revision = models.PositiveIntegerField()
     target_path = models.TextField()
-    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True)
+    status = models.CharField(
+        max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True
+    )
     attempts = models.PositiveIntegerField(default=0)
     available_at = models.DateTimeField()
     locked_at = models.DateTimeField(null=True, blank=True)
@@ -109,7 +143,9 @@ class ResourcePublishJob(models.Model):
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=('upload_request', 'revision'), name='unique_resource_publish_job_revision'),
+            models.UniqueConstraint(
+                fields=('upload_request', 'revision'), name='unique_resource_publish_job_revision'
+            ),
         ]
 
 
@@ -137,16 +173,24 @@ class ResourceNotificationOutbox(models.Model):
 
     event_key = models.CharField(max_length=255, unique=True)
     upload_request = models.ForeignKey(
-        ResourceUploadRequest, on_delete=models.CASCADE, null=True, blank=True, related_name='notification_outbox'
+        ResourceUploadRequest,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='notification_outbox',
     )
-    recipient = models.ForeignKey(User, on_delete=models.CASCADE, null=True, blank=True, related_name='+')
+    recipient = models.ForeignKey(
+        User, on_delete=models.CASCADE, null=True, blank=True, related_name='+'
+    )
     sender = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     channel = models.CharField(max_length=24, choices=CHANNEL_CHOICES)
     subject = models.CharField(max_length=255, blank=True)
     body = models.TextField()
     result_snapshot = models.JSONField(default=dict, blank=True)
     aggregation_key = models.CharField(max_length=255, blank=True, db_index=True)
-    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True)
+    status = models.CharField(
+        max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True
+    )
     attempts = models.PositiveIntegerField(default=0)
     available_at = models.DateTimeField()
     locked_at = models.DateTimeField(null=True, blank=True)

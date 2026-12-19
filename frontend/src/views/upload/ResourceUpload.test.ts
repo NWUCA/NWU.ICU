@@ -117,6 +117,23 @@ const confirmCourseDirectory = async () => {
   await flush()
 }
 
+const selectCourseFile = async () => {
+  const input = container.querySelector<HTMLInputElement>('input[type="file"]')!
+  setInputFiles(input, [file()])
+  await flush()
+  await confirmCourseDirectory()
+  return input
+}
+
+const submitAndReadKey = async () => {
+  buttonWithText('提交审核').click()
+  await flush()
+  const form = vi.mocked(api.post).mock.lastCall![0].query as unknown as FormData
+  const key = form.get('client_request_id')
+  expect(key).toMatch(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/)
+  return key as string
+}
+
 const pendingResponse = () => {
   let resolve!: (value: any) => void
   const promise = new Promise<any>((resolvePromise) => { resolve = resolvePromise })
@@ -133,6 +150,7 @@ beforeEach(() => {
 afterEach(() => {
   app?.unmount()
   container.remove()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -296,6 +314,167 @@ describe('resource upload simplified flow', () => {
     expect(container.textContent).toContain('尚未选择目录')
     expect(buttonWithText('提交审核').disabled).toBe(true)
     expect(container.querySelector('#upload-record-9')).not.toBeNull()
+  })
+
+  it('does not claim another upload in the same directory and reuses the key when retrying', async () => {
+    const history: ResourceUploadRequest[] = []
+    mockApi(history)
+    vi.mocked(api.post).mockRejectedValueOnce(new Error('网络连接中断'))
+      .mockRejectedValueOnce(new Error('响应丢失'))
+    await mount()
+    await selectCourseFile()
+    history.push(
+      makeRequest(1, 'approved', '/课程资料', '2026-09-04T08:00:00Z'),
+      { ...makeRequest(2, 'pending', '/课程资料', '2026-09-06T08:00:00Z'), client_request_id: crypto.randomUUID() },
+    )
+    const key = await submitAndReadKey()
+    expect(container.textContent).toContain('已保留所选文件')
+    expect(container.textContent).not.toContain('投稿 #1 已提交')
+    expect(container.textContent).not.toContain('投稿 #2 已提交')
+    expect(container.querySelector('[aria-label="已选择的文件"]')?.textContent).toContain('资料.pdf')
+    expect(buttonWithText('提交审核').disabled).toBe(false)
+
+    history.push({ ...makeRequest(3, 'pending', '/课程资料', '2026-09-05T08:00:00Z'), client_request_id: key })
+    expect(await submitAndReadKey()).toBe(key)
+    expect(container.querySelector('[aria-label="已选择的文件"]')).toBeNull()
+    expect(container.textContent).toContain('投稿 #3 已提交')
+    expect(container.textContent).not.toContain('已保留所选文件')
+  })
+
+  it('does not recover a rejected submission even if its key is already in the history', async () => {
+    const history: ResourceUploadRequest[] = []
+    mockApi(history)
+    vi.mocked(api.post).mockImplementationOnce(async ({ query }) => {
+      const key = (query as unknown as FormData).get('client_request_id') as string
+      history.push({ ...makeRequest(4, 'pending', '/课程资料', '2026-09-05T08:00:00Z'), client_request_id: key })
+      return { status: 409, errors: [{ err_msg: '此提交编号已用于其他投稿' }] } as any
+    })
+    await mount()
+    await selectCourseFile()
+    await submitAndReadKey()
+    expect(container.textContent).toContain('此提交编号已用于其他投稿')
+    expect(container.textContent).not.toContain('投稿 #4 已提交')
+    expect(container.querySelector('[aria-label="已选择的文件"]')).not.toBeNull()
+  })
+
+  it('retains the selection and key when both creation and the recovery lookup fail', async () => {
+    mockApi()
+    vi.mocked(api.post).mockRejectedValueOnce(new Error('网络中断'))
+      .mockRejectedValueOnce(new Error('网络中断'))
+    await mount()
+    await selectCourseFile()
+    vi.mocked(api.get).mockRejectedValueOnce(new Error('历史加载失败'))
+    const key = await submitAndReadKey()
+    expect(container.textContent).toContain('已保留所选文件')
+    expect(await submitAndReadKey()).toBe(key)
+  })
+
+  it('recovers a committed submission after a gateway error using the echoed key', async () => {
+    const history: ResourceUploadRequest[] = []
+    mockApi(history)
+    vi.mocked(api.post).mockImplementationOnce(async ({ query }) => {
+      const key = (query as unknown as FormData).get('client_request_id') as string
+      history.push({ ...makeRequest(4, 'pending', '/课程资料', '2026-09-05T08:00:00Z'), client_request_id: key })
+      return { status: 502, content: {} } as any
+    })
+    await mount()
+    await selectCourseFile()
+    await submitAndReadKey()
+    expect(container.textContent).toContain('投稿 #4 已提交')
+    expect(container.querySelector('[aria-label="已选择的文件"]')).toBeNull()
+  })
+
+  it('reuses the original directory key after discarding a folder name or switching back', async () => {
+    mockApi()
+    vi.mocked(api.post).mockRejectedValue(new Error('响应丢失'))
+    await mount()
+    await selectCourseFile()
+    const first = await submitAndReadKey()
+    const toggleNewFolder = async () => {
+      container.querySelector<HTMLInputElement>('[role="dialog"] input[type="checkbox"]')!.click()
+      await flush()
+    }
+    const draftFolder = async () => {
+      buttonWithText('更改目录').click()
+      await flush()
+      await toggleNewFolder()
+      const folder = container.querySelector<HTMLInputElement>('#submission-new-folder-name')!
+      folder.value = '新资料'
+      folder.dispatchEvent(new Event('input', { bubbles: true }))
+      await flush()
+    }
+    const confirmAndRetry = async () => {
+      buttonWithText('确认目录').click()
+      await flush()
+      return submitAndReadKey()
+    }
+
+    await draftFolder()
+    await toggleNewFolder()
+    expect(await confirmAndRetry()).toBe(first)
+    await draftFolder()
+    expect(await confirmAndRetry()).not.toBe(first)
+    buttonWithText('更改目录').click()
+    await flush()
+    await toggleNewFolder()
+    expect(await confirmAndRetry()).toBe(first)
+    expect(api.post).toHaveBeenCalledTimes(4)
+  })
+
+  it('generates a UUIDv4 with getRandomValues once and reuses it when randomUUID is unavailable', async () => {
+    mockApi()
+    vi.mocked(api.post).mockRejectedValue(new Error('响应丢失'))
+    await mount()
+    await selectCourseFile()
+    const getRandomValues = vi.fn((bytes: Uint8Array) => bytes.fill(0xff))
+    vi.stubGlobal('crypto', { getRandomValues })
+    const first = await submitAndReadKey()
+    expect(first).toBe('ffffffff-ffff-4fff-bfff-ffffffffffff')
+    expect(await submitAndReadKey()).toBe(first)
+    expect(api.post).toHaveBeenCalledTimes(2)
+    expect(getRandomValues).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the selection without posting when no request ID can be generated', async () => {
+    mockApi()
+    await mount()
+    await selectCourseFile()
+    vi.stubGlobal('crypto', undefined)
+    buttonWithText('提交审核').click()
+    await flush()
+    expect(api.post).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('当前浏览器无法生成投稿编号')
+    expect(container.querySelector('[aria-label="已选择的文件"]')?.textContent).toContain('资料.pdf')
+  })
+
+  it('rotates the key only when the submitted files or target change', async () => {
+    mockApi()
+    vi.mocked(api.post).mockRejectedValue(new Error('网络连接中断'))
+    await mount()
+    const input = await selectCourseFile()
+    const first = await submitAndReadKey()
+    setInputFiles(input, [file('不支持.exe')])
+    await flush()
+    expect(await submitAndReadKey()).toBe(first)
+    setInputFiles(input, [file('补充.pdf')])
+    await flush()
+    const added = await submitAndReadKey()
+    expect(added).not.toBe(first)
+    container.querySelector<HTMLButtonElement>('[aria-label="移除 补充.pdf"]')!.click()
+    await flush()
+    const removed = await submitAndReadKey()
+    expect(removed).not.toBe(added)
+    buttonWithText('更改目录').click()
+    await flush()
+    container.querySelector<HTMLInputElement>('[role="dialog"] input[type="checkbox"]')!.click()
+    await flush()
+    const folder = container.querySelector<HTMLInputElement>('#submission-new-folder-name')!
+    folder.value = '新资料'
+    folder.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    buttonWithText('确认目录').click()
+    await flush()
+    expect(await submitAndReadKey()).not.toBe(removed)
   })
 
   it('counts only added file size against the remaining quota when editing', async () => {

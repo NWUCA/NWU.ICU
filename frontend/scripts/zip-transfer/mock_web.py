@@ -23,6 +23,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.query != 'access=valid' or self.headers.get('X-NWU-Archive-Transfer') != '1':
             self.send_response(403)
+        elif url.path == '/api/resources/file/ordinary/':
+            self.send_response(200)
+            self.send_header('X-Accel-Redirect', '/_protected/resources/file.bin')
         else:
             self.send_response(200)
             args = urlencode({'mtime': 1700000000, 'disposition': DISPOSITION})

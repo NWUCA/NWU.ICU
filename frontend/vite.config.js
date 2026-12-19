@@ -27,7 +27,7 @@ const readGitCommit = (directory) => {
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
-  const backendApiUrl = env.VITE_BACKEND_API_URL || 'https://nwu.icu'
+  const backendApiUrl = env.VITE_BACKEND_API_URL?.trim() || 'http://127.0.0.1:8000'
   const frontendOverride = process.env.VITE_FRONTEND_COMMIT || env.VITE_FRONTEND_COMMIT
   const backendOverride = process.env.VITE_BACKEND_COMMIT || env.VITE_BACKEND_COMMIT
   const revision = frontendOverride || backendOverride || readGitCommit(fileURLToPath(new URL('..', import.meta.url))) || 'unknown'

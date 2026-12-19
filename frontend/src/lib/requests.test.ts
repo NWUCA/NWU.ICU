@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from './requests'
 import { registerCaptchaChallengeHandler } from './captchaChallenge'
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   registerCaptchaChallengeHandler(undefined)
   vi.unstubAllGlobals()
@@ -61,6 +62,76 @@ describe('bounded requests', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ status: 200, text: async () => '{}' }))
     await api.post({ url: '/api/assessment/review/', query: new FormData() as never })
     expect(timeout).toHaveBeenCalledWith(60_000)
+  })
+})
+
+describe('upload deadlines', () => {
+  const makeXHR = () => ({
+    open: vi.fn(), send: vi.fn(), setRequestHeader: vi.fn(), getResponseHeader: () => null,
+    timeout: 0, status: 201, responseText: '{"contents":{}}',
+    upload: { onprogress: (_event: { loaded: number }) => {}, onload: () => {} },
+    onload: () => {}, onloadend: () => {}, onabort: () => {},
+    abort: vi.fn(() => { xhr.onabort(); xhr.onloadend() }),
+  })
+  let xhr: ReturnType<typeof makeXHR>
+  const submit = (signal?: AbortSignal) => api.post({
+    url: '/api/upload/request/', query: new FormData(), onUploadProgress: vi.fn(), options: { signal },
+  })
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    document.cookie = 'csrftoken=test-token; path=/'
+    xhr = makeXHR()
+    vi.stubGlobal('XMLHttpRequest', vi.fn(function () { return xhr }))
+  })
+
+  it('allows slow transfers and server processing to each exceed one minute', async () => {
+    const pending = submit()
+    expect(xhr.timeout).toBe(0)
+    for (const loaded of [1, 2, 3]) {
+      vi.advanceTimersByTime(50_000)
+      xhr.upload.onprogress({ loaded })
+    }
+    xhr.upload.onload()
+    vi.advanceTimersByTime(90_000)
+    xhr.onload()
+    xhr.onloadend()
+    await expect(pending).resolves.toMatchObject({ status: 201 })
+    expect(xhr.abort).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('cancels a stalled edit even when the browser repeats progress events', async () => {
+    const pending = api.put({
+      url: '/api/upload/request/:requestId/', params: { requestId: 1 },
+      query: new FormData(), onUploadProgress: vi.fn(),
+    })
+    xhr.upload.onprogress({ loaded: 100 })
+    vi.advanceTimersByTime(59_000)
+    xhr.upload.onprogress({ loaded: 100 })
+    vi.advanceTimersByTime(1_000)
+    await expect(pending).rejects.toThrow('上传长时间没有进展')
+    expect(xhr.abort).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('bounds the server wait after the upload finishes', async () => {
+    const pending = submit()
+    xhr.upload.onload()
+    vi.advanceTimersByTime(300_000)
+    await expect(pending).rejects.toThrow('服务器处理超时')
+    expect(xhr.abort).toHaveBeenCalledOnce()
+  })
+
+  it('clears pending deadlines on cancellation and synchronous send failure', async () => {
+    const controller = new AbortController()
+    const pending = submit(controller.signal)
+    controller.abort()
+    await expect(pending).rejects.toThrow('上传已取消')
+    expect(vi.getTimerCount()).toBe(0)
+    xhr.send.mockImplementationOnce(() => { throw new Error('send failed') })
+    await expect(submit()).rejects.toThrow('send failed')
+    expect(vi.getTimerCount()).toBe(0)
   })
 })
 

@@ -10,6 +10,7 @@ from .images import compress_image_with_resize
 from .models import ResourceUploadFile, ResourceUploadRequest, UploadedFile
 from .resource_directories import normalize_directory_path
 from .resource_notifications import get_resource_public_url
+from .resource_paths import normalize_visible_path
 from .resource_workflow import resource_upload_files_expire_at
 
 
@@ -161,16 +162,28 @@ class ResourceUploadRequestSerializer(serializers.ModelSerializer):
         return expires_at.isoformat() if expires_at else None
 
 
+class ResourceUploadOwnerSerializer(ResourceUploadRequestSerializer):
+    client_request_id = serializers.UUIDField(
+        source='submission.client_request_id', read_only=True, allow_null=True
+    )
+
+    class Meta(ResourceUploadRequestSerializer.Meta):
+        fields = (*ResourceUploadRequestSerializer.Meta.fields, 'client_request_id')
+
+
 class ResourceUploadCreateSerializer(serializers.Serializer):
-    target_path = serializers.CharField(max_length=2048)
-    new_folder_name = serializers.CharField(max_length=255, required=False, allow_blank=True)
+    client_request_id = serializers.UUIDField(required=False)
+    target_path = serializers.CharField(max_length=2048, trim_whitespace=False)
+    new_folder_name = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, trim_whitespace=False
+    )
 
     def validate(self, attrs):
         try:
-            target_path = normalize_directory_path(attrs['target_path'])
+            target_path = normalize_visible_path(attrs['target_path'])
         except ValueError:
             raise serializers.ValidationError({'target_path': '目标路径必须是合法的绝对路径'})
-        new_folder_name = attrs.get('new_folder_name', '').strip()
+        new_folder_name = attrs.get('new_folder_name', '')
         if new_folder_name:
             if (
                 new_folder_name in {'.', '..'}
@@ -180,7 +193,7 @@ class ResourceUploadCreateSerializer(serializers.Serializer):
             ):
                 raise serializers.ValidationError({'new_folder_name': '文件夹名称不合法'})
             try:
-                target_path = normalize_directory_path(
+                target_path = normalize_visible_path(
                     ('/' if target_path == '/' else target_path + '/') + new_folder_name
                 )
             except ValueError:

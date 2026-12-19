@@ -159,6 +159,8 @@ docker logs --since 6h "$PROXY_CONTAINER" 2>/dev/null | python3 deploy/download_
 
 ### 资料下载验收
 
+记录 [`switch_core` 等待下载](production-runbook.md#等待在途下载结束)的起止时间。检查外层下载日志中跨越切换时刻的普通文件和 ZIP，逐条核对已发字节和后续续传区间。仅在确认旧网关正在暂停新下载时，将该窗口内带 `Retry-After: 15` 的暂停响应单独计数。仍需排查在途响应提前结束、恢复下载后持续出现的 503 和其他异常。不能仅凭没有 5xx 判定下载完成。
+
 使用已知内容且超过 1024 字节的小型测试资料。维护期间通过 `127.0.0.1:$GATEWAY_PORT` 验证本机 gateway，传入目标域名的 `Host` 和 `X-Forwarded-Proto: https`。公网恢复后复验主站。启用旧资料兼容时同时检查三个旧域名。
 
 | 项目 | 通过条件 |

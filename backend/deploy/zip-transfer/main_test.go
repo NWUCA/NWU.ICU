@@ -3,7 +3,10 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,12 +14,74 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
 const id = "ce24bc7a-dda2-455b-8930-92ec30b2c47b"
 const disposition = "attachment; filename*=utf-8''%E8%B5%84%E6%96%99.zip"
 const date = "Tue, 14 Nov 2023 22:13:20 GMT"
 const etag = `"` + id + `"`
+
+func TestTransferShutdown(t *testing.T) {
+	for _, timeout := range []bool{false, true} {
+		t.Run(map[bool]string{false: "finish", true: "timeout"}[timeout], func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			closing := make(chan struct{})
+			release := make(chan struct{})
+			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "6")
+				_, _ = w.Write([]byte("abc"))
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+					_, _ = w.Write([]byte("def"))
+				case <-r.Context().Done():
+				}
+			})}
+			server.RegisterOnShutdown(func() { close(closing) })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			defer server.Close()
+			grace := 5 * time.Second
+			if timeout {
+				grace = 50 * time.Millisecond
+			}
+			done := make(chan error, 1)
+			go func() { done <- serve(ctx, server, listener, grace) }()
+			client := http.Client{Timeout: 5 * time.Second}
+			response, err := client.Get("http://" + listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			cancel()
+			select {
+			case <-closing:
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown did not start")
+			}
+			if !timeout {
+				close(release)
+			}
+			body, readErr := io.ReadAll(response.Body)
+			select {
+			case err := <-done:
+				if timeout {
+					if !errors.Is(err, context.DeadlineExceeded) || readErr == nil {
+						t.Fatalf("expected bounded shutdown, got %v and %v", err, readErr)
+					}
+				} else if err != nil || readErr != nil || string(body) != "abcdef" {
+					t.Fatalf("interrupted transfer: %q, %v, %v", body, err, readErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown did not finish")
+			}
+		})
+	}
+}
 
 func query() string {
 	return "?" + url.Values{"mtime": {"1700000000"}, "disposition": {disposition}}.Encode()

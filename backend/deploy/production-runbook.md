@@ -205,7 +205,7 @@ bash deploy/prepare-site-bootstrap && source ../site-bootstrap.env || exit 1
 
 `create_super_user`、`create_init_avatar`、`createcachetable`、`init_school` 和
 `update_semester` 属于空数据库首次初始化或独立维护任务，已有生产库不要每次运行。
-尤其 `update_semester` 会按 ID 重写现有名称；确需修正业务数据时必须单独检查前后差异。
+`update_semester` 仅补齐缺失学期，保留历史 ID 和名称。需要修正既有名称时，单独核对已关联的课程和评价。
 首次初始化前检查管理员参数、默认头像文件、数据库缓存配置和预期学院/学期列表，
 逐项执行并验收，不把初始化串放回 web 启动命令。
 
@@ -214,11 +214,19 @@ bash deploy/prepare-site-bootstrap && source ../site-bootstrap.env || exit 1
 ```bash
 CUTOVER_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 export CUTOVER_STARTED_AT
-dc up -d --no-deps --no-build --pull never --wait --wait-timeout 120 zip-transfer
-dc up -d --no-deps --no-build --pull never --wait --wait-timeout 180 web gateway
+switch_core
 ```
 
-如果 web 已重建而 gateway 仍是旧容器，按[首次切换步骤](#首次启用资料下载网关)检查并平滑重载内层 Nginx，重新解析 web 地址。外层代理保持不变。
+### 等待在途下载结束
+
+第 6 节加载的 [`switch_core`](release-compose.sh) 在当前 gateway 容器内创建临时目录 `/run/nwuicu-drain-downloads`，让新增普通文件、ZIP 和续传请求暂时收到 503 和 `Retry-After: 15`。已开始的响应继续传输，页面和其他 API 仍可使用。旧版 gateway 没有这个开关时只检测连接，检查后仍可能出现新下载。首次升级选低流量时段，必须杜绝这个时间差时按第 7 节阻断入口再切换。
+
+[连接检查](wait-gateway-idle.sh)只统计内层网关 80 端口的连接数，涵盖普通文件、ZIP 和其他请求。约每秒检查一次，连续两次空闲才继续。其他长连接也会延迟切换。约 5 分钟仍未空闲、读取失败或网关身份变化时停止，保留旧服务，复核已执行的迁移和流量后重试。不要强行停掉传输服务。
+
+检查通过后依次启动 zip-transfer 和 web、gateway。新版本的 Go 服务收到终止信号后最多等待 5 分钟，内层 Nginx 使用 SIGQUIT 平滑退出，容器停止宽限期为 330 秒。复用 gateway 而 web 已重建时，脚本检查并平滑重载内层 Nginx，重新解析 web 地址。普通更新保持外层代理不变。
+
+脚本退出时会解除复用的旧网关上的暂停。发布终端异常中断时，先核对容器 ID、服务健康和是否仍有切换任务，确认需要恢复的就是该旧网关后，执行 `docker exec "$OLD_GATEWAY_ID" rmdir /run/nwuicu-drain-downloads` 并复查下载。网关重启也会清理该空目录。
+
 按[发布验收说明](release-validation.md)检查回环入口、静态资源与同源 API。维护期间运行
 `python3 deploy/verify_release.py core --loopback-only`，保持公网 503。在线更新运行
 `python3 deploy/verify_release.py core`，同时验证公网。通过后再切换后台进程。

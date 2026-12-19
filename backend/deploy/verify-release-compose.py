@@ -12,6 +12,29 @@ from release_docker import dc, docker, inspect_containers
 
 SERVICES = ('web', 'gateway', 'cron', 'resource-worker', 'archive-worker', 'zip-transfer')
 DATA_DIR = '/var/lib/postgresql/data'
+ARCHIVE_DIR = '/app/archive-cache'
+
+# Required container target -> (corresponding path on the existing web, read-only).
+# Older gateways did not mount resources and some releases had no zip-transfer.
+SHARED_BINDS = {path: (path, False) for path in ('/app/media', '/app/data', '/resource-storage')}
+STORAGE = {
+    'web': {
+        **SHARED_BINDS,
+        '/app/staticfiles': ('/app/staticfiles', False),
+        ARCHIVE_DIR: (ARCHIVE_DIR, False),
+    },
+    'cron': SHARED_BINDS,
+    'resource-worker': SHARED_BINDS,
+    'archive-worker': {
+        ARCHIVE_DIR: (ARCHIVE_DIR, False),
+        '/resource-storage': ('/resource-storage', True),
+    },
+    'zip-transfer': {ARCHIVE_DIR: (ARCHIVE_DIR, True)},
+    'gateway': {
+        '/srv/django-static': ('/app/staticfiles', True),
+        '/srv/resources': ('/resource-storage', True),
+    },
+}
 
 
 def require(condition, message):
@@ -75,6 +98,44 @@ def verify_services(config, local_build):
     )
 
 
+def verify_storage(config, web):
+    sources = {}
+    for path in STORAGE['web']:
+        mounts = [m for m in web['Mounts'] if m['Destination'] == path]
+        if path == ARCHIVE_DIR and not mounts:
+            # Releases predating ZIP downloads have no archive data to preserve.
+            require(
+                not dc('ps', '--all', '-q', 'archive-worker', 'zip-transfer'),
+                'Existing archive services have no matching web archive mount.',
+            )
+            sources[path] = config['volumes']['archive-cache']['name']
+        else:
+            require(
+                len(mounts) == 1
+                and mounts[0]['Type'] == ('volume' if path == ARCHIVE_DIR else 'bind')
+                and mounts[0]['RW'] is True,
+                f'Existing web: expected one writable persistent mount at {path}.',
+            )
+            sources[path] = mounts[0]['Name' if path == ARCHIVE_DIR else 'Source']
+        require(sources[path], f'No persistent storage source for {path}.')
+
+    for service, rules in STORAGE.items():
+        volumes = config['services'][service].get('volumes', [])
+        for target, (path, read_only) in rules.items():
+            mounts = [m for m in volumes if m['target'] == target]
+            require(
+                len(mounts) == 1
+                and mounts[0]['type'] == ('volume' if path == ARCHIVE_DIR else 'bind')
+                and mounts[0].get('read_only', False) is read_only,
+                f'{service}: check mount type and access mode at {target}.',
+            )
+            source = mounts[0]['source']
+            if path == ARCHIVE_DIR:
+                # Docker inspect reports the physical name, not the Compose key.
+                source = config['volumes'][source]['name']
+            require(source == sources[path], f'{service}: persistent storage differs at {target}.')
+
+
 def verify_database(config):
     # The old web may be stopped during maintenance. Its labels still identify the project.
     web_ids = dc('ps', '--all', '-q', 'web').splitlines()
@@ -86,6 +147,7 @@ def verify_database(config):
         and labels['com.docker.compose.service'] == 'web',
         'Existing web does not belong to the target project.',
     )
+    verify_storage(config, web)
     state = db['State']
     require(
         state['Status'] == 'running' and state.get('Health', {}).get('Status', 'healthy') == 'healthy',
@@ -142,7 +204,7 @@ def main():
     except (OSError, KeyError, ValueError, TypeError, AttributeError):
         print('Release preflight failed: missing or malformed inputs.', file=sys.stderr)
         return 1
-    print('Release images, Gunicorn command, ports, project and live database verified.')
+    print('Release images, Gunicorn command, ports, project, storage and live database verified.')
     return 0
 
 

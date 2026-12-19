@@ -464,7 +464,7 @@ class CourseTeacherSearchView(APIView):
                         'like': review.like_count,
                         'dislike': review.dislike_count,
                     },
-                    'semester': review.semester.name,
+                    'semester': str(review.semester),
                 }
                 for review in reviews['results']
             ]

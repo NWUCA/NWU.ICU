@@ -8,10 +8,17 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from rest_framework.test import APIClient, APITestCase
 
-from common.file.resource_directories import read_resource_directory_cache, write_resource_directory_cache
+from common.file.resource_directories import (
+    read_resource_directory_cache,
+    write_resource_directory_cache,
+)
 from management_panel.models import AdminPasskeyCredential, AdminPasskeyState
 from management_panel.resource_files import PRIVATE_DIRECTORY, version
-from management_panel.security import ELEVATED_CREDENTIAL_KEY, ELEVATED_REVISION_KEY, ELEVATED_UNTIL_KEY
+from management_panel.security import (
+    ELEVATED_CREDENTIAL_KEY,
+    ELEVATED_REVISION_KEY,
+    ELEVATED_UNTIL_KEY,
+)
 from scripts.export_resource_tree import build_resource_tree
 from test_project.common import create_user
 
@@ -27,18 +34,25 @@ class ResourceFileManagementTests(APITestCase):
         (self.root / '目标目录').mkdir()
         (self.root / '试卷 #1%.pdf').write_bytes(b'original')
         (self.root / 'readme.md').write_text('# 说明', encoding='utf-8')
-        self.override = override_settings(RESOURCE_STORAGE_ROOT=self.root,
-            RESOURCE_DIRECTORY_CACHE_FILE=Path(self.temp.name) / 'index.json')
+        self.override = override_settings(
+            RESOURCE_STORAGE_ROOT=self.root,
+            RESOURCE_DIRECTORY_CACHE_FILE=Path(self.temp.name) / 'index.json',
+        )
         self.override.enable()
         self.addCleanup(self.override.disable)
-        write_resource_directory_cache(['/', '/目标目录'], entries=build_resource_tree(self.root)['entries'])
+        write_resource_directory_cache(
+            ['/', '/目标目录'], entries=build_resource_tree(self.root)['entries']
+        )
         self.staff = create_user(username='file-admin', email='file-admin@example.com', is_staff=True)
         self.staff.user_permissions.add(Permission.objects.get(codename='manage_resource_files'))
         self.elevate()
 
     def elevate(self):
-        credential, _ = AdminPasskeyCredential.objects.get_or_create(user=self.staff,
-            credential_id=b'file-manager-test', defaults={'name': 'test', 'public_key': b'test-key'})
+        credential, _ = AdminPasskeyCredential.objects.get_or_create(
+            user=self.staff,
+            credential_id=b'file-manager-test',
+            defaults={'name': 'test', 'public_key': b'test-key'},
+        )
         state, _ = AdminPasskeyState.objects.get_or_create(user=self.staff)
         self.client.force_login(self.staff)
         session = self.client.session
@@ -74,8 +88,11 @@ class ResourceFileManagementTests(APITestCase):
     def test_post_requires_csrf_even_when_elevated(self):
         client = APIClient(enforce_csrf_checks=True)
         client.cookies = self.client.cookies
-        response = client.post(self.base + 'action/', {'action': 'delete', 'path': '/readme.md',
-            'version': version(self.root / 'readme.md')}, format='json')
+        response = client.post(
+            self.base + 'action/',
+            {'action': 'delete', 'path': '/readme.md', 'version': version(self.root / 'readme.md')},
+            format='json',
+        )
         self.assertEqual(response.status_code, 403)
         self.assertTrue((self.root / 'readme.md').exists())
 
@@ -86,35 +103,125 @@ class ResourceFileManagementTests(APITestCase):
         public = self.client.get('/api/resources/browse/').data['contents']
         self.assertNotIn('readme.md', [entry['name'] for entry in public['entries']])
 
+    def test_legacy_readme_folder_allows_cleanup_without_public_access(self):
+        path = '/旧资料/ReAdMe.md/课程'
+        folder = self.root / path.lstrip('/')
+        folder.mkdir(parents=True)
+        (folder / 'keep.pdf').write_bytes(b'notes')
+        (folder / 'discard.pdf').write_bytes(b'obsolete')
+        (folder / '.hidden').write_bytes(b'hidden')
+        listing = self.client.get(self.base, {'path': path}).data['contents']
+        self.assertEqual([entry['name'] for entry in listing['entries']], ['discard.pdf', 'keep.pdf'])
+        for source in (path, path + '/keep.pdf'):
+            self.assertEqual(
+                self.client.get('/api/resources/browse/', {'path': source}).status_code, 404
+            )
+
+        self.assertEqual(self.action('move', path + '/keep.pdf', destination='/目标目录').status_code, 200)
+        self.assertEqual((self.root / '目标目录' / 'keep.pdf').read_bytes(), b'notes')
+        self.assertIn('/目标目录/keep.pdf', self.cached_paths())
+        self.assertEqual(self.action('delete', path + '/discard.pdf').status_code, 200)
+        self.assertFalse((folder / 'discard.pdf').exists())
+        trash = self.client.get(self.base + 'trash/').data['contents']['entries']
+        self.assertEqual(self.action('restore', trash_id=trash[0]['id']).status_code, 400)
+        self.assertEqual(self.client.get(self.base + 'trash/').data['contents']['entries'], trash)
+
+    def test_legacy_readme_folder_rejects_new_destinations(self):
+        path = '/旧资料/README.md'
+        folder = self.root / path.lstrip('/')
+        (folder / '课程').mkdir(parents=True)
+        (folder / '课程' / 'old.pdf').write_bytes(b'old')
+        upload = self.client.post(
+            self.base + 'upload/',
+            {
+                'path': path,
+                'files': [SimpleUploadedFile('new.pdf', b'new')],
+            },
+            format='multipart',
+        )
+        self.assertEqual(upload.status_code, 400)
+        self.assertEqual(self.action('move', destination=path + '/课程').status_code, 400)
+        self.assertEqual(self.action('rename', path + '/课程/old.pdf', name='new.pdf').status_code, 400)
+        mkdir = self.client.post(
+            self.base + 'operations/',
+            {
+                'action': 'mkdir',
+                'path': path,
+                'name': '新建目录',
+            },
+            format='json',
+        )
+        self.assertEqual(mkdir.status_code, 400)
+        readme = self.client.post(
+            self.base + 'readme/',
+            {
+                'path': path + '/课程',
+                'version': '',
+                'content': '# 说明',
+            },
+            format='json',
+        )
+        self.assertEqual(readme.status_code, 400)
+        self.assertEqual(list(folder.iterdir()), [folder / '课程'])
+        self.assertEqual(list((folder / '课程').iterdir()), [folder / '课程' / 'old.pdf'])
+        self.assertEqual((self.root / '试卷 #1%.pdf').read_bytes(), b'original')
+
     def test_upload_publishes_complete_files_and_updates_index(self):
-        response = self.client.post(self.base + 'upload/', {'path': '/目标目录',
-            'files': [SimpleUploadedFile('讲义 #2%.pdf', b'new'), SimpleUploadedFile('empty.txt', b'')]}, format='multipart')
+        response = self.client.post(
+            self.base + 'upload/',
+            {
+                'path': '/目标目录',
+                'files': [
+                    SimpleUploadedFile('讲义 #2%.pdf', b'new'),
+                    SimpleUploadedFile('empty.txt', b''),
+                ],
+            },
+            format='multipart',
+        )
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual((self.root / '目标目录' / '讲义 #2%.pdf').read_bytes(), b'new')
         self.assertIn('/目标目录/讲义 #2%.pdf', self.cached_paths())
         self.assertEqual(list((self.root / PRIVATE_DIRECTORY).glob('upload-*')), [])
 
     def test_upload_never_overwrites_case_insensitive_collisions(self):
-        response = self.client.post(self.base + 'upload/', {'path': '/', 'files': [
-            SimpleUploadedFile('new.txt', b'new'), SimpleUploadedFile('README.MD', b'changed')]}, format='multipart')
+        response = self.client.post(
+            self.base + 'upload/',
+            {
+                'path': '/',
+                'files': [
+                    SimpleUploadedFile('new.txt', b'new'),
+                    SimpleUploadedFile('README.MD', b'changed'),
+                ],
+            },
+            format='multipart',
+        )
         self.assertEqual(response.status_code, 409)
         self.assertFalse((self.root / 'new.txt').exists())
         self.assertEqual((self.root / 'readme.md').read_text(encoding='utf-8'), '# 说明')
 
     def test_upload_rejects_limits_and_unsafe_destination(self):
         with patch('management_panel.resource_files.MAX_FILE_SIZE', 2):
-            response = self.client.post(self.base + 'upload/', {'path': '/',
-                'files': [SimpleUploadedFile('too-big.txt', b'123')]}, format='multipart')
+            response = self.client.post(
+                self.base + 'upload/',
+                {'path': '/', 'files': [SimpleUploadedFile('too-big.txt', b'123')]},
+                format='multipart',
+            )
             self.assertEqual(response.status_code, 400)
         for path in ['/../outside', '/目标目录/../../outside']:
-            response = self.client.post(self.base + 'upload/', {'path': path,
-                'files': [SimpleUploadedFile('test.txt', b'ok')]}, format='multipart')
+            response = self.client.post(
+                self.base + 'upload/',
+                {'path': path, 'files': [SimpleUploadedFile('test.txt', b'ok')]},
+                format='multipart',
+            )
             self.assertEqual(response.status_code, 400)
 
     def test_upload_rolls_back_on_index_write_failure(self):
         with patch('management_panel.resource_files.write_index', side_effect=OSError('disk full')):
-            response = self.client.post(self.base + 'upload/', {'path': '/',
-                'files': [SimpleUploadedFile('new.txt', b'new')]}, format='multipart')
+            response = self.client.post(
+                self.base + 'upload/',
+                {'path': '/', 'files': [SimpleUploadedFile('new.txt', b'new')]},
+                format='multipart',
+            )
         self.assertEqual(response.status_code, 503)
         self.assertFalse((self.root / 'new.txt').exists())
 
@@ -139,8 +246,13 @@ class ResourceFileManagementTests(APITestCase):
         trash = self.client.get(self.base + 'trash/').data['contents']['entries']
         self.assertEqual(len(trash), 1)
         self.assertEqual(trash[0]['path'], '/试卷 #1%.pdf')
-        self.assertFalse(any(PRIVATE_DIRECTORY in path for path in build_resource_tree(self.root)['paths']))
-        self.assertEqual(self.client.get('/api/resources/browse/', {'path': '/' + PRIVATE_DIRECTORY}).status_code, 404)
+        self.assertFalse(
+            any(PRIVATE_DIRECTORY in path for path in build_resource_tree(self.root)['paths'])
+        )
+        self.assertEqual(
+            self.client.get('/api/resources/browse/', {'path': '/' + PRIVATE_DIRECTORY}).status_code,
+            404,
+        )
         self.assertEqual(self.action('restore', trash_id=trash[0]['id']).status_code, 200)
         self.assertEqual((self.root / '试卷 #1%.pdf').read_bytes(), b'original')
         self.assertIn('/试卷 #1%.pdf', self.cached_paths())
