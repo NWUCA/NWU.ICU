@@ -1,5 +1,9 @@
 # 测试
 
+## 仓库检查
+
+在仓库根目录运行 `python scripts/check_privacy.py --all` 和 `python -B scripts/check_privacy_test.py`。两项都覆盖单仓路径。代码风格检查使用根目录的 [.pre-commit-config.yaml](../.pre-commit-config.yaml)，CI 使用 Python 3.11。使用本地 pre-commit 时也选用 Python 3.11，避免旧版 flake8 在更高版本的 Python 下无法启动。
+
 ## 前端
 
 在 `frontend/` 运行 `pnpm check`。首次使用或锁文件变更后先运行 `pnpm install --frozen-lockfile`。检查包括类型检查、ESLint、Vitest 和生产构建。
@@ -36,7 +40,7 @@ PINYIN_BACKEND=rust bash scripts/test.sh --deploy-checks
 PINYIN_BACKEND=python bash scripts/test.sh --deploy-checks
 ```
 
-[拼音测试](../test_project/test_assessment/test_pinyin.py)逐条对比 pypinyin 的单字与词组，检查混合文本高亮、按需加载、自动回退、资料排序和新建及编辑后的搜索结果。调整 pypinyin 版本时需一并检查 [生成脚本](../native/pinyin/make_tables.py) 的版本校验和 Rust 分词规则。CI 从 Docker 的 `pinyin-extension` 阶段导出同一扩展，强制使用 Rust 跑全套测试，再使用 Python 跑拼音专项测试。
+[拼音测试](../backend/test_project/test_assessment/test_pinyin.py)逐条对比 pypinyin 的单字与词组，检查混合文本高亮、按需加载、自动回退、资料排序和新建及编辑后的搜索结果。调整 pypinyin 版本时需一并检查 [生成脚本](../backend/native/pinyin/make_tables.py) 的版本校验和 Rust 分词规则。CI 从 Docker 的 `pinyin-extension` 阶段导出同一扩展，强制使用 Rust 跑全套测试，再使用 Python 跑拼音专项测试。
 
 ### 隔离与退出
 
