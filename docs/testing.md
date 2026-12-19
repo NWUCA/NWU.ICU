@@ -11,7 +11,7 @@ python -B scripts/verify_gateway_test.py
 python -B scripts/test_start_windows.py -v
 ```
 
-隐私检查读取 Git 索引，测试会验证旧目录和新目录里的本地数据即使强制暂存也会被拦截。网关测试模拟按摘要拉取镜像、核对标签和检查首页引用的脚本。Windows 启动测试在临时目录中模拟 Docker，验证挂载不匹配时会在写入配置前停止。这两组模拟测试都不会启动容器。
+隐私检查读取 Git 索引，测试会验证旧目录和新目录里的本地数据及嵌套 ZIP 即使强制暂存也会被拦截。网关测试模拟按摘要拉取镜像、核对标签和检查首页引用的脚本。Windows 启动测试在临时目录中模拟 Docker，覆盖原地升级、不同检出共用数据库、残留数据库卷和检查失败时保留原配置。这两组模拟测试都不会启动容器。
 
 代码风格检查使用根目录的 [.pre-commit-config.yaml](../.pre-commit-config.yaml)。使用本地 pre-commit 时也选用 Python 3.11，避免旧版 flake8 在更高版本的 Python 下无法启动。
 
@@ -41,6 +41,8 @@ bash scripts/test.sh
 ```
 
 脚本在同一个临时容器中依次运行 Django 系统检查、缺失迁移检查和 `pytest -q -rs`。可在命令后追加 pytest 参数，例如 `bash scripts/test.sh test_project/test_assessment`。发布前运行不带参数的完整检查。
+
+默认头像迁移可单独运行 `bash scripts/test.sh test_project/test_common/test_create_init_avatar.py`。用例使用临时媒体目录，检查空目录初始化、自定义模板、重复启动和缺失文件恢复。
 
 ### 拼音实现
 

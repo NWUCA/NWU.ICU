@@ -38,9 +38,8 @@ BACKEND_DATA_DIRS = {
     'logs',
 }
 DEFAULT_AVATARS = {
-    f'backend/media/{folder}/{name}.jpg'
-    for folder in ('default_file', 'uploads')
-    for name in ('annoymous_avatar', 'default_avatar')
+    'backend/media/uploads/annoymous_avatar.jpg',
+    'backend/media/uploads/default_avatar.jpg',
 }
 TOKEN = re.compile(
     r'(?<![\w-])(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[\w]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|'
@@ -122,7 +121,7 @@ def private_path(path):
         len(local) == 2 and local[0] == 'data' and local[1].startswith('resource_directories.json')
     ):
         return True
-    if relative.suffix == '.zip' and (backend or len(parts) == 1):
+    if relative.name.endswith('.zip') and not path.startswith('frontend/'):
         return True
     name = relative.name
     if str(relative) == 'backend/.env.test' or name == '.npmrc.example':

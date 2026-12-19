@@ -13,7 +13,9 @@ $existingEnv = Join-Path $backendRoot '.env'
 $frontendEnv = Join-Path $frontendRoot '.env.windows.local'
 
 function Assert-DevelopmentStorage {
-    # Git moves tracked code, but leaves local configuration and bind mounts at the old root.
+    param([string]$Candidate, [bool]$HasLocalConfig)
+
+    # Git leaves untracked data in the original checkout.
     $mounts = @{
         '/app/media' = 'media'
         '/app/data' = 'data'
@@ -22,53 +24,69 @@ function Assert-DevelopmentStorage {
     $legacy = @($mounts.Keys | Where-Object {
         Test-Path -LiteralPath (Join-Path $workspaceRoot $mounts[$_]) -PathType Container
     })
-    if (!$legacy.Count -and !(Test-Path -LiteralPath (Join-Path $workspaceRoot '.env')) -and
-        !(Test-Path -LiteralPath (Join-Path $workspaceRoot '.env.windows'))) {
-        return
-    }
-
-    $selected = if (Test-Path -LiteralPath $backendEnv -PathType Leaf) { $backendEnv } else { $existingEnv }
-    if (!(Test-Path -LiteralPath $selected -PathType Leaf)) {
+    $oldConfig = (Test-Path -LiteralPath (Join-Path $workspaceRoot '.env')) -or
+        (Test-Path -LiteralPath (Join-Path $workspaceRoot '.env.windows'))
+    if (($legacy.Count -or $oldConfig) -and !$HasLocalConfig) {
         throw 'Legacy backend files found. Configure backend/.env.windows or backend/.env before starting. See README.md.'
     }
     if ($ConfirmMigratedStorage) { return }
-    if (!$legacy.Count) {
-        Write-Warning 'Legacy configuration found. Verify the database and storage settings in the backend environment.'
-        return
-    }
 
-    # Let Compose resolve quoting, interpolation and shell overrides. Never print the resolved configuration.
+    # Resolve the same environment and project that up will use, including shell overrides.
+    # Keep credentials out of both the console and the Docker inspection results.
     $previousEnv = $env:ENV_FILE
+    $composeArgs = @('--env-file', $Candidate, '-f', (Join-Path $backendRoot 'docker-compose.yaml'))
     try {
-        $env:ENV_FILE = $selected
-        $compose = Join-Path $backendRoot 'docker-compose.yaml'
-        $config = docker compose --env-file $selected -f $compose config --format json
+        $env:ENV_FILE = $Candidate
+        $json = docker compose @composeArgs config --format json
         if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the development mounts. Check the backend environment.' }
-        $volumes = ($config | ConvertFrom-Json -AsHashtable).services.web.volumes
+        $config = $json | ConvertFrom-Json -AsHashtable
+        $containers = @(docker compose @composeArgs ps --all --quiet web)
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot verify existing development containers.' }
     }
     finally {
         $env:ENV_FILE = $previousEnv
     }
-    foreach ($target in $legacy) {
-        $expected = Join-Path $workspaceRoot $mounts[$target]
-        $mount = $volumes | Where-Object { $_.target -eq $target }
-        if ($mount.type -ne 'bind' -or !$mount.source -or
-            [System.IO.Path]::GetFullPath($mount.source).TrimEnd('\', '/') -ne $expected) {
+
+    $planned = @{}
+    foreach ($target in $mounts.Keys) {
+        $volume = $config.services.web.volumes | Where-Object { $_.target -eq $target }
+        if ($volume.type -ne 'bind' -or !$volume.source) {
+            throw "Cannot verify the development mount for $target."
+        }
+        $planned[$target] = [IO.Path]::GetFullPath($volume.source).TrimEnd('\', '/')
+        if ($target -in $legacy -and $planned[$target] -ne (Join-Path $workspaceRoot $mounts[$target])) {
             throw "Legacy storage found for $target. Reuse its absolute host path or verify the migration before using -ConfirmMigratedStorage. See README.md."
         }
     }
-}
 
-Assert-DevelopmentStorage
-
-if (-not (Test-Path -LiteralPath $backendEnv)) {
-    if (Test-Path -LiteralPath $existingEnv) {
-        Copy-Item -LiteralPath $existingEnv -Destination $backendEnv
-        Write-Host 'Created backend/.env.windows from the existing environment to preserve database credentials and mounts.'
+    # A new checkout may share an engine and database with a different checkout.
+    foreach ($id in $containers) {
+        $json = docker inspect --type container --format '{{json .Mounts}}' $id
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot verify existing development mounts.' }
+        $existing = $json | ConvertFrom-Json -AsHashtable
+        foreach ($target in $mounts.Keys) {
+            $actual = $existing | Where-Object { $_.Destination -eq $target }
+            $source = $actual.Source
+            if ($IsWindows -and $source -match '^/(?:run/desktop/mnt/host|host_mnt)/([a-z])/(.*)$') {
+                $source = "$($Matches[1]):\$($Matches[2])"
+            }
+            if ($actual.Type -ne 'bind' -or !$source -or
+                [IO.Path]::GetFullPath($source).TrimEnd('\', '/') -ne $planned[$target]) {
+                throw "Legacy container uses different storage for $target. Check the existing mounts before using -ConfirmMigratedStorage. See README.md."
+            }
+        }
     }
-    else {
-        Copy-Item -LiteralPath (Join-Path $backendRoot '.env.windows.example') -Destination $backendEnv
-        Write-Host 'Created backend/.env.windows from the safe local template.'
+    if (!$containers.Count) {
+        $database = $config.volumes.pgdata.name
+        if (!$database) { throw 'Cannot verify the development database volume.' }
+        $volumes = @(docker volume ls --quiet --filter "name=$database")
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot verify existing development volumes.' }
+        if ($database -cin $volumes) {
+            throw 'Legacy database volume found without a web container. Check storage before using -ConfirmMigratedStorage. See README.md.'
+        }
+    }
+    if ($oldConfig -and !$legacy.Count) {
+        Write-Warning 'Legacy configuration found. Verify the database and storage settings in the backend environment.'
     }
 }
 
@@ -113,20 +131,35 @@ function Set-EnvDefault {
     }
 }
 
-Set-EnvValue -Path $backendEnv -Name 'ENV_FILE' -Value '.env.windows'
-Set-EnvValue -Path $backendEnv -Name 'DEBUG' -Value 'True'
-Set-EnvValue -Path $backendEnv -Name 'DISABLE_FILE_UPLOAD_CHMOD' -Value 'True'
-Set-EnvValue -Path $backendEnv -Name 'SECURE_SSL_REDIRECT' -Value 'False'
-Set-EnvValue -Path $backendEnv -Name 'TRUST_X_FORWARDED_PROTO' -Value 'False'
-Set-EnvValue -Path $backendEnv -Name 'SECURE_HSTS_SECONDS' -Value '0'
-Set-EnvValue -Path $backendEnv -Name 'FRONTEND_URL' -Value 'http://localhost:5173'
-Set-EnvValue -Path $backendEnv -Name 'CSRF_TRUSTED_ORIGINS' -Value 'http://localhost:5173,http://127.0.0.1:5173'
-Set-EnvDefault -Path $backendEnv -Name 'DB_HOST' -Value 'db'
-Set-EnvDefault -Path $backendEnv -Name 'DB_PORT' -Value '5432'
-Set-EnvDefault -Path $backendEnv -Name 'MEDIA_STORAGE_HOST_PATH' -Value './media'
-Set-EnvDefault -Path $backendEnv -Name 'RESOURCE_INDEX_HOST_PATH' -Value './data'
-Set-EnvDefault -Path $backendEnv -Name 'RESOURCE_STORAGE_HOST_PATH' -Value './resource-storage'
-Set-EnvDefault -Path $backendEnv -Name 'RESOURCE_STORAGE_ROOT' -Value '/resource-storage'
+# Prepare the final values privately. Do not overwrite either checkout's configuration on failure.
+$selected = @($backendEnv, $existingEnv) | Where-Object {
+    Test-Path -LiteralPath $_ -PathType Leaf
+} | Select-Object -First 1
+$preview = (New-TemporaryFile).FullName
+try {
+    $source = if ($selected) { $selected } else { Join-Path $backendRoot '.env.windows.example' }
+    [IO.File]::WriteAllBytes($preview, [IO.File]::ReadAllBytes($source))
+    Set-EnvValue -Path $preview -Name 'ENV_FILE' -Value '.env.windows'
+    Set-EnvValue -Path $preview -Name 'DEBUG' -Value 'True'
+    Set-EnvValue -Path $preview -Name 'DISABLE_FILE_UPLOAD_CHMOD' -Value 'True'
+    Set-EnvValue -Path $preview -Name 'SECURE_SSL_REDIRECT' -Value 'False'
+    Set-EnvValue -Path $preview -Name 'TRUST_X_FORWARDED_PROTO' -Value 'False'
+    Set-EnvValue -Path $preview -Name 'SECURE_HSTS_SECONDS' -Value '0'
+    Set-EnvValue -Path $preview -Name 'FRONTEND_URL' -Value 'http://localhost:5173'
+    Set-EnvValue -Path $preview -Name 'CSRF_TRUSTED_ORIGINS' -Value 'http://localhost:5173,http://127.0.0.1:5173'
+    Set-EnvDefault -Path $preview -Name 'DB_HOST' -Value 'db'
+    Set-EnvDefault -Path $preview -Name 'DB_PORT' -Value '5432'
+    Set-EnvDefault -Path $preview -Name 'MEDIA_STORAGE_HOST_PATH' -Value './media'
+    Set-EnvDefault -Path $preview -Name 'RESOURCE_INDEX_HOST_PATH' -Value './data'
+    Set-EnvDefault -Path $preview -Name 'RESOURCE_STORAGE_HOST_PATH' -Value './resource-storage'
+    Set-EnvDefault -Path $preview -Name 'RESOURCE_STORAGE_ROOT' -Value '/resource-storage'
+
+    Assert-DevelopmentStorage -Candidate $preview -HasLocalConfig ([bool]$selected)
+    [IO.File]::WriteAllBytes($backendEnv, [IO.File]::ReadAllBytes($preview))
+}
+finally {
+    Remove-Item -LiteralPath $preview
+}
 
 if (-not (Test-Path -LiteralPath $frontendRoot)) {
     throw "Frontend directory not found at $frontendRoot"

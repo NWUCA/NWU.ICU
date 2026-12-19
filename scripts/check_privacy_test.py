@@ -172,6 +172,8 @@ class PrivacyCheckTests(unittest.TestCase):
                 'settings/production.py',
                 'settings/development.py',
                 'sql.zip',
+                'exports/weekly/db.zip',
+                'exports/weekly/db-copy.ZIP',
                 'id_rsa',
                 'id_ed25519_sk',
             )
@@ -184,15 +186,28 @@ class PrivacyCheckTests(unittest.TestCase):
             output = self.scan(mode, success=False)
             self.assertEqual(output.count('private filename'), len(blocked))
 
-    def test_only_the_four_backend_avatar_paths_are_allowed_under_media(self):
-        for folder in ('default_file', 'uploads'):
-            for name in ('annoymous_avatar.jpg', 'default_avatar.jpg'):
-                self.stage(f'backend/media/{folder}/{name}', '\0image')
+    def test_frontend_zip_fixtures_remain_trackable(self):
+        repo = SCRIPT.parents[1]
+        for path in ('.gitignore', 'frontend/.gitignore'):
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / path, self.root / path)
+        for name in ('frontend/example.zip', 'frontend/tests/fixtures/example.zip'):
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b'PK\0binary')
+            self.command('git', 'add', '--', name)
+        self.scan('--staged')
+        self.scan('--all')
+
+    def test_only_the_two_tracked_uploads_are_allowed_under_media(self):
+        for name in ('annoymous_avatar.jpg', 'default_avatar.jpg'):
+            self.stage(f'backend/media/uploads/{name}', '\0image')
+            self.stage(f'backend/common/default_avatars/{name}', '\0image')
         self.stage('frontend/src/media/logo.png', '\0image')
         self.stage('backend/deploy/nwuicu.crontab', '# schedule')
         self.scan('--all')
         self.stage('media/uploads/default_avatar.jpg', '\0image')
-        self.stage('backend/media/default_file/other.jpg', '\0image')
+        self.stage('backend/media/default_file/default_avatar.jpg', '\0image')
         output = self.scan('--all', success=False)
         self.assertEqual(output.count('private filename'), 2)
 

@@ -50,7 +50,8 @@ docker-compose.server.yml
 /data/resource_directories.json.*.tmp
 /settings/production.py
 /settings/development.py
-/*.zip
+*.[zZ][iI][pP]
+!/frontend/**/*.[zZ][iI][pP]
 /native/pinyin/target/
 /native/pinyin/tables/
 *.so
