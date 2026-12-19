@@ -15,13 +15,13 @@
 
       <!-- Action Buttons -->
       <div class="flex space-x-4 justify-center">
-        <button 
+        <button
           @click="copyLink"
           class="btn-secondary px-6 py-3"
         >
           Copy link
         </button>
-        <button 
+        <button
           @click="downloadFile"
           class="btn-primary px-6 py-3"
         >

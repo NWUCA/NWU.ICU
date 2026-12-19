@@ -206,7 +206,7 @@ const handleCancel = () => {
   margin-top: 0.5rem;
   margin-bottom: 0.5rem;
 }
-/* 
+/*
 .viewer > * > .ProseMirror-selectednode {
   outline: none !important;
 } */

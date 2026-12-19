@@ -149,7 +149,7 @@ enum OrderBy {
   Popular = 'popular',
 }
 
-const CourseType = APICourseListQuery.shape.course_type.enum 
+const CourseType = APICourseListQuery.shape.course_type.enum
 
 const courses = ref<APICourseList['response']['results']>([])
 const courseType = computed(() => {

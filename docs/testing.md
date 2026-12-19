@@ -2,7 +2,18 @@
 
 ## 仓库检查
 
-在仓库根目录运行 `python scripts/check_privacy.py --all` 和 `python -B scripts/check_privacy_test.py`。两项都覆盖单仓路径。代码风格检查使用根目录的 [.pre-commit-config.yaml](../.pre-commit-config.yaml)，CI 使用 Python 3.11。使用本地 pre-commit 时也选用 Python 3.11，避免旧版 flake8 在更高版本的 Python 下无法启动。
+在仓库根目录使用 Python 3.11 运行以下检查。最后一项需要 PowerShell 7。
+
+```sh
+python -B scripts/check_privacy.py --all
+python -B scripts/check_privacy_test.py
+python -B scripts/verify_gateway_test.py
+python -B scripts/test_start_windows.py -v
+```
+
+隐私检查读取 Git 索引，测试会验证旧目录和新目录里的本地数据即使强制暂存也会被拦截。网关测试模拟按摘要拉取镜像、核对标签和检查首页引用的脚本。Windows 启动测试在临时目录中模拟 Docker，验证挂载不匹配时会在写入配置前停止。这两组模拟测试都不会启动容器。
+
+代码风格检查使用根目录的 [.pre-commit-config.yaml](../.pre-commit-config.yaml)。使用本地 pre-commit 时也选用 Python 3.11，避免旧版 flake8 在更高版本的 Python 下无法启动。
 
 ## 前端
 

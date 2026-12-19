@@ -92,7 +92,7 @@ const message = useShadcnToast()
 const user = useUser()
 const router = useRouter()
 type FormData = z.infer<typeof APIUserResetPasswordQuery>
-type PasswordField = keyof FormData
+type FieldName = keyof FormData
 
 const fields = [
   { name: 'old_password', label: '当前密码', autocomplete: 'current-password' },
@@ -122,14 +122,14 @@ const validateForm = () => {
   const result = APIUserResetPasswordQuery.safeParse(formData.value)
   if (!result.success) {
     for (const error of result.error.issues) {
-      const field = error.path[0] as PasswordField
+      const field = error.path[0] as FieldName
       if (field in errors.value && !errors.value[field]) errors.value[field] = error.message
     }
   }
   return result.success && !Object.values(errors.value).some(Boolean) ? result.data : null
 }
 
-const passwordErrorFields: Record<string, PasswordField> = {
+const passwordErrorFields: Record<string, FieldName> = {
   password_old_not_true: 'old_password',
   password_re_not_consistent: 'confirm_password',
   password_re_equal_old: 'new_password',

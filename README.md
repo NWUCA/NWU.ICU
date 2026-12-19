@@ -19,8 +19,26 @@ NWU.ICU 是面向西北大学师生的课程评价与资料分享网站。本仓
 克隆一次即可同时修改前后端。前端的依赖和锁文件在 `frontend/`，Django、uv 锁文件和 Compose 在 `backend/`。两个目录各自保留独立的 Docker 构建上下文。
 
 1. 在仓库根目录按[隐私检查说明](docs/privacy-check.md)安装提交钩子。
-2. 在 `backend/` 按[开发环境说明](backend/deploy/README.md#开发环境)配置本机环境文件和存储挂载，用 Docker Compose 启动后端。已有开发数据时先核对项目名、数据库卷及媒体和资料目录，默认开发项目仍为 `nwuicu`。
+2. 已有开发环境时，先按[复用旧开发数据](#复用旧开发数据)核对挂载。新环境在 `backend/` 按[开发环境说明](backend/deploy/README.md#开发环境)配置本机环境文件和存储挂载，用 Docker Compose 启动后端。
 3. 在 `frontend/` 按[前端说明](frontend/README.md)配置本地 API 地址，执行 `pnpm install --frozen-lockfile` 和 `pnpm dev`。
+
+### 复用旧开发数据
+
+原地升级只会移动 Git 跟踪的文件。旧的 `.env`、`.env.windows` 和上传数据仍留在原目录。新检出也可能连接到同一个 Docker 引擎上的旧开发栈。项目名默认仍为 `nwuicu`，数据库卷可以沿用，但相对挂载路径现在从 `backend/` 解析。直接启动可能让旧数据库指向空目录。
+
+1. 启动前，在原 Docker 引擎上通过 `docker compose ps -a` 和 `docker inspect` 核对项目名、数据库卷、开发端口和原容器的挂载来源。保留现有卷和文件，避免从新旧两个检出同时管理同一项目。
+2. 将原配置复制到新检出的 `backend/.env`，Windows 启动脚本优先使用 `backend/.env.windows`。保留原数据库凭据和项目名。将下表中的变量逐项填为 Docker 主机可见的**原目录绝对路径**，不要直接沿用旧的相对值。WSL 和 Windows 使用各自的路径格式。
+
+   | 变量 | 对照原容器挂载目标 |
+   | --- | --- |
+   | `MEDIA_STORAGE_HOST_PATH` | `/app/media`（头像、投稿原件） |
+   | `RESOURCE_INDEX_HOST_PATH` | `/app/data`（资料索引） |
+   | `RESOURCE_STORAGE_HOST_PATH` | `/resource-storage`（已发布资料） |
+
+3. 如需迁移文件，先备份数据库和文件，暂停写入并确认后台任务已排空。复制到独立目录，保留隐藏文件、权限和原件，核对内容及读写权限后再更新路径。不要删除旧文件、卷或重建数据库。
+4. 在 `backend/` 用相同的环境文件和项目参数运行 `docker compose config`，私下核对实际挂载与数据库卷。输出含敏感配置，不要公开。确认无误后启动并检查旧头像、投稿附件、资料搜索和下载。
+
+`scripts/start-windows.ps1` 从 `backend/` 运行时会检查当前仓库根目录的旧配置和存储。检测到旧目录与实际挂载不一致时，会在写入配置和启动服务前停止。只有在确认数据已迁移或已核实其他挂载来源后，才可传入 `-ConfirmMigratedStorage`。脚本无法检测其他检出中的文件。WSL 直接运行 Compose 时也需手动核对。
 
 ## 服务器部署
 

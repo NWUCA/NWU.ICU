@@ -31,6 +31,33 @@ class RegistryComposeTests(unittest.TestCase):
                 self.assertEqual(set(service['networks']), {'app-network', 'archive-transfer'})
         self.assertIn('app-network', config['services']['web']['networks'])
 
+    def test_database_requires_a_nonempty_password_and_preserves_its_value(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = Path(directory) / 'compose.env'
+            env = {**os.environ, 'ENV_FILE': str(env_file)}
+            env.pop('DB_PASSWORD', None)
+            settings = (ROOT / '.env.production.example').read_text().splitlines()
+            defaults = ''.join(line + '\n' for line in settings if not line.startswith('DB_PASSWORD='))
+            command = [
+                'docker',
+                'compose',
+                '--env-file',
+                str(env_file),
+                '-f',
+                str(ROOT / 'docker-compose.production.yaml'),
+            ]
+            for assignment in ('', 'DB_PASSWORD=\n'):
+                with self.subTest(assignment=assignment):
+                    env_file.write_text(defaults + assignment)
+                    result = subprocess.run(
+                        command + ['config', '--quiet'], env=env, capture_output=True, text=True
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('DB_PASSWORD', result.stderr)
+            env_file.write_text(defaults + 'DB_PASSWORD=test=value==\n')
+            db = self.config(command, env)['services']['db']['environment']
+            self.assertEqual(db['POSTGRES_PASSWORD'], 'test=value==')
+
     def test_registry_override_removes_build_and_preserves_persistent_services(self):
         with tempfile.TemporaryDirectory() as directory:
             env_file = Path(directory) / 'compose.env'

@@ -25,7 +25,7 @@
               <Folder v-if="item.is_dir" class="w-5 h-5 text-yellow-500" />
               <File v-else class="w-5 h-5 text-blue-700" />
             </div>
-            <router-link 
+            <router-link
               :to="handleLink(item)"
               class="text-blue-700 hover:underline">
               {{ item.name }}
@@ -99,15 +99,15 @@ function sortBy(column: string) {
 
 const sortedContent = computed(() => {
   if (!props.data.content) return [];
-  
+
   // Always put directories first
   const dirs = props.data.content.filter(item => item.is_dir);
   const files = props.data.content.filter(item => !item.is_dir);
-  
+
   // Sort each array separately
   const sortFn = (a: DirList['data']['content'][number], b: DirList['data']['content'][number]) => {
     let comparison = 0;
-    
+
     if (sortColumn.value === 'name') {
       comparison = a.name.localeCompare(b.name);
     } else if (sortColumn.value === 'size') {
@@ -115,10 +115,10 @@ const sortedContent = computed(() => {
     } else if (sortColumn.value === 'modified') {
       comparison = new Date(a.modified).getTime() - new Date(b.modified).getTime();
     }
-    
+
     return sortDirection.value === 'asc' ? comparison : -comparison;
   };
-  
+
   return [...dirs.sort(sortFn), ...files.sort(sortFn)];
 });
 </script>

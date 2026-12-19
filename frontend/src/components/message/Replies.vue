@@ -162,5 +162,3 @@ const handlePageChange = (page: number) => {
 
 watch(currentPage, page => { void fetchReplies(page) }, { immediate: true })
 </script>
-
-

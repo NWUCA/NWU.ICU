@@ -140,6 +140,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      image: ${{ steps.release.outputs.repository }}@${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -174,17 +176,39 @@ jobs:
             BACKEND_IMAGE=${{ needs.backend.outputs.image }}
           cache-from: type=gha,scope=gateway
           cache-to: type=gha,mode=max,scope=gateway
+
+  verify:
+    name: Verify published gateway and record the release
+    needs: [backend, gateway]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    env:
+      BACKEND_IMAGE: ${{ needs.backend.outputs.image }}
+      GATEWAY_IMAGE: ${{ needs.gateway.outputs.image }}
+      UPLOAD_UID: ${{ needs.backend.outputs.upload_uid }}
+      UPLOAD_GID: ${{ needs.backend.outputs.upload_gid }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check the pinned gateway, backend pairing, file reader and frontend bundle
+        run: python3 scripts/verify_gateway.py
       - name: Record the release pair
-        env:
-          BACKEND_IMAGE: ${{ needs.backend.outputs.image }}
-          GATEWAY_REPOSITORY: ${{ steps.release.outputs.repository }}
-          GATEWAY_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          [[ "$GATEWAY_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           {
             echo '### Images ready for server pull'
             printf '\nCommit: `%s`\n' "$GITHUB_SHA"
             printf '\nBackend: `%s`\n' "$BACKEND_IMAGE"
-            printf '\nGateway: `%s@%s`\n' "$GATEWAY_REPOSITORY" "$GATEWAY_DIGEST"
+            printf '\nGateway: `%s`\n' "$GATEWAY_IMAGE"
             echo 'No production deployment was performed.'
           } >> "$GITHUB_STEP_SUMMARY"

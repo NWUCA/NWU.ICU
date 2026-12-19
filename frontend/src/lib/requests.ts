@@ -92,7 +92,7 @@ async function request<T extends APIBase>({
     }
     else if (query instanceof FormData || query instanceof File) {
       delete (mergedOptions.headers as Record<string, string>)['Content-Type']
-      
+
       // Use XHR for upload progress tracking
       if (onUploadProgress) {
         // Temporarily use XHR, as fetch currently doesn't support upload progress
@@ -101,18 +101,18 @@ async function request<T extends APIBase>({
           xhr.open(method, fullUrl)
           xhr.withCredentials = mergedOptions.credentials === 'include'
           xhr.timeout = UPLOAD_TIMEOUT_MS
-          
+
           // Copy headers from mergedOptions
           Object.entries(mergedOptions.headers || {}).forEach(([key, value]) => {
             xhr.setRequestHeader(key, value as string)
           })
-          
+
           // Track upload progress
           xhr.upload.onprogress = event => onUploadProgress({
             loaded: event.loaded,
             total: event.lengthComputable ? event.total : undefined
           })
-          
+
           // Handle response
           xhr.onload = () => {
             const result = parseResponseBody<T>(xhr.responseText, xhr.statusText)
@@ -124,7 +124,7 @@ async function request<T extends APIBase>({
               retryAfter: parseRetryAfter(xhr.getResponseHeader('Retry-After')),
             })
           }
-          
+
           xhr.onerror = () => reject(new Error('网络连接中断'))
           xhr.onabort = () => reject(new Error('上传已取消'))
           xhr.ontimeout = () => reject(new Error('服务器处理超时'))
@@ -135,7 +135,7 @@ async function request<T extends APIBase>({
           xhr.send(query)
         })
       }
-      
+
       mergedOptions.body = query
     } else {
       mergedOptions.body = JSON.stringify(query)

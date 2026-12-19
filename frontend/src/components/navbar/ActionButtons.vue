@@ -20,8 +20,8 @@
       title="通知"
     >
       <Mail class="h-5 w-5" />
-      <span 
-        v-if="unreadCount && unreadCount.total > 0" 
+      <span
+        v-if="unreadCount && unreadCount.total > 0"
         class="absolute -top-1 -right-1 bg-red-500 text-white text-xs rounded-full min-w-[18px] h-[18px] flex items-center justify-center px-1"
       >
         {{ unreadCount.total > 99 ? '99+' : unreadCount.total }}

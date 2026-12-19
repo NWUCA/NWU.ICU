@@ -21,7 +21,7 @@ GHCR，服务器主动拉取。配置及固定提交发布步骤见 [镜像发�
 4. `STATIC_STORAGE_HOST_PATH` 只读挂载到 `/srv/django-static`；
 5. gateway 通过只读挂载 `/srv/resources` 发送 Django 已授权的普通资料，`/media/` 固定返回 404。
 
-每次发布在 GitHub Actions 手动运行一次 [release.yml](../../.github/workflows/release.yml)，从同一提交构建后端和 gateway。静态文件随镜像发布，工作流不自动部署。
+使用预构建镜像时，在 GitHub Actions 手动运行 [release.yml](../../.github/workflows/release.yml)，从同一提交构建后端和 gateway。工作流按摘要拉取最终 gateway，核对来源、提交号、配套后端摘要和前端产物版本。全部通过后才在 Summary 中列出两个镜像的固定引用。部署仍由服务器执行。
 gateway 构建时将完整的 `RELEASE_COMMIT` 同时注入 `FRONTEND_COMMIT` 和 `BACKEND_COMMIT`。两个仓库 URL 也保持一致，页脚合并显示一个链接，指向该提交的 GitHub 页面。
 下文服务器本地构建是备用流程，默认镜像拉取流程不创建构建用 Swap。
 
@@ -86,13 +86,13 @@ volumes:
 
 使用预构建镜像时，按[镜像发布说明第 3 节](registry-images.md#3-服务器拉取并固定镜像)拉取配套摘要、创建覆盖文件并加载目标版本。首次运行一次性容器前执行[发布前检查](registry-images.md#加载目标版本和发布前检查)，确认六个服务的镜像与清单一致，且现有项目、数据库、持久卷、启动命令和端口正确。检查失败就停止发布。重新登录时从目标版本重新加载并复查。
 
-### 可选的服务器构建
+### 本地构建的配置加载与预检
 
-只有在使用保留 `build` 的本地构建覆盖文件时才执行以下命令。将 `BACKEND_IMAGE` 和 `GATEWAY_IMAGE` 设置为第 5 节覆盖文件中的实际版本标签，保留本次完整的提交号。内存有限时串行构建，资源不足时改用预构建镜像。
+服务器本地构建使用第 5 节保留 `build` 的覆盖文件，无需 `release-images.env`。首次构建时沿用第 4 节的变量。重新登录时，在新 Bash 会话中恢复本次发布的 `RELEASE`、`RELEASE_COMMIT`、`ENV_FILE` 和 `DB_CONTAINER`。两种情况下都将 `BACKEND_IMAGE` 和 `GATEWAY_IMAGE` 设为该覆盖文件中的两个固定本地标签。
 
 ```bash
 set -euo pipefail
-cd "$RELEASE/backend"
+cd "${RELEASE:?请指定本次发布目录}/backend"
 export BACKEND_COMMIT="${RELEASE_COMMIT:?请指定完整发布提交号}" FRONTEND_COMMIT="$RELEASE_COMMIT"
 export ENV_FILE="${ENV_FILE:?请指定生产配置文件}"
 export DB_CONTAINER="${DB_CONTAINER:?请指定已核对的数据库容器}"
@@ -100,13 +100,22 @@ export BACKEND_IMAGE="${BACKEND_IMAGE:?请指定本地后端标签}"
 export GATEWAY_IMAGE="${GATEWAY_IMAGE:?请指定本地网关标签}"
 source deploy/release-compose.sh --local-build
 python3 deploy/verify-release-compose.py --local-build
+```
+
+脚本会加载已有的 `site-bootstrap.env`，并定义 `dc` 和 `old_dc`。**已经构建过镜像的发布无需再运行下方构建命令**。重新登录后核对本地镜像 ID 与发布记录是否一致。若已开始切换，恢复原来的 `CUTOVER_STARTED_AT`，再从中断步骤继续或按[第 12 节](#12-回滚边界)回退。不要重跑已完成的迁移。
+
+### 可选的服务器构建
+
+仅在本次发布尚未构建镜像时，完成上述预检后在同一终端串行构建。资源不足时改用预构建镜像。
+
+```bash
 export COMPOSE_PARALLEL_LIMIT=1
 dc build web
 dc build --build-arg FRONTEND_COMMIT="$FRONTEND_COMMIT" \
   --build-arg BACKEND_COMMIT="$BACKEND_COMMIT" gateway
 ```
 
-所有后端服务使用同一个后端镜像。核对覆盖文件中的镜像标签、端口和存储后再继续。构建失败时保持旧服务运行。
+所有后端服务使用同一个后端镜像。用 `docker image inspect --format '{{.Id}}' "$BACKEND_IMAGE" "$GATEWAY_IMAGE"` 记录两个镜像的 ID，核对覆盖文件中的镜像标签、端口和存储后再继续。构建失败时保持旧服务运行。
 
 ## 7. 更新前备份与维护
 
@@ -423,8 +432,18 @@ dc up -d --no-deps --no-build --pull never cron
 发布前记录旧/新提交与镜像、快照目录、实际待执行迁移、旧代码兼容性、数据转换影响，
 以及每个失败阶段的恢复方案。不能仅凭执行过 `migrate` 命令就决定恢复整库；该命令可能无事可做。
 
-应用回退前按第 7 节核对 `old_dc` 的目标版本、配置、站点摘要和实际容器。重新登录后可从
-[目标版本加载步骤](registry-images.md#加载目标版本和发布前检查)恢复新版环境，再指定 `OLD` 和对应的 `OLD_ENV_FILE`。回滚到分仓版或没有加载脚本的旧版时，
+重新登录后，先在新 Bash 会话中按**本次发布**的镜像来源恢复新版环境。
+
+- 从镜像仓库拉取的版本按[清单加载与预检](registry-images.md#加载目标版本和发布前检查)操作，复用已有的 `release-images.env`。
+- 服务器本地构建的版本仅执行[本地构建的配置加载与预检](#本地构建的配置加载与预检)。加载脚本和预检命令都要指定 `--local-build`，无需重新构建。
+
+然后将 `OLD` 设为已核对的旧发布根目录。配置有变化时，将 `OLD_ENV_FILE` 指向变更前的私有配置副本。按第 7 节核对旧项目、容器、挂载、站点摘要及镜像，确认数据库兼容后再决定是否切换。
+
+```bash
+old_dc config --quiet
+old_dc ps -a
+```
+
 在新版已加载的 Shell 中通过 `old_dc` 操作，按旧版实际服务清单检查。分仓版继续使用原镜像、原包名和各自的提交号，不使用单仓拉取脚本重配旧清单。若两个版本共用 Django
 静态目录，确认旧应用所需的静态文件仍兼容；有变化时按旧版的静态快照或构建产物同步恢复。
 

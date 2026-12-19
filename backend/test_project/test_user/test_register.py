@@ -1,7 +1,8 @@
+from unittest.mock import patch
+
 from django.conf import settings
 from django.test import override_settings
 from django.urls import reverse
-from unittest.mock import patch
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -18,18 +19,22 @@ class RegisterTests(APITestCase):
             "password": "testPassword1",
             "email": "asd@exapmple.com",
             "captcha_key": "2b4c32b83a911018fdda8b5ce0ebf8ae3f7a81fd",
-            "captcha_value": "PASSED"
+            "captcha_value": "PASSED",
         }
         self.url = reverse('api:register')
         self.dup_username_url = reverse('api:username')
 
     def test_user_name_duplicate_when_dup(self):
         self.client.post(self.url, self.register_data, format='json')
-        response = self.client.post(self.dup_username_url, {"username": self.register_data['username']}, format='json')
+        response = self.client.post(
+            self.dup_username_url, {"username": self.register_data['username']}, format='json'
+        )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_user_name_duplicate_when_not_dup(self):
-        response = self.client.post(self.dup_username_url, {"username": self.register_data['username']}, format='json')
+        response = self.client.post(
+            self.dup_username_url, {"username": self.register_data['username']}, format='json'
+        )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
     @override_settings(DEBUG=False, DATA_UPLOAD_MAX_MEMORY_SIZE=128)
@@ -67,8 +72,7 @@ class RegisterTests(APITestCase):
         register_data_copy["email"] = "test@" + settings.UNIVERSITY_MAIL_SUFFIX
         response = self.client.post(self.url, register_data_copy, format='json')
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn(f"invalid_college_email",
-                      response.data['errors'][0]['err_code'])
+        self.assertIn("invalid_college_email", response.data['errors'][0]['err_code'])
 
     def test_create_account_with_correct_info(self):
         with patch('user.views.notify_user_registered') as notify:
@@ -117,7 +121,7 @@ class ActiveTests(APITestCase):
             "password": "testPassword1",
             "email": "asd@exapmple.com",
             "captcha_key": "2b4c32b83a911018fdda8b5ce0ebf8ae3f7a81fd",
-            "captcha_value": "PASSED"
+            "captcha_value": "PASSED",
         }
         self.url = reverse('api:register')
         self.activation_url = reverse('api:register-activate')
@@ -129,9 +133,11 @@ class ActiveTests(APITestCase):
         return response.data['contents']['token']
 
     def test_wrong_token(self):
+        token = self.create_account_with_correct_info()
+        invalid_token = token[:-1] + ('0' if token[-1] != '0' else '1')
         response = self.client.post(
             self.activation_url,
-            {'token': 'cddi53-499d34fb09b1d8004411c6215f34a8a4'},
+            {'token': invalid_token},
             format='json',
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
@@ -153,9 +159,7 @@ class ActiveTests(APITestCase):
             email=user.email,
         )
 
-        response = self.client.post(
-            self.activation_url, {'token': token}, format='json'
-        )
+        response = self.client.post(self.activation_url, {'token': token}, format='json')
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         user.refresh_from_db()
@@ -174,9 +178,7 @@ class ActiveTests(APITestCase):
             email=user.college_email,
         )
 
-        response = self.client.post(
-            self.activation_url, {'token': token}, format='json'
-        )
+        response = self.client.post(self.activation_url, {'token': token}, format='json')
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         user.refresh_from_db()

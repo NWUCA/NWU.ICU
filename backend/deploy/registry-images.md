@@ -1,6 +1,6 @@
 # GitHub 构建镜像，服务器主动拉取
 
-GitHub Actions 从同一提交构建后端和 gateway 两个 Linux 镜像。发布工作流只推送镜像。服务器按固定摘要拉取后单独执行迁移和服务切换，CI 无需服务器 SSH 密钥。
+GitHub Actions 从同一提交构建、推送并核验后端和 gateway 两个 Linux 镜像。服务器按固定摘要拉取后单独执行迁移和服务切换，CI 无需服务器 SSH 密钥。
 
 ## 1. 首次配置 GitHub
 
@@ -17,7 +17,8 @@ GitHub Actions 从同一提交构建后端和 gateway 两个 Linux 镜像。发�
 
 1. 在 Actions 打开 [Publish release images](../../.github/workflows/release.yml)，选择 **Run workflow**，选定包含单仓工作流的分支或标签。无需另填后端提交号。
 2. 工作流对选定提交复用上述检查。通过后发布后端镜像，按摘要拉取并核对来源、提交号和 UID/GID，再执行 gateway 联调并发布 gateway 镜像。
-3. 确认整次运行成功，保存 Summary 中的提交号和两个完整镜像引用。将该提交号设为 `RELEASE_COMMIT`，带 `@sha256:` 的 gateway 引用设为 `GATEWAY_REF`。即使后端镜像已推送，gateway 失败也不得部署。
+3. 工作流按推送返回的摘要拉取最终 gateway 镜像。[核验脚本](../../scripts/verify_gateway.py)检查来源仓库、前后端完整提交号、配套后端镜像摘要和 Nginx 读取文件所用的 UID/GID。它还会读取镜像内首页引用的 JavaScript，确认其中包含本次完整提交号。全部通过后才在 Summary 中输出一对固定镜像引用。
+4. 确认整次运行成功，保存 Summary 中的提交号和两个完整镜像引用。将该提交号设为 `RELEASE_COMMIT`，带 `@sha256:` 的 gateway 引用设为 `GATEWAY_REF`。即使镜像已推送，核验失败也不得部署。
 
 下表中的 `<sha>` 均为同一个 40 位小写提交号。保留原有标签格式，两个包各有独立摘要。
 
@@ -62,6 +63,8 @@ cp deploy/docker-compose.server.registry.example.yaml ../docker-compose.server.y
 `web` 直接启动 Gunicorn，初始化和迁移由发布前的一次性容器执行，避免每次重启重复执行。
 
 ### 加载目标版本和发布前检查
+
+本节适用于已拉取镜像并保存 `release-images.env` 的发布。服务器本地构建后重新登录或准备回滚时，改按[本地构建的配置加载与预检](production-runbook.md#本地构建的配置加载与预检)恢复本地标签和提交号，无需重新构建。
 
 核对现有项目、正在使用的 PostgreSQL 容器和挂载。设置 `DB_CONTAINER` 为该容器的名称或 ID。
 完成覆盖文件合并后，在首次执行 `dc run` 前运行以下命令。重新登录时在新 Bash 中设置目标

@@ -238,10 +238,10 @@ const fetchOldMessage = async () => {
       const oldScrollTop = messageContainer.value?.scrollTop || 0
       const newMessages = resp.content.results
       hasMoreMessages.value = resp.content.has_more
-      
+
       if (newMessages.length > 0) {
         mergeMessages(newMessages)
-        
+
         await nextTick()
         if (isCurrent(context) && messageContainer.value) {
           const newScrollHeight = messageContainer.value.scrollHeight
@@ -260,7 +260,7 @@ const fetchOldMessage = async () => {
 
 const loadOnScroll = useDebounceFn((context: ConversationContext) => {
   if (!isCurrent(context) || document.hidden || !messageContainer.value) return
-  
+
   // If scrolled to top (with a threshold), load older messages
   if (messageContainer.value.scrollTop < 100 && hasMoreMessages.value) {
     fetchOldMessage()

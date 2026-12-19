@@ -36,6 +36,12 @@ jobs:
         run: |
           python scripts/check_privacy.py --all
           python scripts/check_privacy_test.py
+      - name: Test the release image checks
+        run: python scripts/verify_gateway_test.py
+      - name: Test Windows startup and storage safeguards
+        run: |
+          command -v pwsh
+          python -B scripts/test_start_windows.py -v
       - name: Install uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
         with:
@@ -47,11 +53,20 @@ jobs:
       - name: Check changed files with pre-commit
         env:
           BASE_COMMIT: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -z "$BASE_COMMIT" || "$BASE_COMMIT" =~ ^0+$ ]]; then
-            BASE_COMMIT=$(git rev-parse --verify HEAD^ 2>/dev/null || git hash-object -w -t tree /dev/null)
+          # New branches and manual releases can contain more than one commit.
+          if [[ -z "$BASE_COMMIT" || "$BASE_COMMIT" =~ ^0+$ ]] ||
+             ! git cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null; then
+            BASE_COMMIT=$(git merge-base HEAD "refs/remotes/origin/$DEFAULT_BRANCH" || true)
+            if [[ -z "$BASE_COMMIT" || "$BASE_COMMIT" == "$GITHUB_SHA" ]]; then
+              # For a release already on the default branch, cover changes since
+              # the monorepo move without reformatting unchanged legacy sources.
+              move=$(git log -1 --first-parent --format=%H --diff-filter=A HEAD -- backend/pyproject.toml)
+              BASE_COMMIT=$(git rev-parse --verify "$move^" 2>/dev/null || git hash-object -w -t tree /dev/null)
+            fi
           fi
           # During the move into backend/, ignore only byte-for-byte renames.
           # Later diffs still check renames, including changes to file extensions.
@@ -79,7 +94,8 @@ jobs:
       ALLOWED_HOSTS: localhost,127.0.0.1,testserver
       DB_NAME: nwuicu_test
       DB_USER: postgres
-      DB_PASSWORD: postgres
+      # These values belong only to this runner's disposable database.
+      DB_PASSWORD: ${{ format('{0}-{1}-{2}', github.run_id, github.run_attempt, github.sha) }}
       DB_HOST: 127.0.0.1
       DB_PORT: '5432'
       UNIVERSITY_MAIL_SUFFIX: nwu.edu.cn
@@ -106,7 +122,7 @@ jobs:
         env:
           POSTGRES_DB: nwuicu_test
           POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
+          POSTGRES_PASSWORD: ${{ format('{0}-{1}-{2}', github.run_id, github.run_attempt, github.sha) }}
         ports:
           - 5432:5432
         options: >-

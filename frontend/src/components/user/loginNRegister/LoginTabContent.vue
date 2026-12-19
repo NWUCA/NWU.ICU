@@ -11,7 +11,7 @@
       :loading="loading"
       :error="errors.username"
     />
-    
+
     <CustomInput
       :id="`${idPrefix}login-password`"
       label="密码"
@@ -46,7 +46,7 @@
       <p class="font-medium leading-5">登录失败</p>
       <p class="col-start-2 whitespace-pre-line leading-5">{{ errors.general }}</p>
     </div>
-    
+
     <button
       type="submit"
       class="inline-flex h-10 w-full items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-50"
@@ -88,22 +88,22 @@ const errors = reactive({
 
 const validateForm = () => {
   let isValid = true;
-  
+
   // Reset errors
   errors.username = '';
   errors.password = '';
   errors.general = '';
-  
+
   if (!formData.username.trim()) {
     errors.username = '请输入用户名';
     isValid = false;
   }
-  
+
   if (!formData.password) {
     errors.password = '请输入密码';
     isValid = false;
   }
-  
+
   return isValid;
 };
 
@@ -112,7 +112,7 @@ const handleLogin = async () => {
   if (!validateForm()) return;
   submitting.value = true;
   emit('update:loading', true);
-  
+
   try {
     const { status, data, content, errors: apiErrors } = await api.post({
       url: '/api/user/login/',

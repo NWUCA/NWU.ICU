@@ -2,7 +2,7 @@
   <header class="app-nav sticky top-0 z-40 w-full bg-white border-b border-zinc-200">
     <div class="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
       <div class="flex justify-between items-center h-16">
-        <!-- Logo component -->  
+        <!-- Logo component -->
         <div class="flex shrink-0 items-center gap-2">
           <Logo @showMessage="showMessage" />
           <RouterLink to="/" :aria-label="`${siteConfig.site_name} 主页`" class="flex flex-col rounded-md">
@@ -11,19 +11,19 @@
           </RouterLink>
         </div>
 
-        <!-- Desktop Navigation Menu -->  
+        <!-- Desktop Navigation Menu -->
         <div class="hidden lg:flex lg:items-center lg:justify-between lg:flex-1 lg:ml-8">
           <NavMenu :menuItems="menuOptions" :class="{ 'review-nav-active': isReviewRoute }" />
-          
+
           <div class="flex items-center space-x-4">
-            <!-- Action Buttons (Search, Notifications) -->  
+            <!-- Action Buttons (Search, Notifications) -->
             <ActionButtons @showSearchModal="showSearchModal = true" />
-            
-            <!-- User Menu -->  
-            <UserMenu 
+
+            <!-- User Menu -->
+            <UserMenu
               class="app-account"
-              :isLoggedIn="isLoggedIn" 
-              :isLoading="isLoading" 
+              :isLoggedIn="isLoggedIn"
+              :isLoading="isLoading"
               :userInfo="userInfo"
               @showLoginModal="showLoginPopup = true"
               @logout="logout"
@@ -31,8 +31,8 @@
             />
           </div>
         </div>
-        
-        <!-- Mobile Menu -->  
+
+        <!-- Mobile Menu -->
         <div class="app-mobile flex items-center space-x-2 lg:hidden">
           <button
             type="button"
@@ -57,15 +57,15 @@
       </div>
     </div>
   </header>
-  
-  <!-- Modals -->  
+
+  <!-- Modals -->
   <LoginModal
     v-if="showLoginPopup"
     :isOpen="showLoginPopup"
     @close="showLoginPopup = false"
     @loginSuccess="handleLoginSuccess"
   />
-  
+
   <SearchModal v-if="showSearchModal" @close="showSearchModal = false" />
 </template>
 

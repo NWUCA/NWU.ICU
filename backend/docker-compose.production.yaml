@@ -34,9 +34,9 @@ services:
     image: abcfy2/zhparser:17
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${DB_NAME:?set DB_NAME}
-      POSTGRES_USER: ${DB_USER:?set DB_USER}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      - POSTGRES_DB=${DB_NAME:?set DB_NAME}
+      - POSTGRES_USER=${DB_USER:?set DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD:?}
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:

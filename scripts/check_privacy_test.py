@@ -148,6 +148,54 @@ class PrivacyCheckTests(unittest.TestCase):
         self.assertEqual(output.count('private filename'), len(blocked))
         self.assertIn('hardcoded credential', output)
 
+    def test_legacy_and_current_data_are_ignored_and_rejected_even_if_forced(self):
+        repo = SCRIPT.parents[1]
+        shutil.copyfile(repo / '.gitignore', self.root / '.gitignore')
+        (self.root / 'backend').mkdir()
+        shutil.copyfile(repo / 'backend/.gitignore', self.root / 'backend/.gitignore')
+        blocked = [
+            prefix + name
+            for prefix in ('', 'backend/')
+            for name in (
+                'media/resource_uploads/essay.pdf',
+                'media/uploads/receipt.png',
+                'resource-storage/private.bin',
+                'data/resource_directories.json',
+                'data/resource_directories.json.lock',
+                'data/resource_directories.json.work.tmp',
+                'logs/django.log',
+                'archive-cache/fixture.bin',
+                'backup/report.csv',
+                'sql/summary.csv',
+                'staticfiles/export.txt',
+                'crontab',
+                'settings/production.py',
+                'settings/development.py',
+                'sql.zip',
+                'id_rsa',
+                'id_ed25519_sk',
+            )
+        ]
+        ignored = self.command('git', 'check-ignore', '--no-index', '--', *blocked)
+        self.assertCountEqual(ignored.splitlines(), blocked)
+        for name in blocked:
+            self.stage(name, 'PK\0binary')
+        for mode in ('--staged', '--all'):
+            output = self.scan(mode, success=False)
+            self.assertEqual(output.count('private filename'), len(blocked))
+
+    def test_only_the_four_backend_avatar_paths_are_allowed_under_media(self):
+        for folder in ('default_file', 'uploads'):
+            for name in ('annoymous_avatar.jpg', 'default_avatar.jpg'):
+                self.stage(f'backend/media/{folder}/{name}', '\0image')
+        self.stage('frontend/src/media/logo.png', '\0image')
+        self.stage('backend/deploy/nwuicu.crontab', '# schedule')
+        self.scan('--all')
+        self.stage('media/uploads/default_avatar.jpg', '\0image')
+        self.stage('backend/media/default_file/other.jpg', '\0image')
+        output = self.scan('--all', success=False)
+        self.assertEqual(output.count('private filename'), 2)
+
     def test_utf16_and_binary_files(self):
         token = 'ghp_' + 'a' * 36
         item = self.stage('example.txt', '')

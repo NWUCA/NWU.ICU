@@ -143,7 +143,7 @@ const setSelectedFile = async (file: File) => {
     messageAPI.error(MESSAGE_IMAGE_EXTENSION_NOT_ALLOW)
     return
   }
-  
+
   let compressedFile = file
   if (file.size > MAX_FILE_SIZE) {
     try {
@@ -164,7 +164,7 @@ const setSelectedFile = async (file: File) => {
       isCompressing.value = false
     }
   }
-  
+
   if (!mounted) return
   selectedFile.value = compressedFile
   releasePreviewUrl()
