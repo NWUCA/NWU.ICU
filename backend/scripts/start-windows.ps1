@@ -27,7 +27,7 @@ function Assert-DevelopmentStorage {
     $oldConfig = (Test-Path -LiteralPath (Join-Path $workspaceRoot '.env')) -or
         (Test-Path -LiteralPath (Join-Path $workspaceRoot '.env.windows'))
     if (($legacy.Count -or $oldConfig) -and !$HasLocalConfig) {
-        throw 'Legacy backend files found. Configure backend/.env.windows or backend/.env before starting. See README.md.'
+        throw 'Legacy backend files found. Configure backend/.env.windows or backend/.env before starting. See docs/development.md in the repository root.'
     }
     if ($ConfirmMigratedStorage) { return }
 
@@ -55,7 +55,7 @@ function Assert-DevelopmentStorage {
         }
         $planned[$target] = [IO.Path]::GetFullPath($volume.source).TrimEnd('\', '/')
         if ($target -in $legacy -and $planned[$target] -ne (Join-Path $workspaceRoot $mounts[$target])) {
-            throw "Legacy storage found for $target. Reuse its absolute host path or verify the migration before using -ConfirmMigratedStorage. See README.md."
+            throw "Legacy storage found for $target. Reuse its absolute host path or verify the migration before using -ConfirmMigratedStorage. See docs/development.md in the repository root."
         }
     }
 
@@ -72,7 +72,7 @@ function Assert-DevelopmentStorage {
             }
             if ($actual.Type -ne 'bind' -or !$source -or
                 [IO.Path]::GetFullPath($source).TrimEnd('\', '/') -ne $planned[$target]) {
-                throw "Legacy container uses different storage for $target. Check the existing mounts before using -ConfirmMigratedStorage. See README.md."
+                throw "Legacy container uses different storage for $target. Check the existing mounts before using -ConfirmMigratedStorage. See docs/development.md in the repository root."
             }
         }
     }
@@ -82,7 +82,7 @@ function Assert-DevelopmentStorage {
         $volumes = @(docker volume ls --quiet --filter "name=$database")
         if ($LASTEXITCODE -ne 0) { throw 'Cannot verify existing development volumes.' }
         if ($database -cin $volumes) {
-            throw 'Legacy database volume found without a web container. Check storage before using -ConfirmMigratedStorage. See README.md.'
+            throw 'Legacy database volume found without a web container. Check storage before using -ConfirmMigratedStorage. See docs/development.md in the repository root.'
         }
     }
     if ($oldConfig -and !$legacy.Count) {

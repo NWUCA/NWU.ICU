@@ -9,6 +9,8 @@
 
 ## 开发环境
 
+首次启动前请看[本地开发指南](../../docs/development.md)。如果 Docker 引擎上已有开发容器或数据库卷，先[核对旧开发数据](../../docs/development.md#复用旧开发数据)。
+
 后端按 [.env.sample](../.env.sample) 配置数据库和存储路径，启动方式见[资料目录配置](resource-browser.md#开发环境)。测试使用[隔离测试流程](../../docs/testing.md)。
 
 Windows 绑定挂载的权限由宿主机文件系统决定。调试时可将 [.env.windows.example](../.env.windows.example) 复制为 `.env.windows`，前端使用相应的 `.env.windows.local`。模板用 `DISABLE_FILE_UPLOAD_CHMOD=True` 跳过 Linux 文件模式设置。若 PowerShell 可直接调用 Docker CLI，可从后端目录执行以下命令。
