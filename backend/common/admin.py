@@ -75,7 +75,7 @@ class ResourceUploadFileInline(admin.TabularInline):
         return format_file_size(obj.size)
 
     def download_link(self, obj):
-        if not obj.pk or not obj.file:
+        if not obj.pk or not obj.has_source:
             return '-'
         return format_html(
             '<a href="{}">下载</a>',
@@ -92,7 +92,7 @@ class ResourceUploadRequestAdmin(admin.ModelAdmin):
     inlines = (ResourceUploadFileInline,)
     list_display = (
         'id',
-        'uploaded_by',
+        'submitter',
         'target_path',
         'creates_new_folder',
         'file_links',
@@ -128,6 +128,10 @@ class ResourceUploadRequestAdmin(admin.ModelAdmin):
         'files_deleted_at',
     )
     date_hierarchy = 'created_at'
+
+    @admin.display(description='投稿人')
+    def submitter(self, obj):
+        return obj.uploaded_by or '匿名投稿'
 
     def has_module_permission(self, request):
         return request.user.has_perm('common.review_resource_uploads')
@@ -218,7 +222,7 @@ class ResourceUploadRequestAdmin(admin.ModelAdmin):
 
     @admin.display(description='投稿文件')
     def file_links(self, obj):
-        files = list(obj.files.all())
+        files = [item for item in obj.files.all() if item.has_source]
         if not files:
             return '-'
         return format_html_join(

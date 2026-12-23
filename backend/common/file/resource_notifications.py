@@ -86,9 +86,14 @@ def queue_resource_upload_notifications(upload_request, *, event, reviewer=None)
     """Persist notifications in the outbox; delivery happens in the task worker."""
     base_key = f'resource-upload:{upload_request.pk}:revision:{upload_request.revision}:{event}'
     if event in {'created', 'updated'}:
+        owner = (
+            f'{upload_request.uploaded_by.username} (ID: {upload_request.uploaded_by_id})'
+            if upload_request.uploaded_by_id
+            else '匿名投稿'
+        )
         message = (
             f'{"收到新的" if event == "created" else "资料投稿已更新"}资料上传请求 #{upload_request.pk}\n'
-            f'用户: {upload_request.uploaded_by.username} (ID: {upload_request.uploaded_by_id})\n'
+            f'用户: {owner}\n'
             f'目标路径: {upload_request.target_path}\n'
             f'总大小: {format_file_size(upload_request.total_size)}'
         )
@@ -112,6 +117,8 @@ def queue_resource_upload_notifications(upload_request, *, event, reviewer=None)
         )
         return
 
+    if upload_request.uploaded_by_id is None:
+        return
     result = RESULT_APPROVED if event == 'approved' else RESULT_REJECTED
     body = build_resource_upload_result_message(upload_request, result)
     subject = get_resource_upload_result_subject(result)
@@ -233,6 +240,8 @@ def create_resource_system_notification(*, recipient, subject, body, dedupe_key)
 
 def notify_resource_upload_result(reviewer, upload_request, result):
     """Legacy synchronous notifier retained for integrations outside the task workflow."""
+    if upload_request.uploaded_by_id is None:
+        return
     content = build_resource_upload_result_message(upload_request, result)
     create_resource_system_notification(
         recipient=upload_request.uploaded_by,

@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ from user.models import User
 def isolate_uploaded_files():
     # Exercise Django's actual file modes without touching the developer's media bind mount.
     with TemporaryDirectory(prefix='nwuicu-media-') as directory, override_settings(
-        MEDIA_ROOT=directory
+        MEDIA_ROOT=directory, GUEST_UPLOAD_ROOT=Path(directory) / 'guests'
     ):
         yield
 

@@ -128,6 +128,8 @@ class ResourceUploadRequestSerializer(serializers.ModelSerializer):
         )
 
     def get_uploaded_by(self, obj):
+        if obj.uploaded_by_id is None:
+            return None
         return {
             'id': obj.uploaded_by_id,
             'username': obj.uploaded_by.username,
@@ -153,7 +155,9 @@ class ResourceUploadRequestSerializer(serializers.ModelSerializer):
 
     def get_can_edit(self, obj):
         return (
-            obj.status in {ResourceUploadRequest.STATUS_PENDING, ResourceUploadRequest.STATUS_REJECTED}
+            obj.uploaded_by_id is not None
+            and obj.status
+            in {ResourceUploadRequest.STATUS_PENDING, ResourceUploadRequest.STATUS_REJECTED}
             and not obj.files_deleted_at
         )
 
@@ -169,6 +173,13 @@ class ResourceUploadOwnerSerializer(ResourceUploadRequestSerializer):
 
     class Meta(ResourceUploadRequestSerializer.Meta):
         fields = (*ResourceUploadRequestSerializer.Meta.fields, 'client_request_id')
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.uploaded_by_id is None:
+            data['publish_error'] = ''
+            data['reviewed_by'] = None
+        return data
 
 
 class ResourceUploadCreateSerializer(serializers.Serializer):

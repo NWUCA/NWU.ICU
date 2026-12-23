@@ -73,14 +73,20 @@
             <div class="flex items-baseline justify-between gap-3"><dt class="text-zinc-500">已选文件</dt><dd class="font-medium tabular-nums">{{ selectedFiles.length }} 个</dd></div>
             <div class="flex items-baseline justify-between gap-3"><dt class="text-zinc-500">合计大小</dt><dd class="font-medium tabular-nums">{{ formatBytes(totalSize) }}</dd></div>
           </dl>
-          <div v-if="totalSize > quotaRemaining" role="alert" class="mt-4 rounded-md border border-red-200 bg-red-50/40 px-3 py-2 text-xs leading-5 text-red-600">所选文件超过剩余上传额度，请减少文件后重试。</div>
+          <div v-if="guestLimit" role="alert" class="mt-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-3 text-sm leading-6 text-amber-950">
+            <p>{{ guestLimit }}</p>
+            <a href="/login?redirect=%2Fupload" target="_blank" rel="noopener noreferrer" class="font-medium underline underline-offset-4">注册或登录</a>后可使用个人额度。返回此页可继续提交已选文件。
+          </div>
+          <div v-else-if="totalSize > quotaRemaining" role="alert" class="mt-4 rounded-md border border-red-200 bg-red-50/40 px-3 py-2 text-xs leading-5 text-red-600">所选文件超过剩余上传额度，请减少文件后重试。</div>
+          <p v-if="configError" role="alert" class="mt-4 text-sm text-red-700">暂时无法获取上传额度。<button type="button" class="underline" @click="loadUploadConfig">重试</button></p>
           <div v-if="submitError" role="alert" class="mt-4 flex items-start gap-2 rounded-md border border-red-200 bg-red-50/40 p-3 text-sm leading-5 text-red-600"><AlertCircle class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" /><p class="min-w-0 break-words">{{ submitError }}</p></div>
           <button type="button" :class="[primaryButtonClass, 'mt-5 min-h-10 h-auto w-full py-2.5']" :disabled="!canSubmit" @click="submitUpload"><Loader2 v-if="isSubmitting" class="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" /><span class="min-w-0">{{ submitButtonText }}</span></button>
           <div v-if="isSubmitting" class="mt-3 h-1.5 overflow-hidden rounded-full bg-zinc-100" role="progressbar" :aria-valuenow="uploadProgress" :aria-valuemin="0" :aria-valuemax="100" aria-label="文件上传进度"><div class="h-full rounded-full bg-zinc-950 transition-all duration-300" :style="{ width: `${uploadProgress}%` }"></div></div>
           <p class="mt-3 text-xs leading-5 text-zinc-500">提交后由管理员审核。请确认资料不含隐私信息，并可公开分享。</p>
         </section>
         <section class="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm" aria-labelledby="upload-quota-title">
-          <h2 id="upload-quota-title" class="text-sm font-medium">上传额度</h2>
+          <h2 id="upload-quota-title" class="text-sm font-medium">{{ anonymous ? '匿名投稿共享空间' : '上传额度' }}</h2>
+          <p v-if="anonymous" class="mt-2 text-xs leading-5 text-zinc-600">所有游客共用，每次最多 {{ formatBytes(maxBatchSize) }}。提交后可在此浏览器查看审核结果，无法编辑。</p>
           <div class="mt-3 flex items-baseline justify-between gap-2 text-xs tabular-nums"><span class="text-zinc-500">已用 {{ formatBytes(quotaUsed) }}</span><span class="text-zinc-500">共 {{ formatBytes(quotaLimit) }}</span></div>
           <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-100" role="meter" :aria-valuenow="quotaUsed" :aria-valuemin="0" :aria-valuemax="quotaLimit" aria-label="已使用上传额度"><div class="h-full rounded-full bg-zinc-500" :style="{ width: `${quotaLimit > 0 ? Math.min(100, quotaUsed / quotaLimit * 100) : 0}%` }"></div></div>
           <p class="mt-3 text-xs text-zinc-500">剩余 <span class="font-medium tabular-nums text-zinc-950">{{ formatBytes(quotaRemaining) }}</span></p>
@@ -90,7 +96,7 @@
 
     <section v-if="lastSubmittedRequest" role="status" class="mt-6 flex items-start gap-3 rounded-lg border border-zinc-200 bg-white p-4 text-sm shadow-sm">
       <CheckCircle2 class="mt-0.5 h-5 w-5 shrink-0 text-zinc-600" aria-hidden="true" />
-      <div class="min-w-0"><p class="font-medium text-zinc-950">投稿 #{{ lastSubmittedRequest.id }} 已提交</p><p class="mt-1 break-words text-sm leading-6 text-zinc-500">共 {{ lastSubmittedRequest.files.length }} 个文件，将归档到 <span class="break-all text-zinc-700">{{ lastSubmittedRequest.target_path }}</span>。审核结果会通过站内信和邮件告知，待审核期间可在下方编辑。</p></div>
+      <div class="min-w-0"><p class="font-medium text-zinc-950">投稿 #{{ lastSubmittedRequest.id }} 已提交</p><p class="mt-1 break-words text-sm leading-6 text-zinc-500">共 {{ lastSubmittedRequest.files.length }} 个文件，将归档到 <span class="break-all text-zinc-700">{{ lastSubmittedRequest.target_path }}</span>。{{ lastSubmittedRequest.uploaded_by ? '审核结果会通过站内信和邮件告知，待审核期间可在下方编辑。' : '请在此浏览器的匿名投稿记录中查看审核结果。' }}</p></div>
     </section>
 
     <ResourceUploadHistory class="mt-8" :records="uploadHistory" :loading="historyLoading" :error="historyError" v-model:filter="selectedHistoryFilter" :highlighted-request-id="highlightedRequestId" :expanded-record-ids="expandedRecordIds" @refresh="loadUploadHistory" @toggle-files="toggleRecordFiles" @edit="openEditDialog" />
@@ -382,6 +388,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { api } from '@/lib/requests'
+import { requestCaptchaProof } from '@/lib/captchaChallenge'
 import type { ResourceUploadRequest, ResourceUploadFile } from '@/types/api/resourceUpload'
 import AppPageLayout from '@/components/layout/AppPageLayout.vue'
 import ResourceDirectoryPicker from '@/components/upload/ResourceDirectoryPicker.vue'
@@ -405,7 +412,7 @@ type SelectedFile = {
   relativePath: string
 }
 
-type UploadStage = 'idle' | 'uploading' | 'confirming'
+type UploadStage = 'idle' | 'verifying' | 'uploading' | 'confirming'
 type UploadHistoryFilter = 'all' | 'processing' | 'approved' | 'issues'
 
 type FileSystemEntryLike = {
@@ -462,6 +469,11 @@ const allowedExtensions = ref(DEFAULT_ALLOWED_EXTENSIONS)
 const quotaLimit = ref(1024 ** 3)
 const quotaUsed = ref(0)
 const quotaRemaining = ref(1024 ** 3)
+const anonymous = ref(false)
+const configReady = ref(false)
+const configError = ref(false)
+const maxBatchSize = ref(DEFAULT_MAX_FILE_SIZE)
+const serverFull = ref(false)
 let uploadHistoryRefreshTimer: ReturnType<typeof setInterval> | undefined
 let highlightTimer: ReturnType<typeof setTimeout> | undefined
 // A failed submission can be retried after switching back to its directory.
@@ -471,6 +483,12 @@ watch(selectedFiles, () => requestIdsByTarget.clear(), { flush: 'sync' })
 
 const acceptExtensions = computed(() => [...allowedExtensions.value].join(','))
 const totalSize = computed(() => selectedFiles.value.reduce((sum, item) => sum + item.file.size, 0))
+const guestLimit = computed(() => {
+  if (!anonymous.value) return ''
+  if (serverFull.value || quotaRemaining.value <= 0 || totalSize.value > quotaRemaining.value) return '匿名投稿空间不足。'
+  if (totalSize.value > maxBatchSize.value) return `匿名投稿每次最多 ${formatBytes(maxBatchSize.value)}。`
+  return ''
+})
 const selectedRelativePaths = computed(() => selectedFiles.value.map((item) => item.relativePath))
 const finalTargetPath = computed(() => {
   if (!createNewFolder.value || !newFolderName.value) return currentPath.value
@@ -499,6 +517,8 @@ const canConfirmDirectory = computed(
 )
 const canSubmit = computed(
   () => !isSubmitting.value
+    && configReady.value
+    && !guestLimit.value
     && selectedFiles.value.length > 0
     && targetConfirmed.value
     && !rootUploadBlocked.value
@@ -506,6 +526,7 @@ const canSubmit = computed(
 )
 const submitButtonText = computed(() => {
   if (!isSubmitting.value) return '提交审核'
+  if (uploadStage.value === 'verifying') return '等待验证'
   if (uploadStage.value === 'confirming') return '文件已上传，正在创建投稿记录…'
   return `正在上传 ${uploadProgress.value}%`
 })
@@ -857,15 +878,29 @@ const removeEditFile = (id: string) => {
 const loadUploadConfig = async () => {
   try {
     const response = await api.get({ url: '/api/upload/config/' })
-    if (response.status !== 200) return
+    if (response.status !== 200) throw new Error('配置加载失败')
+    const guest = Boolean(response.content.anonymous)
+    if (configReady.value && anonymous.value !== guest) {
+      uploadHistory.value = []
+      lastSubmittedRequest.value = null
+      submitError.value = ''
+      requestIdsByTarget.clear()
+      closeEditDialog()
+      void loadUploadHistory()
+    }
+    anonymous.value = guest
+    serverFull.value = false
+    maxBatchSize.value = response.content.max_batch_size ?? DEFAULT_MAX_FILE_SIZE
     maxFileCount.value = response.content.max_file_count
     maxFileSize.value = response.content.max_file_size
     allowedExtensions.value = new Set(response.content.allowed_extensions)
     quotaLimit.value = response.content.quota.limit
     quotaUsed.value = response.content.quota.used
     quotaRemaining.value = response.content.quota.remaining
+    configReady.value = true
+    configError.value = false
   } catch {
-    // Keep the safe bundled defaults when the configuration endpoint is temporarily unavailable.
+    configError.value = true
   }
 }
 
@@ -927,9 +962,19 @@ const createUploadRequestId = () => {
 
 const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
   try {
+    const headers: Record<string, string> = {}
+    if (anonymous.value) {
+      uploadStage.value = 'verifying'
+      const proof = await requestCaptchaProof('guest_upload')
+      if (!proof) return
+      headers['X-Captcha-Proof'] = proof
+      headers['X-Upload-Bytes'] = String(totalSize.value)
+      uploadStage.value = 'uploading'
+    }
     const response = await api.post({
       url: '/api/upload/request/',
       query: formData,
+      options: { headers },
       onUploadProgress: ({ loaded, total }) => {
         if (total) {
           uploadProgress.value = Math.min(100, Math.round((loaded / total) * 100))
@@ -938,6 +983,15 @@ const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
       },
     })
     if (response.status >= 400 && response.status < 500) {
+      if (response.errors?.some(error => error.err_code === 'upload_session_changed')) {
+        await loadUploadConfig()
+        submitError.value = '登录状态已变化，请确认上传额度后重新提交。'
+        return
+      }
+      if (response.errors?.some(error => error.err_code === 'guest_upload_full')) {
+        serverFull.value = true
+        return
+      }
       submitError.value = getErrorMessage(response.errors, '提交失败，请检查文件后重试')
       return
     }
@@ -981,6 +1035,7 @@ const submitUpload = async () => {
     return
   }
 
+  if (!configReady.value || guestLimit.value) return
   if (totalSize.value > quotaRemaining.value) {
     submitError.value = '所选文件超过剩余上传额度，请减少文件后重试。'
     return
@@ -1118,17 +1173,23 @@ const refreshUploadHistoryWhenVisible = () => {
   }
 }
 
+const refreshOnReturn = () => {
+  if (document.visibilityState !== 'visible' || isSubmitting.value) return
+  void loadUploadConfig()
+  refreshUploadHistoryWhenVisible()
+}
+
 onMounted(() => {
   loadUploadConfig()
   loadUploadHistory()
-  window.addEventListener('focus', refreshUploadHistoryWhenVisible)
-  document.addEventListener('visibilitychange', refreshUploadHistoryWhenVisible)
+  window.addEventListener('focus', refreshOnReturn)
+  document.addEventListener('visibilitychange', refreshOnReturn)
   uploadHistoryRefreshTimer = setInterval(refreshUploadHistoryWhenVisible, 60_000)
 })
 
 onUnmounted(() => {
-  window.removeEventListener('focus', refreshUploadHistoryWhenVisible)
-  document.removeEventListener('visibilitychange', refreshUploadHistoryWhenVisible)
+  window.removeEventListener('focus', refreshOnReturn)
+  document.removeEventListener('visibilitychange', refreshOnReturn)
   if (uploadHistoryRefreshTimer) clearInterval(uploadHistoryRefreshTimer)
   if (highlightTimer) clearTimeout(highlightTimer)
 })

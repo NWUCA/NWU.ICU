@@ -18,7 +18,7 @@ export type ResourceUploadRequest = {
     id: number
     username: string
     nickname: string
-  }
+  } | null
   target_path: string
   creates_new_folder: boolean
   status: 'pending' | 'publishing' | 'approved' | 'rejected' | 'publish_failed'
@@ -50,6 +50,8 @@ type ResourceUploadErrors =
   | 'relative_paths'
   | 'target_path'
   | 'new_folder_name'
+  | 'quota'
+  | 'captcha'
 
 export type APIResourceDirectories = {
   endpoint: '/api/upload/directories/'
@@ -73,6 +75,8 @@ export type APIResourceUploadConfig = {
   endpoint: '/api/upload/config/'
   method: MethodMap.GET
   response: {
+    anonymous: boolean
+    max_batch_size: number | null
     max_file_size: number
     max_file_count: number
     allowed_extensions: string[]

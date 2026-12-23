@@ -2,7 +2,7 @@
   <ShadcnModal :show="visible" title="请完成人机验证" :busy="submitting" :mask-closable="!submitting" @update:show="cancel">
     <div role="dialog" aria-modal="true" aria-labelledby="captcha-challenge-title" class="max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] max-w-md overflow-y-auto rounded-xl border border-zinc-200 bg-white p-5 text-zinc-950 shadow-[0_20px_60px_-12px_rgba(0,0,0,0.25)] outline-none sm:p-6">
       <h2 id="captcha-challenge-title" class="text-lg font-semibold tracking-tight">请完成人机验证</h2>
-      <p class="mt-1.5 text-sm leading-6 text-zinc-500">操作较为频繁，验证后会自动重试刚才的操作。</p>
+      <p class="mt-1.5 text-sm leading-6 text-zinc-500">{{ scope === 'guest_upload' ? '验证通过后将提交匿名投稿。' : '操作较为频繁，验证后会自动重试刚才的操作。' }}</p>
       <div class="captcha-challenge-field mt-5">
         <CaptchaInput
           id="step-up-captcha"
@@ -43,7 +43,7 @@ const imageUrl = ref('')
 const key = ref('')
 const value = ref('')
 const error = ref('')
-let scope: CaptchaScope = 'login'
+const scope = ref<CaptchaScope>('login')
 let settle: ((proof: string | null) => void) | undefined
 
 async function loadCaptcha() {
@@ -70,7 +70,7 @@ async function loadCaptcha() {
 
 function open(nextScope: CaptchaScope) {
   if (settle) settle(null)
-  scope = nextScope
+  scope.value = nextScope
   visible.value = true
   void loadCaptcha()
   return new Promise<string | null>(resolve => { settle = resolve })
@@ -83,7 +83,7 @@ async function verify() {
   try {
     const response = await api.post({
       url: '/api/captcha/',
-      query: { captcha_key: key.value, captcha_value: value.value.trim(), scope },
+      query: { captcha_key: key.value, captcha_value: value.value.trim(), scope: scope.value },
     })
     if (response.status === 200 && response.content.captcha_proof) {
       const resolve = settle

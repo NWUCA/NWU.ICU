@@ -165,6 +165,7 @@ class PrivacyCheckTests(unittest.TestCase):
                 'data/resource_directories.json.work.tmp',
                 'logs/django.log',
                 'archive-cache/fixture.bin',
+                'guest-uploads/fixture.bin',
                 'backup/report.csv',
                 'sql/summary.csv',
                 'staticfiles/export.txt',

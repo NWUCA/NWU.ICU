@@ -19,7 +19,7 @@ class Command(BaseCommand):
             all_deleted = True
             for upload_file in upload_request.files.all():
                 try:
-                    if upload_file.file:
+                    if upload_file.has_source:
                         delete_staging_file(upload_file)
                         deleted_files += 1
                 except Exception as error:

@@ -100,6 +100,7 @@ else:
                 bind('media', '/app/media'),
                 bind('index', '/app/data'),
                 bind('resources', '/resource-storage'),
+                dict(type='volume', source='guest-uploads', target='/app/guest-uploads'),
             ]
         self.services['web']['volumes'].extend([bind('static', '/app/staticfiles'), archive])
         self.services['gateway']['volumes'] = [
@@ -117,6 +118,7 @@ else:
             'volumes': {
                 'pgdata': {'external': True, 'name': 'live'},
                 'archive-cache': {'name': 'current_archive-cache'},
+                'guest-uploads': {'name': 'current_guest-uploads'},
             },
             'services': self.services,
         }
@@ -127,6 +129,12 @@ else:
                 dict(Type='bind', Destination='/app/data', Source='/private/index', RW=True),
                 dict(Type='bind', Destination='/app/staticfiles', Source='/private/static', RW=True),
                 dict(Type='bind', Destination='/resource-storage', Source=str(self.resources), RW=True),
+                dict(
+                    Type='volume',
+                    Destination='/app/guest-uploads',
+                    Name='current_guest-uploads',
+                    RW=True,
+                ),
                 dict(
                     Type='volume',
                     Destination='/app/archive-cache',
@@ -401,6 +409,11 @@ switch_core ${option:-}
         self.web['Mounts'][-1] = dict(media, Type='volume')
         self.assertNotEqual(self.check().returncode, 0)
 
+    def test_guest_storage_can_be_added_to_an_existing_release(self):
+        self.web['Mounts'] = [m for m in self.web['Mounts'] if m['Destination'] != '/app/guest-uploads']
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_archive_can_be_introduced_only_when_no_old_archive_services_exist(self):
         self.web['Mounts'].pop()
         probe = 'ps --all -q archive-worker zip-transfer'
@@ -413,6 +426,8 @@ switch_core ${option:-}
         for service, target, change in (
             ('web', '/app/media', {'read_only': True}),
             ('cron', '/app/data', {'source': '/private/other'}),
+            ('cron', '/app/guest-uploads', {'read_only': True}),
+            ('resource-worker', '/app/guest-uploads', {'source': 'other'}),
             ('resource-worker', '/resource-storage', {'read_only': True}),
             ('archive-worker', '/resource-storage', {'read_only': False}),
             ('archive-worker', '/app/archive-cache', {'source': 'other'}),

@@ -3,6 +3,9 @@ import { createApp, h, nextTick, type App } from 'vue'
 import ResourceUpload from './ResourceUpload.vue'
 import { api } from '@/lib/requests'
 import type { ResourceUploadRequest } from '@/types/api/resourceUpload'
+import { requestCaptchaProof } from '@/lib/captchaChallenge'
+
+vi.mock('@/lib/captchaChallenge', () => ({ requestCaptchaProof: vi.fn() }))
 
 vi.mock('@/lib/requests', () => ({ api: { get: vi.fn(), post: vi.fn(), put: vi.fn() } }))
 vi.mock('@/lib/useShadcnToast', () => ({
@@ -72,11 +75,14 @@ let container: HTMLDivElement
 const mockApi = (
   history: ResourceUploadRequest[] = [],
   quota = { limit: 1024 ** 3, used: 0, remaining: 1024 ** 3 },
+  anonymous = false,
 ) => {
   vi.mocked(api.get).mockImplementation(async ({ url, query }: any) => {
     if (url === '/api/upload/config/') {
       return { status: 200, content: {
         max_file_count: 20,
+        anonymous,
+        max_batch_size: anonymous ? 100 * 1024 ** 2 : null,
         max_file_size: 100 * 1024 * 1024,
         allowed_extensions: ['.pdf'],
         quota,
@@ -155,6 +161,57 @@ afterEach(() => {
 })
 
 describe('resource upload simplified flow', () => {
+  it('retains selected files and the target while the visitor logs in from a full guest pool', async () => {
+    mockApi([], { limit: 10, used: 8, remaining: 2 }, true)
+    await mount()
+    await selectCourseFile()
+    expect(container.textContent).toContain('匿名投稿空间不足')
+    expect(container.querySelector('a[href*="/login"]')?.getAttribute('target')).toBe('_blank')
+    expect(buttonWithText('提交审核').disabled).toBe(true)
+    mockApi()
+    window.dispatchEvent(new Event('focus'))
+    await flush()
+    expect(container.textContent).not.toContain('匿名投稿空间不足')
+    expect(buttonWithText('提交审核').disabled).toBe(false)
+    vi.mocked(api.post).mockResolvedValue({ status: 403 } as any)
+    await submitAndReadKey()
+    expect(requestCaptchaProof).not.toHaveBeenCalled()
+    expect((vi.mocked(api.post).mock.lastCall![0].query as unknown as FormData).get('target_path')).toBe('/课程资料')
+  })
+
+  it('verifies a guest before transfer and handles the last free space being taken', async () => {
+    mockApi([], { limit: 10, used: 0, remaining: 10 }, true)
+    vi.mocked(requestCaptchaProof).mockResolvedValueOnce(null).mockResolvedValueOnce('one-time')
+    vi.mocked(api.post).mockResolvedValue({
+      status: 413, errors: [{ field: 'quota', err_code: 'guest_upload_full' }],
+    } as any)
+    await mount()
+    await selectCourseFile()
+    buttonWithText('提交审核').click()
+    await flush()
+    expect(requestCaptchaProof).toHaveBeenCalledWith('guest_upload')
+    expect(api.post).not.toHaveBeenCalled()
+    await submitAndReadKey()
+    expect(vi.mocked(api.post).mock.lastCall![0].options?.headers).toMatchObject({
+      'X-Captcha-Proof': 'one-time', 'X-Upload-Bytes': '7',
+    })
+    expect(container.textContent).toContain('注册或登录')
+    expect(container.textContent).toContain('资料.pdf')
+  })
+
+  it('shows guest history without promising mail delivery or editing', async () => {
+    mockApi([], { limit: 10, used: 0, remaining: 10 }, true)
+    vi.mocked(requestCaptchaProof).mockResolvedValueOnce('one-time')
+    const guest = { ...makeRequest(8, 'pending', '/课程资料', '2026-09-05'), uploaded_by: null, can_edit: false }
+    vi.mocked(api.post).mockResolvedValue({ status: 201, content: { upload_request: guest } } as any)
+    await mount()
+    await selectCourseFile()
+    await submitAndReadKey()
+    expect(container.textContent).toContain('投稿 #8 已提交')
+    expect(container.textContent).not.toContain('站内信和邮件')
+    expect(container.textContent).not.toContain('编辑投稿')
+  })
+
   it.each([
     ['file picker', (root: HTMLElement) => setInputFiles(root.querySelectorAll<HTMLInputElement>('input[type="file"]')[0]!, [file()])],
     ['folder picker', (root: HTMLElement) => {

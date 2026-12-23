@@ -44,7 +44,7 @@ class ResourceUploadRequest(models.Model):
     ]
 
     uploaded_by = models.ForeignKey(
-        User, on_delete=models.PROTECT, related_name='resource_upload_requests'
+        User, on_delete=models.PROTECT, related_name='resource_upload_requests', null=True
     )
     target_path = models.TextField()
     creates_new_folder = models.BooleanField(default=False)
@@ -75,7 +75,8 @@ class ResourceUploadRequest(models.Model):
         ]
 
     def __str__(self):
-        return f'#{self.pk} {self.uploaded_by.username} -> {self.target_path}'
+        owner = self.uploaded_by.username if self.uploaded_by_id else '匿名投稿'
+        return f'#{self.pk} {owner} -> {self.target_path}'
 
 
 class ResourceUploadSubmission(models.Model):
@@ -84,7 +85,8 @@ class ResourceUploadSubmission(models.Model):
     upload_request = models.OneToOneField(
         ResourceUploadRequest, primary_key=True, on_delete=models.CASCADE, related_name='submission'
     )
-    uploaded_by = models.ForeignKey(User, on_delete=models.CASCADE, related_name='+')
+    uploaded_by = models.ForeignKey(User, on_delete=models.CASCADE, related_name='+', null=True)
+    guest_key = models.CharField(max_length=64, null=True)
     client_request_id = models.UUIDField()
     fingerprint = models.CharField(max_length=64)
 
@@ -92,6 +94,16 @@ class ResourceUploadSubmission(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=('uploaded_by', 'client_request_id'), name='unique_resource_upload_submission'
+            ),
+            models.UniqueConstraint(
+                fields=('guest_key', 'client_request_id'), name='unique_guest_upload_submission'
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(uploaded_by__isnull=False, guest_key__isnull=True)
+                    | models.Q(uploaded_by__isnull=True, guest_key__isnull=False)
+                ),
+                name='upload_submission_has_one_owner',
             ),
         ]
 
@@ -101,12 +113,25 @@ class ResourceUploadFile(models.Model):
         ResourceUploadRequest, on_delete=models.CASCADE, related_name='files'
     )
     file = models.FileField(upload_to='resource_uploads/%Y/%m/%d/')
+    # New guest and private-bucket submissions are outside the permanent media catalog.
+    staging_key = models.CharField(max_length=128, null=True, editable=False, db_index=True)
     original_name = models.CharField(max_length=512)
     relative_path = models.TextField()
     size = models.BigIntegerField()
     content_hash = models.CharField(max_length=64, blank=True)
     published_path = models.TextField(blank=True)
     published_at = models.DateTimeField(null=True, blank=True)
+
+    @property
+    def has_source(self):
+        return bool(self.staging_key or self.file)
+
+    def open_source(self):
+        if self.staging_key:
+            from .upload_staging import open_source
+
+            return open_source(self)
+        return self.file.open('rb')
 
     def __str__(self):
         return self.relative_path

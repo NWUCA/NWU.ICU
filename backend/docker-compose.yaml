@@ -18,6 +18,7 @@ services:
       gunicorn settings.wsgi:application --bind 0.0.0.0:8000 --workers $${GUNICORN_WORKERS:-3} --timeout $${GUNICORN_TIMEOUT:-60} --access-logfile - --error-logfile -"
     volumes:
       - archive-cache:/app/archive-cache
+      - guest-uploads:/app/guest-uploads
       - ${MEDIA_STORAGE_HOST_PATH:-./media}:/app/media
       - ${RESOURCE_INDEX_HOST_PATH:-./data}:/app/data
       - ${RESOURCE_STORAGE_HOST_PATH:?请在.env中配置AList本地存储物理目录}:/resource-storage
@@ -77,6 +78,7 @@ services:
       printf '0 0 * * * cd /app && python manage.py update_semester\n15 3 * * * cd /app && python manage.py clean_approved_resource_uploads\n30 3 * * * cd /app && python manage.py clean_expired_resource_uploads\n' > /app/crontab &&
       supercronic /app/crontab"
     volumes:
+      - guest-uploads:/app/guest-uploads
       - ${MEDIA_STORAGE_HOST_PATH:-./media}:/app/media
       - ${RESOURCE_INDEX_HOST_PATH:-./data}:/app/data
       - ${RESOURCE_STORAGE_HOST_PATH:?请在.env中配置AList本地存储物理目录}:/resource-storage:ro
@@ -102,6 +104,7 @@ services:
       - ${ENV_FILE:-.env}
     command: python scripts/run_resource_worker.py
     volumes:
+      - guest-uploads:/app/guest-uploads
       - ${MEDIA_STORAGE_HOST_PATH:-./media}:/app/media
       - ${RESOURCE_INDEX_HOST_PATH:-./data}:/app/data
       - ${RESOURCE_STORAGE_HOST_PATH:?请在.env中配置AList本地存储物理目录}:/resource-storage
@@ -145,6 +148,7 @@ services:
       - app-network
 
 volumes:
+  guest-uploads:
   archive-cache:
   pgdata:
 

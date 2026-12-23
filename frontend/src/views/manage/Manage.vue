@@ -212,12 +212,12 @@
           <LoadingSkeleton v-if="sectionLoading && !uploads.length" label="正在加载投稿" />
           <article v-for="upload in uploads" v-else :key="upload.id" :inert="sectionLoading" :aria-busy="sectionLoading" class="surface-card p-5">
             <div class="flex flex-wrap items-start justify-between gap-3">
-              <div><h2 class="font-semibold">投稿 #{{ upload.id }}</h2><p class="mt-1 text-sm text-zinc-600">{{ upload.uploaded_by.nickname }}（{{ upload.uploaded_by.username }}）· {{ upload.total_size_display }}</p></div>
+              <div><h2 class="font-semibold">投稿 #{{ upload.id }}</h2><p class="mt-1 text-sm text-zinc-600"><template v-if="upload.uploaded_by">{{ upload.uploaded_by.nickname }}（{{ upload.uploaded_by.username }}）</template><template v-else>匿名投稿</template> · {{ upload.total_size_display }}</p></div>
               <span class="rounded bg-zinc-100 px-2 py-1 text-xs font-medium text-zinc-700">{{ uploadStatusLabel(upload.status) }}</span>
             </div>
             <div class="mt-4 space-y-2 rounded-lg border border-zinc-200 bg-zinc-50 p-4 text-sm">
               <template v-for="file in upload.files" :key="file.id">
-                <span v-if="upload.status === 'approved'" class="block">{{ file.relative_path }} · {{ file.size_display }}</span>
+                <span v-if="upload.status === 'approved' || upload.files_deleted_at" class="block">{{ file.relative_path }} · {{ file.size_display }}</span>
                 <a v-else :href="`/api/management/uploads/files/${file.id}/download/`" class="text-link block">{{ file.relative_path }} · {{ file.size_display }}</a>
               </template>
             </div>

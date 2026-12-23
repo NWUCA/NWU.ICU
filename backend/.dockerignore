@@ -1,5 +1,6 @@
 .git
 archive-cache
+guest-uploads
 
 # Local credentials and deployment files, including release-images.env and site-bootstrap.env
 **/.npmrc

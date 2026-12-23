@@ -32,6 +32,7 @@ BACKEND_DATA_DIRS = {
     'media',
     'resource-storage',
     'archive-cache',
+    'guest-uploads',
     'backup',
     'sql',
     'staticfiles',

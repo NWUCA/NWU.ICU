@@ -8,6 +8,7 @@ from .models import ResourcePublishJob, ResourceUploadRequest
 from .resource_locks import lock_resource_upload_request
 from .resource_notifications import queue_resource_upload_notifications
 from .resource_paths import normalize_visible_path, upload_file_path
+from .resource_publish import delete_resource_upload_staging_files
 
 
 class ResourceReviewError(Exception):
@@ -101,7 +102,27 @@ def reject_resource_upload(*, upload_request_id, reviewer, expected_revision, re
             )
         )
         queue_resource_upload_notifications(upload_request, event='rejected', reviewer=reviewer)
+        if upload_request.uploaded_by_id is None:
+            transaction.on_commit(lambda: clean_rejected_guest(upload_request.pk))
     return upload_request
+
+
+def clean_rejected_guest(request_id):
+    # Guests cannot edit a rejection. A failed cleanup remains eligible for cron.
+    with transaction.atomic():
+        upload = (
+            ResourceUploadRequest.objects.select_for_update()
+            .filter(
+                pk=request_id,
+                uploaded_by__isnull=True,
+                files_deleted_at__isnull=True,
+                status=ResourceUploadRequest.STATUS_REJECTED,
+            )
+            .first()
+        )
+        if upload and delete_resource_upload_staging_files(upload):
+            upload.files_deleted_at = timezone.now()
+            upload.save(update_fields=('files_deleted_at', 'updated_at'))
 
 
 def retry_resource_publish(*, upload_request_id, reviewer, expected_revision, target_path):
@@ -153,7 +174,8 @@ def retry_resource_publish(*, upload_request_id, reviewer, expected_revision, ta
 
 def resource_upload_files_expire_at(upload_request):
     if (
-        upload_request.status == ResourceUploadRequest.STATUS_REJECTED
+        upload_request.uploaded_by_id is not None
+        and upload_request.status == ResourceUploadRequest.STATUS_REJECTED
         and upload_request.reviewed_at
         and not upload_request.files_deleted_at
     ):

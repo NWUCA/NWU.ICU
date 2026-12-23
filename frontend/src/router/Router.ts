@@ -219,8 +219,8 @@ const resourceUploadRoutes = [
     component: () => import('@/views/upload/ResourceUpload.vue'),
     meta: {
       pageTitle: '分享资料',
-      requiresAuth: true,
-      loginReason: '请先登录或注册，再继续投稿资料',
+      requiresAuth: false,
+      loginReason: '注册或登录后即可使用个人上传额度',
       loginSuccessMessage: '登录成功，正在继续投稿',
     },
   },

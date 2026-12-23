@@ -1,4 +1,4 @@
-export type CaptchaScope = 'login' | 'review_write' | 'guestbook_write' | 'reply_write' | 'catalog_write' | 'resource_download' | 'resource_archive'
+export type CaptchaScope = 'login' | 'review_write' | 'guestbook_write' | 'reply_write' | 'catalog_write' | 'resource_download' | 'resource_archive' | 'guest_upload'
 
 type ChallengeHandler = (scope: CaptchaScope) => Promise<string | null>
 
@@ -11,6 +11,7 @@ const allowedScopes = new Set<CaptchaScope>([
   'catalog_write',
   'resource_download',
   'resource_archive',
+  'guest_upload',
 ])
 
 export function registerCaptchaChallengeHandler(next?: ChallengeHandler) {

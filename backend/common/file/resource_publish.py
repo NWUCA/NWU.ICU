@@ -9,7 +9,7 @@ from pathlib import Path
 from django.conf import settings
 from django.db import transaction
 
-from common.file import storage
+from common.file import storage, upload_staging
 from common.file.resource_directories import add_resource_file_entries
 from common.file.resource_paths import (
     normalize_visible_path,
@@ -155,26 +155,35 @@ def _publish(upload_request):
                 else:
                     raise ResourcePublishError(f'目标文件已存在，未覆盖：{virtual_path}')
             elif storage.primary():
-                source = storage.get_entry('media/' + upload_file.file.name)
-                if source.directory or source.size != upload_file.size or (
-                    upload_file.content_hash and source.digest != upload_file.content_hash
-                ):
-                    raise ResourcePublishError(f'投稿文件校验失败：{relative_path}')
-                storage.blobs.verify_blob(source.digest, source.size, full=False)
-                destination.publish(source)
+                if getattr(upload_file, 'staging_key', None):
+                    with upload_file.open_source() as stream:
+                        destination.write_new(stream)
+                else:
+                    # Pre-migration submissions already reference a permanent blob.
+                    source = storage.get_entry('media/' + upload_file.file.name)
+                    if (
+                        source.directory
+                        or source.size != upload_file.size
+                        or (upload_file.content_hash and source.digest != upload_file.content_hash)
+                    ):
+                        raise ResourcePublishError(f'投稿文件校验失败：{relative_path}')
+                    storage.blobs.verify_blob(source.digest, source.size, full=False)
+                    destination.publish(source)
                 created_files.append(destination)
-                upload_file.content_hash = source.digest
+                upload_file.content_hash = destination.entry.digest
                 upload_file.published_path = virtual_path
                 upload_file.published_at = datetime.now(timezone.utc)
                 upload_file.save(update_fields=('content_hash', 'published_path', 'published_at'))
                 stat_result = destination.stat()
             else:
-                try:
-                    source_path = Path(upload_file.file.path).resolve(strict=True)
-                except (OSError, ValueError) as error:
-                    raise ResourcePublishError(f'投稿原文件不存在：{relative_path}') from error
-                if not source_path.is_file():
-                    raise ResourcePublishError(f'投稿原路径不是文件：{relative_path}')
+                source_path = None
+                if not getattr(upload_file, 'staging_key', None):
+                    try:
+                        source_path = Path(upload_file.file.path).resolve(strict=True)
+                    except (OSError, ValueError) as error:
+                        raise ResourcePublishError(f'投稿原文件不存在：{relative_path}') from error
+                    if not source_path.is_file():
+                        raise ResourcePublishError(f'投稿原路径不是文件：{relative_path}')
                 temporary_destination = destination.with_name(
                     f'.{destination.name}.nwuicu-{getattr(upload_request, "pk", "upload")}.part'
                 )
@@ -182,17 +191,20 @@ def _publish(upload_request):
                     temporary_destination.unlink()
                 digest = hashlib.sha256()
                 try:
-                    with source_path.open('rb') as source, temporary_destination.open('xb') as output:
+                    stream = source_path.open('rb') if source_path else upload_file.open_source()
+                    with stream as source, temporary_destination.open('xb') as output:
                         while chunk := source.read(1024 * 1024):
                             digest.update(chunk)
                             output.write(chunk)
                         output.flush()
                         os.fsync(output.fileno())
-                    if temporary_destination.stat().st_size != getattr(
-                        upload_file, 'size', source_path.stat().st_size
-                    ):
+                    expected = (
+                        upload_file.size if hasattr(upload_file, 'size') else source_path.stat().st_size
+                    )
+                    if temporary_destination.stat().st_size != expected:
                         raise ResourcePublishError(f'发布后的文件大小不匹配：{relative_path}')
-                    shutil.copystat(source_path, temporary_destination, follow_symlinks=False)
+                    if source_path:
+                        shutil.copystat(source_path, temporary_destination, follow_symlinks=False)
                     # Persist the recovery marker before the visible rename.  A worker
                     # restarted after os.replace can then verify and reuse this file.
                     upload_file.content_hash = digest.hexdigest()
@@ -243,9 +255,14 @@ def _publish(upload_request):
 
 
 def delete_staging_file(upload_file):
-    # In R2 mode both the namespace and the FileField are database records.
-    # The savepoint also protects the outer cleanup loop from a failed save.
+    # The savepoint protects the cleanup loop from a failed save. Deleting a
+    # private source is idempotent. A legacy deletion only unlinks the catalog.
     with transaction.atomic():
+        if getattr(upload_file, 'staging_key', None):
+            upload_staging.delete_source(upload_file)
+            upload_file.staging_key = None
+            upload_file.save(update_fields=('staging_key',))
+            return
         upload_file.file.delete(save=False)
         upload_file.file = None
         if hasattr(upload_file, 'save'):
@@ -256,7 +273,7 @@ def delete_resource_upload_staging_files(upload_request):
     """Best-effort cleanup after publishing; never rolls back published files."""
     all_deleted = True
     for upload_file in upload_request.files.all():
-        if not upload_file.file or not hasattr(upload_file.file, 'delete'):
+        if not getattr(upload_file, 'staging_key', None) and not upload_file.file:
             continue
         try:
             delete_staging_file(upload_file)

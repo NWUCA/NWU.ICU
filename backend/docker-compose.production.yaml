@@ -20,6 +20,7 @@ x-backend-service: &backend-service
     RESOURCE_STORAGE_ROOT: /resource-storage
     RESOURCE_DOWNLOAD_X_ACCEL: "true"
   volumes:
+    - guest-uploads:/app/guest-uploads
     - ${MEDIA_STORAGE_HOST_PATH:?set MEDIA_STORAGE_HOST_PATH}:/app/media
     - ${RESOURCE_INDEX_HOST_PATH:?set RESOURCE_INDEX_HOST_PATH}:/app/data
     - ${RESOURCE_STORAGE_HOST_PATH:?set RESOURCE_STORAGE_HOST_PATH}:/resource-storage
@@ -65,6 +66,7 @@ services:
       --access-logfile - --error-logfile -"
     volumes:
       - archive-cache:/app/archive-cache
+      - guest-uploads:/app/guest-uploads
       - ${MEDIA_STORAGE_HOST_PATH:?set MEDIA_STORAGE_HOST_PATH}:/app/media
       - ${STATIC_STORAGE_HOST_PATH:?set STATIC_STORAGE_HOST_PATH}:/app/staticfiles
       - ${RESOURCE_INDEX_HOST_PATH:?set RESOURCE_INDEX_HOST_PATH}:/app/data
@@ -152,6 +154,7 @@ services:
       app-network:
 
 volumes:
+  guest-uploads:
   archive-cache:
   pgdata:
 

@@ -31,17 +31,27 @@ from webauthn.helpers.structs import (
     UserVerificationRequirement,
 )
 
-from common.file.models import ResourceUploadDirectoryBlacklist, ResourceUploadFile, ResourceUploadRequest
 from common.about import current_about, save_about
+from common.file.models import (
+    ResourceUploadDirectoryBlacklist,
+    ResourceUploadFile,
+    ResourceUploadRequest,
+)
 from common.file.resource_blacklist import get_resource_upload_blacklist
-from common.file.resource_directories import ResourceDirectoryCacheError, get_cached_child_directories
+from common.file.resource_directories import (
+    ResourceDirectoryCacheError,
+    get_cached_child_directories,
+)
 from common.file.resource_workflow import (
     ResourceReviewError,
     approve_resource_upload,
     reject_resource_upload,
     retry_resource_publish,
 )
-from common.file.serializers import ResourceDirectorySerializer, ResourceUploadRequestSerializer
+from common.file.serializers import (
+    ResourceDirectorySerializer,
+    ResourceUploadRequestSerializer,
+)
 from guestbook.announcements import (
     AnnouncementMustBeHidden,
     AnnouncementNotFound,
@@ -52,7 +62,10 @@ from guestbook.announcements import (
 )
 from guestbook.models import GuestbookEntry, GuestbookReport
 from guestbook.moderation import ReportModerationError, resolve_guestbook_report
-from guestbook.serializers import AnnouncementContentSerializer, AnnouncementUpdateSerializer
+from guestbook.serializers import (
+    AnnouncementContentSerializer,
+    AnnouncementUpdateSerializer,
+)
 from guestbook.views import serialize_entry, with_entry_counts
 from utils.custom_pagination import StandardResultsSetPagination
 from utils.utils import return_response
@@ -85,7 +98,6 @@ from .serializers import (
 )
 from .throttles import AdminPasskeyIPThrottle, AdminPasskeyUserThrottle
 
-
 logger = logging.getLogger('management.security')
 CEREMONY_SECONDS = 5 * 60
 VALID_TRANSPORTS = {transport.value for transport in AuthenticatorTransport}
@@ -100,7 +112,9 @@ def _credential_descriptor(credential):
     for value in credential.transports:
         if value in VALID_TRANSPORTS:
             transports.append(AuthenticatorTransport(value))
-    return PublicKeyCredentialDescriptor(id=bytes(credential.credential_id), transports=transports or None)
+    return PublicKeyCredentialDescriptor(
+        id=bytes(credential.credential_id), transports=transports or None
+    )
 
 
 def _store_ceremony(request, *, kind, challenge, **extra):
@@ -185,13 +199,15 @@ class ManagementSessionView(ManagementAPIView):
         credentials = _active_credentials(request.user)
         elevated = is_admin_elevated(request)
         until = request.session.get('admin_elevated_until') if elevated else None
-        return return_response(contents={
-            'passkey_enrolled': credentials.exists(),
-            'passkey_count': credentials.count(),
-            'elevated': elevated,
-            'elevated_until': until,
-            'permissions': _permission_flags(request.user),
-        })
+        return return_response(
+            contents={
+                'passkey_enrolled': credentials.exists(),
+                'passkey_count': credentials.count(),
+                'elevated': elevated,
+                'elevated_until': until,
+                'permissions': _permission_flags(request.user),
+            }
+        )
 
 
 class ManagementTelegramNotificationSettingsView(ManagementAPIView):
@@ -243,7 +259,9 @@ class PasskeyAuthenticationVerifyView(PasskeyAPIView):
         try:
             ceremony = _consume_ceremony(request, 'authentication')
         except PasskeyCeremonyError:
-            logger.warning('missing or expired passkey authentication challenge user_id=%s', request.user.pk)
+            logger.warning(
+                'missing or expired passkey authentication challenge user_id=%s', request.user.pk
+            )
             raise
         serializer = PasskeyAuthenticationVerifySerializer(data=request.data)
         if not serializer.is_valid():
@@ -283,7 +301,9 @@ class PasskeyAuthenticationVerifyView(PasskeyAPIView):
             credential.last_used_at = timezone.now()
             credential.save(update_fields=('sign_count', 'last_used_at'))
         elevated_until = elevate_admin_session(request, credential)
-        logger.info('passkey verification succeeded user_id=%s credential_id=%s', request.user.pk, credential.pk)
+        logger.info(
+            'passkey verification succeeded user_id=%s credential_id=%s', request.user.pk, credential.pk
+        )
         return return_response(contents={'elevated_until': elevated_until.isoformat()})
 
 
@@ -292,7 +312,9 @@ class PasskeyRegistrationOptionsView(PasskeyAPIView):
         serializer = PasskeyRegistrationOptionsSerializer(data=request.data)
         if not serializer.is_valid():
             return return_response(errors=serializer.errors, status_code=status.HTTP_400_BAD_REQUEST)
-        token_digest = hashlib.sha256(serializer.validated_data['enrollment_code'].encode('utf-8')).hexdigest()
+        token_digest = hashlib.sha256(
+            serializer.validated_data['enrollment_code'].encode('utf-8')
+        ).hexdigest()
         enrollment = AdminPasskeyEnrollment.objects.filter(
             user=request.user,
             token_digest=token_digest,
@@ -319,7 +341,9 @@ class PasskeyRegistrationOptionsView(PasskeyAPIView):
                 # providers; registration verification still requires actual UV.
                 user_verification=UserVerificationRequirement.PREFERRED,
             ),
-            exclude_credentials=[_credential_descriptor(item) for item in _active_credentials(request.user)],
+            exclude_credentials=[
+                _credential_descriptor(item) for item in _active_credentials(request.user)
+            ],
         )
         _store_ceremony(
             request,
@@ -337,7 +361,9 @@ class PasskeyRegistrationVerifyView(PasskeyAPIView):
         try:
             ceremony = _consume_ceremony(request, 'registration')
         except PasskeyCeremonyError:
-            logger.warning('missing or expired passkey registration challenge user_id=%s', request.user.pk)
+            logger.warning(
+                'missing or expired passkey registration challenge user_id=%s', request.user.pk
+            )
             raise
         serializer = PasskeyRegistrationVerifySerializer(data=request.data)
         if not serializer.is_valid():
@@ -362,12 +388,16 @@ class PasskeyRegistrationVerifyView(PasskeyAPIView):
         transports = [value for value in transports if value in VALID_TRANSPORTS]
         try:
             with transaction.atomic():
-                enrollment = AdminPasskeyEnrollment.objects.select_for_update().filter(
-                    pk=ceremony.get('enrollment_id'),
-                    user=request.user,
-                    used_at__isnull=True,
-                    expires_at__gt=timezone.now(),
-                ).first()
+                enrollment = (
+                    AdminPasskeyEnrollment.objects.select_for_update()
+                    .filter(
+                        pk=ceremony.get('enrollment_id'),
+                        user=request.user,
+                        used_at__isnull=True,
+                        expires_at__gt=timezone.now(),
+                    )
+                    .first()
+                )
                 if enrollment is None:
                     raise PasskeyCeremonyError()
                 credential = AdminPasskeyCredential.objects.create(
@@ -381,7 +411,9 @@ class PasskeyRegistrationVerifyView(PasskeyAPIView):
                 )
                 enrollment.used_at = timezone.now()
                 enrollment.save(update_fields=('used_at',))
-                state, _ = AdminPasskeyState.objects.select_for_update().get_or_create(user=request.user)
+                state, _ = AdminPasskeyState.objects.select_for_update().get_or_create(
+                    user=request.user
+                )
                 state.revision += 1
                 state.save(update_fields=('revision', 'updated_at'))
         except IntegrityError:
@@ -415,7 +447,11 @@ def _report_payload(report):
         'handling_note': report.handling_note,
         'created_at': report.created_at,
         'handled_at': report.handled_at,
-        'reporter': {'id': report.reporter_id, 'username': report.reporter.username, 'nickname': report.reporter.nickname},
+        'reporter': {
+            'id': report.reporter_id,
+            'username': report.reporter.username,
+            'nickname': report.reporter.nickname,
+        },
         'entry': {
             'id': entry.pk,
             'board': entry.board,
@@ -424,7 +460,11 @@ def _report_payload(report):
             'is_deleted': entry.is_deleted,
             'parent_id': entry.parent_id,
             'root_id': entry.root_id,
-            'author': {'id': entry.author_id, 'username': entry.author.username, 'nickname': entry.author.nickname},
+            'author': {
+                'id': entry.author_id,
+                'username': entry.author.username,
+                'nickname': entry.author.nickname,
+            },
             'parent_content': _plain_text(parent.content) if parent else '',
         },
     }
@@ -434,7 +474,9 @@ class ManagementReportListView(ManagementAPIView):
     required_permission = 'guestbook.moderate_reports'
 
     def get(self, request):
-        queryset = GuestbookReport.objects.select_related('entry__author', 'entry__parent', 'reporter').order_by('-created_at', '-id')
+        queryset = GuestbookReport.objects.select_related(
+            'entry__author', 'entry__parent', 'reporter'
+        ).order_by('-created_at', '-id')
         report_status = request.query_params.get('status', GuestbookReport.STATUS_PENDING)
         if report_status not in dict(GuestbookReport.STATUS_CHOICES):
             return return_response(
@@ -471,7 +513,9 @@ class ManagementReportResolveView(ManagementAPIView):
         except ReportModerationError as error:
             return return_response(
                 errors={'report': {'err_code': 'report_conflict', 'err_msg': str(error)}},
-                status_code=status.HTTP_409_CONFLICT if '已经' in str(error) else status.HTTP_404_NOT_FOUND,
+                status_code=status.HTTP_409_CONFLICT
+                if '已经' in str(error)
+                else status.HTTP_404_NOT_FOUND,
             )
         return return_response(contents={'report_ids': [report.pk for report in reports]})
 
@@ -652,7 +696,12 @@ class ManagementResourceDirectoryView(ManagementAPIView):
             contents = get_cached_child_directories(serializer.validated_data['path'])
         except ResourceDirectoryCacheError:
             return return_response(
-                errors={'directory': {'err_code': 'resource_service_unavailable', 'err_msg': '目录缓存暂时不可用，请稍后重试'}},
+                errors={
+                    'directory': {
+                        'err_code': 'resource_service_unavailable',
+                        'err_msg': '目录缓存暂时不可用，请稍后重试',
+                    }
+                },
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         return return_response(contents=contents)
@@ -662,7 +711,9 @@ class ManagementResourceUploadListView(ManagementAPIView):
     required_permission = 'common.review_resource_uploads'
 
     def get(self, request):
-        queryset = ResourceUploadRequest.objects.select_related('uploaded_by', 'reviewed_by').prefetch_related('files')
+        queryset = ResourceUploadRequest.objects.select_related(
+            'uploaded_by', 'reviewed_by'
+        ).prefetch_related('files')
         upload_status = request.query_params.get('status')
         if upload_status:
             if upload_status not in dict(ResourceUploadRequest.STATUS_CHOICES):
@@ -691,7 +742,11 @@ class ManagementResourceUploadDetailView(ManagementAPIView):
         return upload_request
 
     def get(self, request, request_id):
-        return return_response(contents={'upload_request': ResourceUploadRequestSerializer(self.get_object(request_id)).data})
+        return return_response(
+            contents={
+                'upload_request': ResourceUploadRequestSerializer(self.get_object(request_id)).data
+            }
+        )
 
     def post(self, request, request_id):
         serializer = ResourceReviewSerializer(data=request.data)
@@ -724,11 +779,19 @@ class ManagementResourceUploadDetailView(ManagementAPIView):
             raise Http404
         except ResourceReviewError as error:
             return return_response(
-                errors={'upload_request': {'err_code': 'resource_review_conflict', 'err_msg': str(error)}},
+                errors={
+                    'upload_request': {'err_code': 'resource_review_conflict', 'err_msg': str(error)}
+                },
                 status_code=status.HTTP_409_CONFLICT,
             )
-        result = ResourceUploadRequest.objects.select_related('uploaded_by', 'reviewed_by').prefetch_related('files').get(pk=result.pk)
-        return return_response(contents={'upload_request': ResourceUploadRequestSerializer(result).data})
+        result = (
+            ResourceUploadRequest.objects.select_related('uploaded_by', 'reviewed_by')
+            .prefetch_related('files')
+            .get(pk=result.pk)
+        )
+        return return_response(
+            contents={'upload_request': ResourceUploadRequestSerializer(result).data}
+        )
 
 
 class ManagementResourceUploadFileDownloadView(ManagementAPIView):
@@ -736,10 +799,10 @@ class ManagementResourceUploadFileDownloadView(ManagementAPIView):
 
     def get(self, request, file_id):
         upload_file = ResourceUploadFile.objects.filter(pk=file_id).first()
-        if upload_file is None or not upload_file.file:
+        if upload_file is None or not upload_file.has_source:
             raise Http404
         try:
-            file_handle = upload_file.file.open('rb')
+            file_handle = upload_file.open_source()
         except (FileNotFoundError, ValueError):
             raise Http404
         response = FileResponse(file_handle, as_attachment=True, filename=upload_file.original_name)

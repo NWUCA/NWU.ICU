@@ -164,6 +164,14 @@ if FILE_STORAGE_MODE not in {'local', 'mirror', 'r2'}:
     raise ImproperlyConfigured('Invalid FILE_STORAGE_MODE')
 R2_ACCOUNT_ID = env('R2_ACCOUNT_ID', default='')
 R2_BUCKET = env('R2_BUCKET', default='')
+R2_UPLOAD_BUCKET = env('R2_UPLOAD_BUCKET', default='nwu-upload').strip()
+R2_UPLOAD_ACCESS_KEY_ID = env('R2_UPLOAD_ACCESS_KEY_ID', default='')
+R2_UPLOAD_SECRET_ACCESS_KEY = env('R2_UPLOAD_SECRET_ACCESS_KEY', default='')
+GUEST_UPLOAD_ROOT = BASE_DIR / 'guest-uploads'
+GUEST_UPLOAD_MAX_BYTES = env.int('GUEST_UPLOAD_MAX_BYTES', default=3 * 1024**3)
+GUEST_UPLOAD_MIN_FREE_BYTES = env.int('GUEST_UPLOAD_MIN_FREE_BYTES', default=1024**3)
+if min(GUEST_UPLOAD_MAX_BYTES, GUEST_UPLOAD_MIN_FREE_BYTES) < 0:
+    raise ImproperlyConfigured('Invalid guest upload disk limits')
 R2_ACCESS_KEY_ID = env('R2_ACCESS_KEY_ID', default='')
 R2_SECRET_ACCESS_KEY = env('R2_SECRET_ACCESS_KEY', default='')
 R2_TRIAL_PATH = env('R2_TRIAL_PATH', default='').strip()
@@ -202,6 +210,10 @@ DOWNLOAD_CN_NETWORKS = env('DOWNLOAD_CN_NETWORKS', default='')
 DOWNLOAD_US_MIN_BYTES = env.int('DOWNLOAD_US_MIN_BYTES', default=10 * 1024**2)
 DOWNLOAD_TRUSTED_PROXIES = env.list('DOWNLOAD_TRUSTED_PROXIES', default=[])
 if FILE_STORAGE_MODE != 'local':
+    if not R2_UPLOAD_BUCKET or R2_UPLOAD_BUCKET == R2_BUCKET:
+        raise ImproperlyConfigured('Use a separate private R2 upload bucket')
+    if bool(R2_UPLOAD_ACCESS_KEY_ID) != bool(R2_UPLOAD_SECRET_ACCESS_KEY):
+        raise ImproperlyConfigured('Incomplete R2 upload credentials')
     if not all((R2_ACCOUNT_ID, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY)):
         raise ImproperlyConfigured('Missing private R2 storage configuration')
     STORAGES = {
@@ -402,6 +414,7 @@ API_RATE_LIMITS = {
             'catalog_write',
             'resource_download',
             'resource_archive',
+            'guest_upload',
         ),
     },
     'login': {

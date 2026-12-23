@@ -74,7 +74,7 @@ ARG UPLOAD_GID=10001
 RUN test "$UPLOAD_UID" -gt 0 && test "$UPLOAD_GID" -gt 0 \
     && groupadd --gid "$UPLOAD_GID" app \
     && useradd --uid "$UPLOAD_UID" --gid app --create-home --no-log-init app \
-    && mkdir -p /app/data /app/media /app/static /app/archive-cache \
+    && mkdir -p /app/data /app/media /app/static /app/archive-cache /app/guest-uploads \
     && chown -R app:app /app
 
 USER app

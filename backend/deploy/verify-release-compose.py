@@ -14,18 +14,21 @@ from verify_resource_storage import verify_resource_storage
 SERVICES = ('web', 'gateway', 'cron', 'resource-worker', 'archive-worker', 'zip-transfer')
 DATA_DIR = '/var/lib/postgresql/data'
 ARCHIVE_DIR = '/app/archive-cache'
+GUEST_DIR = '/app/guest-uploads'
+VOLUME_DIRS = {ARCHIVE_DIR, GUEST_DIR}
 
 # Required container target -> (corresponding path on the existing web, read-only).
 # Older gateways did not mount resources and some releases had no zip-transfer.
 SHARED_BINDS = {path: (path, False) for path in ('/app/media', '/app/data', '/resource-storage')}
+UPLOAD_STORAGE = {**SHARED_BINDS, GUEST_DIR: (GUEST_DIR, False)}
 STORAGE = {
     'web': {
-        **SHARED_BINDS,
+        **UPLOAD_STORAGE,
         '/app/staticfiles': ('/app/staticfiles', False),
         ARCHIVE_DIR: (ARCHIVE_DIR, False),
     },
-    'cron': SHARED_BINDS,
-    'resource-worker': SHARED_BINDS,
+    'cron': UPLOAD_STORAGE,
+    'resource-worker': UPLOAD_STORAGE,
     'archive-worker': {
         ARCHIVE_DIR: (ARCHIVE_DIR, False),
         '/resource-storage': ('/resource-storage', True),
@@ -109,7 +112,11 @@ def verify_storage(config, web):
     sources = {}
     for path in STORAGE['web']:
         mounts = [m for m in web['Mounts'] if m['Destination'] == path]
-        if path == ARCHIVE_DIR and not mounts:
+        if path == GUEST_DIR and not mounts:
+            # First release with anonymous submissions. Subsequent releases must
+            # preserve the volume already attached to the running web service.
+            sources[path] = config['volumes']['guest-uploads']['name']
+        elif path == ARCHIVE_DIR and not mounts:
             # Releases predating ZIP downloads have no archive data to preserve.
             require(
                 not dc('ps', '--all', '-q', 'archive-worker', 'zip-transfer'),
@@ -119,11 +126,11 @@ def verify_storage(config, web):
         else:
             require(
                 len(mounts) == 1
-                and mounts[0]['Type'] == ('volume' if path == ARCHIVE_DIR else 'bind')
+                and mounts[0]['Type'] == ('volume' if path in VOLUME_DIRS else 'bind')
                 and mounts[0]['RW'] is True,
                 f'Existing web: expected one writable persistent mount at {path}.',
             )
-            sources[path] = mounts[0]['Name' if path == ARCHIVE_DIR else 'Source']
+            sources[path] = mounts[0]['Name' if path in VOLUME_DIRS else 'Source']
         require(sources[path], f'No persistent storage source for {path}.')
 
     for service, rules in STORAGE.items():
@@ -132,12 +139,12 @@ def verify_storage(config, web):
             mounts = [m for m in volumes if m['target'] == target]
             require(
                 len(mounts) == 1
-                and mounts[0]['type'] == ('volume' if path == ARCHIVE_DIR else 'bind')
+                and mounts[0]['type'] == ('volume' if path in VOLUME_DIRS else 'bind')
                 and mounts[0].get('read_only', False) is read_only,
                 f'{service}: check mount type and access mode at {target}.',
             )
             source = mounts[0]['source']
-            if path == ARCHIVE_DIR:
+            if path in VOLUME_DIRS:
                 # Docker inspect reports the physical name, not the Compose key.
                 source = config['volumes'][source]['name']
             require(source == sources[path], f'{service}: persistent storage differs at {target}.')

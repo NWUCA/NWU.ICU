@@ -18,6 +18,7 @@ from management_panel.security import require_management_access
 from settings.log import TelegramBotHandler
 from utils.utils import get_err_msg, return_response
 
+from . import guest_uploads, upload_staging
 from .file_dedup import delete_storage_file_if_unreferenced, lock_file_hash
 from .models import (
     ResourceUploadFile,
@@ -172,10 +173,8 @@ def validate_resource_upload_files(files, relative_paths, *, target_path, reserv
 
 def delete_resource_upload_files_from_storage(files):
     for upload_file in files:
-        if not upload_file.file:
-            continue
         try:
-            upload_file.file.storage.delete(upload_file.file.name)
+            upload_staging.delete_source(upload_file)
         except Exception:
             logger.exception('Failed to delete resource upload file %s from storage', upload_file.pk)
 
@@ -313,8 +312,17 @@ class FileUpdateView(generics.UpdateAPIView):
             )
 
 
+class UploadView(APIView):
+    permission_classes = [AllowAny]
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response['Cache-Control'] = 'private, no-store'
+        return response
+
+
 class ResourceDirectoryView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [AllowAny]
 
     def get(self, request):
         serializer = ResourceDirectorySerializer(data=request.query_params)
@@ -345,16 +353,17 @@ class ResourceDirectoryView(APIView):
         return response
 
 
-class ResourceUploadConfigView(APIView):
-    permission_classes = [IsAuthenticated]
-
+class ResourceUploadConfigView(UploadView):
     def get(self, request):
+        guest = not request.user.is_authenticated
         return return_response(
             contents={
+                'anonymous': guest,
+                'max_batch_size': guest_uploads.MAX_BATCH if guest else None,
                 'max_file_size': RESOURCE_UPLOAD_MAX_FILE_SIZE,
                 'max_file_count': RESOURCE_UPLOAD_MAX_FILE_COUNT,
                 'allowed_extensions': sorted(RESOURCE_UPLOAD_ALLOWED_EXTENSIONS),
-                'quota': get_upload_quota(request.user),
+                'quota': guest_uploads.quota() if guest else get_upload_quota(request.user),
             }
         )
 
@@ -370,14 +379,27 @@ def upload_submission_fingerprint(target_path, creates_new_folder, files, relati
     return digest.hexdigest()
 
 
-class ResourceUploadRequestView(APIView):
+class ResourceUploadRequestView(UploadView):
     parser_classes = (MultiPartParser, FormParser)
-    permission_classes = [IsAuthenticated]
+    authentication_classes = [guest_uploads.UploadAuthentication]
+
+    def dispatch(self, request, *args, **kwargs):
+        try:
+            return super().dispatch(request, *args, **kwargs)
+        finally:
+            batch = getattr(request, 'guest_batch', None)
+            if batch:
+                batch.close()
 
     def get(self, request):
+        if request.user.is_authenticated:
+            mine = ResourceUploadRequest.objects.filter(uploaded_by=request.user)
+        else:
+            mine = ResourceUploadRequest.objects.filter(
+                uploaded_by__isnull=True, submission__guest_key=guest_uploads.owner_key(request)
+            )
         upload_requests = (
-            ResourceUploadRequest.objects.filter(uploaded_by=request.user)
-            .annotate(
+            mine.annotate(
                 status_order=Case(
                     When(status=ResourceUploadRequest.STATUS_REJECTED, then=Value(0)),
                     When(status=ResourceUploadRequest.STATUS_PENDING, then=Value(1)),
@@ -430,19 +452,34 @@ class ResourceUploadRequestView(APIView):
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
         client_request_id = serializer.validated_data.get('client_request_id')
+        guest_key = None
+        if not request.user.is_authenticated:
+            batch = getattr(request, 'guest_batch', None)
+            if (
+                not batch
+                or not client_request_id
+                or len(batch.streams) != len(files)
+                or sum(f.size for f in files) != batch.size
+            ):
+                raise guest_uploads.GuestUploadError('匿名投稿编号或文件大小无效。', 'guest_size_mismatch', 400)
+            guest_key = guest_uploads.owner_key(request)
         creates_new_folder = bool(serializer.validated_data.get('new_folder_name'))
         if client_request_id:
             fingerprint = upload_submission_fingerprint(
                 serializer.validated_data['target_path'], creates_new_folder, files, normalized_paths
             )
-        with transaction.atomic():
-            quota_user = lock_upload_quota(request.user)
+        with upload_staging.pending_writes() as writes, transaction.atomic():
+            if guest_key:
+                guest_uploads.lock_owner(guest_key)
+                quota_user = None
+            else:
+                quota_user = lock_upload_quota(request.user)
             # Concurrent retries wait here for the original transaction to commit. Replay
             # before the quota check or a successful upload may use up its own allowance.
             if client_request_id:
                 previous = (
                     ResourceUploadSubmission.objects.filter(
-                        uploaded_by=quota_user, client_request_id=client_request_id
+                        uploaded_by=quota_user, guest_key=guest_key, client_request_id=client_request_id
                     )
                     .select_related('upload_request')
                     .first()
@@ -467,7 +504,7 @@ class ResourceUploadRequestView(APIView):
                         status_code=status.HTTP_201_CREATED,
                     )
             total_size = sum(uploaded_file.size for uploaded_file in files)
-            if quota_would_be_exceeded(quota_user, total_size):
+            if quota_user and quota_would_be_exceeded(quota_user, total_size):
                 report_upload_quota_exceeded(quota_user, request.path, total_size)
                 return return_response(
                     errors=quota_error_response_data(),
@@ -483,23 +520,15 @@ class ResourceUploadRequestView(APIView):
                 ResourceUploadSubmission.objects.create(
                     upload_request=upload_request,
                     uploaded_by=quota_user,
+                    guest_key=guest_key,
                     client_request_id=client_request_id,
                     fingerprint=fingerprint,
                 )
-            ResourceUploadFile.objects.bulk_create(
-                [
-                    ResourceUploadFile(
-                        upload_request=upload_request,
-                        file=uploaded_file,
-                        original_name=uploaded_file.name,
-                        relative_path=normalized_paths[index],
-                        size=uploaded_file.size,
-                    )
-                    for index, uploaded_file in enumerate(files)
-                ]
-            )
+            upload_staging.save_files(upload_request, files, normalized_paths, writes)
             # The outbox row belongs to the same transaction as the submission.
             queue_resource_upload_notifications(upload_request, event='created')
+        if guest_key:
+            batch.keep = True
         return return_response(
             contents={'upload_request': ResourceUploadOwnerSerializer(upload_request).data},
             status_code=status.HTTP_201_CREATED,
@@ -539,7 +568,7 @@ class ResourceUploadRequestDetailView(APIView):
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
-        with transaction.atomic():
+        with upload_staging.pending_writes() as writes, transaction.atomic():
             quota_user = lock_upload_quota(request.user)
             upload_request = (
                 ResourceUploadRequest.objects.select_for_update()
@@ -646,18 +675,7 @@ class ResourceUploadRequestDetailView(APIView):
                     )
                 )
 
-            ResourceUploadFile.objects.bulk_create(
-                [
-                    ResourceUploadFile(
-                        upload_request=upload_request,
-                        file=uploaded_file,
-                        original_name=uploaded_file.name,
-                        relative_path=normalized_paths[index],
-                        size=uploaded_file.size,
-                    )
-                    for index, uploaded_file in enumerate(files)
-                ]
-            )
+            upload_staging.save_files(upload_request, files, normalized_paths, writes)
 
             upload_request.target_path = path_serializer.validated_data['target_path']
             upload_request.creates_new_folder = bool(
@@ -704,7 +722,7 @@ class ResourceUploadFileDownloadView(APIView):
         require_management_access(request, permission='common.review_resource_uploads')
         try:
             upload_file = ResourceUploadFile.objects.get(pk=file_id)
-            file_handle = upload_file.file.open('rb')
+            file_handle = upload_file.open_source()
         except (ResourceUploadFile.DoesNotExist, FileNotFoundError, ValueError):
             return return_response(
                 errors={'file': get_err_msg('file_not_exist')},
