@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import PurePosixPath
 
 from django.conf import settings
@@ -30,6 +31,7 @@ from .quota import (
     quota_error_response_data,
     quota_would_be_exceeded,
 )
+from .r2_limits import client_key, limit_download
 from .references import file_is_referenced, file_lifecycle
 from .resource_access import ResourceAccess
 from .resource_blacklist import (
@@ -729,11 +731,21 @@ class FileDownloadView(APIView):
             return return_response(
                 errors={"file": get_err_msg('file_not_exist')}, status_code=status.HTTP_404_NOT_FOUND
             )
+        metadata_only = settings.FILE_STORAGE_MODE == 'r2' and request.method == 'HEAD'
+        if settings.FILE_STORAGE_MODE == 'r2' and not metadata_only:
+            limited = limit_download(client_key(request))
+            if limited is not None:
+                return limited
         try:
             response = FileResponse(
-                file_instance.file, as_attachment=True,
+                BytesIO() if metadata_only else file_instance.file,
+                as_attachment=True,
                 filename=file_instance.file_name or PurePosixPath(file_instance.file.name).name,
             )
+            if metadata_only:
+                # Preserve FileResponse's MIME/disposition handling without
+                # opening the media object (which would download it in full).
+                response['Content-Length'] = str(file_instance.file.size)
         except FileNotFoundError:
             return return_response(
                 errors={"file": get_err_msg('file_not_exist')}, status_code=status.HTTP_404_NOT_FOUND

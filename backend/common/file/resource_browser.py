@@ -1,8 +1,10 @@
 """Public, read-only browsing of the configured resource tree on Windows/Linux."""
+import hashlib
 import mimetypes
 import posixpath
-import re
+from contextlib import closing
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -24,6 +26,7 @@ from utils.utils import return_response
 
 from . import blobs, delivery, storage
 from .download_trace import TRACE_HEADER, download_trace
+from .r2_limits import client_key, limit_download, range_bounds
 from .resource_access import ResourceAccess
 from .resource_directories import (
     ResourceDirectoryCacheError,
@@ -103,6 +106,20 @@ def entry_metadata(target, path):
     }
 
 
+README_LIMIT = 1024 * 1024
+
+
+@lru_cache(maxsize=16)
+def _cached_readme(digest, size):
+    # Only immutable, verified objects enter the per-worker cache. Never cache
+    # a directory response, its permissions or an error reading the object.
+    with blobs.storage_errors(), closing(blobs.read_blob(digest, size)) as source:
+        raw = source.read(size + 1)
+    if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
+        raise OSError('Invalid README content')
+    return raw
+
+
 def read_directory_readme(directory):
     candidates = sorted(
         (p for p in directory.iterdir() if p.name.casefold() == 'readme.md'),
@@ -112,9 +129,15 @@ def read_directory_readme(directory):
         if candidate.is_symlink() or not candidate.is_file():
             continue
         try:
-            with candidate.open('rb') as source:
-                raw = source.read(1024 * 1024 + 1)
-            if len(raw) > 1024 * 1024:
+            if isinstance(candidate, storage.CatalogPath):
+                entry = candidate.entry
+                if entry.size > README_LIMIT:
+                    return '', '目录说明超过 1 MB，暂时无法显示。'
+                raw = _cached_readme(entry.digest, entry.size)
+            else:
+                with candidate.open('rb') as source:
+                    raw = source.read(README_LIMIT + 1)
+            if len(raw) > README_LIMIT:
                 return '', '目录说明超过 1 MB，暂时无法显示。'
             for encoding in ('utf-8-sig', 'gb18030'):
                 try:
@@ -421,15 +444,8 @@ class ResourceFileView(APIView):
             range_header = ''
         start = 0
         if range_header:
-            match = re.fullmatch(r'bytes=(\d*)-(\d*)', range_header)
             try:
-                if not match or not any(match.groups()):
-                    raise ValueError
-                first, last = match.groups()
-                start = int(first) if first else max(0, size - int(last))
-                end = min(int(last), size - 1) if first and last else size - 1
-                if start > end or start >= size or (not first and int(last) == 0):
-                    raise ValueError
+                start, end = range_bounds(range_header, size)
             except ValueError:
                 response = HttpResponse(status=416)
                 response['Content-Range'] = f'bytes */{size}'
@@ -445,6 +461,9 @@ class ResourceFileView(APIView):
             if request.method == 'HEAD':
                 response = HttpResponse(content_type=content_type)
             else:
+                limited = limit_download(client_key(request), end - start + 1 if range_header else None)
+                if limited is not None:
+                    return limited
                 try:
                     source = blobs.read_blob(
                         remote.digest, size, (start, end) if range_header else None

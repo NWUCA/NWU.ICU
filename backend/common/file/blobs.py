@@ -11,6 +11,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
+from . import r2_usage
+
 PREFIX = 'blobs/v1/'
 CHUNK = 1024 * 1024
 
@@ -34,7 +36,7 @@ def object_key(digest):
 def _client(account, access, secret):
     if not re.fullmatch('[a-f0-9]{32}', account) or not access or not secret:
         raise ImproperlyConfigured('Invalid R2 configuration')
-    return boto3.client(
+    s3 = boto3.client(
         's3',
         endpoint_url=f'https://{account}.r2.cloudflarestorage.com',
         region_name='auto',
@@ -50,6 +52,8 @@ def _client(account, access, secret):
             retries={'total_max_attempts': 3, 'mode': 'standard'},
         ),
     )
+    s3.meta.events.register('before-send.s3', r2_usage.before_send)
+    return s3
 
 
 def client():

@@ -167,6 +167,20 @@ R2_BUCKET = env('R2_BUCKET', default='')
 R2_ACCESS_KEY_ID = env('R2_ACCESS_KEY_ID', default='')
 R2_SECRET_ACCESS_KEY = env('R2_SECRET_ACCESS_KEY', default='')
 R2_TRIAL_PATH = env('R2_TRIAL_PATH', default='').strip()
+R2_DOWNLOADS_PER_MINUTE = env.int('R2_DOWNLOADS_PER_MINUTE', default=240)
+R2_SMALL_RANGES_PER_MINUTE = env.int('R2_SMALL_RANGES_PER_MINUTE', default=60)
+R2_SMALL_RANGE_BYTES = env.int('R2_SMALL_RANGE_BYTES', default=16384)
+R2_USAGE_THRESHOLDS = {
+    'day': (env.int('R2_DAILY_ALERT_A', default=25000), env.int('R2_DAILY_ALERT_B', default=250000)),
+    'month': (
+        env.int('R2_MONTHLY_ALERT_A', default=800000),
+        env.int('R2_MONTHLY_ALERT_B', default=8000000),
+    ),
+}
+if min(R2_DOWNLOADS_PER_MINUTE, R2_SMALL_RANGES_PER_MINUTE, R2_SMALL_RANGE_BYTES) < 1:
+    raise ImproperlyConfigured('R2 download limits must be positive')
+if any(min(values) < 1 for values in R2_USAGE_THRESHOLDS.values()):
+    raise ImproperlyConfigured('R2 alert thresholds must be positive')
 DOWNLOAD_RESUME_TTL = env.int('DOWNLOAD_RESUME_TTL', default=86400)
 if DOWNLOAD_RESUME_TTL < 300:
     raise ImproperlyConfigured('DOWNLOAD_RESUME_TTL must be at least 300 seconds')
@@ -175,9 +189,13 @@ for _node in ('hk', 'us', 'origin'):
     _host = env(f'DOWNLOAD_{_node.upper()}_HOST', default='')
     _secret = env(f'DOWNLOAD_{_node.upper()}_TOKEN', default='')
     if _host or _secret:
-        if not _host or len(_secret) < 32 or not _secret.isascii() or any(
-            char not in 'abcdefghijklmnopqrstuvwxyz0123456789.-' for char in _host
-        ) or _secret in [item[1] for item in DOWNLOAD_NODES.values()]:
+        if (
+            not _host
+            or len(_secret) < 32
+            or not _secret.isascii()
+            or any(char not in 'abcdefghijklmnopqrstuvwxyz0123456789.-' for char in _host)
+            or _secret in [item[1] for item in DOWNLOAD_NODES.values()]
+        ):
             raise ImproperlyConfigured('Invalid transfer hostname or non-unique transfer credential')
         DOWNLOAD_NODES[_node] = (_host, _secret)
 DOWNLOAD_CN_NETWORKS = env('DOWNLOAD_CN_NETWORKS', default='')

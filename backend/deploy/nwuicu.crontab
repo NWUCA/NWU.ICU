@@ -2,3 +2,4 @@
 15 3 * * * cd /app && python manage.py clean_approved_resource_uploads
 30 3 * * * cd /app && python manage.py clean_expired_resource_uploads
 */5 * * * * if [ "$FILE_STORAGE_MODE" = mirror ]; then cd /app && python manage.py storage_catalog drain; fi
+*/15 * * * * if [ "$FILE_STORAGE_MODE" = r2 ] || [ "$FILE_STORAGE_MODE" = mirror ]; then cd /app && python manage.py r2_usage --notify; fi

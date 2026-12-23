@@ -14,14 +14,15 @@ from django.utils.http import content_disposition_header, http_date
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
-from . import blobs, storage
+from . import blobs, r2_usage, storage
 from .download_trace import TRACE_HEADER
+from .r2_limits import client_address, client_key, limit_download, range_bounds
 from .resource_access import ResourceAccess
 from .resource_limits import download_gate_enabled
 from .resource_paths import normalize_visible_path
 from .resource_statistics import confirm_download, pending_download
 
-SALT = 'resources.delivery.v1'
+SALT = 'resources.delivery.v2'
 
 
 @lru_cache(maxsize=2)
@@ -40,16 +41,7 @@ def mainland(request):
     if not settings.DOWNLOAD_CN_NETWORKS:
         return False
     try:
-        address = ipaddress.ip_address(request.META.get('REMOTE_ADDR', ''))
-        trusted = [ipaddress.ip_network(net) for net in settings.DOWNLOAD_TRUSTED_PROXIES]
-        # OpenResty overwrites XFF. The gateway appends its peer, which may be the
-        # Docker bridge address. Never skip an untrusted hop to reach a supplied IP.
-        forwarded = request.META.get('HTTP_X_FORWARDED_FOR') or request.META.get('HTTP_X_REAL_IP', '')
-        for hop in reversed(forwarded.split(',')):
-            if not any(address in network for network in trusted):
-                break
-            address = ipaddress.ip_address(hop.strip())
-        address = getattr(address, 'ipv4_mapped', None) or address
+        address = client_address(request)
         source = Path(settings.DOWNLOAD_CN_NETWORKS)
         masks = networks(source, source.stat().st_mtime_ns)
         return any(
@@ -78,7 +70,7 @@ def ticket_id(ticket):
 
 def redirect(node, path, entry, inline, trace, request, track):
     ticket = signing.dumps(
-        [path, entry.digest, entry.modified_ns, inline, trace, track],
+        [path, entry.digest, entry.modified_ns, inline, trace, track, client_key(request)],
         salt=SALT + '.' + node,
         compress=True,
     )
@@ -92,6 +84,24 @@ def redirect(node, path, entry, inline, trace, request, track):
     response['Referrer-Policy'] = 'no-referrer'
     response['Cache-Control'] = 'private, no-store'
     return response
+
+
+def _storage_request(headers, size, etag, modified):
+    """Match the node's validators. Only sign requests that need the object."""
+    tag = headers.get('X-Transfer-If-None-Match')
+    if tag == etag or (not tag and headers.get('X-Transfer-If-Modified-Since') == modified):
+        return False, None
+    if headers.get('X-Transfer-If-Range', '') not in ('', etag, modified):
+        return True, None
+    part = headers.get('X-Transfer-Bytes')
+    if not part:
+        # Older nodes only supplied the boolean range flag.
+        return True, 0 if headers.get('X-Transfer-Range') == '1' else None
+    try:
+        start, end = range_bounds(part, size)
+    except ValueError:
+        return False, None
+    return True, end - start + 1
 
 
 @csrf_exempt
@@ -110,15 +120,17 @@ def redeem(request):
         return HttpResponse(status=403)
     try:
         ticket = request.body.decode('ascii')
+        resumed = False
         try:
             claims = signing.loads(ticket, salt=SALT + '.' + node, max_age=300)
         except signing.SignatureExpired:
             # Only existing previews and resume requests have a longer window.
             # Each new request still validates the live ACL and exact version.
             claims = signing.loads(ticket, salt=SALT + '.' + node, max_age=settings.DOWNLOAD_RESUME_TTL)
-            if not claims[3] and method != 'HEAD' and request.headers.get('X-Transfer-Range') != '1':
+            resumed = not claims[3] and method == 'GET'
+            if resumed and request.headers.get('X-Transfer-Range') != '1':
                 return HttpResponse(status=403)
-        path, digest, version, inline, trace, track = claims
+        path, digest, version, inline, trace, track, client = claims
         if ResourceAccess().mode(normalize_visible_path(path)) != 'public':
             return HttpResponse(status=403)
         entry = storage.get_entry('resources' + path)
@@ -133,19 +145,28 @@ def redeem(request):
         confirm_download(ticket_id(ticket))
         return HttpResponse(status=204)
     name = Path(path)
-    url = blobs.client().generate_presigned_url(
-        'head_object' if method == 'HEAD' else 'get_object',
-        Params=blobs.coordinates(digest),
-        ExpiresIn=45,
-    )
+    etag = f'"{digest}"'
+    modified = http_date(version // 1_000_000_000)
+    url = ''
+    fetch, length = _storage_request(request.headers, entry.size, etag, modified)
+    if method == 'GET' and fetch:
+        if resumed and length is None:
+            return HttpResponse(status=403)
+        limited = limit_download(client, length)
+        if limited is not None:
+            return limited
+        url = blobs.client().generate_presigned_url(
+            'get_object', Params=blobs.coordinates(digest), ExpiresIn=45
+        )
+        r2_usage.record(node_reads=1)
     response = JsonResponse(
         {
             'url': url,
             'type': INLINE_TYPES[name.suffix.lower()] if inline else 'application/octet-stream',
             'disposition': content_disposition_header(not inline, name.name),
-            'etag': f'"{digest}"',
+            'etag': etag,
             'size': entry.size,
-            'modified': http_date(version // 1_000_000_000),
+            'modified': modified,
             'trace': trace,
             'track': track and not inline and method == 'GET',
         }

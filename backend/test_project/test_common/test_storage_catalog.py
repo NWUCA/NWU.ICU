@@ -17,14 +17,25 @@ from django.contrib.auth.models import AnonymousUser
 from django.core.files.base import ContentFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.http import Http404
 from django.test import TestCase, override_settings
 from rest_framework.test import APIRequestFactory
 
 from common.file import blobs, delivery, resource_archives, storage
-from common.file.resource_browser import ResourceFileView, browse_resource
+from common.file.resource_browser import (
+    ResourceFileView,
+    _cached_readme,
+    browse_resource,
+)
 from common.file.resource_directories import read_resource_directory_cache
 from common.file.resource_publish import publish_resource_upload
-from common.models import ResourceAccessRule, StorageChange, StorageEntry, StorageState
+from common.models import (
+    R2DailyUsage,
+    ResourceAccessRule,
+    StorageChange,
+    StorageEntry,
+    StorageState,
+)
 
 
 class Bucket:
@@ -115,6 +126,108 @@ class CatalogTests(TestCase):
         req = APIRequestFactory().get('/', {'path': '/试题.pdf', 'line': 'us'}, **headers)
         return ResourceFileView.as_view()(req)
 
+    @override_settings(FILE_STORAGE_MODE='r2')
+    def test_readme_cache_follows_digest_and_rechecks_access(self):
+        self.promote()
+        _cached_readme.cache_clear()
+        self.addCleanup(_cached_readme.cache_clear)
+        with patch.object(self.bucket, 'get_object', wraps=self.bucket.get_object) as read:
+            row = StorageEntry.objects.get(name='resources/readme.md')
+            key = blobs.object_key(row.digest)
+            self.bucket.data[key] = b'corrupt!'
+            self.assertTrue(browse_resource('/')['readme_warning'])
+            self.bucket.data[key] = b'# Readme'
+            self.assertEqual(browse_resource('/')['readme'], '# Readme')
+            self.assertEqual(browse_resource('/试题.pdf')['readme'], '# Readme')
+            self.assertEqual(read.call_count, 2)
+            row.digest = hashlib.sha256(b'# Update').hexdigest()
+            self.bucket.data[blobs.object_key(row.digest)] = b'# Update'
+            row.save()
+            self.assertEqual(browse_resource('/')['readme'], '# Update')
+            row.size = 1024**2 + 1
+            row.save()
+            self.assertIn('1 MB', browse_resource('/')['readme_warning'])
+            self.assertEqual(read.call_count, 3)
+            ResourceAccessRule.objects.create(path='/', mode='admin')
+            with self.assertRaises(Http404):
+                browse_resource('/')
+
+    @override_settings(
+        FILE_STORAGE_MODE='r2',
+        R2_DOWNLOADS_PER_MINUTE=3,
+        R2_SMALL_RANGES_PER_MINUTE=1,
+        R2_SMALL_RANGE_BYTES=4,
+        DOWNLOAD_TRUSTED_PROXIES=['127.0.0.1/32'],
+    )
+    def test_small_ranges_and_full_downloads_have_atomic_shared_limits(self):
+        self.promote()
+        now = self.enterContext(patch('common.file.r2_limits.time', return_value=120))
+        with patch.object(self.bucket, 'get_object', wraps=self.bucket.get_object) as read:
+            head = APIRequestFactory().head('/', {'path': '/试题.pdf'})
+            etag = ResourceFileView.as_view()(head)['ETag']
+            self.assertEqual(self.get(HTTP_IF_NONE_MATCH=etag).status_code, 304)
+            self.assertEqual(self.get(HTTP_RANGE='bytes=8-').status_code, 416)
+            self.assertEqual(self.get(HTTP_RANGE='bytes=-2').status_code, 206)
+            limited = self.get(HTTP_RANGE='bytes=7-200')
+            self.assertEqual(limited.status_code, 429)
+            self.assertIn(int(limited['Retry-After']), range(1, 61))
+            self.assertIn('no-store', limited['Cache-Control'])
+            self.assertEqual(self.get(HTTP_RANGE='bytes=0-3').status_code, 206)
+            self.assertEqual(self.get(HTTP_RANGE='bytes=2-2', HTTP_IF_RANGE='old').status_code, 200)
+            self.assertEqual(self.get().status_code, 429)
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(self.get(HTTP_X_REAL_IP='192.0.2.2').status_code, 200)
+            now.return_value += 60
+            self.assertEqual(self.get().status_code, 200)
+
+    @override_settings(
+        FILE_STORAGE_MODE='r2',
+        DOWNLOAD_NODES={'origin': ('example.com', 'x' * 32)},
+        R2_DOWNLOADS_PER_MINUTE=2,
+        R2_SMALL_RANGES_PER_MINUTE=1,
+    )
+    def test_replay_and_new_tickets_share_budget_but_metadata_does_not(self):
+        self.promote()
+        self.enterContext(patch('common.file.r2_limits.time', return_value=120))
+        first, second = [parse_qs(urlsplit(self.get()['Location']).query)['t'][0] for _ in range(2)]
+
+        def redeem(ticket, method='GET', **headers):
+            req = APIRequestFactory().post(
+                '/',
+                ticket,
+                content_type='text/plain',
+                HTTP_X_TRANSFER_NODE='origin',
+                HTTP_X_TRANSFER_METHOD=method,
+                HTTP_AUTHORIZATION='Bearer ' + 'x' * 32,
+                **headers,
+            )
+            return delivery.redeem(req)
+
+        with self.captureOnCommitCallbacks(execute=True), patch.object(
+            self.bucket, 'generate_presigned_url', wraps=self.bucket.generate_presigned_url
+        ) as sign:
+            head = json.loads(redeem(first, 'HEAD').content)
+            self.assertEqual((head['url'], head['size']), ('', 8))
+            for headers in (
+                {'HTTP_X_TRANSFER_IF_NONE_MATCH': head['etag']},
+                {'HTTP_X_TRANSFER_IF_MODIFIED_SINCE': head['modified']},
+                {'HTTP_X_TRANSFER_BYTES': 'bytes=8-'},
+            ):
+                self.assertFalse(json.loads(redeem(first, **headers).content)['url'])
+            sign.assert_not_called()
+            part = {'HTTP_X_TRANSFER_RANGE': '1', 'HTTP_X_TRANSFER_BYTES': 'bytes=2-2'}
+            self.assertEqual(redeem(first, **part).status_code, 200)
+            self.assertEqual(redeem(first, **part).status_code, 429)
+            self.assertEqual(redeem(second, HTTP_X_REAL_IP='192.0.2.15', **part).status_code, 429)
+            self.assertEqual(redeem(second).status_code, 200)
+            self.assertEqual(redeem(second, HTTP_X_TRANSFER_EVENT='started').status_code, 204)
+            self.assertIn('Retry-After', redeem(first))
+            with override_settings(DOWNLOAD_NODES={}):
+                self.assertEqual(self.get().status_code, 429)
+            self.assertEqual(sign.call_count, 2)
+        usage = R2DailyUsage.objects.get()
+        self.assertEqual((usage.node_reads, usage.reads, usage.writes), (2, 0, 0))
+
     def test_incremental_sync_and_trial_never_serve_an_old_local_version(self):
         self.command('sync')
         self.assertEqual(self.bucket.writes, 2)
@@ -147,11 +260,28 @@ class CatalogTests(TestCase):
     def test_file_field_round_trip_and_reference_check(self):
         self.promote()
         from common.file.models import UploadedFile
+        from common.file.view import FileDownloadView
 
         item = UploadedFile.objects.create(
             file=ContentFile(b'avatar', name='test.jpg'), file_size=6, file_type='avatar'
         )
         item.refresh_from_db()
+        view = FileDownloadView.as_view()
+        with patch.object(self.bucket, 'get_object', wraps=self.bucket.get_object) as read:
+            head = view(APIRequestFactory().head('/'), file_uuid=item.pk)
+            self.assertEqual(head.status_code, 200)
+            self.assertEqual(head['Content-Length'], '6')
+            self.assertEqual(b''.join(head.streaming_content), b'')
+            read.assert_not_called()
+            with override_settings(R2_DOWNLOADS_PER_MINUTE=1), patch(
+                'common.file.r2_limits.time', return_value=120
+            ):
+                get = view(APIRequestFactory().get('/'), file_uuid=item.pk)
+                self.assertEqual(b''.join(get.streaming_content), b'avatar')
+                for header in ('Content-Type', 'Content-Disposition', 'Cache-Control'):
+                    self.assertEqual(head[header], get[header])
+                self.assertEqual(view(APIRequestFactory().get('/'), file_uuid=item.pk).status_code, 429)
+                self.assertEqual(read.call_count, 1)
         with item.file.open('rb') as handle:
             self.assertEqual(handle.read(), b'avatar')
         self.command('verify', '--full')

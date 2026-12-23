@@ -2,7 +2,7 @@
 
 一台主机运行现有 Compose 项目。PostgreSQL 保存业务数据、权限、文件目录和版本。启用 R2 后，私有资料桶保存不可变文件，独立的备份桶保存 restic 加密恢复点。NAS 主动拉取，网页入口和下载节点单独启用。恢复主站无需启动这些可选服务。
 
-所有示例从固定发布的 `backend/` 执行。私有环境、清单、镜像导出、证书和测试记录都放在 Git 外。发布前按[生产手册](production-runbook.md)核对两个数据库、项目、卷、镜像和本次实际挂载。新版本包含 `common.0050_storage_catalog`，沿用原有备份和迁移顺序。这份文档不自动安排发布、切流或数据删除。
+所有示例从固定发布的 `backend/` 执行。私有环境、清单、镜像导出、证书和测试记录都放在 Git 外。发布前按[生产手册](production-runbook.md)核对两个数据库、项目、卷、镜像和本次实际挂载。新版本包含 `common.0050_storage_catalog` 和 `common.0051_r2_usage`，沿用原有备份和迁移顺序。这份文档不自动安排发布、切流或数据删除。
 
 ## 1. 先验证当前网站可以恢复
 
@@ -105,8 +105,28 @@ python3 deploy/recovery.py verify --snapshot "$RECOVERY_SNAPSHOT" --target "$REC
 
 - 主机名使用中性域名，不带协议或路径。各节点凭据独立随机生成，至少 32 个 ASCII 字符。在主站设置 `DOWNLOAD_CN_NETWORKS` 为容器内可读的大陆 IPv4/IPv6 CIDR 文件，每行一个网段，支持 `#` 注释。保持数据来源可信并定期更新。`DOWNLOAD_TRUSTED_PROXIES` 仅填写实际 gateway 对端及其上游可信跳点的地址或窄网段，逗号分隔。由右向左取首个非代理地址，未知地区不进入大陆线路。
 - 在 `deploy/download-node/` 运行 `go test ./...` 和 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$OUTPUT/nwuicu-download" .`。部署的每个节点使用[独立服务](systemd/nwuicu-download.service)和[HTTPS 传输模板](download-node/transfer.example.conf)，主站直连地址也使用该服务。各自设置 `NODE` 为 `hk`、`us` 或 `origin`，以及自己的 `NODE_TOKEN`、`R2_ACCOUNT_ID`、`R2_BUCKET` 和可到达主站鉴权接口的 `AUTH_HOST`。不分发 Django 密钥、R2 密钥或数据库访问权。
-- 路线在服务端自动确定，页面和链接不提供选线入口。浏览器通过 307 直连目标域名。普通附件首次请求的票据有效 5 分钟。公开预览、HEAD 和单段 Range 允许在 `DOWNLOAD_RESUME_TTL` 内再次授权，默认 86400 秒，从签发时起算。每次均复核节点、权限和文件版本，再使用仅限本次 GET 或 HEAD 的短时[预签名地址](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)取件。超过有效期须重新打开原地址。限权目录、绑定票据、启用下载验证时的请求和 ZIP 均留在同源。
+- 路线在服务端自动确定，页面和链接不提供选线入口。浏览器通过 307 直连目标域名。普通附件首次请求的票据有效 5 分钟。公开预览、HEAD 和单段 Range 允许在 `DOWNLOAD_RESUME_TTL` 内再次授权，默认 86400 秒，从签发时起算。每次均复核节点、权限和文件版本。HEAD、304 和无效分段由节点使用授权元数据回答。需要正文的 GET 使用短时[预签名地址](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)取件。超过有效期须重新打开原地址。限权目录、绑定票据、启用下载验证时的请求和 ZIP 均留在同源。
 - 跳转时只暂存统计归属 10 分钟。节点首次写出从文件开头起算的数据后向主站报告，按原去重规则统计发起下载。回执失败可能少计，预览、HEAD 和非起始分段不计。节点日志用匿名跟踪号、票据摘要前缀关联授权、状态、实际写出字节和耗时，包含失败请求。首字节耗时在节点写出时测量，不能证明用户接收成功。外层反代也要避免记录查询串。关闭某条线路时移除对应配置并按正常流程更新主站。没有故障探测、重试切线或动态权重。
+
+### 请求限制与缓存
+
+本版本下载票据升级为 v2。启用节点前先更新 Go 服务，再启用对应的主站配置。旧票据需要从资料页重新获取。保持网关与节点的 `proxy_cache off`。目录和搜索使用数据库与本地索引。R2 模式下每个 Web 进程按 SHA-256 和字节数缓存最近 16 份校验通过的 README，单份最多 1 MiB。修改文件自动换版本，权限照常检查。媒体和资料的 HEAD 只读取目录元数据。
+
+主站直读、媒体下载和节点取件在 PostgreSQL 共用每分钟计数。节点使用签发票据时写入的地址摘要，重复使用链接或更换票据仍受限。IPv4 按地址、IPv6 按 /64 计数。优先使用 `DOWNLOAD_TRUSTED_PROXIES`，未配置时限流使用 `TRUSTED_PROXY_COUNT`。确保最外层覆盖访客传入的转发头，检查不同访客的来源能正确区分。校园网共享出口可能需要提高上限。
+
+| 配置 | 默认值 | 含义 |
+|---|---:|---|
+| `R2_DOWNLOADS_PER_MINUTE` | 240 | 每个来源每自然分钟允许的取件次数 |
+| `R2_SMALL_RANGE_BYTES` | 16384 | 按实际可读长度计算，小于此字节数的单段请求额外计数 |
+| `R2_SMALL_RANGES_PER_MINUTE` | 60 | 每个来源每分钟允许的小分段次数，包含在总次数内 |
+
+超限返回 429 和 `Retry-After`，不访问 R2。小分段单独超限时仍可使用剩余的整文件额度。HEAD、304、416、307 和下载回执不扣次数。ZIP 继续使用独立的任务限制和本地缓存。
+
+### 用量与提醒
+
+在应用容器执行 `python manage.py r2_usage --days 7` 可查看最近七个 UTC 日及对应自然月的汇总。查询只读本地数据库。A 类包括上传、分片和列举，B 类包括对象读取及元数据查询，`node_GET` 已计入 B 类。主站按 SDK 发送尝试计数，包含重试与分页。节点按获准读取正文的次数估算。中途取消、应用事务回滚、独立脚本、NAS、restic 和其他桶都会使估算与账户账单不同，最终以 Cloudflare 为准。
+
+生产 `cron` 在 `mirror` 和 `r2` 模式下每 15 分钟运行 `python manage.py r2_usage --notify`，清理过期限流记录并检查当日、昨日和相关月份。默认日阈值为 A 类 25,000、B 类 250,000，月阈值为 A 类 800,000、B 类 8,000,000。可在[环境模板](../.env.production.example)中调整 `R2_DAILY_ALERT_A/B` 和 `R2_MONTHLY_ALERT_A/B` 对应的四项配置。每个周期每类达到阈值后记录一次警告。已配置 Telegram 机器人和聊天 ID 时同步发送提醒，失败后下轮重试。告警不会停止网站服务或对账户费用设置硬上限。
 
 ## 6. 本地验证
 

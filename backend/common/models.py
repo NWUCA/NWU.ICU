@@ -14,6 +14,28 @@ from .archive_models import (  # noqa: F401
 )
 
 
+class R2DownloadWindow(models.Model):
+    minute = models.BigIntegerField()
+    client = models.CharField(max_length=64)
+    requests = models.PositiveIntegerField()
+    small_ranges = models.PositiveIntegerField()
+
+    class Meta:
+        unique_together = (('minute', 'client'),)
+
+
+class R2DailyUsage(models.Model):
+    day = models.DateField(primary_key=True)
+    writes = models.PositiveBigIntegerField(default=0)
+    reads = models.PositiveBigIntegerField(default=0)
+    node_reads = models.PositiveBigIntegerField(default=0)
+
+
+class R2UsageAlert(models.Model):
+    key = models.CharField(max_length=48, primary_key=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
 class StorageState(models.Model):
     """One durable cutover record, independent of catalog additions and deletions."""
 
