@@ -50,38 +50,76 @@ def resource_directory_cache_lock(timeout=10):
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     lock_file = cache_file.with_suffix(cache_file.suffix + '.lock')
     deadline = time.monotonic() + timeout
-    descriptor = None
-    while descriptor is None:
-        try:
-            descriptor = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
+    # All writers run in Linux containers sharing this bind. The kernel releases
+    # the lock on exit. Never unlink a slow writer's lock or its successor's inode.
+    import fcntl
+
+    with lock_file.open('a') as handle:
+        while True:
             try:
-                if time.time() - lock_file.stat().st_mtime > 60:
-                    lock_file.unlink()
-                    continue
-            except FileNotFoundError:
-                continue
-            if time.monotonic() >= deadline:
-                raise ResourceDirectoryCacheError('等待目录缓存写入锁超时')
-            time.sleep(0.1)
-    try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ResourceDirectoryCacheError('等待目录缓存写入锁超时')
+                time.sleep(0.1)
         yield
-    finally:
-        os.close(descriptor)
+
+
+def catalog_revision():
+    from common.models import StorageState
+
+    revision = (
+        StorageState.objects.filter(pk=1, authority='r2').values_list('revision', flat=True).first()
+    )
+    if not revision:
+        raise ResourceDirectoryCacheError('资料存储尚未完成切换')
+    return str(revision)
+
+
+def catalog_index():
+    from common.file.resource_browser import entry_metadata, resource_root
+    from common.file.resource_paths import normalize_visible_path
+    from common.file.storage import CatalogPath
+    from common.models import StorageEntry
+
+    revision = catalog_revision()
+    root = resource_root()
+    paths, entries = [], []
+    for row in StorageEntry.objects.filter(name__startswith='resources').order_by('name'):
         try:
-            lock_file.unlink()
-        except FileNotFoundError:
-            pass
+            path = normalize_visible_path(row.name[len('resources'):] or '/')
+        except ValueError:
+            continue
+        entry = entry_metadata(CatalogPath(row.name, row), path)
+        if path == '/':
+            entry['name'] = '/'
+        if row.directory:
+            paths.append(path)
+        entry['size_display'] = None if row.directory else format_file_size(row.size)
+        entries.append(entry)
+    return write_resource_directory_cache(
+        paths, entries=entries, storage_root=str(root), revision=revision,
+    )
 
 
 def read_resource_directory_cache():
+    revision = catalog_revision() if settings.FILE_STORAGE_MODE == 'r2' else None
     cache_file = get_resource_directory_cache_file()
     try:
         with cache_file.open(encoding='utf-8') as file:
             payload = json.load(file)
     except (FileNotFoundError, json.JSONDecodeError, OSError) as error:
+        if revision:
+            return catalog_index()
         raise ResourceDirectoryCacheError('资料目录缓存不存在或无法读取') from error
 
+    if revision:
+        if isinstance(payload, dict) and payload.get('catalog_revision') == revision:
+            return payload
+        return catalog_index()
+    if payload.get('catalog_revision'):
+        raise ResourceDirectoryCacheError('切回本地后须重建资料目录缓存')
     paths = payload.get('paths')
     if not isinstance(paths, list):
         raise ResourceDirectoryCacheError('资料目录缓存格式错误')
@@ -106,7 +144,7 @@ def read_resource_directory_cache():
     }
 
 
-def write_resource_directory_cache(paths, source=None, entries=None, storage_root=None):
+def write_resource_directory_cache(paths, source=None, entries=None, storage_root=None, revision=None):
     normalized_paths = sorted({normalize_directory_path(path) for path in paths})
     if '/' not in normalized_paths:
         normalized_paths.insert(0, '/')
@@ -130,6 +168,8 @@ def write_resource_directory_cache(paths, source=None, entries=None, storage_roo
         'paths': normalized_paths,
         'entries': entries,
     }
+    if revision is not None:
+        payload['catalog_revision'] = revision
     order_search_index(payload)
     total_file_size = sum(
         entry.get('size') or 0 for entry in payload['entries'] if entry.get('type') == 'file'
@@ -212,6 +252,9 @@ def add_resource_directory_paths(paths):
 
 def add_resource_file_entries(file_entries, directory_paths=(), storage_root=None):
     """Atomically merge newly published files and their parent directories into the cache."""
+    if settings.FILE_STORAGE_MODE == 'r2':
+        # R2 changes invalidate the cache transactionally via StorageState.revision.
+        return None
     normalized_files = []
     requested_directories = {normalize_directory_path(path) for path in directory_paths}
     for entry in file_entries:

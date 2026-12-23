@@ -158,6 +158,39 @@ STATICFILES_DIRS = [
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
+# local -> mirror (local authority, optional prefix trial) -> r2 (catalog authority).
+FILE_STORAGE_MODE = env('FILE_STORAGE_MODE', default='local')
+if FILE_STORAGE_MODE not in {'local', 'mirror', 'r2'}:
+    raise ImproperlyConfigured('Invalid FILE_STORAGE_MODE')
+R2_ACCOUNT_ID = env('R2_ACCOUNT_ID', default='')
+R2_BUCKET = env('R2_BUCKET', default='')
+R2_ACCESS_KEY_ID = env('R2_ACCESS_KEY_ID', default='')
+R2_SECRET_ACCESS_KEY = env('R2_SECRET_ACCESS_KEY', default='')
+R2_TRIAL_PATH = env('R2_TRIAL_PATH', default='').strip()
+DOWNLOAD_RESUME_TTL = env.int('DOWNLOAD_RESUME_TTL', default=86400)
+if DOWNLOAD_RESUME_TTL < 300:
+    raise ImproperlyConfigured('DOWNLOAD_RESUME_TTL must be at least 300 seconds')
+DOWNLOAD_NODES = {}
+for _node in ('hk', 'us', 'origin'):
+    _host = env(f'DOWNLOAD_{_node.upper()}_HOST', default='')
+    _secret = env(f'DOWNLOAD_{_node.upper()}_TOKEN', default='')
+    if _host or _secret:
+        if not _host or len(_secret) < 32 or not _secret.isascii() or any(
+            char not in 'abcdefghijklmnopqrstuvwxyz0123456789.-' for char in _host
+        ) or _secret in [item[1] for item in DOWNLOAD_NODES.values()]:
+            raise ImproperlyConfigured('Invalid transfer hostname or non-unique transfer credential')
+        DOWNLOAD_NODES[_node] = (_host, _secret)
+DOWNLOAD_CN_NETWORKS = env('DOWNLOAD_CN_NETWORKS', default='')
+DOWNLOAD_US_MIN_BYTES = env.int('DOWNLOAD_US_MIN_BYTES', default=10 * 1024**2)
+DOWNLOAD_TRUSTED_PROXIES = env.list('DOWNLOAD_TRUSTED_PROXIES', default=[])
+if FILE_STORAGE_MODE != 'local':
+    if not all((R2_ACCOUNT_ID, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY)):
+        raise ImproperlyConfigured('Missing private R2 storage configuration')
+    STORAGES = {
+        'default': {'BACKEND': 'common.file.storage.MediaStorage'},
+        'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+    }
+
 AUTH_USER_MODEL = 'user.User'
 CACHES = {
     'default': {

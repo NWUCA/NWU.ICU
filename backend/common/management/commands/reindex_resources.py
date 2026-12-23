@@ -3,6 +3,7 @@ from django.core.management.base import BaseCommand, CommandError
 
 from common.file.resource_directories import (
     ResourceDirectoryCacheError,
+    catalog_index,
     resource_directory_cache_lock,
     write_resource_directory_cache,
 )
@@ -15,11 +16,14 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         try:
             with resource_directory_cache_lock():
-                payload = build_resource_tree(settings.RESOURCE_STORAGE_ROOT)
-                write_resource_directory_cache(
-                    payload['paths'], source=payload['source'],
-                    entries=payload['entries'], storage_root=payload['storage_root'],
-                )
+                if settings.FILE_STORAGE_MODE == 'r2':
+                    payload = catalog_index()
+                else:
+                    payload = build_resource_tree(settings.RESOURCE_STORAGE_ROOT)
+                    write_resource_directory_cache(
+                        payload['paths'], source=payload['source'],
+                        entries=payload['entries'], storage_root=payload['storage_root'],
+                    )
         except (ResourceDirectoryCacheError, ValueError, OSError) as error:
             raise CommandError(str(error)) from error
         self.stdout.write(self.style.SUCCESS(

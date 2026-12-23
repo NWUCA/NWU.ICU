@@ -2,6 +2,8 @@
 
 ## 部署方式
 
+- 主机迁移、双库与文件恢复、私有对象存储切换、NAS 拉取及可选下载节点见[单机恢复与资料存储](recovery.md)。新部署默认继续使用本地文件。
+
 - 首次安装按[安装与配置指南](first-install.md)准备域名、证书、Docker、数据库卷和持久目录。每个发布检出一个固定提交，`backend/` 与 `frontend/` 共用同一版本。除非另有说明，部署命令从 `backend/` 执行。
 - 已有站点的日常更新从[日常更新速查](quick-update.md)开始。按其中的链接完成[配套镜像发布和迁移前检查](registry-images.md)，再分阶段[验收与观察](release-validation.md)。涉及维护、入口切换或回滚时使用[生产发布手册](production-runbook.md)。
 - 宿主机 Nginx 或使用 host 网络的 OpenResty [代理到 gateway 的回环端口](production-runbook.md#站点代理)，默认 `127.0.0.1:18080`。前端与 `/api/` 共用域名。

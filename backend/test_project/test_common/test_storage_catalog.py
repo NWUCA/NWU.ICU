@@ -1,0 +1,489 @@
+import hashlib
+import io
+import json
+import re
+import time
+import uuid
+import zipfile
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from botocore.exceptions import ClientError
+from django.conf import settings
+from django.contrib.auth.models import AnonymousUser
+from django.core.files.base import ContentFile
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.test import TestCase, override_settings
+from rest_framework.test import APIRequestFactory
+
+from common.file import blobs, delivery, resource_archives, storage
+from common.file.resource_browser import ResourceFileView, browse_resource
+from common.file.resource_directories import read_resource_directory_cache
+from common.file.resource_publish import publish_resource_upload
+from common.models import ResourceAccessRule, StorageChange, StorageEntry, StorageState
+
+
+class Bucket:
+    def __init__(self):
+        self.data = {}
+        self.writes = 0
+
+    def head_object(self, Key, **kwargs):
+        if Key not in self.data:
+            raise ClientError({'ResponseMetadata': {'HTTPStatusCode': 404}}, 'HeadObject')
+        return {
+            'ContentLength': len(self.data[Key]),
+            'ETag': hashlib.sha256(self.data[Key]).hexdigest(),
+        }
+
+    def get_object(self, Key, Range=None, **kwargs):
+        result = self.head_object(Key)
+        body = self.data[Key]
+        if Range:
+            start, end = map(int, Range[6:].split('-'))
+            result['ContentRange'] = f'bytes {start}-{end}/{len(body)}'
+            body = body[start : end + 1]
+        return dict(result, Body=io.BytesIO(body), ContentLength=len(body))
+
+    def put_object(self, Key, Body, IfNoneMatch=None, IfMatch=None, **kwargs):
+        if IfMatch and self.head_object(Key)['ETag'] != IfMatch:
+            raise ClientError({'ResponseMetadata': {'HTTPStatusCode': 412}}, 'PutObject')
+        if Key in self.data and IfNoneMatch == '*':
+            raise ClientError({'ResponseMetadata': {'HTTPStatusCode': 412}}, 'PutObject')
+        self.data[Key] = Body.read()
+        self.writes += 1
+
+    def get_paginator(self, name):
+        return self
+
+    def paginate(self, **kwargs):
+        yield {'Contents': [{'Key': k, 'Size': len(v)} for k, v in self.data.items()]}
+
+    def generate_presigned_url(self, method, Params, ExpiresIn):
+        return 'https://objects.invalid/' + Params['Key']
+
+
+class CatalogTests(TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.resources = self.root / 'source'
+        self.media = self.root / 'media'
+        self.media.mkdir()
+        self.resources.mkdir()
+        (self.resources / '空目录').mkdir()
+        (self.resources / '试题.pdf').write_bytes(b'original')
+        (self.resources / 'readme.md').write_bytes(b'# Readme')
+        (self.resources / '.hidden').write_bytes(b'original')
+        self.bucket = Bucket()
+        self.enterContext(patch.object(blobs, 'client', return_value=self.bucket))
+        self.enterContext(
+            override_settings(
+                FILE_STORAGE_MODE='mirror',
+                RESOURCE_STORAGE_ROOT=self.resources,
+                MEDIA_ROOT=self.media,
+                RESOURCE_DIRECTORY_CACHE_FILE=self.root / 'index.json',
+                RESOURCE_ARCHIVE={
+                    **settings.RESOURCE_ARCHIVE,
+                    'cache_root': str(self.root / 'zip'),
+                    'min_free': 0,
+                    'ip_captcha': 1000,
+                },
+                RESOURCE_DOWNLOAD_X_ACCEL=True,
+                R2_BUCKET='example',
+            )
+        )
+        self.baseline = self.command('scan')
+        self.command('sync')
+
+    def promote(self, baseline=None, *args):
+        with override_settings(FILE_STORAGE_MODE='mirror'):
+            with patch('sys.stdin', io.StringIO(baseline or self.baseline)):
+                self.command('promote', '--frozen', '--baseline', '-', *args)
+
+    def command(self, *args):
+        result = io.StringIO()
+        call_command('storage_catalog', *args, stdout=result)
+        return result.getvalue()
+
+    def get(self, **headers):
+        req = APIRequestFactory().get('/', {'path': '/试题.pdf', 'line': 'us'}, **headers)
+        return ResourceFileView.as_view()(req)
+
+    def test_incremental_sync_and_trial_never_serve_an_old_local_version(self):
+        self.command('sync')
+        self.assertEqual(self.bucket.writes, 2)
+        self.assertFalse(StorageChange.objects.exists())
+        with override_settings(R2_TRIAL_PATH='/试题.pdf'):
+            self.assertEqual(b''.join(self.get().streaming_content), b'original')
+            (self.resources / '试题.pdf').write_bytes(b'new')
+            self.assertIn('X-Accel-Redirect', self.get())
+        storage.changed('resources/试题.pdf')
+        self.command('drain')
+        self.assertEqual(storage.get_entry('resources/试题.pdf').size, 3)
+        self.command('verify', '--full')
+        (self.resources / '试题.pdf').unlink()
+        with self.assertRaisesRegex(CommandError, '--confirm') as error:
+            self.command('sync', '--frozen')
+        self.assertTrue(storage.get_entry('resources/试题.pdf'))
+        token = re.search(r'--confirm ([0-9a-f]{64})', str(error.exception))[1]
+        self.command('sync', '--frozen', '--confirm', token)
+        with self.assertRaises(FileNotFoundError):
+            storage.get_entry('resources/试题.pdf')
+        self.assertEqual(self.bucket.writes, 3)
+
+    @override_settings(
+        FILE_STORAGE_MODE='r2',
+        STORAGES={
+            'default': {'BACKEND': 'common.file.storage.MediaStorage'},
+            'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+        },
+    )
+    def test_file_field_round_trip_and_reference_check(self):
+        self.promote()
+        from common.file.models import UploadedFile
+
+        item = UploadedFile.objects.create(
+            file=ContentFile(b'avatar', name='test.jpg'), file_size=6, file_type='avatar'
+        )
+        item.refresh_from_db()
+        with item.file.open('rb') as handle:
+            self.assertEqual(handle.read(), b'avatar')
+        self.command('verify', '--full')
+        StorageEntry.objects.filter(name='media/' + item.file.name).delete()
+        with self.assertRaises(CommandError):
+            self.command('verify')
+
+    def test_cache_lock_cannot_be_stolen_by_age(self):
+        from common.file.resource_directories import (
+            ResourceDirectoryCacheError,
+            resource_directory_cache_lock,
+        )
+
+        with resource_directory_cache_lock():
+            with patch('time.time', return_value=time.time() + 600):
+                with self.assertRaises(ResourceDirectoryCacheError):
+                    with resource_directory_cache_lock(timeout=0):
+                        self.fail('second writer stole a live lock')
+        with resource_directory_cache_lock(timeout=0):
+            pass
+
+    def test_wrong_mount_and_removed_subtree_never_prune_previous_catalog(self):
+        self.resources.rename(self.root / 'old')
+        self.resources.mkdir()
+        with self.assertRaisesRegex(CommandError, 'mount changed'):
+            self.command('sync', '--frozen')
+        with self.assertRaises(CommandError):
+            self.command('verify', '--full')
+        self.assertEqual(storage.get_entry('resources/试题.pdf').size, 8)
+
+    def test_cutover_needs_independent_baseline_and_explicit_diff_confirmation(self):
+        (self.resources / '试题.pdf').write_bytes(b'changed')
+        self.command('sync')
+        with self.assertRaisesRegex(CommandError, '--confirm') as error:
+            self.promote()
+        self.assertEqual(StorageState.objects.get().authority, 'local')
+        token = re.search(r'--confirm ([0-9a-f]{64})', str(error.exception))[1]
+        self.promote(self.baseline, '--confirm', token)
+        self.assertEqual(StorageState.objects.get().authority, 'r2')
+
+    def test_sync_uploads_the_exact_hashed_snapshot_and_repairs_corrupt_blob(self):
+        path = self.resources / 'new.pdf'
+        path.write_bytes(b'content1')
+        key = blobs.object_key(hashlib.sha256(b'content1').hexdigest())
+
+        def mutate(**kwargs):
+            path.write_bytes(b'content2')
+            return Bucket.put_object(self.bucket, **kwargs)
+
+        with patch.object(self.bucket, 'put_object', side_effect=mutate):
+            with self.assertRaisesRegex(CommandError, 'Changed during sync'):
+                self.command('sync')
+        self.assertEqual(self.bucket.data[key], b'content1')
+        path.write_bytes(b'content1')
+        self.bucket.data[key] = b'content2'
+        with self.assertRaisesRegex(CommandError, 'checksum'):
+            self.command('sync')
+        self.command('repair', '--frozen', '--target', 'resources/new.pdf')
+        self.command('sync')
+        self.assertEqual(self.bucket.data[key], b'content1')
+        self.command('verify', '--full')
+
+    def test_delete_only_blocks_old_mirror_and_export_can_be_adopted(self):
+        (self.media / 'page.jpg').write_bytes(b'old')
+        self.command('sync')
+        self.promote(self.command('scan'))
+        out = self.root / 'fresh'
+        with override_settings(FILE_STORAGE_MODE='r2'):
+            storage.MediaStorage().delete('page.jpg')
+        with self.assertRaisesRegex(CommandError, 'authoritative'):
+            self.command('sync', '--frozen')
+        self.assertFalse(StorageEntry.objects.filter(name='media/page.jpg').exists())
+        with override_settings(FILE_STORAGE_MODE='r2'):
+            storage.MediaStorage().save('new.pdf', ContentFile(b'new'))
+            self.command('export', '--frozen', '--target', str(out))
+            with self.assertRaises(CommandError):
+                self.command('adopt-local', '--frozen')
+        with override_settings(MEDIA_ROOT=out / 'media', RESOURCE_STORAGE_ROOT=out / 'resources'):
+            with override_settings(FILE_STORAGE_MODE='r2'):
+                self.command('adopt-local', '--frozen')
+            self.command('sync', '--full', '--frozen')
+            self.command('verify', '--full')
+            self.promote(self.command('scan'))
+
+    @override_settings(FILE_STORAGE_MODE='r2')
+    def test_unique_upload_paths_and_catalog_cache_invalidation(self):
+        self.promote()
+        backend = storage.MediaStorage()
+        names = [backend.save('date/test.pdf', ContentFile(content)) for content in (b'a', b'b')]
+        self.assertNotEqual(*names)
+        for name, expected in zip(names, (b'a', b'b')):
+            with backend.open(name) as source:
+                self.assertEqual(source.read(), expected)
+        first = read_resource_directory_cache()
+        self.assertTrue(first['updated_at'])
+        self.assertEqual(first['summary']['total_file_size'], 8)
+        with patch('common.file.resource_directories.catalog_index', side_effect=AssertionError):
+            self.assertEqual(read_resource_directory_cache(), first)
+        storage.CatalogPath('resources/second.pdf').write_new(io.BytesIO(b'new'))
+        self.assertEqual(read_resource_directory_cache()['summary']['total_file_size'], 11)
+
+    def test_restored_mounts_verified_before_reindex(self):
+        from common.file.models import UploadedFile
+        from deploy.recovery import inventory
+
+        digest = hashlib.sha256(b'right').hexdigest()
+        UploadedFile.objects.bulk_create([UploadedFile(file='a.pdf', file_hash=digest, file_size=5)])
+        path = self.media / 'a.pdf'
+        path.write_bytes(b'right')
+        files = {'media': None, 'resources': None}
+        for key, root in [('media', self.media), ('resources', self.resources)]:
+            files.update({key + '/' + name: record for name, record in inventory(root).items()})
+
+        def prepare():
+            with (
+                override_settings(FILE_STORAGE_MODE='local'),
+                patch('sys.stdin', io.StringIO(json.dumps(files))),
+            ):
+                call_command('prepare_restored_site', '--manifest-stdin', '--invalidate-archives')
+
+        prepare()
+        path.write_bytes(b'wrong')
+        with self.assertRaisesRegex(CommandError, 'Mounted directories'):
+            prepare()
+        path.write_bytes(b'right')
+        self.resources.rename(self.root / 'wrong')
+        self.resources.mkdir()
+        with self.assertRaisesRegex(CommandError, 'Mounted directories'):
+            prepare()
+
+    @override_settings(FILE_STORAGE_MODE='r2')
+    def test_failed_staging_cleanup_does_not_break_the_reference(self):
+        from common.file.resource_publish import delete_staging_file
+
+        self.promote()
+        backend = storage.MediaStorage()
+        name = backend.save('stage.pdf', ContentFile(b'abc'))
+        item = SimpleNamespace(
+            file=Mock(delete=lambda save: backend.delete(name)),
+            save=Mock(side_effect=ValueError('interrupted')),
+        )
+        with self.assertRaises(ValueError):
+            delete_staging_file(item)
+        self.assertTrue(backend.exists(name))
+
+    @override_settings(
+        FILE_STORAGE_MODE='r2',
+        DOWNLOAD_NODES={'origin': ('example.com', 'x' * 32)},
+        DOWNLOAD_RESUME_TTL=86400,
+    )
+    def test_resume_and_preview_renewal_never_bypass_permissions_or_count_redirects(self):
+        from common.models import ResourceDownloadEvent
+
+        self.promote()
+        now = time.time()
+        response = self.get()
+        self.assertIn('X-NWU-Download-Trace', response)
+        ticket = parse_qs(urlsplit(response['Location']).query)['t'][0]
+        preview = APIRequestFactory().get('/', {'path': '/试题.pdf', 'inline': '1'})
+        inline = parse_qs(urlsplit(ResourceFileView.as_view()(preview)['Location']).query)['t'][0]
+
+        def grant(value, **headers):
+            req = APIRequestFactory().post(
+                '/',
+                value,
+                content_type='text/plain',
+                HTTP_X_TRANSFER_NODE='origin',
+                HTTP_X_TRANSFER_METHOD='GET',
+                HTTP_AUTHORIZATION='Bearer ' + 'x' * 32,
+                **headers,
+            )
+            return delivery.redeem(req)
+
+        self.assertEqual(grant(ticket).status_code, 200)
+        self.assertFalse(ResourceDownloadEvent.objects.exists())
+        for _ in range(2):
+            self.assertEqual(grant(ticket, HTTP_X_TRANSFER_EVENT='started').status_code, 204)
+        self.assertEqual(ResourceDownloadEvent.objects.count(), 1)
+        self.assertEqual(grant(inline, HTTP_X_TRANSFER_EVENT='started').status_code, 403)
+        with patch('django.core.signing.time.time', return_value=now + 601):
+            self.assertEqual(grant(ticket).status_code, 403)
+            self.assertEqual(grant(ticket, HTTP_X_TRANSFER_RANGE='1').status_code, 200)
+            self.assertEqual(grant(inline).status_code, 200)
+            rule = ResourceAccessRule.objects.create(path='/试题.pdf', mode='admin')
+            self.assertEqual(grant(ticket, HTTP_X_TRANSFER_RANGE='1').status_code, 403)
+            self.assertEqual(grant(inline).status_code, 403)
+            rule.delete()
+        with patch('django.core.signing.time.time', return_value=now + 86500):
+            self.assertEqual(grant(ticket, HTTP_X_TRANSFER_RANGE='1').status_code, 403)
+            self.assertEqual(grant(inline).status_code, 403)
+
+    def test_signature_version_and_bucket_path_for_download_node(self):
+        s3 = blobs._client('a' * 32, 'example-client', 'test-only')
+        signed = s3.generate_presigned_url(
+            'get_object', Params=blobs.coordinates('f' * 64), ExpiresIn=45
+        )
+        url = urlsplit(signed)
+        self.assertEqual(url.hostname, 'a' * 32 + '.r2.cloudflarestorage.com')
+        self.assertEqual(url.path, '/example/blobs/v1/' + 'f' * 64)
+        self.assertIn('X-Amz-Signature', parse_qs(url.query))
+
+    def test_corrupt_object_blocks_cutover_and_export(self):
+        self.promote()
+        key = blobs.object_key(storage.get_entry('resources/试题.pdf').digest)
+        self.bucket.data[key] = b'corrupt!'
+        with override_settings(FILE_STORAGE_MODE='r2'):
+            with self.assertRaises(CommandError):
+                self.command('verify', '--full')
+            with self.assertRaises(CommandError):
+                self.command('export', '--frozen', '--target', str(self.root / 'export'))
+        self.assertFalse((self.root / 'export').exists())
+
+    def test_scan_rejects_aliases_and_case_collisions(self):
+        (self.resources / 'README.md').touch()
+        with self.assertRaises(CommandError):
+            self.command('scan')
+        (self.resources / 'README.md').unlink()
+        (self.resources / 'link').symlink_to(self.media)
+        with self.assertRaises(CommandError):
+            self.command('sync')
+
+    @override_settings(FILE_STORAGE_MODE='r2')
+    def test_permissions_ranges_cache_index_and_restore_without_disk(self):
+        self.promote()
+        self.resources.rename(self.root / 'unused')
+        self.assertEqual(browse_resource('/')['readme'], '# Readme')
+        entries = read_resource_directory_cache()['entries']
+        self.assertEqual({row['path'] for row in entries}, {'/', '/空目录', '/试题.pdf'})
+        response = self.get(HTTP_RANGE='bytes=2-4')
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(b''.join(response.streaming_content), b'igi')
+        self.assertEqual(response['Content-Range'], 'bytes 2-4/8')
+        self.assertNotIn('X-Accel-Redirect', response)
+        self.assertEqual(self.get(HTTP_IF_NONE_MATCH=response['ETag']).status_code, 304)
+        self.assertEqual(self.get(HTTP_RANGE='bytes=8-').status_code, 416)
+        ResourceAccessRule.objects.create(path='/试题.pdf', mode='admin')
+        self.assertEqual(self.get().status_code, 404)
+        output = self.root / 'reverse'
+        self.command('export', '--frozen', '--target', str(output))
+        self.assertEqual((output / 'resources/.hidden').read_bytes(), b'original')
+        self.assertTrue((output / 'resources/空目录').is_dir())
+        with self.assertRaises(CommandError):
+            self.command('export', '--frozen', '--target', str(output))
+
+    @override_settings(FILE_STORAGE_MODE='r2')
+    def test_media_publish_retry_and_move_reuse_blob(self):
+        self.promote()
+        backend = storage.MediaStorage()
+        name = backend.save('resource_uploads/new.pdf', ContentFile(b'body'))
+        with backend.open(name) as handle:
+            self.assertEqual(handle.read(), b'body')
+        file = SimpleNamespace(
+            file=SimpleNamespace(name=name),
+            relative_path='new.pdf',
+            published_path='',
+            size=4,
+            content_hash='',
+            save=Mock(),
+        )
+        upload = SimpleNamespace(target_path='/新目录', files=Mock())
+        upload.files.all.return_value = [file]
+        publish_resource_upload(upload)
+        publish_resource_upload(upload)
+        backend.delete(name)
+        src = storage.CatalogPath('resources/新目录/new.pdf')
+        src.move(storage.CatalogPath('resources/moved.pdf'))
+        with storage.CatalogPath('resources/moved.pdf').open('rb') as stream:
+            self.assertEqual(stream.read(), b'body')
+        self.assertFalse(src.exists())
+        self.assertEqual(self.bucket.writes, 3)
+        self.assertEqual(file.content_hash, hashlib.sha256(b'body').hexdigest())
+
+    @override_settings(FILE_STORAGE_MODE='r2')
+    def test_archive_reads_the_exact_version(self):
+        self.promote()
+        req = SimpleNamespace(
+            user=AnonymousUser(),
+            nwu_browser_id='browser-test',
+            headers={},
+            META={'REMOTE_ADDR': '192.0.2.2'},
+        )
+        receipt = resource_archives.submit(req, ['/试题.pdf'], uuid.uuid4())[0]
+        self.assertTrue(resource_archives.process_one())
+        receipt.refresh_from_db()
+        self.assertEqual(receipt.archive.status, 'ready', receipt.archive.message)
+        with zipfile.ZipFile(resource_archives.archive_path(receipt.archive)) as archive:
+            self.assertEqual(archive.read('试题.pdf'), b'original')
+
+    @override_settings(
+        FILE_STORAGE_MODE='r2',
+        DOWNLOAD_NODES={key: (key + '.example.com', key * 32) for key in ['hk', 'us', 'origin']},
+        DOWNLOAD_TRUSTED_PROXIES=['127.0.0.1/32'],
+    )
+    def test_automatic_route_binds_version_and_node_and_rechecks_access(self):
+        self.promote()
+        networks = self.root / 'cidr'
+        networks.write_text('192.0.2.0/24\n2001:db8::/32')
+        with override_settings(DOWNLOAD_CN_NETWORKS=str(networks), DOWNLOAD_US_MIN_BYTES=9):
+            response = self.get(HTTP_X_REAL_IP='192.0.2.1')
+            location = urlsplit(response['Location'])
+            self.assertEqual(location.hostname, 'hk.example.com')
+            self.assertEqual(response.status_code, 307)
+            self.assertNotIn('X-Amz', response['Location'])
+            self.assertIn(
+                'origin.example.com',
+                self.get(REMOTE_ADDR='198.51.100.2', HTTP_X_REAL_IP='192.0.2.1')['Location'],
+            )
+            chain = {'HTTP_X_REAL_IP': '10.0.0.1', 'HTTP_X_FORWARDED_FOR': '192.0.2.1, 10.0.0.1'}
+            self.assertIn('origin.example.com', self.get(**chain)['Location'])
+            with override_settings(DOWNLOAD_TRUSTED_PROXIES=['127.0.0.1/32', '10.0.0.1/32']):
+                self.assertIn('hk.example.com', self.get(**chain)['Location'])
+            with override_settings(DOWNLOAD_US_MIN_BYTES=8):
+                self.assertIn('us.example.com', self.get(HTTP_X_REAL_IP='2001:db8::1')['Location'])
+                req = APIRequestFactory().get('/', HTTP_X_REAL_IP='192.0.2.1')
+                self.assertEqual(delivery.choose_node(req, 8, True), 'hk')
+            ticket = parse_qs(location.query)['t'][0]
+
+            def redeem(node):
+                req = APIRequestFactory().post(
+                    '/',
+                    ticket,
+                    content_type='text/plain',
+                    HTTP_X_TRANSFER_NODE=node,
+                    HTTP_X_TRANSFER_METHOD='GET',
+                    HTTP_AUTHORIZATION='Bearer ' + node * 32,
+                )
+                return delivery.redeem(req)
+
+            self.assertEqual(redeem('us').status_code, 403)
+            self.assertIn('url', json.loads(redeem('hk').content))
+            rule = ResourceAccessRule.objects.create(path='/试题.pdf', mode='admin')
+            self.assertEqual(redeem('hk').status_code, 403)
+            rule.delete()
+            StorageEntry.objects.filter(name='resources/试题.pdf').update(modified_ns=1)
+            self.assertEqual(redeem('hk').status_code, 403)

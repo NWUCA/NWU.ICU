@@ -1,3 +1,5 @@
+import uuid
+
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
@@ -10,6 +12,38 @@ from .archive_models import (  # noqa: F401
     ResourceArchiveReceipt,
     ResourceArchiveState,
 )
+
+
+class StorageState(models.Model):
+    """One durable cutover record, independent of catalog additions and deletions."""
+
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1)
+    authority = models.CharField(max_length=8, default='local')
+    mounts = models.JSONField(default=dict)
+    epoch = models.UUIDField(default=uuid.uuid4)
+    revision = models.UUIDField(default=uuid.uuid4)
+
+
+class StorageEntry(models.Model):
+    """One live path. Blob keys are independent of filenames and never recycled."""
+
+    # Hash the full name, since long UTF-8 paths can exceed a PostgreSQL index tuple.
+    token = models.CharField(max_length=64, primary_key=True)
+    name = models.TextField()
+    parent = models.CharField(max_length=64, db_index=True)
+    directory = models.BooleanField()
+    size = models.BigIntegerField()
+    modified_ns = models.BigIntegerField()
+    digest = models.CharField(max_length=64, blank=True)
+    source = models.CharField(max_length=160, blank=True)
+
+
+class StorageChange(models.Model):
+    """Coalescing outbox. A newer event always gets a new generation."""
+
+    token = models.CharField(max_length=64, primary_key=True)
+    name = models.TextField()
+    generation = models.UUIDField()
 
 
 class Announcement(models.Model):

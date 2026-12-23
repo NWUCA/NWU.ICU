@@ -1,0 +1,10 @@
+[Unit]
+Description=NWU.ICU nas-copy
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=/etc/nwuicu/nas-copy.env
+ExecStart=/bin/bash /usr/local/sbin/nwuicu-nas-copy
+Nice=10

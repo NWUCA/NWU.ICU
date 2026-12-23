@@ -5,6 +5,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from common.file.models import ResourceUploadRequest
+from common.file.resource_publish import delete_staging_file
 
 
 class Command(BaseCommand):
@@ -39,9 +40,7 @@ class Command(BaseCommand):
                 for upload_file in upload_request.files.select_for_update().all():
                     try:
                         if upload_file.file:
-                            upload_file.file.delete(save=False)
-                            upload_file.file = None
-                            upload_file.save(update_fields=('file',))
+                            delete_staging_file(upload_file)
                             deleted_files += 1
                     except Exception as error:
                         all_deleted = False

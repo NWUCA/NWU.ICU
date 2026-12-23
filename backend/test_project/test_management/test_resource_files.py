@@ -239,6 +239,51 @@ class ResourceFileManagementTests(APITestCase):
         self.assertEqual(self.action('delete', version='old').status_code, 409)
         self.assertEqual((self.root / '试卷 #1%.pdf').read_bytes(), b'original')
 
+    def test_object_storage_upload_edit_and_restore_without_local_root(self):
+        import io
+
+        from django.core.management import call_command
+
+        from common.file import blobs, storage
+        from test_project.test_common.test_storage_catalog import Bucket
+
+        media = self.root.parent / 'media'
+        media.mkdir()
+        bucket = Bucket()
+        with patch.object(blobs, 'client', return_value=bucket):
+            with override_settings(FILE_STORAGE_MODE='mirror', MEDIA_ROOT=media):
+                baseline = io.StringIO()
+                call_command('storage_catalog', 'scan', stdout=baseline)
+                call_command('storage_catalog', 'sync')
+                baseline.seek(0)
+                with patch('sys.stdin', baseline):
+                    call_command('storage_catalog', 'promote', '--frozen', '--baseline', '-')
+            with override_settings(FILE_STORAGE_MODE='r2', RESOURCE_STORAGE_ROOT=None):
+                response = self.client.post(
+                    self.base + 'upload/',
+                    {'path': '/', 'files': [SimpleUploadedFile('新.pdf', b'new')]},
+                    format='multipart',
+                )
+                self.assertEqual(response.status_code, 201)
+                path = storage.CatalogPath('resources/新.pdf')
+                deleted = self.action('delete', '/新.pdf', version=version(path))
+                self.assertEqual(deleted.status_code, 200)
+                trash = self.client.get(self.base + 'trash/').data['contents']['entries']
+                self.assertEqual(self.action('restore', trash_id=trash[0]['id']).status_code, 200)
+                with storage.CatalogPath('resources/新.pdf').open('rb') as handle:
+                    self.assertEqual(handle.read(), b'new')
+                current = self.client.get(self.base + 'readme/').data['contents']
+                updated = self.client.post(
+                    self.base + 'readme/',
+                    {'path': '/', 'version': current['version'], 'content': '新说明'},
+                    format='json',
+                )
+                self.assertEqual(updated.status_code, 200)
+                readme = self.client.get(self.base + 'readme/').data['contents']
+                self.assertEqual(readme['content'], '新说明')
+                self.assertIn('/新.pdf', self.cached_paths())
+                self.assertFalse((self.root / '新.pdf').exists())
+
     def test_delete_and_restore_keep_original_bytes_and_hide_trash(self):
         self.assertEqual(self.action('delete').status_code, 200)
         self.assertFalse((self.root / '试卷 #1%.pdf').exists())

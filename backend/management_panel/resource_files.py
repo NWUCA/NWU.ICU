@@ -1,5 +1,6 @@
 """Management of published files. No operation overwrites an existing path."""
 import hashlib
+import io
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.parsers import FormParser, MultiPartParser
 
+from common.file import storage
 from common.file.resource_browser import entry_metadata, resolve_resource, resource_root
 from common.file.resource_directories import (
     ResourceDirectoryCacheError,
@@ -115,6 +117,8 @@ def private_directory():
 
 
 def read_index():
+    if storage.primary():
+        return None
     try:
         return read_resource_directory_cache()
     except ResourceDirectoryCacheError:
@@ -122,6 +126,12 @@ def read_index():
 
 
 def write_index(payload, *, removed=(), additions=()):
+    if storage.primary():
+        return
+    for path in removed:
+        storage.changed('resources' + path)
+    for _, path in additions:
+        storage.changed('resources' + path)
     entries = {item['path']: item for item in payload['entries'] if item['path'] not in removed}
     paths = set(payload['paths'])
     for target, path in additions:
@@ -151,6 +161,9 @@ def move_without_overwrite(source, target):
     # Hard links work on both NTFS and Linux filesystems and fail atomically on
     # collisions. The source remains intact if link creation is unsupported.
     try:
+        if isinstance(source, storage.CatalogPath):
+            source.move(target)
+            return
         os.link(source, target, follow_symlinks=False)
     except FileExistsError as error:
         raise FileConflict() from error
@@ -211,7 +224,10 @@ class ManagementFileListView(ResourceManagementView):
                 continue
             virtual = posixpath.join(path, child.name)
             try:
-                physical, _ = resolve_resource(virtual, allow_readme=True)
+                if isinstance(child, storage.CatalogPath):
+                    physical = child
+                else:
+                    physical, _ = resolve_resource(virtual, allow_readme=True)
                 if physical.is_file() or physical.is_dir():
                     entries.append(file_metadata(physical, virtual))
             except (Http404, ValidationError, FileNotFoundError):
@@ -231,7 +247,6 @@ class ManagementFileListView(ResourceManagementView):
 class ManagementFileUploadView(ResourceManagementView):
     parser_classes = [MultiPartParser, FormParser]
 
-    @transaction.atomic
     def post(self, request):
         files = request.FILES.getlist('files')
         if not files or len(files) > MAX_FILES or any(file.size > MAX_FILE_SIZE for file in files):
@@ -246,7 +261,9 @@ class ManagementFileUploadView(ResourceManagementView):
         try:
             for file in files:
                 with tempfile.NamedTemporaryFile(
-                    dir=private_directory(), prefix='upload-', delete=False
+                    dir=None if storage.primary() else private_directory(),
+                    prefix='upload-',
+                    delete=False,
                 ) as output:
                     staged.append((Path(output.name), file.name))
                     for chunk in file.chunks():
@@ -256,13 +273,24 @@ class ManagementFileUploadView(ResourceManagementView):
                 if staged[-1][0].stat().st_size != file.size:
                     raise ValidationError({'files': '上传文件大小不完整，请重试。'})
                 os.chmod(staged[-1][0], 0o644)
-            with resource_directory_cache_lock():
+            prepared = {}
+            if storage.primary():
+                for temporary, name in staged:
+                    with temporary.open('rb') as source:
+                        digest, size = storage.blobs.checksum(source)
+                        storage.blobs.store_blob(source, digest, size)
+                    prepared[name] = (digest, size)
+            with resource_directory_cache_lock(), transaction.atomic():
                 payload = read_index()
                 folder, virtual = directory(virtual, writable=True)
                 try:
                     for temporary, name in staged:
                         final = destination(folder, name)
-                        os.link(temporary, final, follow_symlinks=False)
+                        if storage.primary():
+                            digest, size = prepared[name]
+                            storage.insert(final.key, digest=digest, size=size)
+                        else:
+                            os.link(temporary, final, follow_symlinks=False)
                         created.append((final, posixpath.join(virtual, name)))
                     for _, path in created:
                         audit(request, 'upload', path)
@@ -342,10 +370,13 @@ class ManagementFileActionView(ResourceManagementView):
                         'deleted_at': timezone.now().isoformat(),
                         'deleted_by': request.user.pk,
                     }
-                    with manifest.open('x', encoding='utf-8') as output:
-                        json.dump(record, output, ensure_ascii=False)
-                        output.flush()
-                        os.fsync(output.fileno())
+                    if storage.primary():
+                        manifest.write_new(io.BytesIO(json.dumps(record, ensure_ascii=False).encode()))
+                    else:
+                        with manifest.open('x', encoding='utf-8') as output:
+                            json.dump(record, output, ensure_ascii=False)
+                            output.flush()
+                            os.fsync(output.fileno())
                     additions = []
             try:
                 move_without_overwrite(source, target)
@@ -372,6 +403,9 @@ class ManagementFileActionView(ResourceManagementView):
                     manifest.unlink()
                 except OSError:
                     logger.warning('Restored resource manifest cleanup failed: %s', manifest)
+            if data['action'] in {'delete', 'restore'}:
+                for item in (manifest, target if data['action'] == 'delete' else source):
+                    storage.changed(f'resources/{PRIVATE_DIRECTORY}/{item.name}')
             logger.info(
                 'resource %s user_id=%s path=%r destination=%r',
                 data['action'],

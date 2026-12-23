@@ -730,12 +730,14 @@ class FileDownloadView(APIView):
                 errors={"file": get_err_msg('file_not_exist')}, status_code=status.HTTP_404_NOT_FOUND
             )
         try:
-            response = FileResponse(file_instance.file)
+            response = FileResponse(
+                file_instance.file, as_attachment=True,
+                filename=file_instance.file_name or PurePosixPath(file_instance.file.name).name,
+            )
         except FileNotFoundError:
             return return_response(
                 errors={"file": get_err_msg('file_not_exist')}, status_code=status.HTTP_404_NOT_FOUND
             )
-        response['Content-Disposition'] = f'attachment; filename="{file_instance.file.name}"'
         if file_instance.file_type in {'avatar', 'img'} or response.get('Content-Type', '').startswith(
             'image/'
         ):

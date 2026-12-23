@@ -26,6 +26,7 @@ from common.file.archive_views import (
     ArchiveDownloadView,
     ArchiveListView,
 )
+from common.file.delivery import redeem
 from common.file.resource_browser import (
     ResourceBrowseView,
     ResourceFileAuthorizeView,
@@ -228,6 +229,7 @@ api_patterns = [
     path('resources/browse/', ResourceBrowseView.as_view(), name='resource-browse'),
     path('resources/search/', ResourceSearchView.as_view(), name='resource-search'),
     path('resources/file/', ResourceFileView.as_view(), name='resource-file'),
+    path('resources/delivery/', redeem, name='resource-delivery'),
     path('resources/file/archives/<uuid:receipt_id>/', ArchiveDownloadView.as_view()),
     path('resources/file/legacy/', LegacyResourceFileView.as_view(), name='resource-file-legacy'),
     path(

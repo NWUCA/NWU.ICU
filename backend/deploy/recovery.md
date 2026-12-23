@@ -1,0 +1,113 @@
+# 单机恢复与资料存储
+
+一台主机运行现有 Compose 项目。PostgreSQL 保存业务数据、权限、文件目录和版本。启用 R2 后，私有资料桶保存不可变文件，独立的备份桶保存 restic 加密恢复点。NAS 主动拉取，网页入口和下载节点单独启用。恢复主站无需启动这些可选服务。
+
+所有示例从固定发布的 `backend/` 执行。私有环境、清单、镜像导出、证书和测试记录都放在 Git 外。发布前按[生产手册](production-runbook.md)核对两个数据库、项目、卷、镜像和本次实际挂载。新版本包含 `common.0050_storage_catalog`，沿用原有备份和迁移顺序。这份文档不自动安排发布、切流或数据删除。
+
+## 1. 先验证当前网站可以恢复
+
+准备 Linux amd64、Python 3.11 以上、Docker Compose、Git、restic 和一块权限受限的临时空间。建议使用加密磁盘。资料和备份使用不同私有桶及不同访问凭据。把恢复密钥、域名账户、二次验证恢复方式、原始镜像读取权限和可信代码提交保存在主机之外。
+
+| 备份进程需单独设置的变量 | 用途 |
+| --- | --- |
+| `RECOVERY_SCRIPT` | 当前固定发布内 `deploy/recovery.py` 的绝对路径，每次发布更新定时任务引用 |
+| `RESTIC_REPOSITORY`、`RESTIC_PASSWORD_FILE` | restic 仓库地址和独立口令文件。连接备份桶用专属 AWS 环境变量，勿把口令放进待备份目录 |
+| `DB_CONTAINER`、`WEB_CONTAINER`、`GATEWAY_CONTAINER`、`UMAMI_CONTAINER`、`PROXY_CONTAINER` | 实际运行的容器名。业务库从数据库容器环境读取，`UMAMI_DATABASE` 默认为 `umami` |
+| `ENV_FILE`、`MEDIA_STORAGE_HOST_PATH`、`RESOURCE_STORAGE_HOST_PATH` | 绝对路径，须匹配运行中 web 的环境及挂载 |
+| `RECOVERY_CONFIG_DIR` | 至少包含一份非空文件。单独整理入口规则、TLS 恢复材料、Umami 私有环境、网络配置和部署参数，解开符号链接，排除备份密钥 |
+| `BACKUP_WORK_DIR` | 独立私有临时目录。切换前预留整个本地资料、媒体和双库归档所需空间 |
+
+初次对**全新空仓库**运行 `restic init`。现有仓库用 `restic snapshots` 确认能解密。在已加载上述变量的环境中执行以下命令。
+
+```bash
+umask 077
+python3 deploy/recovery.py snapshot
+restic snapshots --tag nwuicu-recovery-v1
+```
+
+- 备份前使用当前发布的 Compose 预检，核对运行中的 web 环境、数据库实例、网络别名、卷和文件挂载。环境文件或覆盖配置变更时先确认与运行实例一致。恢复资料目录须包含有效的私有配置，脚本仅能确认非空，仍需人工核对证书和各服务配置是否齐全。
+- 复用双库备份脚本。归档全部解压检查并生成目录清单及 SHA-256，同批保存角色、扩展、表名、提交、实际镜像标识、服务端覆盖文件和站点摘要。仅支持两套独立专用库，数据库对象按各库原所有者恢复。自定义细粒度 GRANT 或多所有者需另存并复核。
+- 本地和镜像模式下复制完整的媒体和资料树，包含空目录、隐藏管理目录、回收站和 README。复制后再比对文件和路径，发生变化时整轮失败。最终迁移前暂停写入、排空队列，避免数据库和文件跨时点。两个数据库分别转储。
+- 从同一份业务库转储检查两类媒体引用、长度和已有摘要。本地模式与暂存树比对。R2 模式额外检查当前存储状态、未完成变更、目录父子关系和文件清单，用桶列表核对对象键与长度。日常快照无需重下整个桶。上传、全量核验及 NAS 落盘时校验内容 SHA-256。
+- restic 每次备份后回读清单，检查仓库元数据后才添加恢复点标签。每天零点这一轮额外抽检一个分片，每月 1 日零点读取整个仓库。错过零点或备份跨过该小时可手动运行 `python3 deploy/recovery.py snapshot --full`。首次、切换前和演练时建议使用全量检查。选择带上述标签的 ID，定时任务使用[六小时定时器](systemd/nwuicu-recovery.timer)及[服务](systemd/nwuicu-recovery.service)。暂存目录必须私有。
+
+## 2. 本地资料迁往 R2
+
+使用私有 Standard 桶，禁用公开端点。按[环境示例](../.env.production.example)设置 `R2_ACCOUNT_ID`、`R2_BUCKET`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`。应用凭据只用于资料桶。对象路径为 `blobs/v1/<SHA-256>`，上传使用[条件写入](https://developers.cloudflare.com/r2/api/s3/api/)并回读校验。不要给这个前缀设置自动过期规则。
+
+下文的 `dc` 来自 `source deploy/release-compose.sh registry`。先设置绝对路径 `ENV_FILE`，并按发布手册核对当前服务。每次更改模式都要使 web、两个 worker 和 cron 加载一致的环境。
+
+1. 默认 `FILE_STORAGE_MODE=local`。在应用容器执行清点。清单含权限、来源版本和哈希，按哈希可识别重复内容。修复大小写冲突、符号链接和特殊文件后重新清点。
+
+   ```bash
+   dc exec -T web python manage.py storage_catalog scan > "$PRIVATE_DIR/inventory.jsonl"
+   ```
+
+2. 保留上一步的清单至迁移结束。切到 `mirror`。首次同步记录两处根目录的设备和 inode，后续发现挂载变化时停止。同步时将单个文件复制到临时文件，校验和上传共用该副本，容器临时空间需容纳最大单个文件。所有业务读写仍以本地为准。应用记录变更，cron 每五分钟按最新路径处理一批，失败保留待处理记录。先同步存量，再核验。外部直接改盘、任务中断或对账差异都可以重跑全量扫描。并发同步受数据库锁保护。
+
+   ```bash
+   dc exec -T web python manage.py storage_catalog sync
+   dc exec -T web python manage.py storage_catalog drain
+   dc exec -T web python manage.py storage_catalog verify --full
+   ```
+
+3. 可选设置 `R2_TRIAL_PATH` 为一个虚拟目录或文件的绝对路径。只有与本地来源版本匹配的单文件请求才从 R2 试读。清空该值关闭试读。对照同一文件的中文文件名、权限、预览、完整哈希、206、304、416 和 If-Range。存储拒绝读取时终止请求。
+4. 暂停所有写入与定时同步，核查挂载和初始清单。只有在停写后才能使用 `--frozen`。对未记录的删除、目录移除、批量移除或清空整棵树，命令会给出差异路径及确认摘要。先排除漏挂和误删，再给同一命令追加输出中的 `--confirm <摘要>`。差异或批次改变时须重新审查。远端对象会保留。先处理所有 `errors`，核对 `unreferenced_retained`，再生成最后一份本地恢复点。
+
+   ```bash
+   dc exec -T web python manage.py storage_catalog sync --frozen
+   dc exec -T web python manage.py storage_catalog verify --full
+   python3 deploy/recovery.py snapshot --full
+   dc exec -T web python manage.py storage_catalog promote --frozen --baseline - < "$PRIVATE_DIR/inventory.jsonl"
+   ```
+
+5. `promote` 会再次完整比对本地、目录、业务引用、桶正文与初始清单。迁移期间发生的增删改也要按上一步核实差异后补充确认摘要。成功后数据库会记录 R2 为权威存储，禁止旧目录再次导入。继续保持停写，改为 `r2`，清空试读路径。验证 `storage_catalog verify`、`reindex_resources`、投稿、管理、媒体、ZIP 和旧域名后开始写入。目录记录由业务库管理，改名和移动复用对象。ZIP 缓存、搜索索引与静态产物可重建。本地原目录和迁移清单完整保留。创建第一份 R2 模式快照并重复恢复演练。
+6. 若要回本地，先停写并创建 R2 恢复点。在容器内挂载一个独立输出盘，执行 `python manage.py storage_catalog export --frozen --target /export/new-tree`。目标必须全新。停写期间先把导出的两个目录挂到应用实际使用的 `/app/media` 和 `/resource-storage`，保持 R2 模式。使用同一套新挂载执行 `dc run --rm -T --no-deps web python manage.py storage_catalog adopt-local --frozen`。命令会逐项核对路径、目录类型、SHA-256 和引用，成功后才登记本地挂载并开启新的迁移批次。随后将各服务改回 `local`，执行 `reindex_resources` 再开放流量。以后再次迁移须重新清点，不能复用旧清单。
+7. 如果本地镜像阶段检测到远端对象内容损坏，先用独立备份确认本地原件无误。停写后可用 `dc exec -T web python manage.py storage_catalog repair --frozen --target 'resources/目录/文件.pdf'`。只允许从当前本地挂载修复对应摘要的错误对象，使用远端当前 ETag 作为写入前提。对象缺失时执行 `sync --full`。修复后重跑 `verify --full`。
+
+## 3. NAS 拉取和保留
+
+在 NAS 上初始化独立加密 restic 仓库，使用不同的口令。配置 [nas-copy.sh](nas-copy.sh)、[服务](systemd/nwuicu-nas-copy.service)和[每日定时器](systemd/nwuicu-nas-copy.timer)。脚本安装位置和凭据文件见服务模板。
+
+- `RESTIC_REPOSITORY`、`RESTIC_PASSWORD_FILE` 指向 NAS 目标，`SOURCE_REPOSITORY`、`SOURCE_PASSWORD_FILE` 指向只读源。使用 [restic copy](https://restic.readthedocs.io/en/stable/045_working_with_repos.html) 复制已验证的历史。启用无锁读取时确保本任务独占本地写入，不并行整理两个仓库。
+- `NAS_MOUNT` 必须是真实挂载点。`NAS_OBJECT_DIR` 和目标仓库须为挂载下两个独立的已存在目录。资料副本为原始正文，目录需单独加密并限制权限。`RCLONE_DATA_ROOT` 为具有只读权限的 rclone 资料桶路径，例如 `assets:private-bucket`。使用 [rclone copy](https://rclone.org/commands/rclone_copy/) 增量拉取，核对所有保留快照引用和本地文件的 SHA-256。源端删除不会触发本地删除。
+- 若资料桶丢失，将已验证文件按原名复制回新私有桶的 `blobs/v1/`，切换应用凭据后重新全量核验。备份桶不可用时，从 NAS 的 restic 仓库选择其本地快照 ID。
+- 初期可按 7 天六小时、30 天每日和 6 个月每月规划容量。脚本不自动清理。保留的每个数据库恢复点都可能引用已下架的文件。代码、容器镜像及其下载授权需另存，恢复清单只记录版本和镜像标识。
+
+## 4. 在空白主机恢复
+
+只接受自己控制的备份仓库及受信任的 SQL 和配置。准备与备份相同的域名和站点身份，演练时隔离 DNS、邮件、推送、统计采集和清理任务，资料桶只读。要测试写入，先复制到独立测试桶。
+
+```bash
+python3 deploy/recovery.py inspect --snapshot "$RECOVERY_SNAPSHOT"
+python3 deploy/recovery.py preflight --snapshot "$RECOVERY_SNAPSHOT" --target "$RECOVERY_TARGET"
+python3 deploy/recovery.py restore --snapshot "$RECOVERY_SNAPSHOT" --target "$RECOVERY_TARGET"
+python3 deploy/recovery.py verify --snapshot "$RECOVERY_SNAPSHOT" --target "$RECOVERY_TARGET"
+```
+
+1. 用 inspect 查询提交和镜像，按[镜像说明](registry-images.md)准备新的干净检出和固定镜像，核对数据库镜像实际 ID。预检要求新目录、空项目、空闲回环端口和可用空间。另给数据库展开、镜像及 ZIP 预留空间。
+2. restore 先解密到新目录，逐文件核对清单，再创建随机命名的新卷，使用无网络的独立容器恢复角色和双库。遇错即停，旧卷不参与。恢复通过后读取 `restored.json` 中的卷名。失败的目录和卷保留，重试使用新目标。
+3. 保留 `snapshot/` 原样，以副本适配新主机。把 `snapshot/config/` 的发布清单、站点摘要和覆盖文件复制到新发布根，另在仓库外复制 `site.env` 及 `private/`。配置新的 `POSTGRES_VOLUME_NAME`、`COMPOSE_PROJECT_NAME`、目录、入口和独立统计环境。先禁用可选下载地址。数据库镜像须与清单一致。设置与环境匹配的上传 UID/GID 和空静态、索引目录。
+4. 本地版把 `snapshot/media` 与 `snapshot/resources` 复制到新的运行目录。R2 版只需同名空挂载，清空本地探针 `RESOURCE_TEST_PATH`，确认桶凭据和数据库引用。两个版本都要检查挂载权限。
+5. 导出 `ENV_FILE`、`RECOVERY_TARGET`、`RECOVERY_SNAPSHOT` 和 restic 环境，运行 `bash deploy/prepare-restored-site.sh`。首次要求空项目，核对卷及镜像后写入 `preparing.json`。中途出错可原命令重跑，仅接受同一项目、快照、提交及数据库卷，允许已有匹配的 db 和从未启动的 web。它仅启动恢复的数据库，创建停止状态的 web。运行容器会逐项对照快照中的文件、空目录和摘要，R2 版会完整检查桶中引用的正文。通过发布预检后，检查迁移状态和文件引用，失效旧 ZIP 任务，重建索引、静态文件与站点摘要。核对待发通知和未完成投稿。不要执行首次安装初始化。
+6. 按[发布验收](release-validation.md)分阶段启动 zip-transfer、web 和 gateway。验证同源 API、登录、Passkey、课程、资料权限、旧域名、中文下载、续传和 ZIP。确认统计库历史。确认唯一写入者后再启动 worker 和 cron。演练保持后台发送和定时任务禁用，真实切换按发布手册观察。
+
+## 5. 可选下载节点
+
+网页入口与下载分离。可在入口主机使用[反向代理模板](download-node/entry.example.conf)，固定回源地址及证书名称。源站只信任该入口的确切来源地址并重写真实 IP。未启用入口时网页继续直达主站。
+
+| 主站配置 | 服务端自动行为 |
+| --- | --- |
+| 三组下载主机均为空 | 同源请求，Django 从私有桶读取。无节点依赖 |
+| `DOWNLOAD_HK_HOST` 和对应 `_TOKEN` | 大陆公开预览和普通附件 |
+| `DOWNLOAD_US_HOST` 和对应 `_TOKEN` | 大陆公开附件大小达到 `DOWNLOAD_US_MIN_BYTES`，默认 10 MiB |
+| `DOWNLOAD_ORIGIN_HOST` 和对应 `_TOKEN` | 非大陆及未知地区直连部署主站的资料虚拟主机。网页入口经中转时必须配置，才能绕开网页入口 |
+
+- 主机名使用中性域名，不带协议或路径。各节点凭据独立随机生成，至少 32 个 ASCII 字符。在主站设置 `DOWNLOAD_CN_NETWORKS` 为容器内可读的大陆 IPv4/IPv6 CIDR 文件，每行一个网段，支持 `#` 注释。保持数据来源可信并定期更新。`DOWNLOAD_TRUSTED_PROXIES` 仅填写实际 gateway 对端及其上游可信跳点的地址或窄网段，逗号分隔。由右向左取首个非代理地址，未知地区不进入大陆线路。
+- 在 `deploy/download-node/` 运行 `go test ./...` 和 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$OUTPUT/nwuicu-download" .`。部署的每个节点使用[独立服务](systemd/nwuicu-download.service)和[HTTPS 传输模板](download-node/transfer.example.conf)，主站直连地址也使用该服务。各自设置 `NODE` 为 `hk`、`us` 或 `origin`，以及自己的 `NODE_TOKEN`、`R2_ACCOUNT_ID`、`R2_BUCKET` 和可到达主站鉴权接口的 `AUTH_HOST`。不分发 Django 密钥、R2 密钥或数据库访问权。
+- 路线在服务端自动确定，页面和链接不提供选线入口。浏览器通过 307 直连目标域名。普通附件首次请求的票据有效 5 分钟。公开预览、HEAD 和单段 Range 允许在 `DOWNLOAD_RESUME_TTL` 内再次授权，默认 86400 秒，从签发时起算。每次均复核节点、权限和文件版本，再使用仅限本次 GET 或 HEAD 的短时[预签名地址](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)取件。超过有效期须重新打开原地址。限权目录、绑定票据、启用下载验证时的请求和 ZIP 均留在同源。
+- 跳转时只暂存统计归属 10 分钟。节点首次写出从文件开头起算的数据后向主站报告，按原去重规则统计发起下载。回执失败可能少计，预览、HEAD 和非起始分段不计。节点日志用匿名跟踪号、票据摘要前缀关联授权、状态、实际写出字节和耗时，包含失败请求。首字节耗时在节点写出时测量，不能证明用户接收成功。外层反代也要避免记录查询串。关闭某条线路时移除对应配置并按正常流程更新主站。没有故障探测、重试切线或动态权重。
+
+## 6. 本地验证
+
+按[测试说明](../../docs/testing.md)执行完整测试。在后端目录的 Linux Docker 主机运行 `python3 -B -m scripts.recovery_smoke`，使用两套独立测试项目验证角色、扩展和双库样本。主机装有 restic 时补跑 `python3 -B -m unittest deploy.tests.test_recovery`。这些测试不会验证生产域名、真实桶权限或跨境线路速度。

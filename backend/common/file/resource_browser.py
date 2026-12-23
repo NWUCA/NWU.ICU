@@ -22,6 +22,7 @@ from scripts.export_resource_tree import (
 )
 from utils.utils import return_response
 
+from . import blobs, delivery, storage
 from .download_trace import TRACE_HEADER, download_trace
 from .resource_access import ResourceAccess
 from .resource_directories import (
@@ -50,6 +51,11 @@ class ResourceUnavailable(APIException):
 
 
 def resource_root():
+    if storage.primary():
+        root = storage.CatalogPath()
+        if not root.is_dir():
+            raise ResourceUnavailable()
+        return root
     configured = getattr(settings, 'RESOURCE_STORAGE_ROOT', None)
     if not configured:
         raise ResourceUnavailable()
@@ -141,7 +147,11 @@ def browse_resource(raw_path, user=None):
                 if not access.allowed(child_path):
                     continue
                 try:
-                    resolved, _ = resolve_resource(child_path)
+                    if isinstance(child, storage.CatalogPath):
+                        normalize_resource_path(child_path)
+                        resolved = child
+                    else:
+                        resolved, _ = resolve_resource(child_path)
                     if resolved.is_dir() or resolved.is_file():
                         entries.append(entry_metadata(resolved, child_path))
                 except (Http404, ValidationError, OSError):
@@ -380,7 +390,12 @@ class ResourceFileView(APIView):
         )
         modified_at = stat.st_mtime_ns // 1_000_000_000
         modified = http_date(modified_at)
+        remote = (
+            target.entry if isinstance(target, storage.CatalogPath) else storage.trial_entry(path, stat)
+        )
         etag = f'"{stat.st_mtime_ns:x}-{size:x}"'
+        if storage.primary():
+            etag = f'"{remote.digest}"'
         # Recheck the live ACL and ticket/quota above on every request. Evaluate
         # validators before Range, opening the file, counting it or handing it to nginx.
         revalidate = (
@@ -420,7 +435,31 @@ class ResourceFileView(APIView):
                 response['Content-Range'] = f'bytes */{size}'
                 response[TRACE_HEADER] = trace
                 return response
-        if settings.RESOURCE_DOWNLOAD_X_ACCEL:
+        node = None
+        if revalidate and remote:
+            node = delivery.choose_node(request, size, inline)
+        if node:
+            track = request.method == 'GET' and request.query_params.get('inline') != '1' and start == 0
+            return delivery.redirect(node, path, remote, inline, trace, request, track)
+        if remote:
+            if request.method == 'HEAD':
+                response = HttpResponse(content_type=content_type)
+            else:
+                try:
+                    source = blobs.read_blob(
+                        remote.digest, size, (start, end) if range_header else None
+                    )
+                except OSError as error:
+                    raise ResourceUnavailable() from error
+                response = StreamingHttpResponse(
+                    iter(lambda: source.read(256 * 1024), b''), content_type=content_type
+                )
+                response._resource_closers.append(source.close)
+            response['Content-Length'] = str(end - start + 1 if range_header else size)
+            if range_header:
+                response.status_code = 206
+                response['Content-Range'] = f'bytes {start}-{end}/{size}'
+        elif settings.RESOURCE_DOWNLOAD_X_ACCEL:
             response = HttpResponse(content_type=content_type)
             response[
                 'X-Accel-Redirect'

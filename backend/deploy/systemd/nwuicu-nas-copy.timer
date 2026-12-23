@@ -1,0 +1,9 @@
+[Unit]
+Description=Schedule NWU.ICU nas-copy
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

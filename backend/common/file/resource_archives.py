@@ -34,6 +34,7 @@ from common.archive_models import ResourceArchive as Archive
 from common.archive_models import ResourceArchiveNotice as Notice
 from common.archive_models import ResourceArchiveReceipt as Receipt
 from common.archive_models import ResourceArchiveState
+from common.file.storage import CatalogPath
 from utils.throttle import (
     CaptchaRequired,
     actor_identity,
@@ -540,6 +541,24 @@ def has_authorized_receipt(archive):
     return False
 
 
+@contextmanager
+def archive_source(target, expected):
+    if isinstance(target, CatalogPath):
+        if version(target.stat()) != expected:
+            raise ArchiveError('部分资料已经变化，请重新选择并打包。')
+        with target.open('rb') as stream:
+            yield stream
+        return
+    # Keep the original inode pinned and check it on both sides of the copy.
+    fd = os.open(target, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    with os.fdopen(fd, 'rb') as stream:
+        if version(os.fstat(stream.fileno())) != expected:
+            raise ArchiveError('部分资料已经变化，请重新选择并打包。')
+        yield stream
+        if version(os.fstat(stream.fileno())) != expected:
+            raise ArchiveError('打包期间文件发生变化，请重新选择并打包。')
+
+
 def process_one():
     archive = claim()
     if not archive:
@@ -567,11 +586,8 @@ def process_one():
             with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as z:
                 for entry in archive.manifest:
                     target, _ = resolve_resource(entry['path'])
-                    # O_NOFOLLOW guards replacement of the final component after resolve.
-                    fd = os.open(target, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-                    with os.fdopen(fd, 'rb') as source:
-                        if version(os.fstat(source.fileno())) != entry['version'][:4]:
-                            raise ArchiveError('部分资料已经变化，请重新选择并打包。')
+                    with archive_source(target, entry['version'][:4]) as source:
+                        digest = hashlib.sha256() if isinstance(target, CatalogPath) else None
                         with z.open(entry['path'].lstrip('/'), 'w', force_zip64=True) as dest:
                             while True:
                                 if time.monotonic() - started > config()['timeout']:
@@ -596,7 +612,9 @@ def process_one():
                                 ):
                                     raise ArchiveError('源文件大小发生变化，请重新选择。')
                                 dest.write(chunk)
-                        if version(os.fstat(source.fileno())) != entry['version'][:4]:
+                                if digest is not None:
+                                    digest.update(chunk)
+                        if digest is not None and digest.hexdigest() != target.entry.digest:
                             raise ArchiveError('打包期间文件发生变化，请重新选择。')
                     completed += 1
             output.flush()

@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from django.conf import settings
+from django.db import transaction
 
+from common.file import storage
 from common.file.resource_directories import add_resource_file_entries
 from common.file.resource_paths import (
     normalize_visible_path,
@@ -24,6 +26,8 @@ class ResourcePublishError(Exception):
 
 
 def _sha256_file(file_path):
+    if isinstance(file_path, storage.CatalogPath):
+        return file_path.entry.digest
     digest = hashlib.sha256()
     with file_path.open('rb') as source:
         while chunk := source.read(1024 * 1024):
@@ -32,6 +36,8 @@ def _sha256_file(file_path):
 
 
 def _get_storage_root():
+    if storage.primary():
+        return storage.CatalogPath().resolve(strict=True)
     configured_root = getattr(settings, 'RESOURCE_STORAGE_ROOT', None)
     if not configured_root:
         raise ResourcePublishError('尚未配置 RESOURCE_STORAGE_ROOT')
@@ -82,7 +88,14 @@ def _rollback(created_files, created_directories):
 
 
 def publish_resource_upload(upload_request):
-    """Publish staged files safely and idempotently into AList's local storage."""
+    """Publish a batch idempotently. Object references and task state commit together."""
+    if storage.primary():
+        with transaction.atomic():
+            return _publish(upload_request)
+    return _publish(upload_request)
+
+
+def _publish(upload_request):
     storage_root = _get_storage_root()
     try:
         target_path = normalize_visible_path(upload_request.target_path)
@@ -141,6 +154,20 @@ def publish_resource_upload(upload_request):
                             upload_file.save(update_fields=('published_at',))
                 else:
                     raise ResourcePublishError(f'目标文件已存在，未覆盖：{virtual_path}')
+            elif storage.primary():
+                source = storage.get_entry('media/' + upload_file.file.name)
+                if source.directory or source.size != upload_file.size or (
+                    upload_file.content_hash and source.digest != upload_file.content_hash
+                ):
+                    raise ResourcePublishError(f'投稿文件校验失败：{relative_path}')
+                storage.blobs.verify_blob(source.digest, source.size, full=False)
+                destination.publish(source)
+                created_files.append(destination)
+                upload_file.content_hash = source.digest
+                upload_file.published_path = virtual_path
+                upload_file.published_at = datetime.now(timezone.utc)
+                upload_file.save(update_fields=('content_hash', 'published_path', 'published_at'))
+                stat_result = destination.stat()
             else:
                 try:
                     source_path = Path(upload_file.file.path).resolve(strict=True)
@@ -186,6 +213,7 @@ def publish_resource_upload(upload_request):
                 if hasattr(upload_file, 'save'):
                     upload_file.save(update_fields=('content_hash', 'published_path', 'published_at'))
                 stat_result = destination.stat()
+            storage.changed('resources' + virtual_path)
             published_entries.append(
                 {
                     'path': virtual_path,
@@ -214,6 +242,16 @@ def publish_resource_upload(upload_request):
     return published_entries
 
 
+def delete_staging_file(upload_file):
+    # In R2 mode both the namespace and the FileField are database records.
+    # The savepoint also protects the outer cleanup loop from a failed save.
+    with transaction.atomic():
+        upload_file.file.delete(save=False)
+        upload_file.file = None
+        if hasattr(upload_file, 'save'):
+            upload_file.save(update_fields=('file',))
+
+
 def delete_resource_upload_staging_files(upload_request):
     """Best-effort cleanup after publishing; never rolls back published files."""
     all_deleted = True
@@ -221,10 +259,7 @@ def delete_resource_upload_staging_files(upload_request):
         if not upload_file.file or not hasattr(upload_file.file, 'delete'):
             continue
         try:
-            upload_file.file.delete(save=False)
-            upload_file.file = None
-            if hasattr(upload_file, 'save'):
-                upload_file.save(update_fields=('file',))
+            delete_staging_file(upload_file)
         except Exception:
             all_deleted = False
             logger.exception(

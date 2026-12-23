@@ -1,4 +1,5 @@
 """README editing, index maintenance, directory rules and management reports."""
+import io
 import os
 import posixpath
 import tempfile
@@ -12,10 +13,12 @@ from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 
+from common.file import storage
 from common.file.resource_access import ResourceAccess
 from common.file.resource_browser import read_directory_readme, resolve_resource
 from common.file.resource_directories import (
     ResourceDirectoryCacheError,
+    catalog_index,
     read_resource_directory_cache,
     resource_directory_cache_lock,
 )
@@ -85,9 +88,12 @@ class ManagementResourceOperationsView(ResourceManagementView):
                     record, manifest, content = trash_record(hidden, trash_id)
                     # Persist intent first, so even process interruption leaves a trace.
                     audit(request, 'purge_requested', record['path'], trash_id=trash_id)
-                    content.unlink()
+                    with transaction.atomic():
+                        content.unlink()
+                        manifest.unlink(missing_ok=True)
+                        for item in (content, manifest):
+                            storage.changed(f'resources/{hidden.name}/{item.name}')
                     completed += 1
-                    manifest.unlink(missing_ok=True)
                     audit(request, 'purge', record['path'], trash_id=trash_id)
                 except Exception:
                     failed.append(trash_id)
@@ -144,6 +150,13 @@ class ManagementResourceReadmeView(ResourceManagementView):
                 raise FileConflict('目录说明已被修改，请重新加载后编辑。')
             if target.exists() and target.stat().st_size > 1024 * 1024:
                 raise ValidationError('原目录说明超过 1 MiB，请通过文件管理整理后再编辑。')
+            if storage.primary():
+                target.unlink(missing_ok=True)
+                target.write_new(io.BytesIO(raw))
+                audit(request, 'readme', posixpath.join(path, target.name))
+                return return_response(contents={
+                    'path': path, 'content': data['content'], 'warning': '', 'version': version(target),
+                })
             original = target.read_bytes() if target.exists() else None
             file_mode = target.stat().st_mode & 0o777 if original is not None else 0o644
             payload = read_index()
@@ -228,7 +241,7 @@ class ManagementResourceIndexView(ResourceManagementView):
     def post(self, request):
         with resource_directory_cache_lock():
             root, _ = directory('/')
-            payload = build_resource_tree(root)
+            payload = catalog_index() if storage.primary() else build_resource_tree(root)
             audit(request, 'reindex', '/', **payload['summary'])
             write_index(payload)
         return self.get(request)
