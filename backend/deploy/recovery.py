@@ -203,10 +203,15 @@ def snapshot_objects(stage, meta):
         and not rows['common_storagechange'],
         'Storage cutover incomplete',
     )
-    files, objects = {}, {}
+    files, objects, local = {}, {}, {}
     for item in rows['common_storageentry']:
         name = item['name']
         require(name not in files, 'Duplicate path in catalog')
+        local_only = item.get('local_only', 'f') == 't'
+        require(
+            not local_only or (name.startswith('media/') and item['directory'] == 'f'),
+            'Invalid local image path',
+        )
         if item['directory'] == 't':
             files[name] = None
             continue
@@ -214,10 +219,12 @@ def snapshot_objects(stage, meta):
         require(
             re.fullmatch('[0-9a-f]{64}', digest)
             and size >= 0
-            and objects.setdefault(digest, size) == size,
+            and (local_only or objects.setdefault(digest, size) == size),
             'Inconsistent object version in database dump',
         )
         files[name] = [size, digest]
+        if local_only:
+            local[name] = files[name]
     for root in ('media', 'resources'):
         require(root in files and files[root] is None, 'Missing catalog root')
     for name in files:
@@ -225,10 +232,25 @@ def snapshot_objects(stage, meta):
         require(
             name.split('/')[0] in ('media', 'resources')
             and not set(name.split('/')) & {'', '.', '..'}
+            and '\\' not in name
             and (not parent or (parent in files and files[parent] is None)),
             'Catalog entry has no valid parent',
         )
     check_media(rows, files)
+    if local:
+        # Only copy active local images. The original mirror may still contain
+        # large files whose authoritative version is already in the object store.
+        root = physical(os.environ['MEDIA_STORAGE_HOST_PATH'])
+        require(not stage.is_relative_to(root), 'Invalid media backup directory')
+        for name in local:
+            source = physical(root / name.removeprefix('media/'))
+            require(source.is_file(), 'Missing local image')
+            target = stage / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source.open('rb') as stream, target.open('xb') as out:
+                shutil.copyfileobj(stream, out)
+        copied = {'media/' + key: item for key, item in inventory(stage / 'media').items() if item}
+        require(copied == local, 'Local image size or checksum mismatch')
     return objects
 
 

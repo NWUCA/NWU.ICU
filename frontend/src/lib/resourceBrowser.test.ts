@@ -27,7 +27,17 @@ describe('resource URLs and Markdown', () => {
     const doc = new DOMParser().parseFromString(html, 'text/html')
     expect(doc.querySelector('a')?.getAttribute('href')).toBe(resourcePageUrl('/课程/试卷.pdf'))
     expect(doc.querySelectorAll('a')[1].getAttribute('href')).toBe(resourcePageUrl('/英语/'))
-    expect(doc.querySelector('img')?.getAttribute('src')).toBe(resourceFileUrl('/课程/图片.png', true))
+    expect(doc.querySelector('img')?.getAttribute('src')).toBe(resourceFileUrl('/课程/图片.png', true) + '&thumbnail=1')
+  })
+  it('keeps non-images and alternative media sources from fetching attachments on page load', async () => {
+    const html = await renderResourceReadme(
+      '![文档](a.pdf) <video poster="/api/resources/file/?path=x"><source src="a.mp4"></video>' +
+      `<img src="${window.location.origin}/api/resources/file/?path=/big.jpg&inline=1&dl=x" />`, '/',
+    )
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    expect(doc.querySelector('video, source')).toBeNull()
+    expect(doc.querySelectorAll('img[src]')).toHaveLength(1)
+    expect(doc.querySelector('img[src]')?.getAttribute('src')).toBe(resourceFileUrl('/big.jpg', true) + '&thumbnail=1')
   })
   it('defers only local images and discards authorization hints supplied by Markdown', async () => {
     const html = await renderResourceReadme(

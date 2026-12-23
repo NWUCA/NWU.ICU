@@ -5,9 +5,10 @@ from django.db import connection
 from django.db.models.signals import pre_save
 from django.dispatch import receiver
 
+from common.file import storage
 from common.file.file_dedup import lock_file_hash
 from common.file.images import compress_image_with_resize
-from common.file.models import UploadedFile
+from common.file.models import UploadedFile, image_path
 
 
 def get_max_file_size(file_type):
@@ -21,15 +22,23 @@ def calculate_file_hash(file, chunk_size=8192):
     return hasher.hexdigest()
 
 
-def compare_file_hash(file_hash):
+def compare_file_hash(file_hash, local_image):
     uploaded_files = UploadedFile.objects.filter(file_hash=file_hash).order_by('uploaded_at')
     if connection.in_atomic_block:
         uploaded_files = uploaded_files.select_for_update()
-    if len(uploaded_files) > 0:
-        exist_file = uploaded_files.first()
-        return exist_file
-    else:
-        return None
+    if settings.FILE_STORAGE_MODE == 'local':
+        return uploaded_files.first()
+    for existing in uploaded_files:
+        if storage.primary():
+            try:
+                existing_local = storage.get_entry('media/' + existing.file.name).local_only
+            except FileNotFoundError:
+                continue
+        else:
+            existing_local = existing.file_type in {'avatar', 'img'} or image_path(existing.file.name)
+        if existing_local == local_image:
+            return existing
+    return None
 
 
 @receiver(pre_save, sender=UploadedFile)
@@ -49,7 +58,9 @@ def file_handler(sender, instance: UploadedFile, **kwargs):
     instance.file.seek(0)
     instance.file_hash = file_hash
     lock_file_hash(file_hash)
-    exist_file = compare_file_hash(file_hash)
+    exist_file = compare_file_hash(
+        file_hash, file_type in {'avatar', 'img'} or image_path(instance.file.name)
+    )
     if exist_file is not None:
         instance.file = exist_file.file
         instance.file_size = exist_file.file_size

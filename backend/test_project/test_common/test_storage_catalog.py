@@ -5,6 +5,7 @@ import re
 import time
 import uuid
 import zipfile
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -19,12 +20,15 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.http import Http404
 from django.test import TestCase, override_settings
+from PIL import Image
 from rest_framework.test import APIRequestFactory
 
 from common.file import blobs, delivery, resource_archives, storage
+from common.file.file_dedup import delete_storage_file_if_unreferenced
+from common.file.models import UploadedFile
 from common.file.resource_browser import (
+    ResourceFileAuthorizeView,
     ResourceFileView,
-    _cached_readme,
     browse_resource,
 )
 from common.file.resource_directories import read_resource_directory_cache
@@ -34,8 +38,10 @@ from common.models import (
     ResourceAccessRule,
     StorageChange,
     StorageEntry,
+    StoragePage,
     StorageState,
 )
+from course_assessment.models import Teacher
 
 
 class Bucket:
@@ -127,27 +133,29 @@ class CatalogTests(TestCase):
         return ResourceFileView.as_view()(req)
 
     @override_settings(FILE_STORAGE_MODE='r2')
-    def test_readme_cache_follows_digest_and_rechecks_access(self):
+    def test_readme_and_trash_are_local_on_cold_browse_and_recheck_access(self):
         self.promote()
-        _cached_readme.cache_clear()
-        self.addCleanup(_cached_readme.cache_clear)
-        with patch.object(self.bucket, 'get_object', wraps=self.bucket.get_object) as read:
-            row = StorageEntry.objects.get(name='resources/readme.md')
-            key = blobs.object_key(row.digest)
-            self.bucket.data[key] = b'corrupt!'
-            self.assertTrue(browse_resource('/')['readme_warning'])
-            self.bucket.data[key] = b'# Readme'
+        row = StorageEntry.objects.get(name='resources/readme.md')
+        with patch.object(blobs, 'client', side_effect=AssertionError):
             self.assertEqual(browse_resource('/')['readme'], '# Readme')
             self.assertEqual(browse_resource('/试题.pdf')['readme'], '# Readme')
-            self.assertEqual(read.call_count, 2)
-            row.digest = hashlib.sha256(b'# Update').hexdigest()
-            self.bucket.data[blobs.object_key(row.digest)] = b'# Update'
-            row.save()
+            StoragePage.objects.filter(entry=row).update(data=b'corrupt!')
+            self.assertTrue(browse_resource('/')['readme_warning'])
+        target = storage.CatalogPath(row.name)
+        target.unlink()
+        target.write_new(io.BytesIO(b'# Update'))
+        hidden = storage.CatalogPath('resources/.nwuicu-management')
+        hidden.mkdir()
+        name = str(uuid.uuid4())
+        (hidden / (name + '.json')).write_new(io.BytesIO(b'{"path":"/old.jpg"}'))
+        (hidden / (name + '.data')).write_new(io.BytesIO(b'content'))
+        from management_panel.resource_files import trash_record
+
+        with patch.object(blobs, 'client', side_effect=AssertionError):
+            self.assertEqual(trash_record(hidden, name)[0]['path'], '/old.jpg')
             self.assertEqual(browse_resource('/')['readme'], '# Update')
-            row.size = 1024**2 + 1
-            row.save()
+            StorageEntry.objects.filter(pk=row.pk).update(size=1024**2 + 1)
             self.assertIn('1 MB', browse_resource('/')['readme_warning'])
-            self.assertEqual(read.call_count, 3)
             ResourceAccessRule.objects.create(path='/', mode='admin')
             with self.assertRaises(Http404):
                 browse_resource('/')
@@ -259,12 +267,30 @@ class CatalogTests(TestCase):
     )
     def test_file_field_round_trip_and_reference_check(self):
         self.promote()
-        from common.file.models import UploadedFile
         from common.file.view import FileDownloadView
 
-        item = UploadedFile.objects.create(
-            file=ContentFile(b'avatar', name='test.jpg'), file_size=6, file_type='avatar'
+        with patch.object(blobs, 'client', side_effect=AssertionError):
+            item = UploadedFile.objects.create(
+                file=ContentFile(b'avatar', name='test.jpg'), file_size=6, file_type='avatar'
+            )
+            image = UploadedFile.objects.create(
+                file=ContentFile(b'photo', name='无后缀'), file_size=5, file_type='img'
+            )
+            self.assertEqual(Path(image.file.path).read_bytes(), b'photo')
+            self.assertEqual(Path(item.file.path).read_bytes(), b'avatar')
+            self.assertTrue(storage.get_entry('media/' + image.file.name).local_only)
+        attachment = UploadedFile.objects.create(
+            file=ContentFile(b'avatar', name='test.pdf'), file_size=6, file_type='file'
         )
+        self.assertNotEqual(attachment.file.name, item.file.name)
+        with patch.object(blobs, 'client', side_effect=AssertionError):
+            duplicate = UploadedFile.objects.create(
+                file=ContentFile(b'avatar', name='copy.png'), file_size=6, file_type='img'
+            )
+            self.assertEqual(duplicate.file.name, item.file.name)
+            duplicate.delete()
+            delete_storage_file_if_unreferenced(item.file_hash, item.file.name, item.file.storage)
+            self.assertTrue(Path(item.file.path).is_file())
         item.refresh_from_db()
         view = FileDownloadView.as_view()
         with patch.object(self.bucket, 'get_object', wraps=self.bucket.get_object) as read:
@@ -280,14 +306,133 @@ class CatalogTests(TestCase):
                 self.assertEqual(b''.join(get.streaming_content), b'avatar')
                 for header in ('Content-Type', 'Content-Disposition', 'Cache-Control'):
                     self.assertEqual(head[header], get[header])
-                self.assertEqual(view(APIRequestFactory().get('/'), file_uuid=item.pk).status_code, 429)
+                self.assertEqual(view(APIRequestFactory().get('/'), file_uuid=item.pk).status_code, 200)
+                auto = APIRequestFactory().get('/', HTTP_SEC_FETCH_DEST='image')
+                self.assertEqual(view(auto, file_uuid=attachment.pk).status_code, 404)
+                read.assert_not_called()
+                self.assertEqual(
+                    view(APIRequestFactory().get('/'), file_uuid=attachment.pk).status_code, 200
+                )
+                self.assertEqual(
+                    view(APIRequestFactory().get('/'), file_uuid=attachment.pk).status_code, 429
+                )
+                self.assertEqual(
+                    view(APIRequestFactory().get('/'), file_uuid=image.pk).status_code, 200
+                )
                 self.assertEqual(read.call_count, 1)
         with item.file.open('rb') as handle:
             self.assertEqual(handle.read(), b'avatar')
         self.command('verify', '--full')
-        StorageEntry.objects.filter(name='media/' + item.file.name).delete()
+        attachment.delete()
+        delete_storage_file_if_unreferenced(
+            attachment.file_hash, attachment.file.name, attachment.file.storage
+        )
+        self.assertFalse(attachment.file.storage.exists(attachment.file.name))
+        Path(item.file.path).unlink()
+        with patch.object(blobs, 'client', side_effect=AssertionError):
+            self.assertEqual(view(APIRequestFactory().get('/'), file_uuid=item.pk).status_code, 404)
         with self.assertRaises(CommandError):
             self.command('verify')
+
+    def test_mirror_keeps_user_images_out_of_r2_including_legacy_names_and_export(self):
+        (self.media / 'uploads').mkdir()
+        path = self.media / 'uploads' / 'photo.PNG'
+        path.write_bytes(b'image')
+        (self.media / 'legacy').write_bytes(b'avatar')
+        UploadedFile.objects.bulk_create([UploadedFile(file='legacy', file_type='avatar', file_size=6)])
+        (self.media / 'teacher').write_bytes(b'portrait')
+        teacher_file = UploadedFile(file='teacher', file_type='file', file_size=8)
+        UploadedFile.objects.bulk_create([teacher_file])
+        Teacher.objects.create(name='教师', avatar_uuid=teacher_file.pk)
+        with patch.object(blobs, 'client', side_effect=AssertionError):
+            self.command('sync')
+            with self.assertRaisesRegex(CommandError, 'Local images'):
+                self.command('repair', '--frozen', '--target', 'media/uploads/photo.PNG')
+        self.promote(self.command('scan'))
+        with override_settings(FILE_STORAGE_MODE='r2'):
+            self.command('verify', '--full')
+            self.command('export', '--frozen', '--target', str(self.root / 'out'))
+            self.assertEqual((self.root / 'out/media/legacy').read_bytes(), b'avatar')
+            self.assertEqual((self.root / 'out/media/teacher').read_bytes(), b'portrait')
+            with self.captureOnCommitCallbacks(execute=True):
+                storage.MediaStorage().delete('uploads/photo.PNG')
+            self.assertFalse(path.exists())
+            with override_settings(MEDIA_MIN_FREE_BYTES=2**60), self.assertRaises(storage.MediaFull):
+                storage.MediaStorage().save('full.png', ContentFile(b'image'))
+        self.assertNotIn(b'image', self.bucket.data.values())
+        self.assertNotIn(b'avatar', self.bucket.data.values())
+        self.assertNotIn(b'portrait', self.bucket.data.values())
+
+    @override_settings(FILE_STORAGE_MODE='r2')
+    def test_published_image_requires_a_valid_inline_ticket_even_when_served_locally(self):
+        self.promote()
+        image = io.BytesIO()
+        Image.new('RGB', (48, 64), 'red').save(image, format='JPEG')
+        image.seek(0)
+        storage.CatalogPath('resources/card.jpg').write_new(image)
+        config = deepcopy(settings.API_RATE_LIMITS)
+        config['resource_download'].update(enabled=True, anonymous='10/hour', ticket_ttl=600)
+        factory = APIRequestFactory()
+        view = ResourceFileView.as_view()
+        query = {'path': '/card.jpg', 'inline': '1', 'thumbnail': '1'}
+        with override_settings(API_RATE_LIMITS=config), patch.object(
+            blobs, 'client', side_effect=AssertionError
+        ):
+            self.assertEqual(view(factory.get('/', query)).status_code, 429)
+            grant = ResourceFileAuthorizeView.as_view()(factory.post('/', query, format='json'))
+            url = grant.data['contents']['url'] + '&thumbnail=1'
+            response = view(factory.get(url))
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response['Content-Type'], 'image/webp')
+            self.assertIn('no-store', response['Cache-Control'])
+            self.assertEqual(view(factory.get(url.replace('inline=1', 'inline=0'))).status_code, 429)
+
+    def test_automatic_images_use_local_preview_with_acl_and_never_fall_back_to_original(self):
+        data = io.BytesIO()
+        Image.new('RGB', (1500, 32), 'green').save(data, format='PNG')
+        (self.resources / '图.png').write_bytes(data.getvalue())
+        self.command('sync')
+        view = ResourceFileView.as_view()
+
+        def preview(path='/图.png', method='get', **headers):
+            return view(
+                getattr(APIRequestFactory(), method)(
+                    '/', {'path': path, 'inline': '1', 'thumbnail': '1'}, **headers
+                )
+            )
+
+        with override_settings(R2_TRIAL_PATH='/'), patch.object(
+            blobs, 'client', side_effect=AssertionError
+        ):
+            self.assertIn('X-Accel-Redirect', preview())
+        self.promote(self.command('scan'))
+        with override_settings(FILE_STORAGE_MODE='r2'):
+            with override_settings(RESOURCE_THUMBNAIL_MAX_BYTES=1):
+                storage.CatalogPath('resources/over.png').write_new(io.BytesIO(data.getvalue()))
+            storage.CatalogPath('resources/invalid.png').write_new(io.BytesIO(b'not an image'))
+            original = view(APIRequestFactory().get('/', {'path': '/图.png', 'inline': '1'}))
+            self.assertEqual(b''.join(original.streaming_content), data.getvalue())
+            with patch.object(blobs, 'client', side_effect=AssertionError), patch.object(
+                delivery, 'choose_node', side_effect=AssertionError
+            ):
+                response = preview()
+                self.assertEqual(response['Content-Type'], 'image/webp')
+                self.assertNotEqual(response['ETag'], original['ETag'])
+                with Image.open(io.BytesIO(response.content)) as image:
+                    self.assertEqual(image.width, 1280)
+                self.assertEqual(preview(method='head')['Content-Length'], str(len(response.content)))
+                self.assertEqual(preview(HTTP_IF_NONE_MATCH=response['ETag']).status_code, 304)
+                self.assertEqual(preview(HTTP_RANGE='bytes=1-3').content, response.content[1:4])
+                self.assertEqual(preview('/试题.pdf').status_code, 404)
+                self.assertEqual(preview('/over.png').status_code, 404)
+                self.assertEqual(preview('/invalid.png').status_code, 404)
+                moved = storage.CatalogPath('resources/new.jpg')
+                storage.CatalogPath('resources/图.png').move(moved)
+                self.assertEqual(preview('/new.jpg').content, response.content)
+                ResourceAccessRule.objects.create(path='/new.jpg', mode='admin')
+                self.assertEqual(preview('/new.jpg').status_code, 404)
+                moved.unlink()
+                self.assertFalse(StoragePage.objects.filter(kind='thumbnail').exists())
 
     def test_cache_lock_cannot_be_stolen_by_age(self):
         from common.file.resource_directories import (

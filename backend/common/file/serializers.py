@@ -24,6 +24,8 @@ class UploadedFileSerializer(serializers.ModelSerializer):
         uploaded_file = attrs.get('file')
         file_type = attrs.get('file_type', getattr(self.instance, 'file_type', 'file'))
         if uploaded_file is None:
+            if self.instance and file_type != self.instance.file_type:
+                raise serializers.ValidationError({'file': '修改文件类型时请重新上传文件'})
             return attrs
 
         final_limit = settings.FILE_UPLOAD_SIZE_LIMIT.get(file_type, 25 * 1024 * 1024)

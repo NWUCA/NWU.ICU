@@ -58,6 +58,16 @@ class StorageEntry(models.Model):
     modified_ns = models.BigIntegerField()
     digest = models.CharField(max_length=64, blank=True)
     source = models.CharField(max_length=160, blank=True)
+    local_only = models.BooleanField(default=False, db_default=False)
+
+
+class StoragePage(models.Model):
+    """Small local representations kept out of directory and search queries."""
+
+    entry = models.OneToOneField(StorageEntry, primary_key=True, on_delete=models.CASCADE)
+    digest = models.CharField(max_length=64)
+    kind = models.CharField(max_length=12)
+    data = models.BinaryField()
 
 
 class StorageChange(models.Model):

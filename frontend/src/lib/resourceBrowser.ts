@@ -53,6 +53,13 @@ export function takeResourceSearchBootstrap(params: Record<string, string>): Res
 
 export const resourceFileUrl = (path: string, inline = false) =>
   `/api/resources/file/?${new URLSearchParams({ path, ...(inline ? { inline: '1' } : {}) })}`
+
+// Automatic images must never fall back to fetching the original on a cache miss.
+export const resourceThumbnailUrl = (path: string, authorizedUrl?: string) =>
+  `${authorizedUrl || resourceFileUrl(path, true)}&thumbnail=1`
+
+export const isResourceImage = (path: string) => /\.(png|jpe?g|gif|webp|avif)$/i.test(path)
+
 // Generate once when handing the URL to the browser. Native Range requests reuse it.
 export function newResourceTransferUrl(path: string, inline = false) {
   const url = resourceFileUrl(path, inline)
@@ -70,8 +77,8 @@ export async function renderResourceReadme(markdown: string, directory: string, 
   const body = DOMPurify.sanitize(await marked.parse(markdown), {
     RETURN_DOM: true,
     USE_PROFILES: { html: true },
-    FORBID_TAGS: ['button', 'embed', 'form', 'iframe', 'input', 'object', 'style', 'template'],
-    FORBID_ATTR: ['style', 'srcset', 'data-resource-path'],
+    FORBID_TAGS: ['audio', 'button', 'embed', 'form', 'iframe', 'input', 'object', 'source', 'style', 'template', 'track', 'video'],
+    FORBID_ATTR: ['style', 'srcset', 'poster', 'background', 'data-resource-path'],
   }) as HTMLElement
   const base = new URL(directory.replace(/\/?$/, '/').split('/').map(encodeURIComponent).join('/'), 'https://resource.invalid')
   for (const element of body.querySelectorAll('a, img')) {
@@ -81,34 +88,41 @@ export async function renderResourceReadme(markdown: string, directory: string, 
     try {
       if (attribute === 'href' && value.startsWith('#')) continue
       const url = new URL(value, base)
+      if (attribute === 'src') {
+        element.removeAttribute('src')
+        element.setAttribute('loading', 'lazy')
+        element.setAttribute('referrerpolicy', 'no-referrer')
+        if (!['http:', 'https:'].includes(url.protocol)) continue
+        const siteApi = url.origin === window.location.origin && url.pathname.startsWith('/api/')
+        if (url.origin !== base.origin && !siteApi) {
+          element.setAttribute('src', url.href)
+          continue
+        }
+        // Resolve local images once. Ignore access tokens and transfer parameters from Markdown.
+        if (siteApi && /^\/api\/download\/[\da-f-]{36}\/$/i.test(url.pathname)) {
+          element.setAttribute('src', url.pathname)
+          continue
+        }
+        if (siteApi && url.pathname !== '/api/resources/file/') continue
+        const path = siteApi ? url.searchParams.get('path') : decodeURIComponent(url.pathname)
+        if (!path || !isResourceImage(path) || path.split('/').some(part => part.toLowerCase() === 'readme.md' || part.startsWith('.'))) continue
+        if (deferImages) element.setAttribute('data-resource-path', path)
+        else element.setAttribute('src', resourceThumbnailUrl(path))
+        continue
+      }
       if (url.origin === base.origin) {
         const path = decodeURIComponent(url.pathname)
         if (path.split('/').some(part => part.toLowerCase() === 'readme.md' || part.startsWith('.'))) {
           element.removeAttribute(attribute)
           continue
         }
-        element.setAttribute(attribute, attribute === 'src' ? resourceFileUrl(path, true) : resourcePageUrl(path) + url.hash)
+        element.setAttribute(attribute, resourcePageUrl(path) + url.hash)
       } else if (['http:', 'https:'].includes(url.protocol)) {
         element.setAttribute(attribute, url.href)
-        if (attribute === 'href') {
-          element.setAttribute('target', '_blank')
-          element.setAttribute('rel', 'noopener noreferrer')
-        }
-      } else if (!(attribute === 'href' && url.protocol === 'mailto:')) {
+        element.setAttribute('target', '_blank')
+        element.setAttribute('rel', 'noopener noreferrer')
+      } else if (url.protocol !== 'mailto:') {
         element.removeAttribute(attribute)
-      }
-      if (attribute === 'src') {
-        element.setAttribute('loading', 'lazy')
-        element.setAttribute('referrerpolicy', 'no-referrer')
-        // Publish only the alt text until the current page obtains an inline ticket.
-        if (deferImages && element.hasAttribute('src')) {
-          const source = new URL(element.getAttribute('src')!, window.location.origin)
-          if (source.origin === window.location.origin && source.pathname === '/api/resources/file/') {
-            element.removeAttribute('src')
-            const path = source.searchParams.get('path')
-            if (path) element.setAttribute('data-resource-path', path)
-          }
-        }
       }
     } catch {
       element.removeAttribute(attribute)

@@ -2,6 +2,7 @@
 
 import hashlib
 import posixpath
+import shutil
 import time
 import uuid
 from contextlib import closing
@@ -13,10 +14,12 @@ from django.conf import settings
 from django.core.files import File
 from django.core.files.storage import FileSystemStorage
 from django.db import IntegrityError, transaction
+from rest_framework.exceptions import APIException
 
 from common.models import StorageChange, StorageEntry, StorageState
 
-from . import blobs
+from . import blobs, page_assets
+from .models import image_path
 
 
 def primary():
@@ -78,7 +81,7 @@ def trial_entry(path, stat):
     ).first()
 
 
-def insert(name, *, digest='', size=0, directory=False, exist_ok=False):
+def insert(name, *, digest='', size=0, directory=False, exist_ok=False, local_only=False, page=None):
     parent = posixpath.dirname(name)
     if parent and not StorageEntry.objects.filter(token=token(parent), directory=True).exists():
         raise FileNotFoundError(parent)
@@ -93,13 +96,17 @@ def insert(name, *, digest='', size=0, directory=False, exist_ok=False):
                 if not item.directory:
                     raise FileExistsError(name)
                 return item
-            return StorageEntry.objects.create(
+            entry = StorageEntry.objects.create(
                 **identity(name),
                 directory=directory,
                 size=size,
                 digest=digest,
                 modified_ns=time.time_ns(),
+                local_only=local_only,
             )
+            if page is not None:
+                page_assets.replace(entry, page)
+            return entry
     except IntegrityError as error:
         raise FileExistsError(name) from error
 
@@ -186,6 +193,8 @@ class CatalogPath:
     def open(self, mode):
         if mode != 'rb' or not self.is_file():
             raise FileNotFoundError(self.key)
+        if self.entry.local_only:
+            return open_local_image(self.entry)
         return closing(blobs.read_blob(self.entry.digest, self.entry.size))
 
     def read_text(self, encoding):
@@ -202,24 +211,39 @@ class CatalogPath:
     def write_new(self, stream):
         digest, size = blobs.checksum(stream)
         blobs.store_blob(stream, digest, size)
-        self._entry = insert(self.key, digest=digest, size=size)
+        page = page_assets.prepare(self.key, size, stream)
+        self._entry = insert(self.key, digest=digest, size=size, page=page)
 
     def publish(self, source):
-        self._entry = insert(self.key, digest=source.digest, size=source.size)
+        page = page_assets.from_blob(self.key, source.digest, source.size)
+        self._entry = insert(self.key, digest=source.digest, size=source.size, page=page)
 
     def move(self, target):
         current = self.entry
         try:
             with transaction.atomic():
                 changing(self.key)
-                updated = StorageEntry.objects.filter(
-                    pk=current.pk,
+                original = (
+                    StorageEntry.objects.select_for_update()
+                    .filter(
+                        pk=current.pk,
+                        directory=False,
+                        digest=current.digest,
+                        modified_ns=current.modified_ns,
+                    )
+                    .first()
+                )
+                if original is None:
+                    raise FileNotFoundError(self.key)
+                moved = StorageEntry.objects.create(
+                    **identity(target.key),
                     directory=False,
                     digest=current.digest,
+                    size=current.size,
                     modified_ns=current.modified_ns,
-                ).update(**identity(target.key), source='')
-                if not updated:
-                    raise FileNotFoundError(self.key)
+                )
+                page_assets.move(original, moved)
+                original.delete()
         except IntegrityError as error:
             raise FileExistsError(target.key) from error
         self._entry = target._entry = None
@@ -246,11 +270,34 @@ class CatalogPath:
         self._entry = None
 
 
+def local_image(name):
+    return (
+        name.startswith('media/')
+        and not name.startswith('media/resource_uploads/')
+        and image_path(name[6:])
+    )
+
+
+def open_local_image(entry):
+    if not entry.local_only or not entry.name.startswith('media/'):
+        raise FileNotFoundError(entry.name)
+    return FileSystemStorage().open(entry.name.removeprefix('media/'), 'rb')
+
+
+class MediaFull(APIException):
+    status_code = 507
+    default_detail = '图片存储空间不足，请稍后重试。'
+    field = 'file'
+    err_code = 'image_storage_full'
+
+
 class MediaStorage(FileSystemStorage):
     """Preserve FileField names and access-controlled Django download endpoints."""
 
     def path(self, name):
         if primary():
+            if get_entry('media/' + name).local_only:
+                return FileSystemStorage().path(name)
             raise NotImplementedError('Object storage has no local path')
         return super().path(name)
 
@@ -263,20 +310,37 @@ class MediaStorage(FileSystemStorage):
         return super().get_available_name(name, max_length=max_length)
 
     def _save(self, name, content):
+        key = validate('media/' + name)
+        local = local_image(key)
+        if (
+            local
+            and shutil.disk_usage(settings.MEDIA_ROOT).free
+            < content.size + settings.MEDIA_MIN_FREE_BYTES
+        ):
+            raise MediaFull()
         if not primary():
             saved = super()._save(name, content)
             changed('media/' + saved)
             return saved
         require_primary()
-        key = validate('media/' + name)
         content.seek(0)
         digest, size = blobs.checksum(content)
-        blobs.store_blob(content, digest, size)
-        with transaction.atomic():
-            for parent in reversed(PurePosixPath(key).parents):
-                if parent.parts:
-                    CatalogPath(str(parent)).mkdir(exist_ok=True)
-            insert(key, digest=digest, size=size)
+        if local:
+            content.seek(0)
+            name = FileSystemStorage().save(name, content)
+            key = validate('media/' + name)
+        else:
+            blobs.store_blob(content, digest, size)
+        try:
+            with transaction.atomic():
+                for parent in reversed(PurePosixPath(key).parents):
+                    if parent.parts:
+                        CatalogPath(str(parent)).mkdir(exist_ok=True)
+                insert(key, digest=digest, size=size, local_only=local)
+        except Exception:
+            if local:
+                FileSystemStorage().delete(name)
+            raise
         return name
 
     def _open(self, name, mode='rb'):
@@ -285,6 +349,8 @@ class MediaStorage(FileSystemStorage):
         if mode != 'rb':
             raise ValueError('Read-only file handle')
         entry = get_entry('media/' + name)
+        if entry.local_only:
+            return open_local_image(entry)
         # FileField consumers (images, hashing and deduplication) require seek().
         result = SpooledTemporaryFile(max_size=4 * blobs.CHUNK)
         try:
@@ -310,7 +376,11 @@ class MediaStorage(FileSystemStorage):
 
     def delete(self, name):
         if primary():
-            CatalogPath('media/' + name).unlink(missing_ok=True)
+            with transaction.atomic():
+                path = CatalogPath('media/' + name)
+                if path.exists() and path.entry.local_only:
+                    transaction.on_commit(lambda: FileSystemStorage().delete(name))
+                path.unlink(missing_ok=True)
         else:
             super().delete(name)
             changed('media/' + name)

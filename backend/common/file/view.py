@@ -18,7 +18,7 @@ from management_panel.security import require_management_access
 from settings.log import TelegramBotHandler
 from utils.utils import get_err_msg, return_response
 
-from . import guest_uploads, upload_staging
+from . import guest_uploads, storage, upload_staging
 from .file_dedup import delete_storage_file_if_unreferenced, lock_file_hash
 from .models import (
     ResourceUploadFile,
@@ -749,14 +749,30 @@ class FileDownloadView(APIView):
             return return_response(
                 errors={"file": get_err_msg('file_not_exist')}, status_code=status.HTTP_404_NOT_FOUND
             )
-        metadata_only = settings.FILE_STORAGE_MODE == 'r2' and request.method == 'HEAD'
-        if settings.FILE_STORAGE_MODE == 'r2' and not metadata_only:
-            limited = limit_download(client_key(request))
-            if limited is not None:
-                return limited
+        metadata_only = storage.primary() and request.method == 'HEAD'
+        body = BytesIO() if metadata_only else file_instance.file
         try:
+            if storage.primary() and not metadata_only:
+                entry = storage.get_entry('media/' + file_instance.file.name)
+                if entry.local_only:
+                    body = storage.open_local_image(entry)
+                else:
+                    if file_instance.file_type in {'avatar', 'img'} or request.headers.get(
+                        'Sec-Fetch-Dest'
+                    ) in {
+                        'image',
+                        'audio',
+                        'video',
+                        'track',
+                        'embed',
+                        'object',
+                    }:
+                        raise Http404
+                    limited = limit_download(client_key(request))
+                    if limited is not None:
+                        return limited
             response = FileResponse(
-                BytesIO() if metadata_only else file_instance.file,
+                body,
                 as_attachment=True,
                 filename=file_instance.file_name or PurePosixPath(file_instance.file.name).name,
             )

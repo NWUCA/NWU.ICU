@@ -15,10 +15,13 @@ from pathlib import Path
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
+from django.db.models import Q
 
-from common.file import blobs, storage
+from common.file import blobs, page_assets, storage
 from common.file.models import ResourceUploadFile, UploadedFile
 from common.models import StorageChange, StorageEntry, StorageState
+from course_assessment.models import Teacher
+from user.models import User
 
 
 def roots():
@@ -116,34 +119,52 @@ def stable_copy(path, info):
             yield frozen, digest.hexdigest(), info.st_size
 
 
-def synchronize(name, path, info, *, full=False):
+def image_references():
+    # Older installations also used ordinary attachments as teacher photos.
+    images = UploadedFile.objects.filter(
+        Q(file_type__in=('avatar', 'img'))
+        | Q(pk__in=Teacher.objects.values('avatar_uuid'))
+        | Q(pk__in=User.objects.values('avatar_uuid'))
+        | Q(pk__in=(settings.DEFAULT_USER_AVATAR_UUID, settings.ANONYMOUS_USER_AVATAR_UUID))
+    )
+    return {'media/' + name for name in images.values_list('file', flat=True) if name}
+
+
+def synchronize(name, path, info, *, images, full=False):
     stamp = storage.fingerprint(info)
     old = StorageEntry.objects.filter(pk=storage.token(name)).first()
-    if old and old.source == stamp and not full:
-        return
     directory = stat.S_ISDIR(info.st_mode)
-    digest, size = '', 0
+    local_only = not directory and (name in images or storage.local_image(name))
+    if old and old.source == stamp and old.local_only == local_only and not full:
+        return
+    digest, size, page = '', 0, None
     if not directory:
         with stable_copy(path, info) as (stream, digest, size):
-            try:
-                # A same-sized object may be the residue of an interrupted old import.
-                blobs.verify_blob(digest, size)
-            except FileNotFoundError:
-                blobs.store_blob(stream, digest, size)
+            if not local_only:
+                try:
+                    # A same-sized object may be the residue of an interrupted old import.
+                    blobs.verify_blob(digest, size)
+                except FileNotFoundError:
+                    blobs.store_blob(stream, digest, size)
+                page = page_assets.prepare(name, size, stream)
     if storage.fingerprint(path.lstat()) != stamp:
         raise CommandError(f'Changed during sync: {name}')
     fields = storage.identity(name)
-    StorageEntry.objects.update_or_create(
-        token=fields.pop('token'),
-        defaults={
-            **fields,
-            'directory': directory,
-            'size': size,
-            'digest': digest,
-            'modified_ns': info.st_mtime_ns,
-            'source': stamp,
-        },
-    )
+    with transaction.atomic():
+        entry, _ = StorageEntry.objects.update_or_create(
+            token=fields.pop('token'),
+            defaults={
+                **fields,
+                'directory': directory,
+                'size': size,
+                'digest': digest,
+                'modified_ns': info.st_mtime_ns,
+                'source': stamp,
+                'local_only': local_only,
+            },
+        )
+        if old or page is not None:
+            page_assets.replace(entry, page)
 
 
 def reconcile(*, pending, frozen, full, confirmation):
@@ -153,6 +174,7 @@ def reconcile(*, pending, frozen, full, confirmation):
     if pending and not changes:
         return
     local = tree()
+    images = image_references()
     prior = {r.name: r for r in StorageEntry.objects.all()}
     stale = prior.keys() - local.keys()
     if not frozen:
@@ -185,7 +207,7 @@ def reconcile(*, pending, frozen, full, confirmation):
         ):
             storage.changed(name)
             changes[name] = StorageChange.objects.get(pk=storage.token(name))
-        synchronize(name, path, info, full=full)
+        synchronize(name, path, info, images=images, full=full)
         if event := changes.get(name):
             StorageChange.objects.filter(pk=event.pk, generation=event.generation).delete()
     with transaction.atomic():
@@ -214,6 +236,7 @@ def references():
 
 def report(*, full, local):
     rows = {r.name: r for r in StorageEntry.objects.all()}
+    images = image_references()
     errors = defaultdict(list)
     remote = dict(blobs.list_blobs())
     checked = set()
@@ -236,6 +259,30 @@ def report(*, full, local):
             errors['invalid_path'].append(name)
         if item.directory:
             continue
+        if (item.local_only and not name.startswith('media/')) or (
+            not item.local_only and (name in images or storage.local_image(name))
+        ):
+            errors['invalid_location'].append(name)
+            continue
+        if item.local_only:
+            if not local:
+                try:
+                    path = media_path(item)
+                    if path.stat().st_size != item.size:
+                        errors['local_size'].append(name)
+                    elif full:
+                        with path.open('rb') as source:
+                            if blobs.checksum(source) != (item.digest, item.size):
+                                errors['local_checksum'].append(name)
+                except (OSError, RuntimeError):
+                    errors['missing_local'].append(name)
+            continue
+        role = page_assets.kind(name, item.size)
+        if role in {'readme', 'trash'}:
+            try:
+                page_assets.read(item, role)
+            except OSError:
+                errors['invalid_page'].append(name)
         if item.digest in checked:
             if remote.get(item.digest) != item.size:
                 errors['size'].append(name)
@@ -332,6 +379,15 @@ def adopt_local():
     state.save()
 
 
+def media_path(row):
+    if not row.name.startswith('media/'):
+        raise ValueError('Expected local media')
+    path = Path(settings.MEDIA_ROOT) / storage.validate(row.name)[6:]
+    if path.resolve(strict=True) != path or not path.is_file():
+        raise FileNotFoundError(row.name)
+    return path
+
+
 def export(target):
     if not target or not Path(target).is_absolute():
         raise CommandError('An absolute, new --target is required')
@@ -342,7 +398,10 @@ def export(target):
         if row.directory:
             path.mkdir(mode=0o700)
         else:
-            with closing(blobs.read_blob(row.digest, row.size)) as source, path.open('xb') as output:
+            body = (
+                media_path(row).open('rb') if row.local_only else blobs.read_blob(row.digest, row.size)
+            )
+            with closing(body) as source, path.open('xb') as output:
                 shutil.copyfileobj(source, output, blobs.CHUNK)
             with path.open('rb') as source:
                 if blobs.checksum(source) != (row.digest, row.size):
@@ -430,6 +489,8 @@ class Command(BaseCommand):
                 files = tree()
                 if target not in files or not stat.S_ISREG(files[target][1].st_mode):
                     raise CommandError('Specify an exact file in the local inventory')
+                if storage.local_image(target) or target in image_references():
+                    raise CommandError('Local images have no remote object to repair')
                 with stable_copy(*files[target]) as (stream, digest, size):
                     blobs.repair_blob(stream, digest, size)
                 return

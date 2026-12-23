@@ -357,7 +357,7 @@ describe('resource browser page', () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ path: '/课程/image.png', inline: true })
     release('/api/resources/file/?access=readme')
     await flush()
-    expect(image.getAttribute('src')).toBe('/api/resources/file/?access=readme')
+    expect(image.getAttribute('src')).toBe('/api/resources/file/?access=readme&thumbnail=1')
     expect(host.querySelector('.resource-readme img')).toBe(image)
   })
   it('shows file details and controls while the automatic image preview is waiting for its ticket', async () => {
@@ -371,7 +371,28 @@ describe('resource browser page', () => {
     expect(host.textContent).not.toContain('正在加载资料')
     release('/api/resources/file/?access=preview')
     await flush()
-    expect(detail.querySelector('img')?.getAttribute('src')).toBe('/api/resources/file/?access=preview')
+    expect(detail.querySelector('img')?.getAttribute('src')).toBe('/api/resources/file/?access=preview&thumbnail=1')
+  })
+  it('keeps full-resolution previews behind a click when the local thumbnail is missing', async () => {
+    addBootstrap('resource-bootstrap', { ...folder('/photo.png', ''), name: 'photo.png', type: 'file' })
+    await mount('/disk/photo.png')
+    const detail = host.querySelector('[aria-label="文件详情"]')!
+    const image = detail.querySelector('img')!
+    expect(image.src).toContain('thumbnail=1')
+    image.dispatchEvent(new Event('error'))
+    await flush()
+    expect(detail.querySelector('img')).toBeNull()
+    expect(detail.textContent).toContain('暂无缩略图')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+  it('links to the file details instead of fetching an original when a README thumbnail is unavailable', async () => {
+    addBootstrap('resource-bootstrap', folder('/课程', '![示意图](image.png)'))
+    await mount(resourcePageUrl('/课程'))
+    host.querySelector('.resource-readme img')!.dispatchEvent(new Event('error'))
+    const link = host.querySelector<HTMLAnchorElement>('.resource-readme a')!
+    expect(link.textContent).toBe('示意图')
+    expect(link.getAttribute('href')).toBe(resourcePageUrl('/课程/image.png'))
+    expect(fetchMock).not.toHaveBeenCalled()
   })
   it('aborts old page authorizations and ignores late tickets after navigating to another image', async () => {
     addBootstrap('resource-bootstrap', {

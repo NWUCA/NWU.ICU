@@ -7,16 +7,16 @@ export const sanitizeMarkdown = async (markdown: string): Promise<string> => {
   const html = await marked.parse(markdown || '')
   return purifier.sanitize(html, {
     USE_PROFILES: { html: true },
-    FORBID_TAGS: ['button', 'embed', 'form', 'iframe', 'img', 'input', 'object', 'style', 'template'],
-    FORBID_ATTR: ['style'],
+    FORBID_TAGS: ['audio', 'button', 'embed', 'form', 'iframe', 'img', 'input', 'object', 'source', 'style', 'template', 'track', 'video'],
+    FORBID_ATTR: ['style', 'srcset', 'poster', 'background'],
   })
 }
 
 export const sanitizeUserRichText = (html: string): string => {
   const sanitized = purifier.sanitize(html || '', {
     USE_PROFILES: { html: true },
-    FORBID_TAGS: ['embed', 'form', 'iframe', 'input', 'object', 'style', 'template'],
-    FORBID_ATTR: ['style'],
+    FORBID_TAGS: ['audio', 'embed', 'form', 'iframe', 'input', 'object', 'source', 'style', 'template', 'track', 'video'],
+    FORBID_ATTR: ['style', 'srcset', 'poster', 'background'],
   })
   const documentNode = new DOMParser().parseFromString(sanitized, 'text/html')
 

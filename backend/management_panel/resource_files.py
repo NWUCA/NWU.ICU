@@ -279,7 +279,8 @@ class ManagementFileUploadView(ResourceManagementView):
                     with temporary.open('rb') as source:
                         digest, size = storage.blobs.checksum(source)
                         storage.blobs.store_blob(source, digest, size)
-                    prepared[name] = (digest, size)
+                        page = storage.page_assets.prepare('resources/' + name, size, source)
+                    prepared[name] = (digest, size, page)
             with resource_directory_cache_lock(), transaction.atomic():
                 payload = read_index()
                 folder, virtual = directory(virtual, writable=True)
@@ -287,8 +288,8 @@ class ManagementFileUploadView(ResourceManagementView):
                     for temporary, name in staged:
                         final = destination(folder, name)
                         if storage.primary():
-                            digest, size = prepared[name]
-                            storage.insert(final.key, digest=digest, size=size)
+                            digest, size, page = prepared[name]
+                            storage.insert(final.key, digest=digest, size=size, page=page)
                         else:
                             os.link(temporary, final, follow_symlinks=False)
                         created.append((final, posixpath.join(virtual, name)))
@@ -313,7 +314,10 @@ def trash_record(hidden, trash_id):
     if manifest.is_symlink() or content.is_symlink() or not content.is_file():
         raise Http404
     try:
-        record = json.loads(manifest.read_text(encoding='utf-8'))
+        if isinstance(manifest, storage.CatalogPath):
+            record = json.loads(storage.page_assets.read(manifest.entry, 'trash'))
+        else:
+            record = json.loads(manifest.read_text(encoding='utf-8'))
         return record, manifest, content
     except (OSError, ValueError) as error:
         raise Http404 from error

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -89,6 +90,41 @@ class RecoveryTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, 'Missing media'):
                 r.snapshot_objects(self.source, meta)
+
+    def test_r2_recovery_copies_only_live_local_images_and_checks_their_hash(self):
+        root = self.base / 'media'
+        root.mkdir()
+        (root / 'person.jpg').write_bytes(b'photo')
+        (root / 'old.zip').write_bytes(b'old')
+        stage = self.base / 'stage'
+        stage.mkdir()
+        digest = hashlib.sha256(b'photo').hexdigest()
+        rows = {
+            'common_storagestate': [{'authority': 'r2'}],
+            'common_storagechange': [],
+            'common_uploadedfile': [{'file': 'person.jpg', 'file_size': '5', 'file_hash': digest}],
+            'common_resourceuploadfile': [],
+            'common_storageentry': [
+                {'name': 'media', 'directory': 't'},
+                {'name': 'resources', 'directory': 't'},
+                dict(name='media/person.jpg', directory='f', local_only='t', size='5', digest=digest),
+                dict(
+                    name='resources/document', directory='f', local_only='f', size='8', digest='a' * 64
+                ),
+            ],
+        }
+        with (
+            patch.dict(os.environ, MEDIA_STORAGE_HOST_PATH=str(root)),
+            patch.object(r, 'dump_tables', return_value=rows),
+        ):
+            self.assertEqual(r.snapshot_objects(stage, {}), {'a' * 64: 8})
+            self.assertEqual(r.inventory(stage / 'media'), {'person.jpg': [5, digest]})
+            (root / 'person.jpg').write_bytes(b'wrong')
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                r.snapshot_objects(self.base / 'second', {})
+            rows['common_storageentry'][2]['name'] = 'media/../escape'
+            with self.assertRaisesRegex(ValueError, 'parent'):
+                r.snapshot_objects(self.base / 'third', {})
 
     def test_actual_database_and_env_must_match(self):
         web = {

@@ -170,6 +170,10 @@ R2_UPLOAD_SECRET_ACCESS_KEY = env('R2_UPLOAD_SECRET_ACCESS_KEY', default='')
 GUEST_UPLOAD_ROOT = BASE_DIR / 'guest-uploads'
 GUEST_UPLOAD_MAX_BYTES = env.int('GUEST_UPLOAD_MAX_BYTES', default=3 * 1024**3)
 GUEST_UPLOAD_MIN_FREE_BYTES = env.int('GUEST_UPLOAD_MIN_FREE_BYTES', default=1024**3)
+MEDIA_MIN_FREE_BYTES = env.int('MEDIA_MIN_FREE_BYTES', default=1024**3)
+RESOURCE_THUMBNAIL_MAX_BYTES = env.int('RESOURCE_THUMBNAIL_MAX_BYTES', default=256 * 1024**2)
+if min(MEDIA_MIN_FREE_BYTES, RESOURCE_THUMBNAIL_MAX_BYTES) < 0:
+    raise ImproperlyConfigured('Local media limits cannot be negative')
 if min(GUEST_UPLOAD_MAX_BYTES, GUEST_UPLOAD_MIN_FREE_BYTES) < 0:
     raise ImproperlyConfigured('Invalid guest upload disk limits')
 R2_ACCESS_KEY_ID = env('R2_ACCESS_KEY_ID', default='')

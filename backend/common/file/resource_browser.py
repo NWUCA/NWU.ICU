@@ -2,9 +2,7 @@
 import hashlib
 import mimetypes
 import posixpath
-from contextlib import closing
 from datetime import datetime, timezone
-from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -24,8 +22,9 @@ from scripts.export_resource_tree import (
 )
 from utils.utils import return_response
 
-from . import blobs, delivery, storage
+from . import blobs, delivery, page_assets, storage
 from .download_trace import TRACE_HEADER, download_trace
+from .page_assets import README_LIMIT
 from .r2_limits import client_key, limit_download, range_bounds
 from .resource_access import ResourceAccess
 from .resource_directories import (
@@ -106,20 +105,6 @@ def entry_metadata(target, path):
     }
 
 
-README_LIMIT = 1024 * 1024
-
-
-@lru_cache(maxsize=16)
-def _cached_readme(digest, size):
-    # Only immutable, verified objects enter the per-worker cache. Never cache
-    # a directory response, its permissions or an error reading the object.
-    with blobs.storage_errors(), closing(blobs.read_blob(digest, size)) as source:
-        raw = source.read(size + 1)
-    if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
-        raise OSError('Invalid README content')
-    return raw
-
-
 def read_directory_readme(directory):
     candidates = sorted(
         (p for p in directory.iterdir() if p.name.casefold() == 'readme.md'),
@@ -133,7 +118,7 @@ def read_directory_readme(directory):
                 entry = candidate.entry
                 if entry.size > README_LIMIT:
                     return '', '目录说明超过 1 MB，暂时无法显示。'
-                raw = _cached_readme(entry.digest, entry.size)
+                raw = page_assets.read(entry, 'readme')
             else:
                 with candidate.open('rb') as source:
                     raw = source.read(README_LIMIT + 1)
@@ -401,6 +386,12 @@ class ResourceFileView(APIView):
             raise Http404
         inline = request.query_params.get('inline') == '1' and target.suffix.lower() in INLINE_TYPES
         self.check_download_access(request, path, inline)
+        automatic = (
+            request.query_params.get('thumbnail') == '1'
+            or request.headers.get('Sec-Fetch-Dest') == 'image'
+        )
+        if automatic and (not inline or target.suffix.lower() not in page_assets.IMAGE_SUFFIXES):
+            raise Http404
         try:
             stat = target.stat()
         except OSError as error:
@@ -413,12 +404,21 @@ class ResourceFileView(APIView):
         )
         modified_at = stat.st_mtime_ns // 1_000_000_000
         modified = http_date(modified_at)
-        remote = (
-            target.entry if isinstance(target, storage.CatalogPath) else storage.trial_entry(path, stat)
-        )
         etag = f'"{stat.st_mtime_ns:x}-{size:x}"'
-        if storage.primary():
+        remote = preview = None
+        if automatic and isinstance(target, storage.CatalogPath):
+            try:
+                preview = page_assets.read(target.entry, 'thumbnail')
+            except OSError as error:
+                raise Http404 from error
+            size = len(preview)
+            etag = f'"{hashlib.sha256(preview).hexdigest()}"'
+            content_type = 'image/webp'
+        elif isinstance(target, storage.CatalogPath):
+            remote = target.entry
             etag = f'"{remote.digest}"'
+        elif not automatic:
+            remote = storage.trial_entry(path, stat)
         # Recheck the live ACL and ticket/quota above on every request. Evaluate
         # validators before Range, opening the file, counting it or handing it to nginx.
         revalidate = (
@@ -457,7 +457,16 @@ class ResourceFileView(APIView):
         if node:
             track = request.method == 'GET' and request.query_params.get('inline') != '1' and start == 0
             return delivery.redirect(node, path, remote, inline, trace, request, track)
-        if remote:
+        if preview is not None:
+            data = preview[start : end + 1] if range_header else preview
+            response = HttpResponse(
+                b'' if request.method == 'HEAD' else data, content_type=content_type
+            )
+            response['Content-Length'] = str(len(data))
+            if range_header:
+                response.status_code = 206
+                response['Content-Range'] = f'bytes {start}-{end}/{size}'
+        elif remote:
             if request.method == 'HEAD':
                 response = HttpResponse(content_type=content_type)
             else:

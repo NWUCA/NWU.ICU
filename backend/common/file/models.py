@@ -1,13 +1,41 @@
 import uuid
+from pathlib import PurePosixPath
 
 from django.db import models
 
 from user.models import User
 
 
+def image_path(name):
+    # Older avatar and editor uploads share uploads/ with normal attachments.
+    return name.startswith('uploads/images/') or PurePosixPath(name).suffix.lower() in {
+        '.avif',
+        '.bmp',
+        '.gif',
+        '.heic',
+        '.heif',
+        '.ico',
+        '.jfif',
+        '.jpeg',
+        '.jpg',
+        '.png',
+        '.svg',
+        '.tif',
+        '.tiff',
+        '.webp',
+    }
+
+
+def user_upload_path(instance, filename):
+    if instance.file_type in {'avatar', 'img'} and not image_path(filename):
+        # The upload validator checks decoded images, even for extensionless files.
+        return 'uploads/images/' + filename
+    return 'uploads/' + filename
+
+
 class UploadedFile(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    file = models.FileField(upload_to='uploads/')
+    file = models.FileField(upload_to=user_upload_path)
     uploaded_at = models.DateTimeField(auto_now_add=True)
     created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True)
     file_hash = models.CharField(max_length=64, null=True)

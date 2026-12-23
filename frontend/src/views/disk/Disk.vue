@@ -42,7 +42,7 @@
         </div>
         <p v-if="previewError" role="status" class="mx-auto mt-5 max-w-lg rounded-md border border-amber-200 bg-amber-50/50 px-4 py-3 text-sm text-amber-700">{{ previewError }}</p>
         <p v-if="!canPreview" class="mt-5 text-sm text-zinc-400">此格式请下载后使用相应软件打开。</p>
-        <img v-if="isImage && imagePreviewUrl" :src="imagePreviewUrl" :alt="contents.name" class="mx-auto mt-8 max-h-[70vh] max-w-full rounded-md object-contain" />
+        <img v-if="isImage && imagePreviewUrl" :key="imagePreviewUrl" :src="imagePreviewUrl" :alt="contents.name" class="mx-auto mt-8 max-h-[70vh] max-w-full rounded-md object-contain" @error="previewUnavailable" />
       </section>
       <section v-if="readmeHtml" aria-label="目录说明" class="mb-6 rounded-xl border border-zinc-200 bg-white px-5 py-4 shadow-sm sm:px-7 sm:py-5">
         <div class="flex items-center justify-between gap-3">
@@ -52,7 +52,7 @@
             <ChevronDown aria-hidden="true" class="h-4 w-4 transition-transform" :class="{ 'rotate-180': !readmeCollapsed }" />
           </button>
         </div>
-        <div v-show="!readmeCollapsed" id="resource-readme-content" ref="readmeContent" class="resource-readme prose prose-sm prose-zinc mt-4 max-w-none prose-headings:font-semibold prose-a:text-zinc-900 prose-a:underline-offset-4" v-html="readmeHtml" @click="followReadmeLink" />
+        <div v-show="!readmeCollapsed" id="resource-readme-content" ref="readmeContent" class="resource-readme prose prose-sm prose-zinc mt-4 max-w-none prose-headings:font-semibold prose-a:text-zinc-900 prose-a:underline-offset-4" v-html="readmeHtml" @click="followReadmeLink" @error.capture="readmeImageUnavailable" />
       </section>
       <p v-if="contents.readme_warning" role="status" class="mb-4 rounded-md border border-amber-200 bg-amber-50/50 px-4 py-3 text-sm text-amber-700">{{ contents.readme_warning }}</p>
       <section v-if="contents.type === 'directory'" aria-label="文件列表" class="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm">
@@ -124,7 +124,7 @@ import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import ResourceArchivePanel from '@/components/disk/ResourceArchivePanel.vue'
 import { useResourceArchives } from '@/lib/useResourceArchives'
 import {
-  formatResourceSize, newResourceTransferUrl, renderResourceReadme, resourcePageUrl, resourceMetadata,
+  formatResourceSize, isResourceImage, newResourceTransferUrl, renderResourceReadme, resourcePageUrl, resourceMetadata, resourceThumbnailUrl,
   takeResourceBootstrap, takeResourceSearchBootstrap, type ResourceContents, type ResourceEntry, type ResourceSearchPage,
 } from '@/lib/resourceBrowser'
 import { setPageMetadata } from '@/lib/pageMetadata'
@@ -278,7 +278,7 @@ async function loadContents() {
     }
     if (data.type === 'file' && isImage.value) {
       if (data.download_gate_enabled) void authorizeImagePreview(data.path, signal)
-      else imagePreviewUrl.value = newResourceTransferUrl(data.path, true)
+      else imagePreviewUrl.value = resourceThumbnailUrl(data.path)
     }
   } catch (reason) {
     if (!signal.aborted) {
@@ -340,7 +340,7 @@ function toggleArchiveFile(event: Event, entry: ResourceEntry) {
   ;(event.target as HTMLInputElement).checked = archives.state.selected.some(item => item.path === entry.path)
 }
 const canPreview = computed(() => /\.(pdf|png|jpe?g|gif|webp|avif|txt)$/i.test(contents.value?.name || ''))
-const isImage = computed(() => /\.(png|jpe?g|gif|webp|avif)$/i.test(contents.value?.name || ''))
+const isImage = computed(() => isResourceImage(contents.value?.name || ''))
 function formatDate(date: string | null) {
   if (!date || Number.isNaN(Date.parse(date))) return '—'
   return new Date(date).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
@@ -352,10 +352,27 @@ async function authorizedResourceUrl(path: string, inline: boolean, signal?: Abo
   return response.content.url
 }
 
+function previewUnavailable() {
+  imagePreviewUrl.value = ''
+  previewError.value = '暂无缩略图，可点击“打开预览”查看原图。'
+}
+
+function readmeImageUnavailable(event: Event) {
+  const image = event.target
+  if (!(image instanceof HTMLImageElement) || !image.src || image.closest('a')) return
+  const url = new URL(image.src)
+  const path = url.searchParams.get('path')
+  if (url.origin !== window.location.origin || url.pathname !== '/api/resources/file/' || !path) return
+  const link = document.createElement('a')
+  link.href = resourcePageUrl(path)
+  link.textContent = image.alt || '查看图片'
+  image.replaceWith(link)
+}
+
 async function authorizeImagePreview(path: string, signal: AbortSignal) {
   try {
     const url = await authorizedResourceUrl(path, true, signal)
-    if (!signal.aborted) imagePreviewUrl.value = url
+    if (!signal.aborted) imagePreviewUrl.value = resourceThumbnailUrl(path, url)
   } catch {
     if (!signal.aborted) previewError.value = '图片预览暂不可用，可点击打开预览重试。'
   }
@@ -366,7 +383,7 @@ async function authorizeReadmeImages(root: HTMLElement, signal: AbortSignal) {
     if (signal.aborted) return
     try {
       const url = await authorizedResourceUrl(image.dataset.resourcePath!, true, signal)
-      if (!signal.aborted) image.src = url
+      if (!signal.aborted) image.src = resourceThumbnailUrl(image.dataset.resourcePath!, url)
     } catch { /* Keep the alt text and continue with the remaining images. */ }
   }
 }
