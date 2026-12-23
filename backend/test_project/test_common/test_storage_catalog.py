@@ -481,7 +481,9 @@ class CatalogTests(TestCase):
                 return delivery.redeem(req)
 
             self.assertEqual(redeem('us').status_code, 403)
-            self.assertIn('url', json.loads(redeem('hk').content))
+            grant = json.loads(redeem('hk').content)
+            self.assertIn('url', grant)
+            self.assertEqual(grant['size'], len(b'original'))
             rule = ResourceAccessRule.objects.create(path='/试题.pdf', mode='admin')
             self.assertEqual(redeem('hk').status_code, 403)
             rule.delete()

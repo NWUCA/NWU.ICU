@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -22,11 +23,29 @@ type node struct {
 }
 type grant struct {
 	URL, Type, Disposition, ETag, Modified, Trace string
+	Size                                          *int64
 	Track                                         bool
 }
 
 var digest = regexp.MustCompile("^[0-9a-f]{64}$")
-var single = regexp.MustCompile("^bytes=[0-9]*-[0-9]*$")
+var single = regexp.MustCompile("^bytes=([0-9]*)-([0-9]*)$")
+
+// Match Django's single-range rules before sending a request to R2. With
+// decimal-only inputs ParseInt saturates oversized offsets at MaxInt64.
+func boundedRange(first, last string, size int64) string {
+	end := size - 1
+	start, _ := strconv.ParseInt(first, 10, 64)
+	n, _ := strconv.ParseInt(last, 10, 64)
+	if first == "" {
+		start = max(0, size-n)
+	} else if last != "" {
+		end = min(end, n)
+	}
+	if start > end {
+		return ""
+	}
+	return fmt.Sprintf("bytes=%d-%d", start, end)
+}
 
 func (n node) authorizeRequest(ctx context.Context, ticket, method string, ranged, started bool) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, "POST", n.authorize, strings.NewReader(ticket))
@@ -70,7 +89,8 @@ func (n node) redeem(ctx context.Context, ticket, method string, ranged bool) (g
 	if res.StatusCode == 403 {
 		return g, 403
 	}
-	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 32768)).Decode(&g) != nil {
+	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 32768)).Decode(&g) != nil ||
+		(g.Size != nil && *g.Size < 0) {
 		return g, 502
 	}
 	u, err := url.Parse(g.URL)
@@ -97,6 +117,17 @@ type transfer struct {
 func (w *transfer) WriteHeader(status int) {
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *transfer) rejectRange(size *int64, upstream string) {
+	// R2 can omit Content-Range on 416. An older authorizer may omit size.
+	if size != nil {
+		upstream = fmt.Sprintf("bytes */%d", *size)
+	}
+	if upstream != "" {
+		w.Header().Set("Content-Range", upstream)
+	}
+	w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 }
 
 func (w *transfer) Write(p []byte) (int, error) {
@@ -126,8 +157,9 @@ func (n node) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		return
 	}
-	part := r.Header.Get("Range")
-	ranged := part != "" && single.MatchString(part) && part != "bytes=-"
+	part := strings.Join(r.Header.Values("Range"), ",")
+	bounds := single.FindStringSubmatch(part)
+	ranged := bounds != nil && part != "bytes=-"
 	g, status := n.redeem(r.Context(), t, r.Method, ranged)
 	if status != 200 {
 		w.WriteHeader(status)
@@ -151,8 +183,11 @@ func (n node) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	request.Header.Set("Accept-Encoding", "identity")
 	match := r.Header.Get("If-Range")
 	if part != "" && (match == "" || match == g.ETag || match == g.Modified) {
-		if !single.MatchString(part) || part == "bytes=-" {
-			w.WriteHeader(416)
+		if ranged && g.Size != nil {
+			part = boundedRange(bounds[1], bounds[2], *g.Size)
+		}
+		if !ranged || part == "" {
+			w.rejectRange(g.Size, "")
 			return
 		}
 		request.Header.Set("Range", part)
@@ -165,8 +200,7 @@ func (n node) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	defer res.Body.Close()
 	if res.StatusCode != 200 && res.StatusCode != 206 {
 		if res.StatusCode == 416 {
-			w.Header().Set("Content-Range", res.Header.Get("Content-Range"))
-			w.WriteHeader(416)
+			w.rejectRange(g.Size, res.Header.Get("Content-Range"))
 		} else {
 			w.WriteHeader(502)
 		}

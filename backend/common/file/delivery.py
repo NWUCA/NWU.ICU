@@ -144,6 +144,7 @@ def redeem(request):
             'type': INLINE_TYPES[name.suffix.lower()] if inline else 'application/octet-stream',
             'disposition': content_disposition_header(not inline, name.name),
             'etag': f'"{digest}"',
+            'size': entry.size,
             'modified': http_date(version // 1_000_000_000),
             'trace': trace,
             'track': track and not inline and method == 'GET',
