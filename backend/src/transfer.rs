@@ -1,4 +1,4 @@
-//! Optional loopback download node. No database or long-lived R2 credentials.
+//! Optional download node behind a loopback proxy. No database or long-lived R2 credentials.
 use crate::{ApiError, Result, env, files::delivery::range};
 use axum::{
     Router,
@@ -119,6 +119,10 @@ async fn fetch(
     if t.is_empty() || t.len() > 16384 || h.get_all("range").iter().count() > 1 {
         return Err(fail(400));
     }
+    static SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+        tokio::sync::Semaphore::new(crate::number("NODE_MAX_TRANSFERS", 16).clamp(1, 128) as usize)
+    });
+    let permit = SLOTS.try_acquire().map_err(|_| fail(429).retry_after(5))?;
     let mut req = n.authorize(&method, &t);
     for (from, to) in [
         ("if-range", "if-range"),
@@ -210,6 +214,8 @@ async fn fetch(
     });
     use futures_util::StreamExt;
     let stream = res.bytes_stream().inspect(move |chunk| {
+        // Keep the slot until EOF or disconnect, not just until response headers.
+        let _guard = &permit;
         if chunk.is_ok()
             && let Some(req) = ack.take()
         {
@@ -250,6 +256,7 @@ pub fn node_routes() -> anyhow::Result<Router> {
     );
     Ok(Router::new()
         .route("/fetch", get(fetch))
+        .route("/healthz", get(async || StatusCode::OK))
         .with_state(n)
         .layer(axum::middleware::map_response(private)))
 }

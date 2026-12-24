@@ -3,6 +3,87 @@
 use super::*;
 use sqlx::PgConnection;
 
+// Publication removes the private object. Preserve the bytes, not just the
+// key, so earlier database snapshots can still recover a pending submission.
+pub(super) async fn private_staging(
+    a: &App,
+    conn: &mut PgConnection,
+    target: &Path,
+    restore: bool,
+) -> Result<()> {
+    ensure!(
+        target.is_dir()
+            && target.canonicalize()? == target
+            && target.parent() == Some(std::env::temp_dir().canonicalize()?.as_path()),
+        "use a private physical directory directly below TMPDIR"
+    );
+    if !restore {
+        ensure!(
+            target.read_dir()?.next().is_none(),
+            "staging destination not empty"
+        );
+    }
+    let mut last = i32::MIN;
+    loop {
+        let rows = sqlx::query_as::<_, files::Source>(
+            "SELECT id,file,staging_key,original_name,relative_path,content_hash,size,published_path
+             FROM common_resourceuploadfile WHERE id>$1 AND staging_key LIKE 'pending/v1/%'
+             ORDER BY id LIMIT 64",
+        )
+        .bind(last)
+        .fetch_all(&mut *conn)
+        .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for row in rows {
+            last = row.id;
+            let key = &row.staging_key;
+            let name = key
+                .strip_prefix("pending/v1/")
+                .context("invalid staging prefix")?;
+            ensure!(
+                row.file.is_empty()
+                    && name.len() == 32
+                    && name.bytes().all(|c| c.is_ascii_hexdigit())
+                    && hash_ok(&row.content_hash)
+                    && row.size >= 0,
+                "invalid staging record {last}"
+            );
+            let path = target.join(name);
+            if restore {
+                // Never replace a different or damaged live object. The final
+                // storage prepare --verify-staging also reads back every PUT.
+                let mut source = tokio::fs::File::open(&path).await?;
+                ensure!(
+                    path.symlink_metadata()?.is_file()
+                        && source.metadata().await?.len() == row.size as u64,
+                    "wrong staging file size or type"
+                );
+                let mut hash = Sha256::new();
+                let mut buf = vec![0; 128 << 10];
+                loop {
+                    let n = tokio::io::AsyncReadExt::read(&mut source, &mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buf[..n]);
+                }
+                ensure!(
+                    hex::encode(hash.finalize()) == row.content_hash,
+                    "staging checksum mismatch"
+                );
+                if r2::head(a, key).await?.is_none() {
+                    r2::put(a, key, row.size, &path).await?;
+                }
+            } else {
+                let (file, _) = row.verified(a, conn).await?;
+                file.persist_noclobber(path)?;
+            }
+        }
+    }
+}
+
 pub(super) async fn staging(a: &App, conn: &mut PgConnection, verify: bool) -> Result<Value> {
     let (guest, private, missing): (i64,i64,i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE f.staging_key<>'' AND f.staging_key NOT LIKE 'pending/v1/%'),

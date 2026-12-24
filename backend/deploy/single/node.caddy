@@ -1,0 +1,33 @@
+# Optional. Import AFTER Caddyfile and only when the node service is enabled.
+https://{$NODE_HOST} {
+	import nwuicu_tls
+	@preflight {
+		path /fetch
+		method OPTIONS
+	}
+	@download {
+		path /fetch
+		method GET HEAD
+	}
+	header {
+		Access-Control-Allow-Origin https://{$SITE_HOST}
+		Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+		Access-Control-Allow-Headers "Range, If-Range"
+		Access-Control-Expose-Headers "Content-Range, ETag, Accept-Ranges"
+	}
+	route {
+		import nwuicu_maintenance
+		respond @preflight 204
+		reverse_proxy @download {$NODE_UPSTREAM:127.0.0.1:18081} {
+			header_up -Cookie
+			header_up -Authorization
+			header_up -Accept-Encoding
+			header_down -Set-Cookie
+			transport http {
+				compression off
+				response_header_timeout 300s
+			}
+		}
+		respond 404
+	}
+}

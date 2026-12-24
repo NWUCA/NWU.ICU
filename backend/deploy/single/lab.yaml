@@ -1,0 +1,16 @@
+# Appended ONLY by the isolated test runner. Never started as a production service.
+services:
+  test:
+    profiles: [unused]
+  db:
+    restart: "no"
+    cpuset: "0"
+  web:
+    restart: "no"
+    cpuset: "0"
+  node:
+    restart: "no"
+    cpuset: "0"
+networks:
+  app-network:
+    internal: true

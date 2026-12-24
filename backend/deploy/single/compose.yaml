@@ -1,0 +1,105 @@
+# Standalone host with an existing Caddy. No build context, external database
+# port, host Docker socket, application credentials on the node, or ZIP volume.
+x-service: &service
+  restart: unless-stopped
+  pull_policy: never
+  security_opt: [no-new-privileges:true]
+  networks: [app-network]
+  logging:
+    driver: local
+    options: { max-size: "8m", max-file: "3" }
+
+services:
+  db: !override
+    <<: *service
+    image: ${SINGLE_POSTGRES:?}
+    command: [postgres, -c, shared_buffers=48MB, -c, work_mem=2MB, -c, max_connections=40,
+              -c, maintenance_work_mem=32MB, -c, max_parallel_workers_per_gather=0,
+              -c, max_wal_size=256MB, -c, min_wal_size=64MB]
+    environment:
+      POSTGRES_DB: ${DB_NAME:?}
+      POSTGRES_USER: ${DB_USER:?}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?}
+    mem_limit: 210m
+    memswap_limit: 210m
+    shm_size: 64m
+    stop_grace_period: 90s
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 3s
+      timeout: 4s
+      retries: 20
+
+  web: !override
+    <<: *service
+    image: ${SINGLE_IMAGE:?}
+    command: ["/nwuicu", "serve"]
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 236m
+    memswap_limit: 236m
+    stop_grace_period: 330s
+    env_file: ["${SINGLE_ENV:?}"]
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      AUTO_INIT: "false"
+      LISTEN_ADDR: "0.0.0.0:8000"
+      DB_POOL_SIZE: "8"
+      TRUSTED_PROXY_COUNT: "1"
+      TRUST_X_FORWARDED_PROTO: "true"
+      DOWNLOAD_TRUSTED_PROXIES: "${SINGLE_PROXY:-}"
+      RESOURCE_DOWNLOAD_X_ACCEL: "false"
+      RESOURCE_DIRECTORY_CACHE_FILE: /app/data/resource_directories.json
+      RESOURCE_STORAGE_ROOT: /resource-storage
+      MEDIA_ROOT: /app/media
+      GUEST_UPLOAD_ROOT: /app/guest-uploads
+      TMPDIR: /app/tmp
+    ports: ["127.0.0.1:${SINGLE_WEB_PORT:-18000}:8000"]
+    volumes:
+      - "${SINGLE_DATA:?}/media:/app/media"
+      - "${SINGLE_DATA:?}/resources:/resource-storage"
+      - "${SINGLE_DATA:?}/guest-uploads:/app/guest-uploads"
+      - "${SINGLE_DATA:?}/index:/app/data"
+      - "${SINGLE_DATA:?}/tmp:/app/tmp"
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "/nwuicu", "healthcheck"]
+      interval: 15s
+      start_period: 20s
+      timeout: 5s
+      retries: 5
+
+  node:
+    <<: *service
+    profiles: [node]
+    image: ${SINGLE_IMAGE:?}
+    command: ["/nwuicu", "download-node"]
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 40m
+    memswap_limit: 40m
+    stop_grace_period: 330s
+    ports: ["127.0.0.1:${SINGLE_NODE_PORT:-18081}:18081"]
+    environment:
+      NODE_LISTEN_ADDR: "0.0.0.0:18081"
+      NODE_MAX_TRANSFERS: "${NODE_MAX_TRANSFERS:-16}"
+      NODE: hk
+      NODE_TOKEN: "${DOWNLOAD_HK_TOKEN:-}"
+      AUTH_HOST: "${SITE_HOST:?}"
+      R2_ACCOUNT_ID: "${R2_ACCOUNT_ID:-}"
+      R2_BUCKET: "${R2_BUCKET:-}"
+    healthcheck:
+      test: ["CMD", "/nwuicu", "node-healthcheck"]
+      interval: 15s
+      start_period: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:
+networks:
+  app-network:
+    driver: bridge

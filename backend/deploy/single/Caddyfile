@@ -1,0 +1,165 @@
+# Import into the host Caddyfile. Set SITE_HOST and LEGACY_HOST in Caddy's environment.
+# Keep request logging disabled: tickets, signed URLs and authentication links are private.
+(nwuicu_tls) {
+	# SINGLE_TLS
+	header {
+		?X-Content-Type-Options nosniff
+		?Referrer-Policy no-referrer
+		?X-Frame-Options SAMEORIGIN
+	}
+}
+
+(nwuicu_maintenance) {
+	@maintenance file {
+		root {$MAINTENANCE_ROOT:/srv/nwuicu}
+		try_files /maintenance
+	}
+	handle @maintenance {
+		header Retry-After 60
+		header Cache-Control "private, no-store"
+		respond "网站维护中，请稍后重试。" 503
+	}
+}
+
+(nwuicu_upstream) {
+	reverse_proxy {$WEB_UPSTREAM:127.0.0.1:18000} {
+		header_up Host {$SITE_HOST}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+		header_up -X-Legacy-URI
+		header_up -X-NWU-Download-Trace
+		header_up -X-NWU-Transfer-Request
+		header_up -X-NWU-Download-Observe
+		header_up -Accept-Encoding
+		header_down -X-Accel-Redirect
+		header_down -X-NWU-Download-Trace
+		header_down -X-NWU-Transfer-Request
+		transport http {
+			compression off
+			dial_timeout 10s
+			response_header_timeout 300s
+		}
+	}
+}
+
+(nwuicu_site) {
+	root * {$SITE_ROOT:/srv/nwuicu/current/dist}
+	@private path /admin /admin/* /media /media/* /static /static/* /_protected /_protected/* /_site /_site/* /.env /.git* /manage.html /api/resources/legacy-redirect/*
+	@backend path /api /api/* /disk /disk/* /robots.txt /sitemap.xml
+	@manage path /manage /manage/*
+	@entry path /resource-entry.js /resource-entry.css /startup.css /favicon.ico /favicon.png /release.json
+	route {
+		respond @private 404
+		handle @backend {
+			handle /api/upload/ {
+				request_body {
+					max_size 27262976
+				}
+			}
+			handle /api/upload/request/* {
+				request_body {
+					max_size 1074790400
+				}
+			}
+			handle /api/management/resources/upload/ {
+				request_body {
+					max_size 2147483648
+				}
+			}
+			handle {
+				request_body {
+					max_size 2097152
+				}
+			}
+			import nwuicu_upstream
+		}
+		encode gzip
+		handle /assets/* {
+			header Cache-Control "public, max-age=31536000, immutable"
+			file_server
+		}
+		handle @entry {
+			header Cache-Control no-cache
+			file_server
+		}
+		handle @manage {
+			header {
+				Cache-Control no-store
+				Pragma no-cache
+				X-Frame-Options DENY
+				Permissions-Policy "publickey-credentials-create=(self), publickey-credentials-get=(self)"
+				Content-Security-Policy "default-src 'self'; script-src 'self' moz-extension: chrome-extension:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+			}
+			rewrite * /manage.html
+			file_server
+		}
+		handle {
+			header Cache-Control no-store
+			rewrite * /index.html
+			file_server
+		}
+	}
+}
+
+http://{$SITE_HOST} {
+	@blocked path /admin /admin/*
+	route {
+		respond @blocked 404
+		import nwuicu_maintenance
+		redir https://{$SITE_HOST}{uri} 308
+	}
+}
+
+https://{$SITE_HOST} {
+	import nwuicu_tls
+	route {
+		import nwuicu_maintenance
+		import nwuicu_site
+	}
+}
+
+# Use a local TLS tunnel to the same origin for the emergency admin console.
+https://{$SITE_HOST}:{$ADMIN_PORT:18443} {
+	bind 127.0.0.1
+	import nwuicu_tls
+	@admin path /admin /admin/*
+	handle @admin {
+		request_body {
+			max_size 2097152
+		}
+		import nwuicu_upstream
+	}
+	handle {
+		import nwuicu_site
+	}
+}
+
+{$LEGACY_HOST} {
+	header {
+		?X-Content-Type-Options nosniff
+		?Referrer-Policy no-referrer
+		?X-Frame-Options SAMEORIGIN
+	}
+	@unsupported not method GET HEAD
+	route {
+		import nwuicu_maintenance
+		respond @unsupported 405
+		respond /robots.txt `User-agent: *
+Allow: /
+Sitemap: https://{$SITE_HOST}/sitemap.xml
+`
+		redir /sitemap.xml https://{$SITE_HOST}/sitemap.xml 301
+		rewrite * /api/resources/legacy-redirect/?
+		reverse_proxy {$WEB_UPSTREAM:127.0.0.1:18000} {
+			header_up -Cookie
+			header_up -Authorization
+			header_up -X-Captcha-Proof
+			header_up -X-CSRFToken
+			header_up Host {$SITE_HOST}
+			header_up X-Legacy-URI {http.request.orig_uri}
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-For {remote_host}
+			header_down -Set-Cookie
+		}
+	}
+}

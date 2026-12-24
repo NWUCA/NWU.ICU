@@ -423,7 +423,10 @@ pub async fn run(a: &App, args: &[String]) -> Result<()> {
     let command = args.first().context("storage command required")?.as_str();
     let mode = env("FILE_STORAGE_MODE", "local");
     let full = args.iter().any(|v| v == "--full");
-    if matches!(command, "adopt-local" | "export" | "promote" | "repair") {
+    if matches!(
+        command,
+        "adopt-local" | "export" | "promote" | "repair" | "save-staging" | "restore-staging"
+    ) {
         ensure!(args.iter().any(|v| v == "--frozen"), "freeze writes first")
     }
     match command {
@@ -438,6 +441,13 @@ pub async fn run(a: &App, args: &[String]) -> Result<()> {
             ensure!(mode == "mirror", "expected mirror mode")
         }
         "adopt-local" | "export" => ensure!(mode == "r2", "expected R2"),
+        "save-staging" | "restore-staging" => {
+            ensure!(
+                matches!(mode.as_str(), "r2" | "mirror"),
+                "expected private staging"
+            );
+            check_authority(a).await?;
+        }
         "prepare" | "verify" => {}
         _ => bail!("unknown storage command"),
     }
@@ -449,6 +459,11 @@ pub async fn run(a: &App, args: &[String]) -> Result<()> {
             .await?,
         "storage operation in progress"
     );
+    if matches!(command, "save-staging" | "restore-staging") {
+        let target =
+            Path::new(option(args, "--target").context("missing private staging directory")?);
+        return recovery::private_staging(a, &mut lock, target, command == "restore-staging").await;
+    }
     if matches!(command, "drain" | "sync") {
         return reconcile(a, args).await;
     }

@@ -132,12 +132,12 @@ def capture_database(stage):
     return meta
 
 
-def dump_tables(stage, meta, tables):
+def dump_tables(stage, meta, tables, *, container=None):
     dump = stage / meta['databases'][meta['business']]['dump']
     filters = [arg for table in tables for arg in ('-t', table)]
     with dump.open('rb') as source:
         data = docker(
-            os.environ['DB_CONTAINER'],
+            container or os.environ['DB_CONTAINER'],
             'pg_restore',
             '-a',
             *filters,
@@ -186,7 +186,7 @@ def check_media(rows, files):
             )
 
 
-def snapshot_objects(stage, meta):
+def snapshot_objects(stage, meta, *, container=None, media_root=None):
     # Read references, authority and namespace from the same pg_dump snapshot.
     rows = dump_tables(
         stage,
@@ -197,6 +197,7 @@ def snapshot_objects(stage, meta):
             'common_storagestate',
             'common_storagechange',
         ],
+        container=container,
     )
     require(
         [item['authority'] for item in rows['common_storagestate']] == ['r2']
@@ -240,7 +241,7 @@ def snapshot_objects(stage, meta):
     if local:
         # Only copy active local images. The original mirror may still contain
         # large files whose authoritative version is already in the object store.
-        root = physical(os.environ['MEDIA_STORAGE_HOST_PATH'])
+        root = physical(media_root or os.environ['MEDIA_STORAGE_HOST_PATH'])
         require(not stage.is_relative_to(root), 'Invalid media backup directory')
         for name in local:
             source = physical(root / name.removeprefix('media/'))

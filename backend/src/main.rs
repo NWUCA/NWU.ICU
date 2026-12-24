@@ -24,7 +24,14 @@ async fn main() -> Result<()> {
             println!("NWU.ICU Rust {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        "download-node" => return serve("127.0.0.1:18081", transfer::node_routes()?, None).await,
+        "download-node" => {
+            let addr: SocketAddr = env("NODE_LISTEN_ADDR", "127.0.0.1:18081").parse()?;
+            ensure!(addr.port() == 18081, "node port must be 18081");
+            return serve(&addr.to_string(), transfer::node_routes()?, None).await;
+        }
+        "node-healthcheck" => {
+            return ops::health("http://127.0.0.1:18081/healthz", None).await;
+        }
         "site-config" | "publish-site-bootstrap" => {
             validate_site()?;
             return ops::bootstrap(command == "publish-site-bootstrap");
@@ -83,9 +90,12 @@ async fn main() -> Result<()> {
         "resource-worker" | "cron" => {
             let once = flags == ["--once"];
             ensure!(once || flags.is_empty(), "unexpected worker options");
+            let (stop, rx) = tokio::sync::watch::channel(());
+            let job = worker(&app, command, once, rx);
+            tokio::pin!(job);
             tokio::select! {
-                r=worker(&app,command,once)=>r?,
-                _=shutdown()=>{}
+                r=&mut job=>r?,
+                _=shutdown()=>{stop.send_replace(()); job.await?;}
             }
         }
         "web" | "serve" => {
@@ -114,8 +124,14 @@ async fn main() -> Result<()> {
     app.db.close().await;
     Ok(())
 }
-async fn worker(app: &App, command: &str, once: bool) -> Result<()> {
-    loop {
+async fn worker(
+    app: &App,
+    command: &str,
+    once: bool,
+    mut stop: tokio::sync::watch::Receiver<()>,
+) -> Result<()> {
+    // Finish work already claimed, then leave the next item for the new process.
+    while matches!(stop.has_changed(), Ok(false)) {
         let result = match command {
             "cron" => ops::scheduled(app, once).await.map(|_| false),
             _ => files::worker_step(app).await.map_err(Into::into),
@@ -132,8 +148,12 @@ async fn worker(app: &App, command: &str, once: bool) -> Result<()> {
                 Duration::from_secs(10)
             }
         };
-        sleep(delay).await;
+        tokio::select! {
+            _=sleep(delay)=>{},
+            _=stop.changed()=>break,
+        }
     }
+    Ok(())
 }
 async fn shutdown() {
     #[cfg(unix)]
@@ -152,18 +172,33 @@ async fn serve(addr: &str, router: axum::Router, app: Option<App>) -> Result<()>
             tracing::warn!(%error, "TCP_NODELAY unavailable");
         }
     });
+    let (stop, mut rx) = tokio::sync::watch::channel(());
     let mut jobs = tokio::task::JoinSet::new();
     if let Some(app) = app {
         for name in ["cron", "resource-worker"] {
             let app = app.clone();
-            jobs.spawn(async move { worker(&app, name, false).await });
+            let cancel = stop.subscribe();
+            jobs.spawn(async move { worker(&app, name, false, cancel).await });
         }
     }
     tracing::info!(addr, "listening");
+    let server = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = rx.changed().await;
+    })
+    .into_future();
+    tokio::pin!(server);
     tokio::select! {
-        r=axum::serve(listener,router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown())=>r?,
+        r=&mut server=>return Ok(r?),
         _=jobs.join_next(),if !jobs.is_empty()=>anyhow::bail!("worker exited unexpectedly"),
+        _=shutdown()=>{stop.send_replace(());}
     }
-    jobs.shutdown().await;
+    server.await?;
+    while let Some(result) = jobs.join_next().await {
+        result??;
+    }
     Ok(())
 }
