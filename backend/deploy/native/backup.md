@@ -55,7 +55,9 @@ restic snapshots --tag nwuicu-native-v1
 
 按可接受的数据损失窗口和低峰时段安排 systemd 定时器，先手工验证一次完整备份和恢复，再启用。定时服务也使用在线备份，降低 CPU 和磁盘调度优先级。监控请求尾延迟、备份耗时和磁盘余量。仓库读取失败时保留本地点，核对访问凭据和密码文件后单独重试推送。
 
-提供的模板按主机时区每六小时触发，开机可补跑，默认不启用。先准备 `/etc/nwuicu/站点名.backup.env`，只读给 root，包含上述 restic 变量并指向独立仓库。`--push --ephemeral` 只在推送成功并验证后清除本次计划任务的临时明文点，保留历史备份和推送失败的本地点。希望在本机也保留时先去掉 `--ephemeral` 并规划容量。共享模板首次安装前确认没有同名文件。
+模板默认不启用。启用后按主机时区每天 06:00 备份一次，随机延迟 0～5 分钟。关机期间错过的任务可在开机后补跑一次。先用 `timedatectl` 核对时区，再用 `systemctl list-timers` 确认启用后的下次执行时间。
+
+先准备 `/etc/nwuicu/站点名.backup.env`，只读给 root，包含上述 restic 变量并指向独立仓库。`--push --ephemeral` 只在推送成功并验证后清除本次计划任务的临时明文点，保留历史备份和推送失败的本地点。希望在本机也保留时先去掉 `--ephemeral` 并规划容量。共享模板首次安装前确认没有同名文件。
 
 ```bash
 for file in nwuicu-backup@.service nwuicu-backup@.timer; do

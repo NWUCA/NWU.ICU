@@ -1,8 +1,9 @@
 [Unit]
-Description=Back up NWU.ICU site %i every six hours
+Description=Back up NWU.ICU site %i daily at 06:00 local time
 
 [Timer]
-OnCalendar=*-*-* 00,06,12,18:00:00
+OnCalendar=*-*-* 06:00:00
+AccuracySec=1s
 RandomizedDelaySec=5min
 Persistent=true
 
