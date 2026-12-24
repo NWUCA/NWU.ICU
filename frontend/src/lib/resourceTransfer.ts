@@ -57,30 +57,80 @@ async function* readBody(body: ReadableStream<Uint8Array>, remaining: number, si
 }
 
 // The node uses the file's SHA-256. R2 may use a multipart ETag instead.
-async function* readSource(grant: TransferGrant, offset: number, node: boolean, signal: AbortSignal) {
-  const response = await request(grant.url, signal, offset ? `bytes=${offset}-` : undefined)
-  const range = `bytes ${offset}-${grant.size - 1}/${grant.size}`
-  if (response.status !== (offset ? 206 : 200) ||
-      (offset && response.headers.get('Content-Range') !== range) ||
+async function* readSource(grant: TransferGrant, offset: number, node: boolean, signal: AbortSignal, end = grant.size) {
+  const range = end < grant.size ? `bytes=${offset}-${end - 1}` : offset ? `bytes=${offset}-` : undefined
+  const response = await request(grant.url, signal, range)
+  if (response.status !== (range ? 206 : 200) ||
+      (range && response.headers.get('Content-Range') !== `bytes ${offset}-${end - 1}/${grant.size}`) ||
       (node && response.headers.get('ETag') !== `"${grant.version}"`)) {
     throw new Error(response.status === 412 ? changed : incomplete)
   }
-  const length = grant.size - offset
+  const length = end - offset
   yield* readBody(checkedBody(response, length), length, signal)
 }
 
+type BufferedPart = {
+  start: number
+  tag: string
+  body: ReadableStream<Uint8Array>
+  received: number
+  complete: boolean
+}
+type Ranges = { etag?: string; byEnd: Map<number, BufferedPart> }
+
 // Drain later responses concurrently, but bound each queue by one part.
-// The head can read its first chunk immediately, before the part is complete.
-function prefetch(body: ReadableStream<Uint8Array>, length: number, maxBytes: number, signal: AbortSignal) {
+// Reserve a pull for EOF even when the queue holds exactly one full part.
+function prefetch(
+  body: ReadableStream<Uint8Array>, start: number, tag: string, length: number, maxBytes: number, signal: AbortSignal,
+) {
   const input = readBody(body, length, signal)
-  return new ReadableStream<Uint8Array>({
-    async pull(queue) {
-      const part = await input.next()
-      if (part.done) queue.close()
-      else queue.enqueue(part.value)
-    },
-    async cancel() { await input.return(undefined) },
-  }, { highWaterMark: Math.min(length, maxBytes), size: chunk => chunk.length })
+  const part: BufferedPart = {
+    start, tag, received: 0, complete: false,
+    body: new ReadableStream<Uint8Array>({
+      async pull(queue) {
+        let chunk
+        try {
+          chunk = await input.next()
+        } catch (error) {
+          // The stream discards queued bytes on failure.
+          part.received = 0
+          throw error
+        }
+        if (chunk.done) {
+          queue.close()
+          part.complete = true
+        } else {
+          queue.enqueue(chunk.value)
+          part.received += chunk.value.length
+        }
+      },
+      async cancel() { await input.return(undefined) },
+    }, { highWaterMark: Math.min(length + 1, maxBytes + 1), size: chunk => chunk.length }),
+  }
+  return part
+}
+
+// Count each direct byte once, including the unconsumed portion of the current part.
+function receivedBytes(ranges: Ranges, offset: number) {
+  let bytes = offset
+  for (const part of ranges.byEnd.values()) {
+    if (part.tag !== ranges.etag) continue
+    const consumed = Math.max(0, offset - part.start)
+    bytes += Math.max(0, part.received - consumed)
+  }
+  return bytes
+}
+
+// Snapshot only sealed, untouched streams. Ownership stays with the direct
+// reader until the relay has actually overtaken its write cursor.
+function cachedSuffix(ranges: Ranges, offset: number, end: number) {
+  const suffix: BufferedPart[] = []
+  let part = ranges.byEnd.get(end)
+  while (part?.complete && part.start >= offset && part.tag === ranges.etag && !part.body.locked) {
+    suffix.unshift(part)
+    part = ranges.byEnd.get(part.start)
+  }
+  return suffix
 }
 
 function rangeBytes(grant: TransferGrant) {
@@ -90,13 +140,12 @@ function rangeBytes(grant: TransferGrant) {
 }
 
 async function* readRanges(
-  grant: TransferGrant, partSize: number, signal: AbortSignal, refresh?: () => Promise<TransferGrant>,
+  grant: TransferGrant, ranges: Ranges, partSize: number, signal: AbortSignal, refresh?: () => Promise<TransferGrant>,
 ) {
   const deadline = (ttl: number | null) => performance.now() + ((ttl ?? Infinity) - 60) * 1000
   let renewAt = deadline(grant.expires_in)
   let url = grant.url
   let renewal: Promise<void> | undefined
-  let etag: string | undefined
   let cursor = 0
 
   async function open(start: number, end: number, abort: AbortSignal) {
@@ -122,7 +171,10 @@ async function* readRanges(
     }
     const length = end - start
     const body = checkedBody(response, length)
-    return { body: start ? prefetch(body, length, partSize, abort) : body, length, tag }
+    if (!start) return { body, length, tag }
+    const part = prefetch(body, start, tag, length, partSize, abort)
+    ranges.byEnd.set(end, part)
+    return { body: part.body, length, tag }
   }
 
   function launch() {
@@ -134,7 +186,7 @@ async function* readRanges(
       controller.abort()
       return { error }
     })
-    return { controller, result }
+    return { controller, result, end: cursor }
   }
 
   // Keep completed speculative parts in the same window as in-flight requests.
@@ -152,12 +204,14 @@ async function* readRanges(
       if ('error' in part) throw part.error
       if (part.tag === null) {
         for (const lane of window.splice(1)) lane.controller.abort()
+        ranges.byEnd.clear()
         cursor = grant.size
       } else {
-        etag ??= part.tag
-        if (etag !== part.tag) throw new Error(changed)
+        ranges.etag ??= part.tag
+        if (ranges.etag !== part.tag) throw new Error(changed)
       }
       yield* readBody(part.body, part.length, head.controller.signal)
+      ranges.byEnd.delete(head.end)
       window.shift()
     }
   } finally {
@@ -194,7 +248,9 @@ export async function* fileBytes(
     return next
   } : undefined
   const partSize = rangeBytes(grant)
-  let source = partSize ? readRanges(grant, partSize, direct.signal, refresh) : readSource(grant, 0, false, direct.signal)
+  const ranges: Ranges = { byEnd: new Map() }
+  let source = partSize ? readRanges(grant, ranges, partSize, direct.signal, refresh)
+    : readSource(grant, 0, false, direct.signal)
   let offset = 0
   const started = performance.now()
   let lastByte = started
@@ -202,6 +258,10 @@ export async function* fileBytes(
   let statsToken = grant.stats_token
   let relay = grant.route === 'relay'
   let relayStarted = started
+  let relayEnd = grant.size
+  let relayFinished: number | undefined
+  let suffix: BufferedPart[] = []
+  let reused = 0
   let rangeStart: number | null = null
   let resumeAt: number | null = null
   let directEnd: number | undefined
@@ -226,9 +286,12 @@ export async function* fileBytes(
     checkGrant(grant, next)
     if (next.version !== grant.version) throw new Error(changed)
     statsToken ??= next.stats_token
+    suffix = cachedSuffix(ranges, offset, grant.size)
+    relayEnd = suffix[0]?.start ?? grant.size
+    if (relayEnd === offset) return
     rangeStart = offset
     relayStarted = performance.now()
-    return nextChunk(readSource(next, offset, true, node.signal), offset)
+    return nextChunk(readSource(next, offset, true, node.signal, relayEnd), offset)
   }
 
   // The original stream can recover during authorization or the Range read.
@@ -257,6 +320,7 @@ export async function* fileBytes(
         continue
       }
       direct.abort()
+      ranges.byEnd.clear()
       source = result.candidate
       relay = true
       offer = undefined
@@ -280,11 +344,12 @@ export async function* fileBytes(
           }
           if (now >= sampleEnd) {
             // A fast start must not mask a subsequent slow window.
-            if (offset - sampleOffset < minimumBytes) {
+            const received = receivedBytes(ranges, offset)
+            if (received - sampleOffset < minimumBytes) {
               reason = 'slow'
               break
             }
-            sampleOffset = offset
+            sampleOffset = received
             sampleEnd = now + sampleMs
           }
           // Keep the same read in flight when only the sample timer expires.
@@ -307,6 +372,18 @@ export async function* fileBytes(
       signal.throwIfAborted()
       if (!part) throw new Error(incomplete)
       if (part.done) {
+        if (relay && suffix.length) {
+          relayFinished = performance.now()
+          for (const cached of suffix) {
+            if (offset !== cached.start) throw new Error(incomplete)
+            for await (const chunk of readBody(cached.body, cached.received, node.signal)) {
+              reused += chunk.length
+              offset += chunk.length
+              yield chunk
+            }
+          }
+        }
+        if (offset !== grant.size) throw new Error(incomplete)
         complete = true
         return
       }
@@ -317,9 +394,8 @@ export async function* fileBytes(
         notify?.({ type: 'relayed' })
       }
       offset += part.value.length
-      if (offer && offset === grant.size) {
-        // The direct body is complete even if EOF is still pending. A late
-        // grant must not issue a Range starting past the last byte.
+      if (offer && offset >= relayEnd) {
+        // The direct body already covers the gap, even if EOF is still pending.
         node.abort()
         offer = undefined
       }
@@ -330,7 +406,7 @@ export async function* fileBytes(
     signal.removeEventListener('abort', stop)
     if (statsToken && notify) {
       const end = performance.now()
-      const directBytes = resumeAt ?? offset
+      const directBytes = resumeAt === null ? offset : resumeAt + reused
       notify({ type: 'report', data: {
         stats_token: statsToken,
         status: complete ? 'complete' : signal.aborted ? 'cancelled' : 'failed',
@@ -338,7 +414,7 @@ export async function* fileBytes(
         direct_bytes: directBytes,
         relay_bytes: offset - directBytes,
         direct_ms: grant.route === 'relay' ? 0 : Math.max(directBytes ? 1 : 0, Math.round((directEnd ?? end) - started)),
-        relay_ms: resumeAt === null ? 0 : Math.max(1, Math.round(end - relayStarted)),
+        relay_ms: resumeAt === null ? 0 : Math.max(1, Math.round((relayFinished ?? end) - relayStarted)),
         range_start: rangeStart,
         resume_at: resumeAt,
       } })

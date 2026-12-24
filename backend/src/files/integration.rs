@@ -156,6 +156,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
             ("server_bytes", json!(0), 400),
             ("client_ip", json!("192.0.2.1"), 400),
             ("resume_at", json!(4), 400),
+            ("resume_at", json!(2), 400),
         ] {
             let mut forged = report.clone();
             forged[field] = value;
@@ -218,6 +219,26 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         assert_eq!(incomplete["server_incomplete"],1);
         assert_eq!(incomplete["server_requests"],3);
         assert_eq!(incomplete["server_bytes"],13);
+        // A complete R2 suffix is retained when the proxy only fills a gap.
+        let second = post(&client, endpoint, json!({"path":path}), 200).await?;
+        let mut gap = resume.clone();
+        gap["stats_token"] = second["stats_token"].clone();
+        gap["resume"] = second["resume"].clone();
+        let grant = post(&client, endpoint, gap, 200).await?;
+        let req=request(text(&grant["url"])).header("Range","bytes=3-4").body(Body::empty())?;
+        let proxy=client.clone().oneshot(req).await?;
+        assert_eq!(proxy.status(),206);
+        assert_eq!(to_bytes(proxy.into_body(),8).await?, "de");
+        metrics::drain().await;
+        let mut combined=report.clone();
+        combined["stats_token"]=second["stats_token"].clone();
+        combined["direct_bytes"]=json!(6);
+        combined["relay_bytes"]=json!(2);
+        assert_eq!(post(&client,report_api,combined,200).await?["accepted"],true);
+        let stats=metrics::stats(&app,&[]).await?;
+        assert_eq!(stats["reused_tail_bytes"],3);
+        assert_eq!(stats["server_bytes"],15);
+        assert_eq!(stats["client_relay_bytes"],7);
         sqlx::query("UPDATE common_storageentry SET digest=$1")
             .bind(digest("replaced"))
             .execute(&app.db)

@@ -163,7 +163,10 @@ impl Report {
             && self
                 .range_start
                 .is_none_or(|v| (0..=self.direct_bytes).contains(&v))
-            && self.resume_at == (self.relay_bytes > 0).then_some(self.direct_bytes)
+            // Completed, verified R2 tail parts can be reused after the
+            // relay fills a gap. Only the prefix precedes the handoff.
+            && self.resume_at.is_some() == (self.relay_bytes > 0)
+            && self.resume_at.is_none_or(|at| (self.range_start.unwrap_or(0)..=self.direct_bytes).contains(&at))
             && (self.range_start.is_none() || self.reason.is_some())
     }
 }
@@ -377,6 +380,7 @@ pub async fn stats(app: &App, args: &[String]) -> anyhow::Result<Value> {
             AND ($3::text IS NULL OR client_ip <<= $3::text::inet)
         ), detail AS (
             SELECT started_at, left(encode(resource_key,'hex'),12) file_key, size, initial,
+                CASE WHEN resume_at IS NOT NULL THEN direct_bytes-resume_at END AS reused_tail_bytes,
                 CASE WHEN $5 THEN host(client_ip) END AS client_ip,
                 reason, status, trigger_at, trigger_ms, range_start, resume_at,
                 direct_bytes,direct_ms,round(1000.0*direct_bytes/nullif(direct_ms,0)) AS direct_bytes_per_sec,
@@ -395,6 +399,7 @@ pub async fn stats(app: &App, args: &[String]) -> anyhow::Result<Value> {
             'server_incomplete',coalesce(sum(server_incomplete),0),
             'server_bytes',coalesce(sum(server_bytes),0),
             'preview_bytes',coalesce(sum(server_bytes) FILTER (WHERE initial='preview'),0),
+            'reused_tail_bytes',coalesce(sum(direct_bytes-resume_at),0),
             'direct_bytes',coalesce(sum(direct_bytes),0),'client_relay_bytes',coalesce(sum(relay_bytes),0),
             'recent',(SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY started_at DESC),'[]') FROM detail d))
         FROM recent"#)

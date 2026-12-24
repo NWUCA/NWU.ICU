@@ -3,6 +3,7 @@ import { downloadBytes } from './resourceDownload'
 import { fileBytes } from './resourceTransfer'
 import type { TransferGrant } from '@/types/api/resourceAccess'
 
+const { hash } = await vi.importActual<{ hash(algorithm: string, data: Uint8Array): string }>('node:crypto')
 const mib = 1024 ** 2
 const bytes = new Uint8Array(7 * mib + 37)
 // A period that does not divide the part size makes reordering and overlap observable.
@@ -39,6 +40,19 @@ function part(index: number, size = grant.size) {
   })
 }
 
+function streamingPart(index: number, size = grant.size) {
+  let writer!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({ start(controller) { writer = controller } })
+  return { writer, response: new Response(body, { status: 206, headers: part(index, size).headers }) }
+}
+
+function relayRange(start: number, end: number, body: BodyInit = bytes.subarray(start, end)) {
+  return new Response(body, {
+    status: 206,
+    headers: { ETag: '"version"', 'Content-Range': `bytes ${start}-${end - 1}/${grant.size}` },
+  })
+}
+
 const ranges = () => fetchFile.mock.calls.map(([, init]) => new Headers(init.headers).get('Range'))
 const pending = (_: string, { signal }: { signal: AbortSignal }) => new Promise<Response>((_, reject) => {
   signal.addEventListener('abort', () => reject(signal.reason), { once: true })
@@ -61,7 +75,7 @@ async function collect(source: AsyncIterable<Uint8Array> = fileBytes(grant, acce
 
 function checkContents(actual: Uint8Array, size = grant.size) {
   expect(actual.byteLength).toBe(size)
-  expect(actual.findIndex((value, i) => value !== bytes[i])).toBe(-1)
+  expect(hash('sha256', actual)).toBe(hash('sha256', bytes.subarray(0, size)))
 }
 
 describe('parallel R2 ranges', () => {
@@ -210,24 +224,21 @@ describe('parallel R2 ranges', () => {
     expect(accelerate).not.toHaveBeenCalled()
   })
 
-  it('resumes a stalled first part inside the range and skips a racing direct prefix', async () => {
-    let source!: ReadableStreamDefaultController<Uint8Array>
-    const first = new ReadableStream<Uint8Array>({ start(c) { source = c } })
+  it('fills only the first gap, skips a racing direct prefix and appends two cached ranges', async () => {
+    const { writer: source, response } = streamingPart(0)
     let node!: ReadableStreamDefaultController<Uint8Array>
     const handoff = new ReadableStream<Uint8Array>({ start(c) { node = c } })
-    fetchFile.mockResolvedValueOnce(new Response(first, { status: 206, headers: part(0).headers }))
+    fetchFile.mockResolvedValueOnce(response)
       .mockResolvedValueOnce(part(1)).mockResolvedValueOnce(part(2))
-      .mockResolvedValueOnce(new Response(handoff, {
-        status: 206, headers: { ETag: '"version"', 'Content-Range': 'bytes 123-3145727/3145728' },
-      }))
+      .mockResolvedValueOnce(relayRange(123, mib, handoff))
     source.enqueue(bytes.subarray(0, 123))
     const result = collect()
     await vi.advanceTimersByTimeAsync(3000)
-    expect(ranges()[3]).toBe('bytes=123-')
+    expect(ranges()[3]).toBe('bytes=123-1048575')
     expect(notify).not.toHaveBeenCalled()
     source.enqueue(bytes.subarray(123, 456))
     await vi.advanceTimersByTimeAsync(1)
-    node.enqueue(bytes.subarray(123, grant.size))
+    node.enqueue(bytes.subarray(123, mib))
     node.close()
     checkContents(await result)
     expect(fetchFile).toHaveBeenCalledTimes(4)
@@ -237,9 +248,140 @@ describe('parallel R2 ranges', () => {
     expect(notify.mock.calls).toEqual([
       [{ type: 'relayed' }],
       [{ type: 'report', data: expect.objectContaining({
-        status: 'complete', direct_bytes: 456, relay_bytes: grant.size - 456, range_start: 123, resume_at: 456,
+        status: 'complete', direct_bytes: 456 + 2 * mib, relay_bytes: mib - 456, range_start: 123, resume_at: 456,
       }) }],
     ])
+  })
+
+  it.each([
+    { fault: 'middle incomplete', end: 2 * mib },
+    { fault: 'middle ETag', end: 2 * mib },
+    { fault: 'tail incomplete', end: grant.size },
+    { fault: 'tail pending EOF', end: grant.size },
+    { fault: 'tail ETag', end: grant.size },
+  ])('reuses only contiguous, verified bytes up to EOF when $fault', async ({ fault, end }) => {
+    const first = streamingPart(0)
+    const middle = streamingPart(1)
+    const tail = streamingPart(2)
+    first.writer.enqueue(bytes.subarray(0, 123))
+    if (fault === 'middle ETag') middle.response.headers.set('ETag', '"another-version"')
+    if (fault === 'tail ETag') tail.response.headers.set('ETag', '"another-version"')
+    fetchFile.mockResolvedValueOnce(first.response)
+      .mockResolvedValueOnce(middle.response).mockResolvedValueOnce(tail.response)
+      .mockResolvedValueOnce(relayRange(123, end))
+    const result = collect()
+    // The last part arrives before the middle one. Inject wrong bytes on untrusted responses.
+    tail.writer.enqueue(fault.startsWith('tail') ? new Uint8Array(fault === 'tail incomplete' ? 8 : mib)
+      : bytes.subarray(2 * mib, grant.size))
+    if (fault !== 'tail pending EOF' && fault !== 'tail incomplete') tail.writer.close()
+    await vi.advanceTimersByTimeAsync(100)
+    middle.writer.enqueue(fault.startsWith('middle') ? new Uint8Array(fault === 'middle incomplete' ? 8 : mib)
+      : bytes.subarray(mib, 2 * mib))
+    if (fault !== 'middle incomplete') middle.writer.close()
+    await vi.advanceTimersByTimeAsync(2900)
+    expect(ranges().slice(3)).toEqual([end === grant.size ? 'bytes=123-' : 'bytes=123-2097151'])
+    checkContents(await result)
+    expect(accelerate).toHaveBeenCalledOnce()
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: expect.objectContaining({
+      status: 'complete', reason: 'stall', direct_bytes: grant.size - end + 123,
+      relay_bytes: end - 123, range_start: 123, resume_at: 123,
+    }) })
+  })
+
+  it.each([true, false])('requests a closed gap at zero only with a trusted first ETag (headers %s)', async headers => {
+    if (headers) fetchFile.mockResolvedValueOnce(streamingPart(0).response)
+    else fetchFile.mockImplementationOnce(pending)
+    fetchFile.mockResolvedValueOnce(part(1)).mockResolvedValueOnce(part(2))
+      .mockResolvedValueOnce(headers ? relayRange(0, mib)
+        : new Response(bytes.subarray(0, grant.size), { headers: { ETag: '"version"' } }))
+    const result = collect()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(ranges().slice(3)).toEqual([headers ? 'bytes=0-1048575' : null])
+    checkContents(await result)
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: expect.objectContaining({
+      status: 'complete', reason: 'stall', direct_bytes: headers ? 2 * mib : 0,
+      relay_bytes: headers ? mib : grant.size, range_start: 0, resume_at: 0,
+    }) })
+  })
+
+  it.each(['wrong end', 'wrong ETag', 'whole response'])('keeps the direct stream after an invalid gap reply: %s', async fault => {
+    const first = streamingPart(0)
+    const bad = fault === 'whole response' ? new Response(new Uint8Array(grant.size)) : relayRange(123, mib)
+    if (fault === 'wrong end') bad.headers.set('Content-Range', 'bytes 123-3145727/3145728')
+    if (fault === 'wrong ETag') bad.headers.set('ETag', '"other-version"')
+    fetchFile.mockResolvedValueOnce(first.response)
+      .mockResolvedValueOnce(part(1)).mockResolvedValueOnce(part(2)).mockResolvedValueOnce(bad)
+    first.writer.enqueue(bytes.subarray(0, 123))
+    const result = collect()
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(ranges().slice(3)).toEqual(['bytes=123-1048575'])
+    first.writer.enqueue(bytes.subarray(123, mib))
+    first.writer.close()
+    checkContents(await result)
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'report', data: expect.objectContaining({
+      status: 'complete', direct_bytes: grant.size, relay_bytes: 0, range_start: 123, resume_at: null,
+    }) })
+  })
+
+  it.each(['authorization', 'relay bytes'])('stops waiting for %s once R2 fills the gap before first range EOF', async phase => {
+    const first = streamingPart(0)
+    let approve!: (value: TransferGrant) => void
+    if (phase === 'authorization') {
+      accelerate.mockReturnValueOnce(new Promise<TransferGrant>(resolve => { approve = resolve }))
+    }
+    fetchFile.mockResolvedValueOnce(first.response)
+      .mockResolvedValueOnce(part(1)).mockResolvedValueOnce(part(2)).mockImplementationOnce(pending)
+    first.writer.enqueue(bytes.subarray(0, 123))
+    const result = collect()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(accelerate).toHaveBeenCalledOnce()
+    expect(ranges().slice(3)).toEqual(phase === 'authorization' ? [] : ['bytes=123-1048575'])
+    const signal = fetchFile.mock.calls[3]?.[1].signal
+    if (signal) expect(signal.aborted).toBe(false)
+    first.writer.enqueue(bytes.subarray(123, mib))
+    await vi.advanceTimersByTimeAsync(1)
+    if (phase === 'authorization') {
+      approve(relay)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(fetchFile).toHaveBeenCalledTimes(3)
+    } else expect(signal.aborted).toBe(true)
+    expect(notify).not.toHaveBeenCalled()
+    first.writer.close()
+    checkContents(await result)
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'report', data: expect.objectContaining({
+      status: 'complete', reason: 'stall', direct_bytes: grant.size, relay_bytes: 0,
+      range_start: phase === 'authorization' ? null : 123, resume_at: null,
+    }) })
+  })
+
+  it.each([0, -1])('measures the five-second rate across all lanes at the threshold plus %i byte(s)', async delta => {
+    const first = streamingPart(0)
+    const cursor = 2_500_000 + delta - 2 * mib
+    fetchFile.mockResolvedValueOnce(first.response).mockResolvedValueOnce(part(1)).mockResolvedValueOnce(part(2))
+      .mockResolvedValueOnce(relayRange(cursor, mib))
+    const result = collect()
+    await vi.advanceTimersByTimeAsync(2000)
+    first.writer.enqueue(bytes.subarray(0, 200_000))
+    await vi.advanceTimersByTimeAsync(2000)
+    first.writer.enqueue(bytes.subarray(200_000, cursor))
+    await vi.advanceTimersByTimeAsync(999)
+    expect(accelerate).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    if (delta === 0) {
+      expect(accelerate).not.toHaveBeenCalled()
+      first.writer.enqueue(bytes.subarray(cursor, mib))
+      first.writer.close()
+    } else {
+      expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', expect.objectContaining({
+        reason: 'slow', trigger_at: cursor, trigger_ms: 5000,
+      }))
+      expect(ranges().slice(3)).toEqual([`bytes=${cursor}-1048575`])
+    }
+    checkContents(await result)
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: expect.objectContaining({
+      status: 'complete', direct_bytes: delta === 0 ? grant.size : 2 * mib + cursor,
+      relay_bytes: delta === 0 ? 0 : mib - cursor, resume_at: delta === 0 ? null : cursor,
+    }) })
   })
 
   it.each(['network error', 'changed ETag', 'weak ETag', 'missing ETag', 'wrong Content-Range',
@@ -256,15 +398,16 @@ describe('parallel R2 ranges', () => {
       case 'truncated body': corrupt = new Response('short', { status: 206, headers: middle.headers }); break
       case 'unexpected 200': corrupt = new Response(bytes.subarray(0, grant.size)); break
     }
-    fetchFile.mockResolvedValueOnce(part(0))
+    const first = delayedResponse()
+    fetchFile.mockReturnValueOnce(first.promise)
     if (fault === 'network error') fetchFile.mockRejectedValueOnce(new TypeError('offline'))
     else fetchFile.mockResolvedValueOnce(corrupt)
-    fetchFile.mockResolvedValueOnce(part(2))
-      .mockResolvedValueOnce(new Response(bytes.subarray(mib, grant.size), {
-        status: 206, headers: { ETag: '"version"', 'Content-Range': 'bytes 1048576-3145727/3145728' },
-      }))
-    checkContents(await collect())
-    expect(ranges()).toEqual(['bytes=0-1048575', 'bytes=1048576-2097151', 'bytes=2097152-3145727', 'bytes=1048576-'])
+    fetchFile.mockResolvedValueOnce(part(2)).mockResolvedValueOnce(relayRange(mib, 2 * mib))
+    const result = collect()
+    await vi.advanceTimersByTimeAsync(1)
+    first.resolve(part(0))
+    checkContents(await result)
+    expect(ranges()).toEqual(['bytes=0-1048575', 'bytes=1048576-2097151', 'bytes=2097152-3145727', 'bytes=1048576-2097151'])
     expect(fetchFile.mock.calls[3][0]).toBe(relay.url)
     expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', expect.objectContaining({
       reason: 'interrupted', trigger_at: mib,
@@ -272,7 +415,7 @@ describe('parallel R2 ranges', () => {
     expect(notify.mock.calls).toEqual([
       [{ type: 'relayed' }],
       [{ type: 'report', data: expect.objectContaining({
-        status: 'complete', direct_bytes: mib, relay_bytes: 2 * mib, range_start: mib, resume_at: mib,
+        status: 'complete', direct_bytes: 2 * mib, relay_bytes: mib, range_start: mib, resume_at: mib,
       }) }],
     ])
   })
