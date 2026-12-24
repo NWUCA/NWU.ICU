@@ -7,6 +7,8 @@ services:
       - "127.0.0.1:55432:5432"
 
   test:
+    image: ${NWU_TEST_IMAGE:-${COMPOSE_PROJECT_NAME}-test}
+    pull_policy: never
     build:
       context: .
       target: test

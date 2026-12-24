@@ -121,7 +121,17 @@ python3 -B scripts/recovery_smoke.py
 
 第一条还会构建正式运行镜像并解析编排。主机侧 Python 标准库测试负责发布检查、快照、回滚、网关和恢复工具。检查跳过原因，部分主机用例需要 Linux 下的 root 权限、Docker CLI 或 restic。最后一条使用另一个独立项目验证双库备份恢复，不要与占用同一测试端口的任务并行执行。
 
-[CI](../.github/workflows/ci.yml) 通过 Docker 的 checks 阶段执行格式、Clippy 和单元测试，再用 test 阶段连接隔离数据库。发布前核对所有检查均已通过，开发栈前后状态相同。
+[CI](../.github/workflows/ci.yml) 并行构建运行镜像和测试镜像。两项任务分别缓存编译好的依赖，PR 仅读取缓存。即使命中缓存，`runtime` 仍执行版本自检，`checks` 仍执行格式检查、Clippy 和单元测试。发布工具测试在 `Privacy and pre-commit` 中运行。配置分支保护时，除原有检查外，还要将 `Rust runtime image` 列为必需检查。发布工作流等待整个 CI 通过。
+
+要在本地复现 CI 复用测试镜像的步骤，在 `backend/` 执行以下命令。只使用本次构建并载入本机的镜像，`--test-image` 跳过构建，镜像缺失时直接失败。日常开发仍使用 `bash scripts/test.sh`。
+
+```bash
+image="nwuicu-ci-test:$(cat /proc/sys/kernel/random/uuid)"
+docker buildx build --target test --no-cache-filter checks --load -t "$image" . &&
+  bash scripts/test.sh --test-image "$image"
+```
+
+核对 PostgreSQL 测试实际运行、开发栈前后状态相同。测试容器必须设置 `NWU_INTEGRATION=1`，否则脚本会在执行测试前报错。
 
 ### 中断与恢复
 

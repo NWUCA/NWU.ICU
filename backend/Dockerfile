@@ -4,15 +4,25 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo 'fn main(){}' > src/main.rs && cargo fetch --locked
 ENV CARGO_BUILD_JOBS=4
 
-FROM dependencies AS checks
+# Keep compiled dependencies in exportable layers. The GitHub Actions cache
+# does not carry BuildKit cache mounts between runners. Discard the stub and
+# its artifacts before copying the real crate, regardless of source mtimes.
+FROM dependencies AS test-deps
 RUN rustup component add rustfmt clippy
+RUN cargo clippy --locked --all-targets -- -D warnings && \
+    cargo test --locked --no-run && \
+    cargo clean --package nwuicu && rm src/main.rs
+
+FROM test-deps AS checks
 COPY assets/ assets/
 COPY migrations/ migrations/
 COPY src/ src/
-RUN --mount=type=cache,target=/src/target \
-    cargo clean --package nwuicu --profile dev && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && \
+# Export only the test binaries from this step, not the crate's incremental
+# build directory. The dependency layer above stays available for the next run.
+RUN cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && \
     cargo test --locked && \
-    find target/debug/deps -maxdepth 1 -type f -executable -name 'nwuicu-*' -exec cp {} /tmp/ \;
+    find target/debug/deps -maxdepth 1 -type f -executable -name 'nwuicu-*' -exec cp -t /tmp/ {} + && \
+    cargo clean --package nwuicu
 
 FROM debian:bookworm-slim AS test
 COPY --from=checks /tmp/nwuicu-* /tests/
@@ -22,16 +32,18 @@ ENV LD_LIBRARY_PATH=/usr/local/lib
 WORKDIR /app
 CMD ["sh", "-ec", "for test in /tests/*; do \"$test\" --test-threads=1; done"]
 
-FROM dependencies AS build
-RUN --mount=type=cache,target=/src/target,sharing=locked cargo build --locked --release
+FROM dependencies AS release-deps
+RUN cargo build --locked --release && \
+    cargo clean --package nwuicu --release && rm src/main.rs
+
+FROM release-deps AS build
 COPY assets/ assets/
 COPY migrations/ migrations/
 COPY src/ src/
-# A git archive may carry older timestamps than a cached build of another
-# revision. Rebuild both the library and binary, retaining dependency artifacts.
-RUN --mount=type=cache,target=/src/target,sharing=locked \
-    cargo clean --package nwuicu --profile release && cargo build --locked --release && \
+RUN cargo build --locked --release && \
     cp target/release/nwuicu /nwuicu && \
+    /nwuicu version | grep -q '^NWU.ICU Rust ' && \
+    cargo clean --package nwuicu --release && \
     mkdir -p /runtime && \
     ldd /nwuicu | awk '{for(i=1;i<=NF;i++)if ($i ~ /^\//)print $i}' | xargs -r cp -L --parents -t /runtime && \
     cp -L --parents /etc/ssl/certs/ca-certificates.crt /usr/share/zoneinfo/Asia/Shanghai /runtime && \
