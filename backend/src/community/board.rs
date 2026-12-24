@@ -216,11 +216,20 @@ pub(super) async fn insert(
             .bind(token.to_string())
             .execute(&mut *conn)
             .await?;
-        let prev:Option<(i64,bool)>=query_as("SELECT id,(parent_id IS NOT DISTINCT FROM $3 AND board=$4 AND title=$5 AND content=$6 AND anonymous=$7 AND priority=$8)
+        let prev:Option<(i64,bool,String)>=query_as("SELECT id,(parent_id IS NOT DISTINCT FROM $3 AND board=$4 AND title=$5 AND anonymous=$6 AND priority=$7),content
             FROM guestbook_guestbookentry WHERE author_id=$1 AND submission_id=$2")
-            .bind(user).bind(token).bind(draft.parent).bind(draft.board).bind(draft.title).bind(draft.content).bind(draft.anonymous).bind(draft.priority).fetch_optional(&mut *conn).await?;
-        if let Some((id, same)) = prev {
-            if !same {
+            .bind(user).bind(token).bind(draft.parent).bind(draft.board).bind(draft.title).bind(draft.anonymous).bind(draft.priority).fetch_optional(&mut *conn).await?;
+        if let Some((id, same, stored)) = prev {
+            // Django left quotes unescaped in text nodes. Only reparse the
+            // existing HTML for a retry whose other fields already match.
+            if !same
+                || (stored != draft.content
+                    && !html::clean(
+                        &json!({"content":stored}),
+                        draft.board == ANN && draft.parent.is_none(),
+                    )
+                    .is_ok_and(|canonical| canonical == draft.content))
+            {
                 return Err(ApiError::body(
                     409,
                     json!({"detail":"这次提交已经发布，请刷新后再发布新内容。"}),

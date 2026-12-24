@@ -29,6 +29,7 @@ beforeEach(() => {
       results: [
         {
           id: 1,
+          version: '100',
           like: { like: 3, dislike: 0 },
           datetime: '2026-09-22T00:00:00Z',
           raw_info: {
@@ -38,6 +39,7 @@ beforeEach(() => {
         },
         {
           id: 2,
+          version: '200',
           like: { like: 2, dislike: 1 },
           datetime: '2026-09-22T00:00:00Z',
           raw_info: {
@@ -67,6 +69,10 @@ describe('like notification targets', () => {
     app.mount(container)
     await flush()
 
+    expect(mocks.post).toHaveBeenCalledWith({
+      url: '/api/message/notifications/read/',
+      query: { ids: [1, 2], versions: { 1: '100', 2: '200' } },
+    })
     const detailTargets = Array.from(container.querySelectorAll<HTMLAnchorElement>('a'))
       .filter(anchor => anchor.textContent?.includes('查看详情'))
       .map(anchor => anchor.getAttribute('href'))

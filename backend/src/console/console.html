@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="/admin/console.css">
   <script defer src="/admin/console.js"></script>
 </head>
-<body>
+<body data-user-id="{{ user }}">
 <header>
   <a class="brand" href="/admin/"><span>NWU.ICU</span>管理后台</a>
   <a href="/manage">管理面板 ↗</a>
@@ -23,6 +23,7 @@
     {% endfor %}
   </nav>
   <main>
+    <p role="alert" id="error" hidden></p>
   {% if not nav %}
     <h1>管理后台</h1>
     <p>当前账号没有可用的后台模块。请前往<a href="/manage">管理面板</a>查看其他功能，或联系超级管理员分配权限。</p>
@@ -40,7 +41,6 @@
       </div>
       {% if s.create and item is undefined %}<a class="primary" href="{{ path|safe }}add/">＋ 新增</a>{% endif %}
     </div>
-    <p role="alert" id="error" hidden></p>
     {% if item is undefined %}
     {% if list.hint %}<p class="hint">{{ list.hint }}</p>{% endif %}
     <form class="search" method="get" action="{{ path|safe }}" role="search">
@@ -97,7 +97,7 @@
     {% macro select(key,label,choices,optional=false) -%}
       <label class="item"><strong>{{ label }}</strong>
         <select name="{{ key }}" {% if not optional %}required{% endif %}>
-        {% if optional %}<option value="">未指定院系</option>{% endif %}
+        {% if optional %}<option value="" {% if not item[key] %}selected{% endif %}>{% if key == 'classification' %}未分类{% else %}未指定院系{% endif %}</option>{% endif %}
         {% for value,text in choices %}<option value="{{ value }}" {% if item[key] == value %}selected{% endif %}>{{ text }}</option>{% endfor %}
         </select>
       </label>
@@ -137,7 +137,7 @@
           {{ field('avatar_uuid','头像附件 UUID',false) }}
         {% else %}
           {{ field('course_code','课程号',false) }}
-          {{ select('classification','类别',[['general','通识'],['pe','体育'],['english','英语'],['professional','专业课'],['politics','政治'],['required','必修'],['optional','选修']]) }}
+          {{ select('classification','类别',[['general','通识'],['pe','体育'],['english','英语'],['professional','专业课'],['politics','政治'],['required','必修'],['optional','选修']],item.classification == '') }}
           {{ field('teachers','教师 ID') }}{{ field('terms','固定开课学期 ID',false) }}
           <p class="hint">请在教师和学期列表中查找 ID，多个 ID 用逗号分隔。固定学期包括教务导入和历史记录。课程页还会自动显示有效评价所属的学期。</p>
         {% endif %}

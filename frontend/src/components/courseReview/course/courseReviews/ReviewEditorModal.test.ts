@@ -4,7 +4,7 @@ import ReviewEditorModal from './ReviewEditorModal.vue'
 import type { CourseData, ReviewDataBase } from '@/types/courseReview'
 import { loadCourseReviewDraft, saveCourseReviewDraft } from '@/lib/courseReviewDraft'
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), confirm: vi.fn(), close: vi.fn() }))
+const mocks = vi.hoisted(() => ({ get: vi.fn(), confirm: vi.fn(), close: vi.fn(), reload: vi.fn() }))
 vi.mock('@/lib/requests', () => ({ api: { get: mocks.get } }))
 vi.mock('@/lib/useShadcnDialog', () => ({ useShadcnDialog: () => ({ confirm: mocks.confirm }) }))
 vi.mock('@/components/tiptap/editor/Editor.vue', () => ({ default: defineComponent({
@@ -39,6 +39,7 @@ const mount = async (initContent: ReviewDataBase | null) => {
   app = createApp({ render: () => h(ReviewEditorModal, {
     courseData: { id: 42 } as CourseData, initContent, modelValue: true, submitting: false, userId: 1,
     reviewId: initContent ? 9 : null, onSubmit: submit,
+    reviewVersion: initContent ? 'current' : undefined, onReload: mocks.reload,
     'onUpdate:modelValue': mocks.close,
   }) })
   app.mount(container)
@@ -59,6 +60,51 @@ afterEach(() => {
 })
 
 describe('review semester initialization', () => {
+  it('keeps a cleared editing draft empty through close, beforeunload and disposal', async () => {
+    saveCourseReviewDraft(1, 42, 9, { ...review(7), content: '待清空的草稿', updatedAt: '', baseVersion: 'current' })
+    await mount(review(7))
+    button('清空草稿').click()
+    await flush()
+    button('确认清空').click()
+    await flush()
+    expect(container.querySelector('textarea')?.value).toBe(review(7).content)
+    button('取消').click()
+    await flush()
+    expect(mocks.confirm).not.toHaveBeenCalled()
+    const unload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(unload)
+    expect(unload.defaultPrevented).toBe(false)
+    app?.unmount()
+    app = undefined
+    expect(loadCourseReviewDraft(1, 42, 9)).toBeNull()
+  })
+
+  it('does not turn a missing semester into an edit when simply opening and closing a review', async () => {
+    await mount(review(6))
+    button('取消').click()
+    await flush()
+    expect(mocks.confirm).not.toHaveBeenCalled()
+    expect(loadCourseReviewDraft(1, 42, 9)).toBeNull()
+  })
+
+  it('keeps a recovered stale draft available for copying without upgrading its original version', async () => {
+    saveCourseReviewDraft(1, 42, 9, { ...review(7), content: '未发布的旧稿', updatedAt: '', baseVersion: 'old' })
+    await mount(review(7))
+    expect(container.querySelector('textarea')?.value).toBe('未发布的旧稿')
+    button('继续').click()
+    await flush()
+    expect(button('发布评价').disabled).toBe(true)
+    mocks.confirm.mockResolvedValueOnce(false)
+    button('重新加载评价').click()
+    await flush()
+    expect(mocks.reload).not.toHaveBeenCalled()
+    expect(loadCourseReviewDraft(1, 42, 9)?.baseVersion).toBe('old')
+    button('重新加载评价').click()
+    await flush()
+    expect(mocks.reload).toHaveBeenCalledOnce()
+    expect(loadCourseReviewDraft(1, 42, 9)).toBeNull()
+  })
+
   it('publishes the selected overall star rating while preserving the other course metrics', async () => {
     await mount(null)
     const editor = container.querySelector('textarea')!

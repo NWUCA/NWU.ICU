@@ -128,6 +128,19 @@ describe('shared unread counts', () => {
     expect(useUser(false).userInfo.value?.id).toBe(2)
   })
 
+  it('lets a login refresh supersede a pending focus check', async () => {
+    const old = deferred()
+    vi.mocked(api.get).mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ status: 200, content: { ...profile, id: 2 } } as never)
+    const user = useUser(false)
+    const pending = user.fetchUserInfo()
+    await user.fetchUserInfo(true)
+    old.resolve({ status: 401 } as never)
+    await pending
+    expect(user.userInfo.value?.id).toBe(2)
+    expect(user.isLoading.value).toBe(false)
+  })
+
   it('refreshes unread counts without a profile request or authentication loader', async () => {
     vi.mocked(api.get).mockResolvedValue(response(3))
     await useUser(false).fetchUnreadCount()

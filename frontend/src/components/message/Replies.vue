@@ -59,7 +59,7 @@
               <RouterLink v-if="reply.source === 'guestbook' || reply.source === 'announcement'" :to="`/${reply.source === 'announcement' ? 'announcements' : 'guestbook'}/${reply.guestbook.root_id}?focus=${reply.guestbook.entry_id}`" class="inline-flex items-center gap-1 text-sm font-medium text-zinc-600 hover:text-zinc-950 focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2">
                 查看讨论<ChevronRight class="h-4 w-4" />
               </RouterLink>
-              <RouterLink v-else :to="reply.raw_post.classify === 'review' ? `/review/course/${reply.course.id}#review-${reply.raw_post.id}` : `/review/course/${reply.course.id}#reply-${reply.raw_post.id}`" class="inline-flex items-center gap-1 text-sm font-medium text-zinc-600 hover:text-zinc-950 focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2">
+              <RouterLink v-else :to="`/review/course/${reply.course.id}#reply-${reply.reply.id}`" class="inline-flex items-center gap-1 text-sm font-medium text-zinc-600 hover:text-zinc-950 focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2">
                 查看讨论<ChevronRight class="h-4 w-4" />
               </RouterLink>
             </div>
@@ -84,7 +84,8 @@
 
 <script setup lang="ts">
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
-import { computed, ref, watch, onUnmounted } from 'vue'
+import { computed, nextTick, ref, watch, onUnmounted } from 'vue'
+import { useUser } from '@/lib/useUser'
 import { useRoute, useRouter } from 'vue-router'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { api } from '@/lib/requests'
@@ -96,6 +97,7 @@ import { AlertCircle, ChevronRight, RefreshCw, MessageSquare } from 'lucide-vue-
 import UserAvatar from '@/components/common/UserAvatar.vue'
 
 const message = useShadcnToast()
+const { fetchUnreadCount } = useUser(false)
 const loading = ref(true)
 const loadError = ref('')
 const replies = ref<APINotificationList['response']['results']>([])
@@ -132,11 +134,14 @@ const fetchReplies = async (page: number) => {
     totalCount.value = response.content.count
     maxPage.value = response.content.max_page
     if (replies.value.length) {
+      await nextTick()
+      if (version !== requestVersion) return
       try {
-        await api.post({
+        const receipt = await api.post({
           url: '/api/message/notifications/read/',
           query: { ids: replies.value.map(item => item.id) },
         })
+        if (receipt.status === 200) void fetchUnreadCount()
       } catch (error) {
         console.error('Error marking reply notifications read:', error)
       }

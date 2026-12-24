@@ -42,13 +42,17 @@ const makeReply = (id: number, parent = 0): Review['reply'][number] => ({
   id, parent, content: `回复内容${id}`, floor_number: id, created_time: `2026-09-08T00:00:0${id}Z`,
   created_by: { id: 2, name: '同学', avatar: '' }, like: { like: 0, dislike: 0, user_option: 0 }, is_deleted: false,
 })
+const submitResult = (id: number, floor: number) => {
+  const contents = { reply_id: id, floor_number: floor, created_time: '2026-09-08T04:01:00Z' }
+  vi.mocked(api.post).mockResolvedValue({ status: 201, data: { message: '成功创建课程评价回复', contents } } as never)
+}
 const mount = async (hash = '') => {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/review/course/:id', component: { render: () => null } },
     { path: '/user/:id', component: { render: () => null } },
   ] })
   await router.push(`/review/course/42${hash}`)
-  app = createApp({ render: () => h(CourseReviewItem, { review }) }).use(router)
+  app = createApp({ render: () => h(CourseReviewItem, { review, reviewVersion: 'v1' }) }).use(router)
   app.mount(container)
   await flush()
   return router
@@ -201,7 +205,7 @@ describe('course review reply conversations', () => {
   it('opens the first reply input directly and returns to reading after that reply is submitted', async () => {
     review.reply_count = 0
     review.reply = []
-    vi.mocked(api.post).mockResolvedValue({ status: 201, data: { message: '成功创建课程评价回复', contents: { reply_id: 5 } } } as never)
+    submitResult(5, 1)
     await mount()
     await expandReplies()
     expect(section().style.display).not.toBe('none')
@@ -264,6 +268,18 @@ describe('course review reply conversations', () => {
     expect(container.querySelector('textarea')).toBeNull()
   })
 
+  it('sends the displayed review revision for deletion and preserves the review on conflict', async () => {
+    await mount()
+    vi.mocked(api.delete).mockResolvedValueOnce({ status: 409 } as never)
+    button('button', '删除主评价').click()
+    await flush()
+    expect(api.delete).toHaveBeenCalledWith({
+      url: '/api/assessment/review/', query: { review_id: 119, version: 'v1' },
+    })
+    expect(review.is_deleted).toBe(false)
+    expect(container.querySelector('[data-main-review]')).not.toBeNull()
+  })
+
   it('preserves the main review and replies when either Shadcn delete confirmation is canceled', async () => {
     mocks.confirm.mockResolvedValue(false)
     await mount()
@@ -320,7 +336,7 @@ describe('course review reply conversations', () => {
   })
 
   it('submits to the chosen parent and inserts the new reply inline without scrolling', async () => {
-    vi.mocked(api.post).mockResolvedValue({ status: 201, data: { message: '成功创建课程评价回复', contents: { reply_id: 5 } } } as never)
+    submitResult(5, 5)
     await mount()
     await expandReplies()
     button('[data-reply-card="2"] button', '回复').click()
@@ -339,7 +355,7 @@ describe('course review reply conversations', () => {
   })
 
   it('does not duplicate the reply or increment its count when a submitted id is already loaded', async () => {
-    vi.mocked(api.post).mockResolvedValue({ status: 201, data: { message: '成功创建课程评价回复', contents: { reply_id: 4 } } } as never)
+    submitResult(4, 4)
     await mount()
     await expandReplies()
     button('button', '回复评价').click()
@@ -358,7 +374,7 @@ describe('course review reply conversations', () => {
 
   it('reveals a newly submitted reply beyond the five-reply limit', async () => {
     makeSevenReplies()
-    vi.mocked(api.post).mockResolvedValue({ status: 201, data: { message: '成功创建课程评价回复', contents: { reply_id: 8 } } } as never)
+    submitResult(8, 8)
     await mount()
     button('button', '回复评价').click()
     await flush()
@@ -429,11 +445,13 @@ describe('course review reply conversations', () => {
   })
 
   it('loads a missing linked reply and expands its own conversation before focusing it', async () => {
+    review.focus_reply_id = 3
     review.reply = [makeReply(1)]
     review.reply_count = 3
     vi.mocked(api.get).mockResolvedValue({ status: 200, content: { results: [makeReply(2, 1), makeReply(3, 2)], count: 3, next_cursor: null } } as never)
     await mount('#reply-3')
     expect(api.get).toHaveBeenCalledWith({ url: '/api/assessment/reply/:id/', params: { id: 119 }, query: { target: 3 } })
+    expect(api.get).toHaveBeenCalledOnce()
     expect(section().style.display).not.toBe('none')
     expect(branch(1).contains(branch(3))).toBe(true)
     expect(scroll).toHaveBeenCalledTimes(1)
@@ -449,16 +467,19 @@ describe('course review reply conversations', () => {
     expect(api.get).not.toHaveBeenCalled()
   })
 
-  it('keeps additional replies hidden when loading does not find the linked reply', async () => {
+  it('does not request a linked reply belonging to another review even when this review has more pages', async () => {
     makeSevenReplies()
-    vi.mocked(api.get).mockResolvedValue({ status: 200, content: { results: [], count: 7, next_cursor: null } } as never)
+    review.reply_next_cursor = 7
+    review.reply_count = 29
     await mount('#reply-99')
+    expect(api.get).not.toHaveBeenCalled()
     expect(visibleReplyIds()).toEqual([1, 2, 3, 4, 5])
     expect(button('button', '展开更多回复（另 2 条）')).toBeTruthy()
     expect(scroll).not.toHaveBeenCalled()
   })
 
   it('ignores an old linked-reply response after the route hash changes', async () => {
+    review.focus_reply_id = 99
     let resolve!: (response: never) => void
     vi.mocked(api.get).mockReturnValue(new Promise(res => { resolve = res }))
     const router = await mount('#reply-99')
@@ -468,8 +489,35 @@ describe('course review reply conversations', () => {
     await flush()
     resolve({ status: 200, content: { results: [makeReply(99)], count: 5, next_cursor: null } } as never)
     await flush()
+    expect(review.reply.some(item => item.id === 99)).toBe(false)
     expect(section().style.display).toBe('none')
     expect(scroll).not.toHaveBeenCalled()
+  })
+
+  it('uses the committed floor beyond page one and reconciles the same reply on the next page', async () => {
+    review.reply = Array.from({ length: 20 }, (_, index) => makeReply(index + 1))
+    review.reply_next_cursor = 20
+    review.reply_count = 28
+    submitResult(90, 29)
+    await mount()
+    button('button', '回复评价').click()
+    await flush()
+    const textarea = container.querySelector('textarea')!
+    textarea.value = '我的新回复'
+    textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    button('button', '发表回复').click()
+    await flush()
+    expect(review.reply_count).toBe(29)
+    expect(container.querySelector('[data-reply-card="90"]')?.textContent).toContain('#29')
+    const results = [...Array.from({ length: 8 }, (_, index) => makeReply(21 + index)), { ...makeReply(90), floor_number: 29 }]
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 200, content: { results, count: 29, next_cursor: null } } as never)
+    button('button', '加载更多（已显示 21/29）').click()
+    await flush()
+    expect(review.reply).toHaveLength(29)
+    expect(new Set(review.reply.map(item => item.floor_number)).size).toBe(29)
+    expect(container.querySelector('[data-reply-card="90"]')?.textContent).toContain('回复内容90')
+    expect(container.querySelector('[data-reply-card="90"]')?.textContent).toContain('#29')
   })
 
   it('appends later reply pages without duplicating existing replies or disturbing the tree', async () => {

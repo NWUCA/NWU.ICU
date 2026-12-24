@@ -638,6 +638,22 @@ describe('resource upload simplified flow', () => {
     expect(api.put).not.toHaveBeenCalled()
   })
 
+  it('prevents restoring an old file over a case-equivalent replacement', async () => {
+    mockApi([makeRequest(1, 'pending', '/课程资料', '2026-09-05T08:00:00Z')])
+    await mount()
+    buttonWithText('编辑投稿').click()
+    await flush()
+    container.querySelector<HTMLButtonElement>('[aria-label="删除 资料.pdf"]')!.click()
+    await flush()
+    setInputFiles(container.querySelectorAll<HTMLInputElement>('input[type="file"]')[2]!, [file('资料.PDF')])
+    await flush()
+    container.querySelector<HTMLButtonElement>('[aria-label="撤销删除 资料.pdf"]')!.click()
+    await flush()
+    expect(container.textContent).toContain('请先移除与原文件路径冲突的新增文件')
+    expect(container.querySelector('[aria-label="撤销删除 资料.pdf"]')).not.toBeNull()
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
   it('keeps edit files fixed while saving and closes the edit dialog after success', async () => {
     const request = makeRequest(1, 'pending', '/课程资料', '2026-09-05T08:00:00Z')
     mockApi([request])
@@ -669,6 +685,7 @@ describe('resource upload simplified flow', () => {
     expect(container.querySelector('[aria-label="撤销删除 资料.pdf"]')).toBeNull()
     const formData = vi.mocked(api.put).mock.calls[0]![0].query as unknown as FormData
     expect(formData.get('expected_revision')).toBe('1')
+    expect(formData.get('expected_status')).toBe('pending')
     expect(formData.getAll('relative_paths')).toEqual(['补充.pdf'])
     expect(formData.getAll('remove_file_ids')).toEqual([])
 

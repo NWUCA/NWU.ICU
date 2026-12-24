@@ -7,7 +7,7 @@ import { MethodMap } from '../base'
 const APIPostReplyQuery = z.object({
   review_id: z.number(),
   content: z.string().max(2_000),
-  parent_id: z.number().optional(),
+  parent_id: z.number().int().min(0),
 })
 export type APIPostReply = {
   endpoint: '/api/assessment/reply/'
@@ -15,6 +15,8 @@ export type APIPostReply = {
   query: z.infer<typeof APIPostReplyQuery>
   response: {
     reply_id: number
+    floor_number: number
+    created_time: string
   }
   errors: ErrorFactory<'login' | 'reply'>[]
 }

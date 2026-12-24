@@ -4,16 +4,20 @@ import InBox from './InBox.vue'
 import type { APIUserMessageList } from '@/types/api/messages/inbox'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), error: vi.fn() }))
+const mocks = vi.hoisted(() => ({ get: vi.fn(), error: vi.fn(), unread: vi.fn() }))
+vi.mock('@/lib/useUser', () => ({ useUser: () => ({ fetchUnreadCount: mocks.unread }) }))
 vi.mock('@/lib/requests', () => ({ api: { get: mocks.get } }))
 vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ error: mocks.error }) }))
 vi.mock('@/components/common/UserAvatar.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/components/tinyComponents/Time.vue', () => ({ default: { render: () => null } }))
 vi.mock('./ChatView.vue', () => ({ default: defineComponent({
-  props: ['chatTarget'], emits: ['read', 'close'],
+  props: ['chatTarget', 'syncSummary'], emits: ['read', 'close'],
   setup: (props, { emit }) => () => h('div', { 'data-chat': props.chatTarget.chatter.id }, [
     h('span', props.chatTarget.chatter.nickname),
-    h('button', { 'data-read-a': '', onClick: () => emit('read', 2) }, 'read A'),
+    h('button', { 'data-read-a': '', onClick: () => emit('read', 2, 2) }, 'read A'),
+    h('button', { 'data-send': '', onClick: () => props.syncSummary({
+      ...props.chatTarget, conversation_id: 7, last_message: { id: 14, content: '最新私信', datetime: '2026-09-21T00:00:14Z' },
+    }) }, 'send'),
     h('button', { 'data-close': '', onClick: () => emit('close') }, 'close'),
   ]),
 }) }))
@@ -137,6 +141,38 @@ describe('inbox conversation refresh', () => {
     await flush()
     expect(rows()[0].querySelector('[data-unread-badge]')).toBeNull()
     expect(rows()[1].querySelector('[data-unread-badge]')?.textContent).toBe('3')
+    expect(mocks.unread).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a new summary on return even if a slower list poll finishes afterwards', async () => {
+    await mount()
+    rows()[1].click()
+    await flush()
+    let finish!: (result: ReturnType<typeof list>) => void
+    mocks.get.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await vi.advanceTimersByTimeAsync(15_000)
+    container.querySelector<HTMLButtonElement>('[data-send]')!.click()
+    container.querySelector<HTMLButtonElement>('[data-close]')!.click()
+    await flush()
+    expect(rows()[0].textContent).toContain('最新私信')
+    finish(list())
+    await flush()
+    expect(rows()[0].textContent).toContain('最新私信')
+    expect(rows()[0].textContent).toContain('User 3')
+    expect(rows()).toHaveLength(2)
+  })
+
+  it('keeps the first message to a profile after its temporary row closes', async () => {
+    const router = await mount()
+    mocks.get.mockResolvedValueOnce({ status: 200, content: { id: 5, nickname: 'User 5', avatar: '', uuid: '5', has_avatar: false } })
+    await router.push('/message/inbox?talkTo=5')
+    await flush()
+    container.querySelector<HTMLButtonElement>('[data-send]')!.click()
+    container.querySelector<HTMLButtonElement>('[data-close]')!.click()
+    await flush()
+    expect(rows()[0].textContent).toContain('User 5')
+    expect(rows()[0].textContent).toContain('最新私信')
+    expect(rows()).toHaveLength(3)
   })
 
   it('offers focusable conversation buttons and exposes the selected conversation', async () => {

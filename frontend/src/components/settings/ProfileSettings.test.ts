@@ -139,6 +139,17 @@ afterEach(() => {
 })
 
 describe('ProfileSettings', () => {
+  it.each([[null, ''], ['原简介', ''], ['原简介', '  \n  ']])('saves blank bios as null for %s', async (bio, value) => {
+    mount({ ...profile, bio })
+    await setField('profile-nickname', '更新昵称')
+    await setField('profile-bio', value ?? '')
+    await submit()
+    expect(mocks.post).toHaveBeenCalledExactlyOnceWith({
+      url: '/api/user/profile/', query: { nickname: '更新昵称', bio: null },
+    })
+    expect(mocks.success).toHaveBeenCalledWith('个人资料更新成功')
+  })
+
   it('saves only editable text fields for an account with a legacy short username', async () => {
     mount()
     const username = container.querySelector<HTMLInputElement>('#profile-username')!

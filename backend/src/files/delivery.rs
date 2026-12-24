@@ -135,7 +135,9 @@ fn direct_plan(size: i64) -> (i64, i64) {
 }
 
 async fn sign_direct(app: &App, actor: &Actor, e: &Entry, result: &mut Value) -> Result<()> {
-    limit(app, &client(app, actor)?, -1).await?;
+    // Issuing or renewing a direct URL must not consume relay capacity.
+    let key = client_key(app, actor, "r2-sign")?;
+    limit(app, &key, -1).await?;
     let ttl = 300;
     result["url"] = json!(r2::signed(&format!("blobs/v1/{}", e.hash), ttl)?.as_str());
     result["expires_in"] = json!(ttl);
@@ -241,12 +243,15 @@ pub async fn authorize(
     Ok(ok(result))
 }
 fn client(app: &App, a: &Actor) -> Result<String> {
+    client_key(app, a, "r2-download")
+}
+fn client_key(app: &App, a: &Actor, purpose: &str) -> Result<String> {
     let ip = match a.ip.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V6(addr)) => format!("{:x}", u128::from(addr) >> 64),
         Ok(std::net::IpAddr::V4(addr)) => addr.to_string(),
         Err(_) => "unknown".to_string(),
     };
-    mac(app, "r2-download", &ip)
+    mac(app, purpose, &ip)
 }
 async fn limit(app: &App, client: &str, length: i64) -> Result<()> {
     let now = Utc::now().timestamp();

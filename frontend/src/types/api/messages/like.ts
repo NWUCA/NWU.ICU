@@ -17,6 +17,7 @@ export type APILikeList = {
     count: number
     results: ({
       id: number
+      version: string
       like: { like: number; dislike: number }
       datetime: string
     } & ({

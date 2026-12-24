@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from './requests'
 import { registerCaptchaChallengeHandler } from './captchaChallenge'
+import { setRequestIdentity } from './requestIdentity'
 
 afterEach(() => {
+  setRequestIdentity(0)
   vi.useRealTimers()
   vi.restoreAllMocks()
   registerCaptchaChallengeHandler(undefined)
@@ -10,6 +12,38 @@ afterEach(() => {
 })
 
 describe('bounded requests', () => {
+  it('binds writes to the confirmed profile independently of the current cookie', async () => {
+    setRequestIdentity(7)
+    document.cookie = 'csrftoken=new-session; path=/'
+    const fetchMock = vi.fn().mockResolvedValue({ status: 200, text: async () => '{}' })
+    vi.stubGlobal('fetch', fetchMock)
+    await api.post({ url: '/api/user/profile/', query: { bio: null } })
+    expect(fetchMock.mock.calls[0][1].headers).toMatchObject({
+      'X-CSRFToken': 'new-session', 'X-Expected-User': '7',
+    })
+    setRequestIdentity(0)
+    await api.post({ url: '/api/upload/request/', query: new FormData() })
+    expect(fetchMock.mock.calls[1][1].headers['X-Expected-User']).toBe('0')
+    await api.post({ url: '/api/resources/file/report/', background: true })
+    expect(fetchMock.mock.calls[2][1].headers['X-Expected-User']).toBeUndefined()
+  })
+
+  it('does not replay a challenge after a switch, even if the initial account comes back', async () => {
+    setRequestIdentity(1)
+    document.cookie = 'csrftoken=valid; path=/'
+    const fetchMock = vi.fn().mockResolvedValue({
+      status: 429, text: async () => JSON.stringify({ contents: { captcha_scope: 'review_write' } }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    registerCaptchaChallengeHandler(async () => {
+      setRequestIdentity(2)
+      setRequestIdentity(1)
+      return 'proof'
+    })
+    await expect(api.post({ url: '/api/assessment/review/', query: {} as never }))
+      .rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
   const waitForAbort = (signal: AbortSignal) => new Promise<never>((_resolve, reject) => {
     if (signal.aborted) reject(signal.reason)
     else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
@@ -83,6 +117,16 @@ describe('upload deadlines', () => {
     document.cookie = 'csrftoken=test-token; path=/'
     xhr = makeXHR()
     vi.stubGlobal('XMLHttpRequest', vi.fn(function () { return xhr }))
+  })
+
+  it('cancels an account-bound XHR as soon as the account changes', async () => {
+    setRequestIdentity(1)
+    const pending = submit()
+    expect(xhr.setRequestHeader).toHaveBeenCalledWith('X-Expected-User', '1')
+    setRequestIdentity(2)
+    await expect(pending).rejects.toThrow('上传已取消')
+    expect(xhr.abort).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('allows slow transfers and server processing to each exceed one minute', async () => {

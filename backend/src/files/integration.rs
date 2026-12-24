@@ -239,6 +239,28 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         assert_eq!(stats["reused_tail_bytes"],3);
         assert_eq!(stats["server_bytes"],15);
         assert_eq!(stats["client_relay_bytes"],7);
+        // A direct renewal at the relay limit must leave the last Range
+        // available. Cover both minutes if the clock ticks during this test.
+        let minute = Utc::now().timestamp()/60;
+        let relay = delivery::mac(&app,"r2-download","127.0.0.1")?;
+        let signing = delivery::mac(&app,"r2-sign","127.0.0.1")?;
+        for key in [&relay,&signing] {
+            sqlx::query("INSERT INTO common_r2downloadwindow(minute,client,requests,small_ranges)
+              VALUES ($1,$2,239,0),($1+1,$2,239,0)
+              ON CONFLICT(minute,client) DO UPDATE SET requests=239,small_ranges=0")
+              .bind(minute).bind(key).execute(&app.db).await?;
+        }
+        post(&client,endpoint,renewal.clone(),200).await?;
+        let suffix = || request(url).header("Range","bytes=7-").body(Body::empty());
+        let last=client.clone().oneshot(suffix()?).await?;
+        assert_eq!(last.status(),206);
+        assert_eq!(to_bytes(last.into_body(),8).await?, "h");
+        sqlx::query("UPDATE common_r2downloadwindow SET requests=240")
+            .execute(&app.db).await?;
+        post(&client,endpoint,renewal.clone(),429).await?;
+        assert_eq!(client.clone().oneshot(suffix()?).await?.status(),429);
+        metrics::drain().await;
+        sqlx::query("DELETE FROM common_r2downloadwindow").execute(&app.db).await?;
         sqlx::query("UPDATE common_storageentry SET digest=$1")
             .bind(digest("replaced"))
             .execute(&app.db)
@@ -515,6 +537,28 @@ async fn idempotent_submission_publication_and_management() -> anyhow::Result<()
     let access = format!("{base}access/");
     let legacy = join(&folder, "legacy/README.md");
     std::fs::create_dir_all(storage_root().join(&legacy[1..]))?;
+    let old_file = join(&legacy, "notes.pdf");
+    std::fs::write(storage_root().join(&old_file[1..]), b"notes")?;
+    let legacy_listing = get(&admin, &format!("{base}?path={}", encoded(&legacy))).await?;
+    assert_eq!(legacy_listing["entries"][0]["path"], old_file);
+    call(
+        &guest,
+        request(&format!("/api/resources/browse/?path={}", encoded(&legacy))).body(Body::empty())?,
+        404,
+    )
+    .await?;
+    post(
+        &admin,
+        &format!("{base}operations/"),
+        json!({"action":"mkdir","path":legacy,"name":"new"}),
+        404,
+    )
+    .await?;
+    post(&admin,&format!("{base}action/"),json!({"action":"move","path":old_file,"version":legacy_listing["entries"][0]["version"],"destination":folder}),200).await?;
+    assert_eq!(
+        std::fs::read(storage_root().join(&folder[1..]).join("notes.pdf"))?,
+        b"notes"
+    );
     post(&admin, &access, json!({"path":legacy,"mode":"login"}), 200).await?;
     let acl = get(&admin, &format!("{access}?path={}", encoded(&legacy))).await?;
     assert_eq!(acl["effective"], "login");
@@ -581,6 +625,33 @@ async fn idempotent_submission_publication_and_management() -> anyhow::Result<()
     )
     .await?;
     assert_eq!(std::fs::read(storage_root().join(&path[1..]))?, b"abcdefgh");
+    let legacy_name = join(&folder, "CON.txt");
+    std::fs::write(storage_root().join(&legacy_name[1..]), b"legacy")?;
+    let version = stat(&app.db, &legacy_name).await?.version();
+    post(
+        &admin,
+        &action,
+        json!({"action":"delete","version":version,"path":legacy_name}),
+        200,
+    )
+    .await?;
+    let trash = get(&admin, &format!("{base}trash/")).await?;
+    let deleted = trash["entries"]
+        .as_array()
+        .context("trash")?
+        .iter()
+        .find(|r| r["path"] == legacy_name)
+        .context("legacy file")?;
+    let mut restore = json!({"action":"restore","trash_id":deleted["id"]});
+    post(&admin, &action, restore.clone(), 400).await?;
+    restore["name"] = json!("notes.pdf");
+    post(&admin, &action, restore.clone(), 409).await?;
+    restore["name"] = json!("recovered.txt");
+    post(&admin, &action, restore, 200).await?;
+    assert_eq!(
+        std::fs::read(storage_root().join(&folder[1..]).join("recovered.txt"))?,
+        b"legacy"
+    );
     Ok(())
 }
 #[tokio::test]
@@ -779,6 +850,24 @@ async fn media_deduplication_and_live_reference_cleanup() -> anyhow::Result<()> 
         .oneshot(request(&link).body(Body::empty())?)
         .await?;
     assert_eq!(to_bytes(response.into_body(), 64).await?, inline);
+    let legacy = format!("/api/download/{id1}?name=photo");
+    for method in [Method::HEAD, Method::GET] {
+        let res = r
+            .clone()
+            .oneshot(
+                request(&legacy)
+                    .method(method.clone())
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(res.status(), 200);
+        let body = to_bytes(res.into_body(), 64).await?;
+        if method == Method::GET {
+            assert_eq!(body, inline)
+        } else {
+            assert!(body.is_empty())
+        }
+    }
     call(
         &r,
         request(&format!("/api/download/{id2}/")).body(Body::empty())?,
@@ -802,10 +891,13 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
     let r = router(&app, &admin(&app).await?);
     let target = format!("/{}", random());
     std::fs::create_dir(storage_root().join(&target[1..]))?;
-    let packet = |link: &str, method: Method, f: &str, revision: i32| {
-        let extra = format!(
+    let submit = |link: &str, method: Method, f: &str, revision: i32, status: Option<&str>| {
+        let mut extra = format!(
             "--test-boundary\r\nContent-Disposition: form-data; name=\"expected_revision\"\r\n\r\n{revision}\r\n"
         );
+        if let Some(status) = status {
+            extra.push_str(&format!("--test-boundary\r\nContent-Disposition: form-data; name=\"expected_status\"\r\n\r\n{status}\r\n"));
+        }
         let body = format!("{extra}{}", form(&target, f, Uuid::new_v4(), "abc"));
         request(link)
             .method(method)
@@ -815,6 +907,15 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
             )
             .body(Body::from(body))
     };
+    let packet = |link: &str, method: Method, f: &str, revision: i32| {
+        submit(link, method, f, revision, None)
+    };
+    call(
+        &r,
+        packet("/api/upload/request/", Method::POST, "CON.txt", 1)?,
+        400,
+    )
+    .await?;
     let first = call(
         &r,
         packet("/api/upload/request/", Method::POST, "第一.pdf", 1)?,
@@ -830,6 +931,32 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
     let changed = call(&r, packet(&link, Method::PUT, "第二.pdf", 1)?, 200).await?;
     assert_eq!(changed["upload_request"]["total_size"], 6);
     assert_eq!(changed["upload_request"]["revision"], 2);
+    let review = format!("/api/management/uploads/{}/", first["upload_request"]["id"]);
+    post(
+        &r,
+        &review,
+        json!({"action":"reject","expected_revision":2,"reason":"请补充"}),
+        200,
+    )
+    .await?;
+    let page = get(&r, "/api/management/uploads/?status=pending&page=9999").await?;
+    assert_eq!(page["page"], page["max_page"]);
+    call(&r, packet(&link, Method::PUT, "第三.pdf", 2)?, 409).await?;
+    call(
+        &r,
+        submit(&link, Method::PUT, "第三.pdf", 2, Some("pending"))?,
+        409,
+    )
+    .await?;
+    let fresh = call(
+        &r,
+        submit(&link, Method::PUT, "第三.pdf", 2, Some("rejected"))?,
+        200,
+    )
+    .await?;
+    assert_eq!(fresh["upload_request"]["status"], "pending");
+    assert_eq!(fresh["upload_request"]["revision"], 3);
+    assert_eq!(fresh["upload_request"]["rejection_reason"], "");
     let logical = join(&target, "重庆银行.pdf");
     let query = format!(
         "/api/resources/search/?path={}&q=chongqingyinhang",

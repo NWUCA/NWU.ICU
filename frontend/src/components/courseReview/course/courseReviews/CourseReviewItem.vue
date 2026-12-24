@@ -46,12 +46,14 @@ import ReviewContent from './reviewItem/ReviewContent.vue'
 import ReviewBottom from './reviewItem/ReviewBottom.vue'
 import ReviewReplies from './reviewItem/ReviewReplies.vue'
 
-const { review } = defineProps<{
+const { review, reviewVersion } = defineProps<{
   review: Review
+  reviewVersion?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'reviewDeleted', id: number): void
+  (e: 'reviewConflict'): void
   (e: 'reviewEdit'): void
   (e: 'replyDeleted', reviewId: number, replyId: number): void
 }>()
@@ -93,7 +95,7 @@ const focusReview = () => {
 // Scroll if has hash
 onMounted(async () => {
   const hash = route.hash
-  if (hash && hash.includes(`review-${review.id}`)) {
+  if (hash === `#review-${review.id}`) {
     await nextTick()
     if (courseReviewItem.value) {
       courseReviewItem.value.scrollIntoView({ behavior: 'smooth', block: 'center' })
@@ -112,6 +114,8 @@ const handleEdit = () => {
 
 const handleDeleteReview = async () => {
   if (deleting.value) return
+  const reviewId = review.id
+  const version = reviewVersion
   deleting.value = true
   try {
     if (!(await dialog.confirm({
@@ -120,15 +124,29 @@ const handleDeleteReview = async () => {
       confirmText: '删除评价',
       destructive: true,
     }))) return
+    if (!version) {
+      message.warning('请重新加载评价后再删除。')
+      emit('reviewConflict')
+      return
+    }
     const response = await api.delete({
       url: '/api/assessment/review/',
-      query: { review_id: review.id },
+      query: { review_id: reviewId, version },
     })
+    if (response.status === 409) {
+      if (response.errors?.some(error => error.err_code === 'account_changed')) {
+        message.warning('登录账号已变化，未执行本次删除。')
+        return
+      }
+      message.warning('评价已更改或删除，未执行本次删除。请核对最新评价。')
+      emit('reviewConflict')
+      return
+    }
     if (response.status !== 200) {
       throw new Error(response.errors?.map(error => error.err_msg).filter(Boolean).join('；') || '删除失败')
     }
     message.success('评价已成功删除')
-    emit('reviewDeleted', review.id)
+    emit('reviewDeleted', reviewId)
   } catch (error) {
     console.error('Error deleting review:', error)
     message.error('删除评价失败，请稍后重试\n' + error)

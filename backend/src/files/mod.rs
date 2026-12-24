@@ -79,6 +79,8 @@ pub fn routes() -> Router<App> {
             "/api/upload/",
             post(media::upload).layer(DefaultBodyLimit::max(26 << 20)),
         )
+        // Legacy rich text contains both spellings, sometimes with a query.
+        .route("/api/download/{id}", get(media::download))
         .route("/api/download/{id}/", get(media::download))
         .route("/api/delete/{id}/", delete(media::remove))
         .route("/api/upload/config/", get(upload::config))

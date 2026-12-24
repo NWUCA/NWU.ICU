@@ -1,5 +1,25 @@
 'use strict'
 
+const expectedUser = document.body.dataset.userId
+let checkingAccount = false
+async function checkAccount() {
+  if (document.hidden || checkingAccount) return
+  checkingAccount = true
+  try {
+    const response = await fetch('/api/user/profile/', {
+      credentials: 'same-origin', headers: { 'X-Expected-User': expectedUser },
+      signal: AbortSignal.timeout(15000),
+    })
+    if (response.status === 409 || response.status === 401) location.replace('/admin/')
+  } catch {
+    // Keep edits on transient network failures. Each write checks again.
+  } finally {
+    checkingAccount = false
+  }
+}
+window.addEventListener('focus', checkAccount)
+document.addEventListener('visibilitychange', checkAccount)
+
 document.querySelectorAll('form[data-command]').forEach(form => {
   form.addEventListener('submit', async event => {
     event.preventDefault()
@@ -25,7 +45,10 @@ document.querySelectorAll('form[data-command]').forEach(form => {
       if (!token) throw new Error('请允许本站 Cookie，刷新后重试。')
       const response = await fetch(form.action, {
         method: 'POST', credentials: 'same-origin', mode: 'same-origin', redirect: 'error',
-        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': token },
+        headers: {
+          'Content-Type': 'application/json', 'X-CSRFToken': token,
+          'X-Expected-User': expectedUser,
+        },
         body: JSON.stringify(payload)
       })
       const data = await response.json()

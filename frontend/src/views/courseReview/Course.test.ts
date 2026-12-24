@@ -4,8 +4,8 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import Course from './Course.vue'
 import type { CourseData } from '@/types/courseReview'
 
-const mocks = vi.hoisted(() => ({ get: vi.fn() }))
-vi.mock('@/lib/requests', () => ({ api: { get: mocks.get } }))
+const mocks = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), markPublished: vi.fn(() => true) }))
+vi.mock('@/lib/requests', () => ({ api: { get: mocks.get, put: mocks.put } }))
 vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ error: vi.fn() }) }))
 vi.mock('@/lib/useUser', () => ({ useUser: () => ({
   isLoggedIn: ref(true), userInfo: ref({ id: 2 }),
@@ -17,7 +17,17 @@ vi.mock('@/components/courseReview/course/CourseSkeleton.vue', () => ({ default:
 vi.mock('@/components/courseReview/course/courseReviews/CourseReviewItem.vue', () => ({ default: defineComponent({
   props: ['review'], setup: props => () => h('p', { 'data-review': props.review.id }, props.review.content),
 }) }))
-vi.mock('@/components/courseReview/course/courseReviews/ReviewEditorModal.vue', () => ({ default: { render: () => h('textarea') } }))
+vi.mock('@/components/courseReview/course/courseReviews/ReviewEditorModal.vue', () => ({ default: defineComponent({
+  props: ['initContent', 'conflict'], emits: ['submit', 'reload'],
+  setup(props, { emit, expose }) {
+    expose({ markPublished: mocks.markPublished })
+    return () => h('div', [
+      h('textarea'),
+      h('button', { 'data-submit': '', onClick: () => emit('submit', { ...props.initContent, semester: 9 }) }),
+      props.conflict && h('button', { 'data-reload': '', onClick: () => emit('reload') }),
+    ])
+  },
+}) }))
 vi.mock('@/components/layout/AppPageLayout.vue', () => ({ default: defineComponent({
   props: ['title'], setup: (props, { slots }) => () => h('main', [h('h1', props.title), slots.default?.()]),
 }) }))
@@ -43,6 +53,20 @@ const deferred = () => {
   let resolve!: (result: ReturnType<typeof response>) => void
   const promise = new Promise<ReturnType<typeof response>>(res => { resolve = res })
   return { resolve, promise }
+}
+const editable = (id = 9, version = 'v1') => {
+  const row = response()
+  row.content.request_user_review_id = id
+  row.content.request_user_review = {
+    id, version, content: 'original', semester: 7, anonymous: false,
+    rating: 4, grade: 3, homework: 3, reward: 3, difficulty: 3,
+  }
+  return row
+}
+const openEditor = async () => {
+  const edit = [...container.querySelectorAll('button')].find(button => button.textContent?.trim() === '编辑评价')!
+  edit.click()
+  await flush()
 }
 const flush = async () => {
   await new Promise(resolve => setTimeout(resolve, 0))
@@ -139,6 +163,42 @@ afterEach(() => {
 })
 
 describe('course review query state', () => {
+  it('keeps the original identity and draft on conflict even when the course refreshes in the editor', async () => {
+    mocks.get.mockResolvedValueOnce(editable()).mockResolvedValue(editable(10, 'v2'))
+    const router = await mount()
+    await openEditor()
+    const editor = container.querySelector('textarea')!
+    editor.value = 'unsaved changes'
+    await router.replace({ query: { sort: 'highest' } })
+    await flush()
+    mocks.put.mockResolvedValueOnce({ status: 409 })
+    container.querySelector<HTMLButtonElement>('[data-submit]')!.click()
+    await flush()
+    expect(mocks.put).toHaveBeenCalledWith(expect.objectContaining({
+      query: expect.objectContaining({ review_id: 9, version: 'v1' }),
+    }))
+    expect(container.querySelector('textarea')?.value).toBe('unsaved changes')
+    expect(mocks.markPublished).not.toHaveBeenCalled()
+    container.querySelector<HTMLButtonElement>('[data-reload]')!.click()
+    await flush()
+    expect(container.querySelector('textarea')).toBeNull()
+    expect(mocks.get).toHaveBeenCalledTimes(3)
+  })
+
+  it('removes incompatible filters, resets the page and focuses the saved review in a single reload', async () => {
+    mocks.get.mockResolvedValue(editable())
+    mocks.put.mockResolvedValueOnce({ status: 200, content: { review_id: 9, version: 'v2' } })
+    const router = await mount('/review/course/42?source=directory&sort=newest&page=2&semester=7&rating=5')
+    await openEditor()
+    container.querySelector<HTMLButtonElement>('[data-submit]')!.click()
+    await flush()
+    expect(router.currentRoute.value.query).toEqual({ source: 'directory', sort: 'newest', page: '1' })
+    expect(router.currentRoute.value.hash).toBe('#review-9')
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+    expect(mocks.get.mock.lastCall?.[0].query.focus_review_id).toBe(9)
+    expect(mocks.markPublished).toHaveBeenCalledOnce()
+  })
+
   it('omits unnamed legacy terms from the review filters', async () => {
     const legacy = response()
     legacy.content.reviews.facets.semesters.push({ semester_id: 8, semester__name: '  ', count: 3 })

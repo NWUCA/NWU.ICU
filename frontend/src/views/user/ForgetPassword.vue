@@ -52,12 +52,12 @@
 
 <script setup lang="ts">
 import { siteConfig } from '@/lib/siteConfig'
-import { computed, defineComponent, h, onBeforeUnmount, onMounted, ref, useId } from 'vue'
+import { computed, defineComponent, h, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { z } from 'zod'
 import { CheckCircle2, CircleAlert, KeyRound, LoaderCircle, MailCheck, RefreshCw, TriangleAlert } from 'lucide-vue-next'
 import { api } from '@/lib/requests'
-import { clearActionToken, getActionToken } from '@/lib/actionTokens'
+import { clearActionToken, getActionToken, rememberActionToken } from '@/lib/actionTokens'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { basePasswordSchema } from '@/types/common/userBasicInfo'
 import CaptchaImage from '@/components/common/CaptchaImage.vue'
@@ -105,7 +105,9 @@ const formId = `password-reset-form-${useId()}`
 const primaryButton = 'inline-flex h-10 w-full items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-50'
 const secondaryButton = 'inline-flex h-10 w-full items-center justify-center rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-950 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-50'
 const alertClass = 'grid grid-cols-[1rem_minmax(0,1fr)] items-start gap-3 rounded-lg border border-red-200 bg-white p-4 text-sm text-red-700'
-const token = ref(getActionToken('password-reset', route.query.token))
+const routeToken = () => new URLSearchParams(route.hash.slice(1)).get('token')
+  || (typeof route.query.token === 'string' ? route.query.token : '')
+const token = ref(getActionToken('password-reset', routeToken()))
 const hasToken = computed(() => Boolean(token.value))
 const tokenVerified = ref(false)
 const email = ref('')
@@ -324,6 +326,22 @@ async function resetToRequest() {
   await getCaptcha()
 }
 
+// Opening an email link in the same tab can update only the fragment. The
+// page stays mounted and responses for an earlier form may still be pending.
+watch(routeToken, next => {
+  if (!next || route.name !== 'forgetPassword') return
+  captchaVersion += 1
+  tokenVersion += 1
+  actionVersion += 1
+  isLoading.value = isLoadingCaptcha.value = isVerifyingToken.value = false
+  resetSucceeded.value = linkSent.value = false
+  newPassword.value = confirmPassword.value = captchaValue.value = ''
+  clearErrors()
+  rememberActionToken('password-reset', next)
+  token.value = next
+  void clearTokenFromUrl()
+  void verifyToken()
+})
 onMounted(async () => { if (hasToken.value) await verifyToken(); else await getCaptcha() })
 onBeforeUnmount(() => { captchaVersion += 1; tokenVersion += 1; actionVersion += 1 })
 </script>

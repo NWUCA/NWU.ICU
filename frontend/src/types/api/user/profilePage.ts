@@ -144,7 +144,7 @@ export type APIUserProfile = {
   response: {
     id: number
     username: string
-    bio?: string
+    bio?: string | null
     email: string
     date_joined: string
     nickname: string
@@ -196,7 +196,7 @@ export type APIUserProfileFromId = {
     | {
         id: number
         username: string
-        bio?: string
+        bio?: string | null
         email: string
         date_joined: string
         nickname: string

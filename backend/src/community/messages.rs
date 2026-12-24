@@ -215,8 +215,34 @@ pub(super) async fn read_notices(
         .iter()
         .map(|v| int(v).filter(|&x| x > 0).ok_or_else(|| invalid("ids")))
         .collect::<Result<Vec<_>>>()?;
-    let updated=query("UPDATE common_notification SET read_at=now() WHERE recipient_id=$1 AND read_at IS NULL AND id=ANY($2)")
-        .bind(user).bind(ids).execute(&app.db).await?.rows_affected();
+    let versions = data.get("versions");
+    if let Some(value) = versions {
+        let map = value.as_object().ok_or_else(|| invalid("versions"))?;
+        if map.len() != ids.len()
+            || !ids.iter().all(|id| {
+                map.get(&id.to_string())
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.parse::<i64>().is_ok())
+            })
+        {
+            return Err(invalid("versions"));
+        }
+    }
+    // Compare in the UPDATE so a new vote committed while this request
+    // waits for the row lock cannot be cleared by an older receipt.
+    // Legacy clients only know the ID, safe until the first aggregation.
+    let updated = query(
+        "UPDATE common_notification SET read_at=now()
+        WHERE recipient_id=$1 AND read_at IS NULL AND id=ANY($2)
+        AND CASE WHEN $3::jsonb IS NULL THEN kind<>'like' OR created_at=updated_at
+        ELSE ($3->>id::text)=(extract(epoch FROM updated_at)*1000000)::bigint::text END",
+    )
+    .bind(user)
+    .bind(ids)
+    .bind(versions)
+    .execute(&app.db)
+    .await?
+    .rows_affected();
     Ok(ok(json!({"updated":updated})))
 }
 
@@ -253,6 +279,7 @@ pub(super) async fn notices(
              THEN (n.payload#>>'{guestbook,root_id}')::bigint END
              LEFT JOIN common_bulletin b ON n.payload->>'source'='bulletin' AND b.id=CASE WHEN pg_input_is_valid(n.payload#>>'{bulletin,id}','integer')
              THEN (n.payload#>>'{bulletin,id}')::integer END"),
+        "like"=>(",(extract(epoch FROM n.updated_at)*1000000)::bigint::text AS version".to_owned(),""),
         _=>(String::new(),"")
     };
     let stmt=as_json(&format!("SELECT n.id,n.payload,n.updated_at::timestamp {extra} FROM
@@ -277,6 +304,9 @@ fn hydrate(app: &App, kind: &str, mut row: Value) -> Value {
         item = json!({})
     }
     item["id"] = extract(&mut row, "id");
+    if kind == "like" {
+        item["version"] = extract(&mut row, "version");
+    }
     if item.get("datetime").is_none() {
         item["datetime"] = extract(&mut row, "updated_at")
     }

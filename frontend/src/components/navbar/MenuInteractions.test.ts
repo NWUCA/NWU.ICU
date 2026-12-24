@@ -116,6 +116,18 @@ describe.each([
     }
   })
 
+  it('does not clear the new local session after a stale logout was rejected', async () => {
+    await mount(component)
+    vi.mocked(api.post).mockResolvedValueOnce({ status: 409 } as never)
+    trigger().click()
+    await flush()
+    const button = [...container.querySelectorAll<HTMLButtonElement>('button')]
+      .find(item => item.textContent?.trim() === '退出登录')!
+    button.click()
+    await flush()
+    expect(logout).not.toHaveBeenCalled()
+  })
+
   it('retains successful logout events and closes the menu', async () => {
     await mount(component)
     trigger().click()

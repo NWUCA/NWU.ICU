@@ -57,14 +57,14 @@ pub(super) async fn notice(
 ) -> Result<()> {
     query("INSERT INTO common_notification(dedupe_key,kind,recipient_id,actor_id,payload,created_at,updated_at)
         VALUES($1,$2,$3,$4,$5,now(),now()) ON CONFLICT(dedupe_key) DO UPDATE SET payload=excluded.payload,
-        actor_id=excluded.actor_id,updated_at=now(),read_at=NULL")
+        actor_id=excluded.actor_id,updated_at=greatest(clock_timestamp(),common_notification.updated_at+interval '1 microsecond'),read_at=NULL")
         .bind(key).bind(kind).bind(recipient).bind(actor).bind(payload).execute(conn).await?;
     Ok(())
 }
 pub(super) async fn redact(conn: &mut PgConnection, owner: i32, id: i32, kind: &str) -> Result<()> {
     query(r#"UPDATE common_notification SET payload=CASE WHEN payload ? 'raw_post'
         THEN jsonb_set(payload,'{raw_post,content}','"内容已被删除"')
-        ELSE jsonb_set(payload,'{raw_info,raw_post,content}','"内容已被删除"') END,updated_at=now()
+        ELSE jsonb_set(payload,'{raw_info,raw_post,content}','"内容已被删除"') END
         WHERE recipient_id=$1 AND kind IN ('reply','like') AND
         coalesce(payload->'raw_post',payload#>'{raw_info,raw_post}') @> jsonb_build_object('classify',$3::text,'id',$2::int)"#)
         .bind(owner).bind(id).bind(kind).execute(conn).await?;
@@ -93,6 +93,15 @@ pub(super) async fn reply(
     .bind(content)
     .fetch_one(&mut *tx)
     .await?;
+    // The review lock serializes inserts. Deleted placeholders keep their
+    // floors, just as in the paginated and targeted reply queries.
+    let floor: i64 = query_scalar(
+        "SELECT count(*) FROM course_assessment_reviewreply WHERE review_id=$1 AND id<=$2",
+    )
+    .bind(review)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
     if target.owner != user {
         let mut person: Value =
             query_scalar(&format!("SELECT {AUTHOR} FROM user_user u WHERE u.id=$1"))
@@ -117,7 +126,10 @@ pub(super) async fn reply(
         &format!("/review/course/{}", target.course_id),
     )
     .await;
-    Ok(created(json!({"reply_id":id}), "成功创建课程评价回复"))
+    Ok(created(
+        json!({"reply_id":id,"floor_number":floor,"created_time":time}),
+        "成功创建课程评价回复",
+    ))
 }
 pub(super) async fn delete(
     State(app): State<App>,

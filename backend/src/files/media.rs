@@ -12,7 +12,7 @@ fn refs(content: &str, img: bool) -> HashSet<Uuid> {
     static RE: std::sync::LazyLock<[regex::Regex; 2]> = std::sync::LazyLock::new(|| {
         [
             r#"(?i)/api/download/([a-f0-9-]{36})(?:[/?#\s"'<>)\]]|$)"#,
-            r#"(?i)<img\s[^>]*\bsrc=["']/api/download/([a-f0-9-]{36})/["']"#,
+            r#"(?i)<img\s[^>]*\bsrc=["']/api/download/([a-f0-9-]{36})/?(?:[?#][^"']*)?["']"#,
         ]
         .map(|pattern| regex::Regex::new(pattern).expect("valid file reference regex"))
     });
@@ -424,6 +424,10 @@ mod tests {
         let id = Uuid::new_v4();
         let html = format!(r#"<img src="/api/download/{id}/"> /api/download/{id}0"#);
         assert_eq!(refs(&html, true), HashSet::from([id]));
+        for suffix in ["", "?name=photo", "/?name=photo"] {
+            let html = format!(r#"<img src="/api/download/{id}{suffix}">"#);
+            assert_eq!(refs(&html, true), HashSet::from([id]));
+        }
         assert!(refs(&format!("/api/download/{id}0"), false).is_empty());
     }
 }

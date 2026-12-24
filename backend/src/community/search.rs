@@ -55,17 +55,18 @@ pub(super) async fn catalog(
             format!(
                 r#"c.id,c.name,c.classification,{TEACHERS} teacher,array_to_string({TERMS},' ') semester,
             {SCHOOL} school,json_build_object('average_rating',coalesce(c.average_rating,0),'normalized_rating',coalesce(c.normalized_rating,0)) rating,
-            json_build_object('like',c.like_count,'dislike',c.dislike_count) AS "like",c.review_count,c.last_review_time::timestamp latest_review_time"#
+            json_build_object('like',c.like_count,'dislike',c.dislike_count) AS "like",c.review_count,
+            (SELECT max(modify_time)::timestamp FROM course_assessment_review WHERE course_id=c.id AND NOT is_deleted) latest_review_time"#
             ),
             "JOIN course_assessment_school s ON s.id=c.school_id",
         ),
         "review" => (
             "review",
             "v",
-            "content",
+            "visible_text",
             "NOT v.is_deleted AND ",
             format!(
-                r#"v.id,v.content,v.rating,v.modify_time::timestamp,{},
+                r#"v.id,v.content,v.visible_text,v.rating,v.modify_time::timestamp,{},
             json_build_object('id',c.id,'name',{NAME}) course,{TERM} semester,json_build_object('like',v.like_count,'dislike',v.dislike_count) AS "like""#,
                 timeline::identity()
             ),
@@ -121,11 +122,6 @@ pub(super) async fn catalog(
                 .fetch(&mut *tx);
             let needle = keyword.to_ascii_lowercase();
             while let Some((id, text)) = rows.try_next().await? {
-                let text = if kind == "review" {
-                    html::search_text(&text)
-                } else {
-                    text
-                };
                 if mixed_match(&text, &needle) {
                     ids.push(id);
                 }
@@ -145,8 +141,9 @@ pub(super) async fn catalog(
     for (_, mut row) in rows {
         if kind == "review" {
             row["created_by"] = timeline::review_author(&app, &mut row, None);
-            let plain = html::search_text(row["content"].as_str().unwrap_or_default());
-            row["content_highlight_ranges"] = json!(highlighter.ranges(&plain));
+            let plain = extract(&mut row, "visible_text");
+            row["content_highlight_ranges"] =
+                json!(highlighter.ranges(plain.as_str().unwrap_or_default()));
         } else {
             if kind == "course" {
                 catalog::label(&mut row)
@@ -173,11 +170,6 @@ pub async fn reindex(pool: &PgPool) -> Result<()> {
         let batch = format!(
             "SELECT id,{field} FROM course_assessment_{table} WHERE id>$1 ORDER BY id LIMIT 128 FOR UPDATE"
         );
-        let update = format!(
-            "UPDATE course_assessment_{table} d SET pinyin=src.py,
-            search_vector=setweight(to_tsvector(d.{field}),'A')||setweight(to_tsvector(src.py),'B')
-            FROM unnest($1::int[],$2::text[]) AS src(id,py) WHERE d.id=src.id"
-        );
         loop {
             let mut tx = pool.begin().await?;
             let rows: Vec<(i32, String)> = query_as(&batch).bind(last).fetch_all(&mut *tx).await?;
@@ -186,17 +178,79 @@ pub async fn reindex(pool: &PgPool) -> Result<()> {
                 break;
             };
             last = *id;
-            let (ids, keys): (Vec<_>, Vec<_>) =
-                rows.into_iter().map(|(id, s)| (id, pinyin(&s))).unzip();
-            query(&update)
-                .bind(ids)
-                .bind(keys)
-                .execute(&mut *tx)
-                .await?;
+            index_batch(&mut tx, table, rows, false).await?;
             tx.commit().await?;
         }
     }
     Ok(())
+}
+
+async fn index_batch(
+    db: &mut PgConnection,
+    table: &str,
+    rows: Vec<(i32, String)>,
+    preserve_original: bool,
+) -> Result<()> {
+    let (ids, texts): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .map(|(id, raw)| {
+            let text = if table == "review" {
+                html::search_text(&raw)
+            } else {
+                raw
+            };
+            (id, text)
+        })
+        .unzip();
+    if preserve_original {
+        // Django adoption checks every original column before running reindex.
+        query(
+            "UPDATE course_assessment_review d SET visible_text=src.body,search_indexed_at=d.modify_time
+            FROM unnest($1::int[],$2::text[]) AS src(id,body) WHERE d.id=src.id",
+        )
+        .bind(ids)
+        .bind(texts)
+        .execute(db)
+        .await?;
+        return Ok(());
+    }
+    let plain = if table == "review" {
+        "visible_text=src.body,search_indexed_at=d.modify_time,"
+    } else {
+        ""
+    };
+    let keys: Vec<_> = texts.iter().map(|s| pinyin(s)).collect();
+    query(&format!(
+        "UPDATE course_assessment_{table} d SET {plain}pinyin=src.py,
+            search_vector=setweight(to_tsvector(src.body),'A')||setweight(to_tsvector(src.py),'B')
+            FROM unnest($1::int[],$2::text[],$3::text[]) AS src(id,body,py) WHERE d.id=src.id"
+    ))
+    .bind(ids)
+    .bind(texts)
+    .bind(keys)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+// Runs in the DDL transaction. Bound memory even on large imported catalogues.
+pub(crate) async fn backfill_reviews(db: &mut PgConnection, adopting: bool) -> Result<()> {
+    let mut last = i32::MIN;
+    loop {
+        let rows = query_as::<_, (i32, String)>(
+            "SELECT id,content FROM course_assessment_review WHERE id>$1
+            AND (visible_text IS NULL OR search_indexed_at IS DISTINCT FROM modify_time)
+            ORDER BY id LIMIT 128",
+        )
+        .bind(last)
+        .fetch_all(&mut *db)
+        .await?;
+        let Some((id, _)) = rows.last() else {
+            return Ok(());
+        };
+        last = *id;
+        index_batch(db, "review", rows, adopting).await?;
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -2,6 +2,7 @@ import type { ReviewDataBase } from '@/types/courseReview'
 
 export type CourseReviewDraft = Omit<ReviewDataBase, 'course' | 'semester'> & {
   semester: number | null
+  baseVersion?: string
   updatedAt: string
 }
 
@@ -41,18 +42,27 @@ export const loadCourseReviewDraft = (userId: number, courseId: number, reviewId
   }
 }
 
-export const saveCourseReviewDraft = (userId: number, courseId: number, reviewId: number | null, draft: CourseReviewDraft) => {
+export const saveCourseReviewDraft = (
+  userId: number, courseId: number, reviewId: number | null, draft: CourseReviewDraft,
+  expected: CourseReviewDraft | null = null,
+) => {
   try {
-    localStorage.setItem(reviewKey(userId, courseId, reviewId), JSON.stringify(draft))
+    const key = reviewKey(userId, courseId, reviewId)
+    if (localStorage.getItem(key) !== (expected ? JSON.stringify(expected) : null)) return false
+    localStorage.setItem(key, JSON.stringify(draft))
     return true
   } catch {
     return false
   }
 }
 
-export const clearCourseReviewDraft = (userId: number, courseId: number, reviewId: number | null) => {
+export const clearCourseReviewDraft = (
+  userId: number, courseId: number, reviewId: number | null, expected: CourseReviewDraft,
+) => {
   try {
-    localStorage.removeItem(reviewKey(userId, courseId, reviewId))
+    const key = reviewKey(userId, courseId, reviewId)
+    // Another tab may have updated the same draft while this editor was open.
+    if (localStorage.getItem(key) === JSON.stringify(expected)) localStorage.removeItem(key)
     return true
   } catch {
     return false

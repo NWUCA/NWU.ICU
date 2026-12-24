@@ -137,6 +137,10 @@
         </main>
 
         <footer class="shrink-0 border-t border-zinc-200 bg-white p-4 sm:px-6 sm:py-4">
+          <div v-if="conflict || staleDraft" role="alert" class="mb-2 text-sm text-amber-900">
+            评价已更改或删除，旧稿无法直接发布。可先复制需要保留的内容。
+            <button type="button" class="font-medium underline" @click="reloadReview">重新加载评价</button>
+          </div>
           <p class="mb-2 text-xs" :class="saveState === 'failed' ? 'text-red-600' : 'text-zinc-500'" role="status">
             {{ saveState === 'failed' ? '草稿保存失败，请复制内容后再离开。' : saveState === 'saved' ? '草稿已自动保存在当前浏览器。' : saveState === 'pending' ? '正在保存草稿…' : '草稿会自动保存在当前浏览器。' }}
           </p>
@@ -169,7 +173,7 @@
               <button
                 class="inline-flex min-h-10 shrink-0 items-center justify-center rounded-md bg-zinc-950 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-zinc-300 sm:px-5"
                 type="button"
-                :disabled="submitting || loading || (step === 1 ? !isContentValid : !isFormValid)"
+                :disabled="submitting || loading || (step === 1 ? !isContentValid : conflict || staleDraft || !isFormValid)"
                 @click="step === 1 ? (step = 2) : submitReview()"
               >
                 <LoaderCircle v-if="submitting" class="mr-2 h-4 w-4 animate-spin" />
@@ -205,11 +209,14 @@ const props = defineProps<{
   initContent: ReviewDataBase | null
   userId: number
   reviewId: number | null
+  reviewVersion?: string
+  conflict?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: boolean): void
   (e: 'submit', content: ReviewDataBase): void
+  (e: 'reload'): void
 }>()
 
 const step = ref<1 | 2>(1)
@@ -237,10 +244,13 @@ const {
   grade,
   reward,
   saveState,
+  staleDraft,
+  isDirty,
+  initializeSemester,
   persist,
   clear,
   markPublished,
-} = useCourseReviewDraft(props.userId, props.courseData.id, props.reviewId, initialDraft)
+} = useCourseReviewDraft(props.userId, props.courseData.id, props.reviewId, initialDraft, props.reviewVersion)
 const clearConfirmation = ref(false)
 const semesterData = ref<APISemesterList['response'] | null>(null)
 
@@ -270,11 +280,10 @@ const semesterOptions = computed(() => {
 })
 
 watch(semesterOptions, (options) => {
-  if (selectedSemester.value !== null) {
-    selectedSemester.value = options.find((option) => option.value === selectedSemester.value)?.value ?? null
-  } else if (!props.initContent) {
-    selectedSemester.value = options[0]?.value ?? null
-  }
+  initializeSemester(term => {
+    if (term === null && !props.initContent) return options[0]?.value ?? null
+    return options.find(option => option.value === term)?.value ?? null
+  })
 })
 
 const isContentValid = computed(() => {
@@ -288,13 +297,14 @@ const semesterListRequest = api.get({ url: '/api/assessment/semester/' })
 const loading = ref(true)
 
 onMounted(async () => {
+  document.body.style.overflow = 'hidden'
   const response = await semesterListRequest
   semesterData.value = response.content
   loading.value = false
-  document.body.style.overflow = 'hidden'
 })
 
 const submitReview = () => {
+  if (props.conflict || staleDraft.value || props.submitting) return
   emit('submit', {
     course: props.courseData.id,
     content: content.value,
@@ -309,7 +319,7 @@ const submitReview = () => {
 }
 
 const closeModal = async () => {
-  if (confirmingClose.value) return
+  if (confirmingClose.value || props.submitting) return
   confirmingClose.value = true
   try {
     const saved = persist()
@@ -327,23 +337,25 @@ const closeModal = async () => {
   }
 }
 
-const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-  persist()
-  if (isContentValid.value) event.preventDefault()
+const reloadReview = async () => {
+  if (!await dialog.confirm({
+    title: '重新加载评价',
+    description: '将放弃当前草稿并重新加载课程。需要保留的文字请先复制。',
+    confirmText: '放弃草稿并重载',
+    cancelText: '保留草稿',
+    destructive: true,
+  })) return
+  markPublished()
+  emit('reload')
 }
 
-const isDirty = computed(() => content.value !== initialDraft.content
-  || isAnonymous.value !== initialDraft.anonymous
-  || rating.value !== initialDraft.rating
-  || selectedSemester.value !== initialDraft.semester
-  || difficulty.value !== initialDraft.difficulty
-  || homework.value !== initialDraft.homework
-  || grade.value !== initialDraft.grade
-  || reward.value !== initialDraft.reward)
+const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+  persist()
+  if (isContentValid.value && isDirty.value) event.preventDefault()
+}
 
 const clearDraft = () => {
   clear()
-  if (!props.initContent) selectedSemester.value = semesterOptions.value[0]?.value ?? null
   step.value = 1
   clearConfirmation.value = false
 }

@@ -91,7 +91,7 @@ dc run --rm --no-deps --pull never -T web /nwuicu site-config >/dev/null
 dc run --rm --no-deps --pull never -T web /nwuicu migrate --plan
 ```
 
-`site-config` 验证站点配置。`migrate --plan` 只读检查数据库和版本，已有库预期显示 `adopt business tables` 或 `[X] 001`。现网站点若显示 `initialize database`，立即停止，复核实际数据库与卷。确认迁移可在线执行、旧版本兼容且备份空间充足后继续。即使只更新前端或配置也要执行本次备份。
+`site-config` 验证站点配置。`migrate --plan` 只读检查数据库和版本，已有库预期显示 `adopt business tables` 或 `[X] 001`。现网站点若显示 `initialize database`，立即停止，复核实际数据库与卷。出现 `[ ] review search` 时转入[评价搜索升级](rust-migration.md#评价搜索升级)的停写流程。确认迁移可在线执行、旧版本兼容且备份空间充足后继续。即使只更新前端或配置也要执行本次备份。
 
 ```bash
 release_begin backup

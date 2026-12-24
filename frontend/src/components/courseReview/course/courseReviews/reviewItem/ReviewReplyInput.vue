@@ -59,6 +59,7 @@
 import { onMounted, ref, useTemplateRef } from 'vue'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { Review } from '@/types/courseReview'
+import type { APIPostReply } from '@/types/api/courseReview/reply'
 import { api } from '@/lib/requests'
 import { useCourseReviewReplyDraft } from '@/lib/useCourseReviewReplyDraft'
 
@@ -72,7 +73,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'replySubmitted', content: string, parent: number, replyId: number): void
+  (e: 'replySubmitted', content: string, parent: number, reply: APIPostReply['response']): void
   (e: 'close'): void
 }>()
 
@@ -104,9 +105,9 @@ const submitReply = async () => {
       if (!markPublished()) message.warning('已回复，但浏览器未能清除旧草稿。再次打开时请核对内容。')
       emit(
         'replySubmitted',
-        submittedContent,
+        submittedContent.trim(),
         props.replyTo,
-        data.contents.reply_id
+        data.contents
       )
       message.success('回复已成功发表')
     } else {

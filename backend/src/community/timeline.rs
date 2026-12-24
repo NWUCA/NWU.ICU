@@ -203,7 +203,7 @@ pub(super) async fn course(
         json_build_object('like',c.like_count,'dislike',c.dislike_count,'user_option',coalesce(
             (SELECT l."like" FROM course_assessment_courselike l WHERE l.course_id=c.id AND l.created_by_id=$2),0)) AS "like",
         (SELECT count(*) FROM course_assessment_review v WHERE v.course_id=c.id AND NOT v.is_deleted) total_review_count,
-        (SELECT json_build_object('id',v.id,'content',v.content,'rating',v.rating,'anonymous',v.anonymous,
+        (SELECT json_build_object('id',v.id,'version',{},'content',v.content,'rating',v.rating,'anonymous',v.anonymous,
             'difficulty',v.difficulty,'grade',v.grade,'homework',v.homework,'reward',v.reward,'semester',v.semester_id)
             FROM course_assessment_review v WHERE v.course_id=c.id AND NOT v.is_deleted AND v.created_by_id=$2) request_user_review,
         coalesce((SELECT json_agg(json_build_object('id',t.id,'avatar_uuid',t.avatar_uuid,'name',t.name,'school',{SCHOOL},
@@ -212,7 +212,8 @@ pub(super) async fn course(
             WHERE other.teacher_id=t.id AND c.id<>$1),'[]'::json)) ORDER BY t.school_id,t.id)
             FROM course_assessment_course_teachers ct JOIN course_assessment_teacher t ON t.id=ct.teacher_id
             LEFT JOIN course_assessment_school s ON s.id=t.school_id WHERE ct.course_id=$1),'[]'::json) teachers
-        FROM course_assessment_course c JOIN course_assessment_school s ON s.id=c.school_id WHERE c.id=$1"#
+        FROM course_assessment_course c JOIN course_assessment_school s ON s.id=c.school_id WHERE c.id=$1"#,
+        reviews::VERSION
     ));
     // Read detail, facets and discussion from one consistent snapshot.
     let mut tx = app.db.begin().await?;
@@ -326,6 +327,11 @@ async fn discussion(
     let mut by_id = HashMap::new();
     for (index, row) in rows.iter_mut().enumerate() {
         by_id.insert(id(row, "id", false)?, index);
+        // Only the review selected by the ranked query should request an
+        // off-page reply. Never hint at a reply outside this filtered course.
+        if focus.is_none() && rank == Some(p.offset() + index as i64 + 1) {
+            row["focus_reply_id"] = json!(reply);
+        }
         row["author"] = review_author(app, row, Some(user));
         row["reply"] = json!([]);
         row["reply_count"] = json!(0);

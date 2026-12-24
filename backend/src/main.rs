@@ -83,7 +83,10 @@ async fn main() -> Result<()> {
         ),
         "storage" => storage::run(&app, flags).await?,
         "index" => files::reindex(&app).await?,
-        "reindex" => community::reindex(&app.db).await?,
+        "reindex" => {
+            db::migrate(&app, &["--check".into()]).await?;
+            community::reindex(&app.db).await?;
+        }
         "crawl-course-list" => nwuicu::import::run(&app, flags).await?,
         "recalculate" => {
             ensure!(flags.is_empty(), "unexpected recalculate options");

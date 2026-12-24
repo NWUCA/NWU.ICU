@@ -102,14 +102,13 @@ const handleLogout = async () => {
     const { status } = await api.post({ url: '/api/user/logout/' })
     if (status !== 200) {
       emit('showMessage', '退出登录失败，请稍后再试', 'error')
-      emit('logout')
+      if (status === 401) emit('logout')
       return
     }
     emit('logout')
     emit('showMessage', '成功退出登录，欢迎你下次再来', 'success')
   } catch {
     emit('showMessage', '退出登录失败，请稍后再试', 'error')
-    emit('logout')
   } finally {
     loggingOut.value = false
     closeMenu()

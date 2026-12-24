@@ -141,6 +141,8 @@ dc run --rm --no-deps --pull never -T web /nwuicu site-config >/dev/null
 dc run --rm --no-deps --pull never -T web /nwuicu migrate --plan
 ```
 
+出现 `[ ] review search` 时，请按[评价搜索升级](rust-migration.md#评价搜索升级)安排停写窗口，避免旧版并发写入未更新检索数据的评价。
+
 先记录待执行的迁移及第 12 节的回滚方案。只有已确认新结构、数据语义与旧版 web、全部
 后台进程兼容的迁移，才可走日常在线更新；不能仅凭“没有删除字段”判断安全。未知兼容性、
 长时间锁表或数据重写的迁移走维护窗口。普通在线备份不需要停止或重启 PostgreSQL。
@@ -214,7 +216,7 @@ bash deploy/prepare-site-bootstrap && source ../site-bootstrap.env || exit 1
 release_done static
 ```
 
-`/nwuicu init` 用于空库首次安装。已有业务库只执行 `migrate`，保留原数据与主键，导入授权并建立独立会话、限流和任务辅助表。生产 web 不启用 `AUTO_INIT`。定时任务只补齐缺失学期，保留历史 ID 和名称。
+`/nwuicu init` 用于空库首次安装。已有业务库使用 `migrate`，保留原数据与主键，导入授权并建立独立会话、限流和任务辅助表。从 Django 首次接管时，切换前还须按[历史库切换和验证](rust-migration.md)核对原列、运行 `reindex` 和 `recount-reviews`。生产 web 不启用 `AUTO_INIT`。定时任务只补齐缺失学期，保留历史 ID 和名称。
 
 首次启用资料下载网关，请按[首次切换步骤](#首次启用资料下载网关)准备入口并切换核心服务。入口已配置的日常发布使用以下命令。
 

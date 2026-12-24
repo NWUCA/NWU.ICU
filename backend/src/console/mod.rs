@@ -163,7 +163,7 @@ async fn page(
     let access = Access::load(&mut db, &actor).await?;
     let nav: Vec<_> = SECTIONS.iter().filter(|s| access.allowed(s)).collect();
     if nav.is_empty() && uri.path() == "/admin/" {
-        return render(context! {nav=>nav});
+        return render(context! {nav=>nav,user=>actor.user});
     }
     let (s, id) = section(uri.path(), &access)?;
     let Some(id) = id else {
@@ -176,7 +176,7 @@ async fn page(
             )
             .await?;
         drop(db);
-        return render(context! {nav=>nav,s=>s,list=>list});
+        return render(context! {nav=>nav,s=>s,list=>list,user=>actor.user});
     };
     let item = s.record(&mut db, &access, id, false).await?;
     let options: Vec<(i32, String)> = match s.table {

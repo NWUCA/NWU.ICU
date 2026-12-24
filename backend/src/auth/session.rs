@@ -105,6 +105,50 @@ fn csrf(headers: &HeaderMap, secure: bool) -> bool {
             })
 }
 
+// CSRF cookies are shared between tabs and rotate on login. A stale tab can
+// therefore carry a perfectly valid cookie pair for a different account.
+// This header is only a precondition. The session remains the authority.
+fn account_write(path: &str) -> bool {
+    [
+        "/admin/",
+        "/api/management/",
+        "/api/upload/",
+        "/api/delete/",
+        "/api/assessment/",
+        "/api/message/",
+        "/api/guestbook/",
+        "/api/announcements/",
+        "/api/user/bind-college-email/",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
+        || matches!(
+            path,
+            "/api/user/profile/"
+                | "/api/user/private/"
+                | "/api/user/reset-login/"
+                | "/api/user/logout/"
+        )
+}
+
+fn check_expected_user(headers: &HeaderMap, user: i32, writing: bool) -> Result<()> {
+    let key = "x-expected-user";
+    // Older non-browser API clients have no page to bind. Browsers sending
+    // Fetch Metadata must upgrade stale pages before making further changes.
+    let required = writing && headers.contains_key("sec-fetch-mode");
+    if (required || headers.contains_key(key))
+        && one(headers, key) != Some(user.to_string().as_str())
+    {
+        return Err(ApiError::new(
+            409,
+            "auth",
+            "account_changed",
+            "登录账号已变化，请刷新页面后重试",
+        ));
+    }
+    Ok(())
+}
+
 fn sign(key: &[u8], data: &str) -> Option<String> {
     let mut h = Hmac::<Sha256>::new_from_slice(key).ok()?;
     h.update(data.as_bytes());
@@ -204,6 +248,11 @@ async fn handle(app: App, mut req: Request, next: Next) -> Result {
         }
         // A slow response from a previous session must never delete a new cookie.
     }
+    check_expected_user(
+        headers,
+        actor.user,
+        !req.method().is_safe() && account_write(req.uri().path()),
+    )?;
     let private = req.uri().path().starts_with("/api/user/")
         || req.uri().path().starts_with("/api/management/")
         || req.uri().path().starts_with("/api/captcha/");
@@ -238,6 +287,31 @@ pub async fn middleware(State(app): State<App>, req: Request, next: Next) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_writes_require_exactly_one_matching_account() {
+        assert!(account_write("/api/user/profile/"));
+        assert!(account_write("/api/upload/request/"));
+        assert!(account_write("/admin/logout/"));
+        assert!(!account_write("/api/captcha/"));
+        assert!(!account_write("/api/resources/file/authorize/"));
+        assert!(!account_write("/api/resources/file/transfer/"));
+        assert!(!account_write("/api/resources/file/report/"));
+        let mut headers = HeaderMap::new();
+        assert!(check_expected_user(&headers, 2, true).is_ok());
+        headers.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+        assert!(check_expected_user(&headers, 2, false).is_ok());
+        assert!(check_expected_user(&headers, 2, true).is_err());
+        headers.insert("x-expected-user", HeaderValue::from_static("0"));
+        assert!(check_expected_user(&headers, 0, true).is_ok());
+        assert!(check_expected_user(&headers, 2, true).is_err());
+        headers.insert("x-expected-user", HeaderValue::from_static("2"));
+        assert!(check_expected_user(&headers, 2, true).is_ok());
+        assert!(check_expected_user(&headers, 1, true).is_err());
+        assert!(check_expected_user(&headers, 0, true).is_err());
+        headers.append("x-expected-user", HeaderValue::from_static("2"));
+        assert!(check_expected_user(&headers, 2, true).is_err());
+    }
 
     #[test]
     fn preserves_authenticated_guest_ownership() {

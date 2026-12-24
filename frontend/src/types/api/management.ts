@@ -32,7 +32,7 @@ export type APIManagementResourceUpload = {
   response: { uploaded: number }
   errors: ManagementErrors
 }
-export type ResourceFileAction = { action: 'move' | 'delete' | 'rename'; path: string; version: string; destination?: string; name?: string } | { action: 'restore'; trash_id: string }
+export type ResourceFileAction = { action: 'move' | 'delete' | 'rename'; path: string; version: string; destination?: string; name?: string } | { action: 'restore'; trash_id: string; name?: string }
 export type APIManagementResourceAction = {
   endpoint: '/api/management/resources/action/'
   method: MethodMap.POST

@@ -7,8 +7,13 @@ fn file_error(status: u16, msg: &str) -> ApiError {
 fn conflict() -> ApiError {
     file_error(409, "文件已被修改或命名冲突，请刷新列表后重试。")
 }
-fn filename(n: &str) -> Result<()> {
-    let base = n.split('.').next().unwrap_or("").to_ascii_uppercase();
+pub(super) fn filename(n: &str) -> Result<()> {
+    let base = n
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
     let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (base.len() == 4
             && (base.starts_with("COM") || base.starts_with("LPT"))
@@ -49,6 +54,9 @@ async fn audit(
 }
 async fn children(db: &PgPool, p: &str) -> Result<Vec<Entry>> {
     check_path(p, false)?;
+    list_directory(db, p).await
+}
+async fn list_directory(db: &PgPool, p: &str) -> Result<Vec<Entry>> {
     if !stat(db, p).await?.dir {
         return Err(file_error(400, "请选择文件夹。"));
     }
@@ -73,7 +81,9 @@ pub async fn directory(
 ) -> Result {
     auth::require_admin(&app, &a, MANAGE).await?;
     let dir = param(&q, "path", "/");
-    let mut items = children(&app.db, dir).await?;
+    // Legacy README.md directories may be inspected and emptied, never used as destinations.
+    check_path(dir, true)?;
+    let mut items = list_directory(&app.db, dir).await?;
     items.retain(|e| check_path(&e.path, true).is_ok());
     items.sort_by_cached_key(|e| (!e.dir, fold(&e.path)));
     let entries: Vec<_> = items
@@ -338,7 +348,11 @@ pub async fn change(
                 .map_err(|_| invalid("trash_id"))?;
             let original = manifest(&app.db, id).await?;
             let path = text(&original["path"]);
-            let dst = destination(&app.db, parent(path), name(path)).await?;
+            let restored_name = match data.get("name") {
+                Some(n) => n.as_str().ok_or_else(|| invalid("name"))?,
+                None => name(path),
+            };
+            let dst = destination(&app.db, parent(path), restored_name).await?;
             let key = join(TRASH, &id.to_string());
             let e = stat(&app.db, &format!("{key}.data")).await?;
             changes.move_entry(&mut tx, &app, &e, &dst).await?;

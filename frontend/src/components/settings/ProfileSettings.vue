@@ -122,6 +122,7 @@ import type { MessageReactive } from '@/lib/useShadcnToast'
 import { Camera, CircleAlert, LoaderCircle } from 'lucide-vue-next'
 import { APIUpdateProfileBody, type APIUserProfile } from '@/types/api/user/profilePage'
 import { api } from '@/lib/requests'
+import { requestIdentity } from '@/lib/requestIdentity'
 import { useUser } from '@/lib/useUser'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import AvatarUpload from './AvatarUpload.vue'
@@ -131,6 +132,7 @@ import FieldHelpTooltip from '@/components/common/FieldHelpTooltip.vue'
 const { userInfo } = defineProps<{ userInfo: APIUserProfile['response'] }>()
 const message = useShadcnToast()
 const { fetchUserInfo } = useUser(false)
+const owner = requestIdentity()
 const profileSchema = APIUpdateProfileBody.pick({ nickname: true, bio: true })
 const nicknameSymbols = '! @ # $ % ^ & * ( ) _ + ~ - = { }'
 const nicknameHint = `2–30 个字符，可使用中文、英文字母、数字及这些半角符号：${nicknameSymbols}。不支持空格或其他字符。`
@@ -220,7 +222,7 @@ const showApiErrors = (apiErrors: { field: string; err_msg: string }[] | undefin
 }
 
 const handleImageUpload = async (url: string) => {
-  if (isSubmitting.value) return
+  if (isSubmitting.value || owner.signal.aborted) return
   errors.value.avatar_uuid = ''
   generalError.value = ''
   generalApiErrors = []
@@ -232,6 +234,7 @@ const handleImageUpload = async (url: string) => {
   isAvatarBinding.value = true
   try {
     const resp = await api.post({ url: '/api/user/profile/', query: { avatar_uuid: avatarUuid } })
+    if (owner.signal.aborted) return
     if (resp.status !== 200) {
       showApiErrors(resp.errors, '头像保存失败，请重试')
       return
@@ -239,10 +242,11 @@ const handleImageUpload = async (url: string) => {
     displayedAvatar.value = resp.content.avatar
     displayedHasAvatar.value = resp.content.has_avatar
     await fetchUserInfo()
+    if (owner.signal.aborted) return
     showImageUpload.value = false
     message.success('头像更新成功')
   } catch {
-    showApiErrors(undefined, '头像保存失败，请稍后重试')
+    if (!owner.signal.aborted) showApiErrors(undefined, '头像保存失败，请稍后重试')
   } finally {
     isAvatarBinding.value = false
   }
@@ -252,7 +256,7 @@ const validateForm = () => {
   errors.value = { nickname: '', avatar_uuid: '', bio: '' }
   generalError.value = ''
   generalApiErrors = []
-  const result = profileSchema.safeParse(formData.value)
+  const result = profileSchema.safeParse({ ...formData.value, bio: formData.value.bio.trim() || null })
   showNicknameValidation(formData.value.nickname)
   if (result.success) return result.data
   for (const error of result.error.issues) {
@@ -268,12 +272,13 @@ const validateForm = () => {
 }
 
 const handleSubmit = async () => {
-  if (isSubmitting.value || isNicknameComposing) return
+  if (isSubmitting.value || isNicknameComposing || owner.signal.aborted) return
   const payload = validateForm()
   if (!payload) return
   isSaving.value = true
   try {
     const resp = await api.post({ url: '/api/user/profile/', query: payload })
+    if (owner.signal.aborted) return
     if (resp.status !== 200) {
       showApiErrors(resp.errors, '更新个人资料失败，请稍后重试')
       return
@@ -281,9 +286,9 @@ const handleSubmit = async () => {
     displayedAvatar.value = resp.content.avatar
     displayedHasAvatar.value = resp.content.has_avatar
     await fetchUserInfo()
-    message.success('个人资料更新成功')
+    if (!owner.signal.aborted) message.success('个人资料更新成功')
   } catch {
-    showApiErrors(undefined, '更新个人资料失败，请稍后重试')
+    if (!owner.signal.aborted) showApiErrors(undefined, '更新个人资料失败，请稍后重试')
   } finally {
     isSaving.value = false
   }

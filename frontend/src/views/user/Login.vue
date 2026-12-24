@@ -58,7 +58,7 @@ async function checkExistingSession() {
 onBeforeMount(checkExistingSession)
 
 const handleLoginSuccess = async () => {
-  await fetchUserInfo()
+  await fetchUserInfo(true)
   message.success(loginContext.value.successMessage)
   await router.replace(loginContext.value.redirect)
 }

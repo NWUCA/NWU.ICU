@@ -4,14 +4,15 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import Likes from './Likes.vue'
 import Replies from './Replies.vue'
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), error: vi.fn() }))
+const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), error: vi.fn(), unread: vi.fn() }))
+vi.mock('@/lib/useUser', () => ({ useUser: () => ({ fetchUnreadCount: mocks.unread }) }))
 vi.mock('@/lib/requests', () => ({ api: { get: mocks.get, post: mocks.post } }))
 vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ error: mocks.error }) }))
 vi.mock('@/components/common/UserAvatar.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/components/tinyComponents/Time.vue', () => ({ default: { render: () => null } }))
 const response = (page: number) => ({ status: 200, content: { page, count: 20, max_page: 2, results: [{
-  id: page, source: 'course', datetime: '', created_by: { id: 9, nickname: '回复人', avatar: '' },
-  course: { id: 42, name: `第${page}页课程` }, reply: { content: `第${page}页回复` }, raw_post: { id: page, classify: 'review', content: '' },
+  id: page, version: String(1000 + page), datetime: '', created_by: { id: 9, nickname: '回复人', avatar: '' },
+  course: { id: 42, name: `第${page}页课程` }, reply: { id: 28 + page, content: `第${page}页回复` }, raw_post: { id: page, classify: 'review', content: '' },
   raw_info: { course: { id: 42, name: `第${page}页课程` }, raw_post: { id: page, classify: 'review', content: `第${page}页点赞` } }, like: { like: 1, dislike: 0 },
 }] } })
 const deferred = () => {
@@ -30,6 +31,7 @@ beforeEach(() => {
   mocks.get.mockReset().mockResolvedValue(response(1))
   mocks.post.mockReset().mockResolvedValue({ status: 200 })
   mocks.error.mockClear()
+  mocks.unread.mockClear()
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
   container = document.createElement('div'); document.body.append(container)
 })
@@ -37,6 +39,9 @@ afterEach(() => { app?.unmount(); app = undefined; container.remove(); vi.restor
 
 for (const [name, component] of [['likes', Likes], ['replies', Replies]] as const) {
   describe(`${name} notification navigation`, () => {
+    const receipt = (id: number) => name === 'likes'
+      ? { ids: [id], versions: { [id]: String(1000 + id) } }
+      : { ids: [id] }
     const mount = async () => {
       const router = createRouter({ history: createMemoryHistory(), routes: [
         { path: `/message/${name}`, component },
@@ -61,7 +66,11 @@ for (const [name, component] of [['likes', Likes], ['replies', Replies]] as cons
       expect(container.querySelector('[role="alert"]')).toBeNull()
       expect(container.textContent).toContain(name === 'likes' ? '第1页点赞' : '第1页回复')
       expect(mocks.get).toHaveBeenCalledTimes(2)
-      expect(mocks.post).toHaveBeenCalledWith(expect.objectContaining({ query: { ids: [1] } }))
+      expect(mocks.post).toHaveBeenCalledWith(expect.objectContaining({ query: receipt(1) }))
+      expect(mocks.unread).toHaveBeenCalledOnce()
+      if (name === 'replies') {
+        expect(container.querySelector('a[href="/review/course/42#reply-29"]')).not.toBeNull()
+      }
     })
 
     it('ignores old page results and does not mark stale notifications as read', async () => {
@@ -77,7 +86,7 @@ for (const [name, component] of [['likes', Likes], ['replies', Replies]] as cons
       latest.resolve(response(2)); await flush()
       expect(container.querySelector('[aria-current="page"]')?.textContent).toBe('2')
       expect(container.textContent).toContain(name === 'likes' ? '第2页点赞' : '第2页回复')
-      expect(mocks.post).toHaveBeenCalledWith(expect.objectContaining({ query: { ids: [2] } }))
+      expect(mocks.post).toHaveBeenCalledWith(expect.objectContaining({ query: receipt(2) }))
     })
 
     it('keeps the latest results when an earlier refresh fails', async () => {

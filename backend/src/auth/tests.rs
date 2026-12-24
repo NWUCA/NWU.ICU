@@ -12,6 +12,7 @@ use tower::ServiceExt;
 struct Browser {
     router: Router,
     cookies: BTreeMap<String, String>,
+    expected_user: Option<i32>,
 }
 
 impl Browser {
@@ -19,6 +20,7 @@ impl Browser {
         Self {
             router: crate::router(app.clone()),
             cookies: BTreeMap::new(),
+            expected_user: None,
         }
     }
 
@@ -39,6 +41,11 @@ impl Browser {
         }
         if let Some(csrf) = self.cookies.get("csrftoken") {
             builder = builder.header("x-csrftoken", csrf);
+        }
+        if let Some(id) = self.expected_user {
+            builder = builder
+                .header("sec-fetch-mode", "cors")
+                .header("x-expected-user", id.to_string());
         }
         let body = data.map_or_else(Body::empty, |v| Body::from(v.to_string()));
         let response = self.router.clone().oneshot(builder.body(body)?).await?;
@@ -174,6 +181,38 @@ async fn account_lifecycle() -> Result<()> {
         .await?;
     assert!(public.get("email").is_none() && public.get("username").is_none());
     assert_eq!(public["nickname"], "新昵称");
+    let mut form = browser.clone();
+    let id = serde_json::from_value::<i32>(user["id"].clone())?;
+    // A stale page sends the *new* session and matching CSRF cookie, but
+    // still carries the account which originally opened its form.
+    form.expected_user = Some(id + 1);
+    for path in ["user/profile/", "upload/request/", "user/logout/"] {
+        let (status, body) = form
+            .send(path, Some(json!({"nickname":"旧账号","bio":"stale"})))
+            .await?;
+        assert_eq!(status, 409);
+        assert_eq!(body["errors"][0]["err_code"], "account_changed");
+    }
+    form.expected_user = Some(id);
+    let unchanged = form.call("user/profile/", None, 200).await?;
+    assert_eq!(unchanged["nickname"], "新昵称");
+    assert_eq!(unchanged["bio"], "test");
+    for bio in [json!(""), json!(" \n　"), Value::Null] {
+        let saved = form
+            .call("user/profile/", json!({"nickname":"新名字","bio":bio}), 200)
+            .await?;
+        assert_eq!(saved["nickname"], "新名字");
+        assert!(saved["bio"].is_null());
+        form.call("user/profile/", json!({"bio":"test"}), 200)
+            .await?;
+    }
+    for bio in [json!(false), json!(1), json!("长".repeat(256))] {
+        form.call("user/profile/", json!({"bio":bio}), 400).await?;
+    }
+    let saved = form
+        .call("user/profile/", json!({"nickname":"新昵称"}), 200)
+        .await?;
+    assert_eq!(saved["bio"], "test");
     browser
         .call(
             "user/private/",

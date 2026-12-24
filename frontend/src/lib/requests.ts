@@ -2,6 +2,7 @@ import { APIBase, MethodMap } from '@/types/api/base'
 import { RequestEndpoints } from '@/types/api'
 import { requestCaptchaProof } from '@/lib/captchaChallenge'
 import { requestSignal, UPLOAD_RESPONSE_TIMEOUT_MS, UPLOAD_TIMEOUT_MS } from './requestSignal'
+import { requestIdentity } from './requestIdentity'
 
 type APIResponse<T extends APIBase> = {
   message: T['message'] extends string ? T['message'] : string
@@ -32,6 +33,12 @@ const parseResponseBody = <T extends APIBase>(body: string, statusText = ''): AP
   }
 }
 
+function checkAccount(status: number, errors: APIBase['errors']) {
+  if (status === 409 && errors?.some(error => error.err_code === 'account_changed')) {
+    window.dispatchEvent(new Event('account-changed'))
+  }
+}
+
 async function request<T extends APIBase>({
   method,
   url,
@@ -40,6 +47,7 @@ async function request<T extends APIBase>({
   onUploadProgress,
   background = false,
   captchaRetry = true,
+  identity = requestIdentity(),
 }: {
   method: MethodMap
   url: string
@@ -49,6 +57,7 @@ async function request<T extends APIBase>({
   onUploadProgress?: (progressEvent: { loaded: number; total?: number }) => void
   background?: boolean
   captchaRetry?: boolean
+  identity?: ReturnType<typeof requestIdentity>
 }): Promise<{
   status: number
   data: APIResponse<T>
@@ -57,9 +66,21 @@ async function request<T extends APIBase>({
   retryAfter?: number
 }> {
   let fullUrl = `${url}`
+  const writing = method !== MethodMap.GET
+  // Downloads (including worker renewals), search and email-link checks
+  // can start before the first profile response. They do not edit an account.
+  const bound = writing ? !url.startsWith('/api/resources/') && ![
+    '/api/search/', '/api/captcha/', '/api/user/reset/', '/api/user/mail-reset/',
+    '/api/user/mail-reset/verify/', '/api/user/register/activate/', '/api/user/username/',
+  ].includes(url) : /^\/api\/(management|upload|message|user\/private)\//.test(url)
+  const signal = !bound ? options?.signal : options?.signal
+    ? AbortSignal.any([options.signal, identity.signal])
+    : identity.signal
+  if (signal?.aborted) throw signal.reason
 
-  if (method !== MethodMap.GET && !getCsrfToken()) {
-    const csrf = await fetch('/api/user/csrf/', { credentials: 'include', signal: requestSignal(options?.signal) })
+  if (writing && !getCsrfToken()) {
+    const csrf = await fetch('/api/user/csrf/', { credentials: 'include', signal: requestSignal(signal) })
+    if (signal?.aborted) throw signal.reason
     if (!csrf.ok) throw new Error('暂时无法提交，请重试')
   }
 
@@ -78,6 +99,7 @@ async function request<T extends APIBase>({
     headers: {
       ...defaultOptions.headers,
       ...options?.headers,
+      ...(bound ? { 'X-Expected-User': String(identity.userId) } : {}),
     },
   }
 
@@ -115,7 +137,7 @@ async function request<T extends APIBase>({
           const abort = () => xhr.abort()
           const cleanup = () => {
             clearTimeout(timer)
-            options?.signal?.removeEventListener('abort', abort)
+            signal?.removeEventListener('abort', abort)
           }
           const armTimeout = (processing = false) => {
             clearTimeout(timer)
@@ -136,6 +158,7 @@ async function request<T extends APIBase>({
           // Handle response
           xhr.onload = () => {
             const result = parseResponseBody<T>(xhr.responseText, xhr.statusText)
+            checkAccount(xhr.status, result.errors)
             resolve({
               status: xhr.status,
               data: result,
@@ -147,8 +170,8 @@ async function request<T extends APIBase>({
 
           xhr.onerror = () => reject(new Error('网络连接中断'))
           xhr.onabort = () => reject(new Error('上传已取消'))
-          if (options?.signal?.aborted) { reject(options.signal.reason); return }
-          options?.signal?.addEventListener('abort', abort, { once: true })
+          if (signal?.aborted) { reject(signal.reason); return }
+          signal?.addEventListener('abort', abort, { once: true })
           xhr.onloadend = cleanup
           armTimeout()
           try {
@@ -167,9 +190,11 @@ async function request<T extends APIBase>({
   }
 
   try {
-    mergedOptions.signal = requestSignal(options?.signal, query instanceof FormData || query instanceof File ? UPLOAD_TIMEOUT_MS : undefined)
+    mergedOptions.signal = requestSignal(signal, query instanceof FormData || query instanceof File ? UPLOAD_TIMEOUT_MS : undefined)
     const response = await fetch(fullUrl, mergedOptions)
     const result = parseResponseBody<T>(await response.text(), response.statusText)
+    if (signal?.aborted) throw signal.reason
+    checkAccount(response.status, result.errors)
 
     const captchaScope = response.status === 429
       ? (result.contents as { captcha_scope?: string } | undefined)?.captcha_scope
@@ -187,6 +212,7 @@ async function request<T extends APIBase>({
           },
           onUploadProgress,
           captchaRetry: false,
+          identity,
         })
       }
     }
@@ -199,7 +225,7 @@ async function request<T extends APIBase>({
       retryAfter: parseRetryAfter(response.headers?.get('Retry-After') ?? null),
     }
   } catch (error) {
-    if (!background) console.error('Request failed:', error)
+    if (!background && !signal?.aborted) console.error('Request failed:', error)
     throw error
   }
 }

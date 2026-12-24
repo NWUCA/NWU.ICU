@@ -1,6 +1,7 @@
 //! Explicit projections keep passwords, tokens and file staging keys out of forms.
 use super::*;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 #[derive(Serialize)]
 pub(super) struct Section {
@@ -234,10 +235,20 @@ impl Section {
                 .bind(access.root)
         }
         let mut record: Value = stmt.fetch_one(db).await?;
-        // Imports can add semesters without updating the course's own xmin.
-        if let (Some(version), Some(terms)) = (record["version"].as_str(), record["terms"].as_str())
-        {
-            record["version"] = json!(format!("{version}-{terms}"));
+        if self.table == "course_assessment_course" {
+            // A review elsewhere can change every normalized score. Compare
+            // only the form fields, including the ordered relation IDs.
+            let fields = (
+                id,
+                &record["name"],
+                &record["classification"],
+                &record["course_code"],
+                &record["school_id"],
+                &record["teachers"],
+                &record["terms"],
+            );
+            let bytes = serde_json::to_vec(&fields).map_err(|_| ApiError::internal())?;
+            record["version"] = json!(hex::encode(Sha256::digest(bytes)));
         }
         Ok(record)
     }

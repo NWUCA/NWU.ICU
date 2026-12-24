@@ -457,6 +457,13 @@ pub fn valid_upload(dir: &str, relative: &str) -> bool {
     let p = join(dir, relative);
     check_path(&p, true).is_ok() && check_path(parent(&p), false).is_ok()
 }
+// Cleanup workers must still recognize old submissions with nonportable names.
+fn publishable(dir: &str, relative: &str) -> bool {
+    valid_upload(dir, relative)
+        && relative
+            .split('/')
+            .all(|part| admin::filename(part).is_ok())
+}
 fn check_target(b: &mut Batch) -> Result<(String, bool, Option<Uuid>)> {
     let mut target = b.val("target_path").to_owned();
     if target.chars().count() > 2048 || check_path(&target, false).is_err() {
@@ -466,8 +473,7 @@ fn check_target(b: &mut Batch) -> Result<(String, bool, Option<Uuid>)> {
     let new = !folder.is_empty();
     if new {
         target = join(&target, folder);
-        if folder.contains('/')
-            || folder.chars().count() > 255
+        if admin::filename(folder).is_err()
             || target.chars().count() > 2048
             || check_path(&target, false).is_err()
         {
@@ -504,7 +510,7 @@ fn check_target(b: &mut Batch) -> Result<(String, bool, Option<Uuid>)> {
         }
     }
     for f in &b.files {
-        if !valid_upload(&target, &f.relative) {
+        if !publishable(&target, &f.relative) || admin::filename(&f.name).is_err() {
             return Err(bad_path());
         }
         if !EXT.split_whitespace().any(|e| e[1..] == ext(&f.name))
@@ -702,11 +708,9 @@ pub async fn all(
     let page = if param(&q, "page", "") == "last" {
         pages
     } else {
-        page_number(&q)?
+        // A concurrent decision can remove the last item on this page.
+        page_number(&q)?.min(pages)
     };
-    if page > pages {
-        return Err(missing());
-    }
     let rows = history(&app, None, None, status, Some(size), (page - 1) * size).await?;
     Ok(ok(
         json!({"page":page,"count":count,"max_page":pages,"results":rows}),
@@ -836,7 +840,13 @@ async fn edit_delta(
             "只有待审核或已退回的投稿可以编辑",
         ));
     }
-    if rev != revision {
+    // A rejection changes state without changing the submitted revision.
+    // An old pending editor must not silently resubmit a rejected version.
+    let expected_status = b
+        .fields
+        .get("expected_status")
+        .map_or("pending", |_| b.val("expected_status"));
+    if rev != revision || status != expected_status {
         return Err(bad_revision());
     }
     let mut remove = HashSet::new();
@@ -910,7 +920,7 @@ fn validate(rules: &Rules, black: &[String], target: &str, paths: &[String]) -> 
     }
     rules.require(target)?;
     for (i, relative) in paths.iter().enumerate() {
-        if !valid_upload(target, relative) {
+        if !publishable(target, relative) {
             return Err(bad_path());
         }
         if paths[..i].iter().any(|other| collides(relative, other)) {
@@ -1189,8 +1199,8 @@ pub async fn review(
             .bind(id)
             .fetch_all(&mut *tx)
             .await?;
-            if paths.is_empty() || !paths.iter().all(|p| valid_upload(target, p)) {
-                return Err(conflict());
+            if paths.is_empty() || !paths.iter().all(|p| publishable(target, p)) {
+                return Err(bad_path());
             }
             sqlx::query("UPDATE common_resourceuploadrequest SET status='publishing',reviewed_by_id=$2,reviewed_at=greatest(now(),reviewed_at+interval '1 microsecond'),updated_at=now(),target_path=$3,creates_new_folder=false,rejection_reason='',publish_error='' WHERE id=$1")
                 .bind(id).bind(a.user).bind(target).execute(&mut *tx).await?;
@@ -1501,6 +1511,16 @@ mod tests {
     fn path_and_manifest() {
         assert_eq!(quoted("中😁\""), r#""\u4e2d\ud83d\ude01\"""#);
         assert!(valid_upload("/new", "资料/readme.md"));
+        assert!(publishable("/new", "资料/readme.md"));
+        for path in [
+            "CON.txt",
+            "COM1 .txt",
+            "dir/Nul.txt",
+            "aux/资料.pdf",
+            "a?.txt",
+        ] {
+            assert!(!publishable("/new", path), "{path}");
+        }
         for p in [
             "..",
             "/bad",

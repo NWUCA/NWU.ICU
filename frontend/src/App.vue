@@ -1,10 +1,12 @@
 <template>
   <ShadcnFeedbackProvider>
     <div class="flex min-h-screen flex-col">
-      <NavBar v-if="!isManagement" />
+      <NavBar v-if="!isManagement" :key="identityRevision" />
       <div class="flex flex-1 flex-col bg-zinc-50 text-zinc-950" :class="isManagement ? 'management-shell' : 'home-shell'">
         <div class="flex-1">
-          <RouterView />
+          <RouterView v-if="!needsIdentity || identityReady" :key="pageKey" />
+          <LoadError v-else-if="profileError" :message="profileError" @retry="fetchUserInfo()" />
+          <LoadingSkeleton v-else label="正在确认登录状态" />
         </div>
         <footer v-if="!isManagement && !isMessagePage" class="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 px-4 py-5 text-center text-xs text-zinc-500">
           <span>{{ siteConfig.footer_start_year ? `${siteConfig.footer_start_year}-` : '' }}{{ new Date().getFullYear() }} {{ siteConfig.site_name }}</span>
@@ -16,7 +18,7 @@
         </footer>
       </div>
     </div>
-    <CaptchaChallenge />
+    <CaptchaChallenge :key="`captcha-${identityRevision}`" />
   </ShadcnFeedbackProvider>
 </template>
 
@@ -24,13 +26,25 @@
 import { siteConfig } from '@/lib/siteConfig'
 import { computed, onBeforeUnmount, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { useUser } from '@/lib/useUser'
+import { identityReady, identityRevision, signedOutRevision } from '@/lib/requestIdentity'
+import LoadError from '@/components/common/LoadError.vue'
+import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
 import ShadcnFeedbackProvider from '@/components/common/ShadcnFeedbackProvider.vue'
 import NavBar from '@/components/NavBar.vue'
 import CaptchaChallenge from '@/components/common/CaptchaChallenge.vue'
 
 const route = useRoute()
+const { profileError, fetchUserInfo } = useUser()
 const isMessagePage = computed(() => /^\/message(?:\/|$)/.test(route.path))
 const isManagement = computed(() => Boolean(route.meta.isManagement))
+// These routes have their own session/config endpoints and can otherwise
+// start editing before the shared profile has confirmed the page's owner.
+const needsIdentity = computed(() => isManagement.value || route.name === 'resourceUpload' || route.name === 'bindCollegeMail')
+// Keep public downloads running. Upload handles the explicit guest-login
+// handoff itself, but must always remount when leaving a signed-in account.
+const pageKey = computed(() => route.name === 'disk' ? 'disk'
+  : route.name === 'resourceUpload' ? signedOutRevision.value : identityRevision.value)
 const previousTheme = document.documentElement.getAttribute('data-ui-theme')
 watch(isManagement, (management) => {
   document.documentElement.setAttribute('data-ui-theme', management ? 'management' : 'shadcn')

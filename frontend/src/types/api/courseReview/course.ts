@@ -119,6 +119,7 @@ export type APICourseInfo = {
     request_user_review_id: number | null
     request_user_review: {
       id: number
+      version: string
       content: string
       rating: number
       anonymous: boolean
@@ -165,6 +166,7 @@ export type APICourseInfo = {
           is_student: boolean
         }
         reply_count: number
+        focus_reply_id?: number
         reply_next_cursor: number | null
         reply: {
           id: number

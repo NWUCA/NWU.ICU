@@ -210,7 +210,7 @@
         <section v-else-if="tab === 'uploads'" class="space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-3"><h2 class="text-lg font-semibold tracking-tight">投稿审核</h2><div class="w-36"><ShadcnSelect :value="uploadStatus" :options="uploadStatusOptions" aria-label="审核状态" @update:value="updateUploadStatus" /></div></div>
           <LoadingSkeleton v-if="sectionLoading && !uploads.length" label="正在加载投稿" />
-          <article v-for="upload in uploads" v-else :key="upload.id" :inert="sectionLoading" :aria-busy="sectionLoading" class="surface-card p-5">
+          <article v-for="upload in uploads" v-else :key="`${upload.id}-${upload.revision}-${upload.status}`" :inert="sectionLoading || upload.saving" :aria-busy="sectionLoading || upload.saving" class="surface-card p-5">
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div><h2 class="font-semibold">投稿 #{{ upload.id }}</h2><p class="mt-1 text-sm text-zinc-600"><template v-if="upload.uploaded_by">{{ upload.uploaded_by.nickname }}（{{ upload.uploaded_by.username }}）</template><template v-else>匿名投稿</template> · {{ upload.total_size_display }}</p></div>
               <span class="rounded bg-zinc-100 px-2 py-1 text-xs font-medium text-zinc-700">{{ uploadStatusLabel(upload.status) }}</span>
@@ -230,9 +230,10 @@
                 class="text-link mt-1 block break-all text-sm"
               >{{ displayResourceUrl(upload.resource_url) }}</a>
             </div>
+            <p v-if="upload.status === 'rejected' && upload.rejection_reason" class="mt-4 whitespace-pre-wrap break-words text-sm text-red-700">拒绝理由：{{ upload.rejection_reason }}</p>
             <div v-if="upload.status === 'pending' || upload.status === 'publish_failed'" class="mt-4 grid gap-3">
-              <label class="text-sm font-medium text-zinc-700">最终目录<input v-model.trim="uploadPaths[upload.id]" maxlength="2048" class="mt-1 block w-full min-h-10 rounded-md border border-zinc-200 bg-white px-3 py-2 shadow-sm outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" /></label>
-              <label class="text-sm font-medium text-zinc-700">拒绝理由<input v-model.trim="uploadReasons[upload.id]" maxlength="2000" class="mt-1 block w-full min-h-10 rounded-md border border-zinc-200 bg-white px-3 py-2 shadow-sm outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" /></label>
+              <label class="text-sm font-medium text-zinc-700">最终目录<input v-model.trim="upload.destination" maxlength="2048" class="mt-1 block w-full min-h-10 rounded-md border border-zinc-200 bg-white px-3 py-2 shadow-sm outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" /></label>
+              <label class="text-sm font-medium text-zinc-700">拒绝理由<input v-model.trim="upload.reason" maxlength="2000" class="mt-1 block w-full min-h-10 rounded-md border border-zinc-200 bg-white px-3 py-2 shadow-sm outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" /></label>
               <div class="flex justify-end gap-3">
                 <button class="inline-flex min-h-10 items-center justify-center rounded-md border border-red-200 bg-white px-4 py-2 text-sm font-medium text-red-700 shadow-sm transition-colors hover:bg-red-50" @click="reviewUpload(upload, 'reject')">拒绝</button>
                 <button class="btn-primary" @click="reviewUpload(upload, upload.status === 'publish_failed' ? 'retry' : 'approve')">{{ upload.status === 'publish_failed' ? '重新发布' : '通过并发布' }}</button>
@@ -765,7 +766,8 @@ const saveTelegramSettings = async () => {
   } catch (error) { telegramSucceeded.value = false; telegramMessage.value = error instanceof Error ? error.message : 'Telegram 通知设置保存失败。' } finally { telegramBusy.value = false }
 }
 
-const uploads = ref<ResourceUploadRequest[]>([])
+type UploadRow = ResourceUploadRequest & { destination: string; reason: string; saving: boolean }
+const uploads = ref<UploadRow[]>([])
 const uploadStatus = ref<ResourceUploadRequest['status'] | ''>('pending')
 const uploadStatusOptions = [{ value: 'pending', label: '待审核' }, { value: 'publish_failed', label: '发布失败' }, { value: 'publishing', label: '发布中' }, { value: 'rejected', label: '已拒绝' }, { value: 'approved', label: '已通过' }, { value: '', label: '全部状态' }]
 const updateUploadStatus = (value: string | number | null) => {
@@ -775,8 +777,6 @@ const updateUploadStatus = (value: string | number | null) => {
 }
 const uploadPage = ref(1)
 const uploadMaxPage = ref(1)
-const uploadPaths = reactive<Record<number, string>>({})
-const uploadReasons = reactive<Record<number, string>>({})
 let uploadRequestVersion = 0
 let uploadKey = ''
 let uploadRetryPage = 1
@@ -793,8 +793,10 @@ const loadUploads = async (page = 1) => {
     if (version !== uploadRequestVersion || tab.value !== 'uploads') return
     if (response.status === 403) { await loadSession(); return }
     if (response.status !== 200) throw new Error(errorMessage(response.errors, '投稿加载失败。'))
-    uploads.value = response.content.results
-    for (const upload of uploads.value) uploadPaths[upload.id] = upload.target_path
+    uploads.value = response.content.results.map(upload => {
+      const current = uploads.value.find(row => row.id === upload.id && row.revision === upload.revision && row.status === upload.status)
+      return current ? Object.assign(current, upload) : { ...upload, destination: upload.target_path, reason: '', saving: false }
+    })
     uploadPage.value = response.content.page; uploadMaxPage.value = response.content.max_page
   } catch (error) {
     if (version === uploadRequestVersion && tab.value === 'uploads') sectionLoadFailed.value = true
@@ -804,16 +806,29 @@ const loadUploads = async (page = 1) => {
   }
 }
 
-const reviewUpload = async (upload: ResourceUploadRequest, action: 'approve' | 'reject' | 'retry') => {
-  if (action === 'reject' && !uploadReasons[upload.id]?.trim()) { sectionError.value = '拒绝投稿时必须填写理由。'; return }
-  const response = await api.post({
-    url: '/api/management/uploads/:id/', params: { id: upload.id },
-    query: { action, expected_revision: upload.revision, target_path: uploadPaths[upload.id], reason: uploadReasons[upload.id] },
-  })
-  if (response.status === 403) { await loadSession(); return }
-  if (response.status !== 200) { sectionError.value = errorMessage(response.errors, '审核投稿失败。'); return }
-  if (action === 'approve') message.success('审核已通过，资料正在发布。')
-  await Promise.allSettled([loadUploads(uploadPage.value), refreshPendingIndicators(['uploads'])])
+const reviewUpload = async (upload: UploadRow, action: 'approve' | 'reject' | 'retry') => {
+  if (upload.saving) return
+  if (action === 'reject' && !upload.reason.trim()) { sectionError.value = '拒绝投稿时必须填写理由。'; return }
+  upload.saving = true
+  try {
+    const response = await api.post({
+      url: '/api/management/uploads/:id/', params: { id: upload.id },
+      query: { action, expected_revision: upload.revision, target_path: upload.destination, reason: action === 'reject' ? upload.reason : undefined },
+    })
+    if (response.status === 403) { await loadSession(); return }
+    if (response.status !== 200) { sectionError.value = errorMessage(response.errors, '审核投稿失败。'); return }
+    if (action === 'approve') message.success('审核已通过，资料正在发布。')
+    if (tab.value === 'uploads' && uploads.value.includes(upload)) {
+      uploads.value = uploads.value.filter(row => row !== upload)
+      await Promise.allSettled([loadUploads(uploadPage.value), refreshPendingIndicators(['uploads'])])
+    } else {
+      await refreshPendingIndicators(['uploads'])
+    }
+  } catch {
+    sectionError.value = '无法确认审核结果，请刷新列表后再试。'
+  } finally {
+    upload.saving = false
+  }
 }
 
 const selectTab = (value: Tab) => {

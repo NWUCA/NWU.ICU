@@ -62,10 +62,10 @@
           <div class="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-5 sm:px-6">
             <p v-if="pending.name" class="break-all text-sm leading-6 text-zinc-600">{{ pending.name }}</p>
             <ul v-if="pending.items" class="max-h-32 space-y-1 overflow-y-auto overscroll-contain rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs leading-5 text-zinc-500"><li v-for="item in pending.items" :key="item.path" class="break-all">{{ item.name }}</li></ul>
-            <label v-if="pending.action === 'rename' || pending.action === 'mkdir'" class="block text-sm font-medium">{{ pending.action === 'rename' ? '新文件名' : '文件夹名称' }}<input v-model="newName" :disabled="busy" maxlength="255" :class="inputClass" class="mt-2" /></label>
+            <label v-if="['rename', 'restore', 'mkdir'].includes(pending.action)" class="block text-sm font-medium">{{ pending.action === 'mkdir' ? '文件夹名称' : '新文件名' }}<input v-model="newName" :disabled="busy" maxlength="255" :class="inputClass" class="mt-2" /></label>
             <div v-if="pending.action === 'purge'" class="space-y-4 text-sm"><p class="rounded-lg border border-red-200 bg-red-50 p-3 leading-6 text-red-700">将永久删除 {{ pending.trash_ids?.length }} 个文件（{{ formatResourceSize(pending.size || 0) }}），此操作无法恢复。</p><label class="block font-medium">输入“永久删除”确认<input v-model="confirmation" :disabled="busy" autocomplete="off" :class="inputClass" class="mt-2" /></label></div>
             <p v-if="pending.action === 'delete'" class="text-sm leading-6 text-zinc-500">文件将从公开目录移入回收站，之后可以恢复。</p>
-            <p v-if="pending.action === 'restore'" class="break-all text-sm leading-6 text-zinc-500">恢复到 {{ pending.path }}。原位置已有同名文件时不会覆盖。</p>
+            <p v-if="pending.action === 'restore'" class="break-all text-sm leading-6 text-zinc-500">恢复到原目录 {{ parent(pending.path) }}。原文件名不合法或已被占用时，请修改文件名。</p>
             <fieldset v-if="pending.action === 'move'" :disabled="busy || targetLoading" class="min-w-0 overflow-hidden rounded-lg border border-zinc-200 disabled:opacity-60">
               <div class="flex flex-wrap items-center gap-2 border-b border-zinc-200 bg-zinc-50 p-3 text-sm"><button type="button" :class="secondaryButton" @click="loadTarget('/')">根目录</button><button type="button" :disabled="targetPath === '/'" :class="secondaryButton" @click="loadTarget(parent(targetPath))">上一级</button><span class="min-w-0 break-all font-mono text-xs text-zinc-500">{{ targetPath }}</span></div>
               <p v-if="targetLoading" role="status" class="flex items-center gap-2 p-4 text-sm text-zinc-500"><LoaderCircle class="h-4 w-4 animate-spin" aria-hidden="true" />正在读取目标目录…</p>
@@ -74,7 +74,7 @@
             </fieldset>
             <p v-if="dialogError" role="alert" class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm leading-6 text-red-700">{{ dialogError }}</p>
           </div>
-          <footer class="flex shrink-0 flex-col-reverse gap-2 px-5 pb-5 sm:flex-row sm:justify-end sm:px-6 sm:pb-6"><button type="button" :disabled="busy" :class="secondaryButton" @click="closeDialog">取消</button><button type="button" :disabled="busy || targetLoading || (pending.action === 'move' && (!targetReady || targetPath === parent(pending.path))) || (pending.action === 'purge' && confirmation !== '永久删除') || (['rename', 'mkdir'].includes(pending.action) && !newName.trim())" :class="['delete', 'purge'].includes(pending.action) ? destructiveButton : primaryButton" @click="confirmAction"><LoaderCircle v-if="busy" class="h-4 w-4 animate-spin" aria-hidden="true" />{{ busy ? '处理中…' : actionButtons[pending.action] }}</button></footer>
+          <footer class="flex shrink-0 flex-col-reverse gap-2 px-5 pb-5 sm:flex-row sm:justify-end sm:px-6 sm:pb-6"><button type="button" :disabled="busy" :class="secondaryButton" @click="closeDialog">取消</button><button type="button" :disabled="busy || targetLoading || (pending.action === 'move' && (!targetReady || targetPath === parent(pending.path))) || (pending.action === 'purge' && confirmation !== '永久删除') || (['rename', 'restore', 'mkdir'].includes(pending.action) && !newName.trim())" :class="['delete', 'purge'].includes(pending.action) ? destructiveButton : primaryButton" @click="confirmAction"><LoaderCircle v-if="busy" class="h-4 w-4 animate-spin" aria-hidden="true" />{{ busy ? '处理中…' : actionButtons[pending.action] }}</button></footer>
         </template>
       </section>
     </ShadcnModal>
@@ -91,6 +91,7 @@ import ResourceReadmeEditor from './ResourceReadmeEditor.vue'
 import ShadcnModal from '@/components/common/ShadcnModal.vue'
 import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import { api } from '@/lib/requests'
+import { requestIdentity } from '@/lib/requestIdentity'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { formatResourceSize, resourcePageUrl } from '@/lib/resourceBrowser'
 import type { ManagedResourceFile, ResourceFileAction, ResourceTrashEntry } from '@/types/api/management'
@@ -245,7 +246,7 @@ async function createReadme() {
   } finally { busy.value = false }
   if (created && currentView.value === 'directory' && currentPath.value === path) await readmeEditor.value?.open()
 }
-async function openDialog(value: Pending) { if (busy.value) return; pending.value = value; dialogError.value = ''; newName.value = value.action === 'rename' ? value.name : ''; confirmation.value = ''; targetReady.value = false; await nextTick() }
+async function openDialog(value: Pending) { if (busy.value) return; pending.value = value; dialogError.value = ''; newName.value = value.action === 'rename' || value.action === 'restore' ? value.name : ''; confirmation.value = ''; targetReady.value = false; await nextTick() }
 function clearDialog() { pending.value = null; targetVersion++; targetLoading.value = false; targetReady.value = false }
 function closeDialog() { if (!busy.value) clearDialog() }
 function updateDialogVisibility(show: boolean) { if (!show) closeDialog() }
@@ -283,7 +284,9 @@ async function confirmAction() {
     } else if (action.items && (action.action === 'move' || action.action === 'delete')) {
       const failed: ManagedResourceFile[] = [], failures: string[] = []
       let completed = 0
+      const { signal } = requestIdentity()
       for (const item of action.items) {
+        signal.throwIfAborted()
         try {
           const r = await api.post({ url: '/api/management/resources/action/', query: { action: action.action, path: item.path, version: item.version, ...(action.action === 'move' ? { destination: targetPath.value } : {}) } }); check(r); completed++
         } catch (cause) { failed.push(item); failures.push(`${item.name}：${cause instanceof Error ? cause.message : '操作失败'}`) }
@@ -292,7 +295,7 @@ async function confirmAction() {
       message.value = `已处理 ${completed} 个文件。`
     } else {
       const query: ResourceFileAction = action.action === 'restore'
-        ? { action: 'restore', trash_id: action.trash_id! }
+        ? { action: 'restore', trash_id: action.trash_id!, ...(newName.value !== action.name ? { name: newName.value } : {}) }
         : { action: action.action, path: action.path, version: action.version!, ...(action.action === 'move' ? { destination: targetPath.value } : {}), ...(action.action === 'rename' ? { name: newName.value } : {}) }
       const result = await api.post({ url: '/api/management/resources/action/', query }); check(result)
       message.value = action.action === 'delete' ? '文件已移入回收站。' : action.action === 'move' ? '文件已移动。' : action.action === 'rename' ? '文件已重命名。' : '文件已恢复。'

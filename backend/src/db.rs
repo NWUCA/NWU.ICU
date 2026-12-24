@@ -139,6 +139,60 @@ async fn validate(c: &mut PgConnection) -> Result<()> {
     );
     Ok(())
 }
+// Additive extension of v1. Keep the original fingerprint and indexes intact.
+async fn review_search(c: &mut PgConnection, args: &[String], adopting: bool) -> Result<()> {
+    let (columns, indexes): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM information_schema.columns WHERE table_schema='public'
+         AND table_name='course_assessment_review' AND (column_name,data_type) IN
+            (('visible_text','text'),('search_indexed_at','timestamp with time zone'))),
+         (SELECT count(*) FROM pg_index WHERE indexrelid IN
+            (to_regclass('public.review_visible_substrings'),to_regclass('public.review_stale_search'))
+         AND indrelid='public.course_assessment_review'::regclass AND indisvalid)",
+    ).fetch_one(&mut *c).await?;
+    let installed = match (columns, indexes) {
+        (0, 0) => false,
+        (2, 2) => true,
+        _ => anyhow::bail!("incomplete review search schema"),
+    };
+    // A rollback keeps the new columns but v1 writers only advance modify_time.
+    // The partial index stays empty during normal operation.
+    if installed
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM course_assessment_review
+         WHERE visible_text IS NULL OR search_indexed_at IS DISTINCT FROM modify_time)",
+        )
+        .fetch_one(&mut *c)
+        .await?
+    {
+        return Ok(());
+    }
+    if args == ["--plan"] {
+        println!("[ ] review search");
+        return Ok(());
+    }
+    ensure!(args.is_empty(), "review search migration required");
+    if installed {
+        c.execute("LOCK TABLE public.course_assessment_review IN SHARE ROW EXCLUSIVE MODE")
+            .await?;
+        community::backfill_reviews(c, false).await?;
+        return Ok(());
+    }
+    c.execute(
+        "ALTER TABLE public.course_assessment_review ADD COLUMN visible_text text,
+        ADD COLUMN search_indexed_at timestamptz",
+    )
+    .await?;
+    community::backfill_reviews(c, adopting).await?;
+    c.execute(
+        "CREATE INDEX review_visible_substrings ON public.course_assessment_review
+        USING gin (upper(visible_text) gin_trgm_ops) WHERE NOT is_deleted;
+        CREATE INDEX review_stale_search ON public.course_assessment_review (id)
+        WHERE visible_text IS NULL OR search_indexed_at IS DISTINCT FROM modify_time",
+    )
+    .await?;
+    Ok(())
+}
+
 // Optional additive table, independent of the v1 business data fingerprint.
 // Previous releases can start against this database during rollback.
 async fn download_metrics(c: &mut PgConnection, args: &[String]) -> Result<()> {
@@ -178,6 +232,7 @@ pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
         validate(&mut tx).await?;
         println!("[X] 001");
         download_metrics(&mut tx, args).await?;
+        review_search(&mut tx, args, false).await?;
         tx.commit().await?;
         return Ok(());
     }
@@ -216,6 +271,7 @@ async fn install(tx: &mut PgConnection, existing: bool) -> Result<()> {
     }
     validate(tx).await?;
     download_metrics(tx, &[]).await?;
+    review_search(tx, &[], existing).await?;
     tx.execute("CREATE TABLE nwu_rust_schema(version integer PRIMARY KEY,digest text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())").await?;
     sqlx::query("INSERT INTO nwu_rust_schema(version,digest) VALUES(1,$1)")
         .bind(fingerprint())
@@ -412,6 +468,64 @@ mod tests {
                 (12, telegram.into())
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_search_preserves_unverified_django_columns_and_upgrades_rust_keys()
+    -> anyhow::Result<()> {
+        if std::env::var_os("NWU_INTEGRATION").is_none() {
+            return Ok(());
+        }
+        let app = crate::testing::app().await?;
+        let mut tx = app.db.begin().await?;
+        tx.execute(
+            "CREATE TEMP TABLE course_assessment_review(
+            id int PRIMARY KEY,content text,visible_text text,pinyin text,search_vector tsvector,
+            modify_time timestamptz DEFAULT now(),search_indexed_at timestamptz);
+            INSERT INTO course_assessment_review(id,content,pinyin)
+            SELECT i,'重<strong>庆</strong>银行','old' FROM generate_series(1,130) i",
+        )
+        .await?;
+        super::community::backfill_reviews(&mut tx, true).await?;
+        let preserved: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM course_assessment_review
+            WHERE visible_text='重庆银行' AND pinyin='old' AND search_vector IS NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!(preserved, 130);
+        // Simulate v1 updates and a v1 insert after a rollback. Plan/check
+        // must detect them even though both indexes already exist.
+        tx.execute(
+            "UPDATE course_assessment_review SET modify_time=now()+interval '1 second'
+            WHERE id>1;
+            INSERT INTO course_assessment_review(id,content,pinyin)
+            VALUES(131,'重<strong>庆</strong>银行','old')",
+        )
+        .await?;
+        super::review_search(&mut tx, &["--plan".into()], false).await?;
+        assert!(
+            super::review_search(&mut tx, &["--check".into()], false)
+                .await
+                .is_err()
+        );
+        super::review_search(&mut tx, &[], false).await?;
+        super::review_search(&mut tx, &["--check".into()], false).await?;
+        let untouched: String =
+            sqlx::query_scalar("SELECT pinyin FROM course_assessment_review WHERE id=1")
+                .fetch_one(&mut *tx)
+                .await?;
+        assert_eq!(untouched, "old");
+        let indexed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM course_assessment_review
+            WHERE content='重<strong>庆</strong>银行' AND visible_text='重庆银行'
+            AND pinyin='chongqingyinhang' AND search_vector @@ plainto_tsquery('chongqingyinhang')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!(indexed, 130);
+        tx.rollback().await?;
         Ok(())
     }
 

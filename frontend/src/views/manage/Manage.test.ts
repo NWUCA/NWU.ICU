@@ -201,6 +201,30 @@ describe('management list request ordering', () => {
     })
   }
 
+  it('shows the rejection on the old submission and clears the decision on resubmission', async () => {
+    let revision = 1
+    vi.mocked(api.get).mockImplementation(async ({ url, query }) => {
+      if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
+      const status = (query as { status?: string } | undefined)?.status || 'pending'
+      const row = { ...uploads(status).content.results[0], revision, rejection_reason: status === 'rejected' ? '目录错误' : '' }
+      return { status: 200, content: { page: 1, max_page: 1, results: [row] } } as never
+    })
+    await mountManage('?tab=uploads')
+    const reason = () => container.querySelector<HTMLInputElement>('article input[maxlength="2000"]')!
+    reason().value = '目录错误'
+    reason().dispatchEvent(new Event('input'))
+    await flush()
+    await selectFilter('审核状态', '已拒绝')
+    expect(container.textContent).toContain('拒绝理由：目录错误')
+    revision++
+    await selectFilter('审核状态', '待审核')
+    expect(reason().value).toBe('')
+    findExactButton('拒绝').click()
+    await flush()
+    expect(api.post).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('拒绝投稿时必须填写理由')
+  })
+
   it('ignores a report response after switching to uploads', async () => {
     vi.mocked(api.get).mockImplementation(async ({ url }) => (url === '/api/management/session/'
       ? { status: 200, content: { ...baseSession, elevated: true } } : reports('pending')) as never)

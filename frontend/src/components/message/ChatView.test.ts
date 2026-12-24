@@ -40,9 +40,10 @@ let app: App | undefined
 let container: HTMLDivElement
 let selected: Ref<ChatTarget>
 const read = vi.fn()
+const syncSummary = vi.fn()
 const mount = async () => {
   selected = ref(target(2))
-  app = createApp({ render: () => h(ChatView, { chatTarget: selected.value, onRead: read }) })
+  app = createApp({ render: () => h(ChatView, { chatTarget: selected.value, onRead: read, syncSummary }) })
   app.mount(container)
   await flush()
 }
@@ -321,7 +322,28 @@ describe('conversation identity and asynchronous requests', () => {
     await flush()
     expect(mocks.get).toHaveBeenLastCalledWith({ url: '/api/message/user/:id', params: { id: 2 }, query: {} })
     expect(container.textContent).toContain('first incoming')
-    expect(read).toHaveBeenCalledWith(2)
+    expect(read).toHaveBeenCalledWith(2, 1)
+    expect(syncSummary).toHaveBeenCalledWith(expect.objectContaining({
+      conversation_id: 1, last_message: expect.objectContaining({ id: 1, content: 'first incoming' }),
+    }))
+  })
+
+  it('syncs a confirmed outgoing message to the original inbox after returning to the list', async () => {
+    const sent = deferred<unknown>()
+    await mount()
+    syncSummary.mockClear()
+    mocks.post.mockReturnValueOnce(sent.promise)
+    await draft('  on my way  ')
+    await send()
+    expect(syncSummary).not.toHaveBeenCalled()
+    app!.unmount()
+    app = undefined
+    sent.resolve({ status: 201, content: { message: 12, conversation_id: 7, datetime: '2026-09-21T00:00:12Z' } })
+    await flush()
+    expect(syncSummary).toHaveBeenCalledWith(expect.objectContaining({
+      chatter: target(2).chatter, conversation_id: 7,
+      last_message: { id: 12, content: 'on my way', datetime: '2026-09-21T00:00:12Z' },
+    }))
   })
 
   it('does not let sent messages advance the incoming cursor past unseen messages', async () => {

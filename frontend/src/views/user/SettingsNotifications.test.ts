@@ -4,6 +4,8 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import RootApp from '@/App.vue'
 import Settings from './Settings.vue'
 import PasswordSettings from '@/components/settings/PasswordSettings.vue'
+import ProfileSettings from '@/components/settings/ProfileSettings.vue'
+import ResourceUpload from '@/views/upload/ResourceUpload.vue'
 import { api } from '@/lib/requests'
 import { useUser } from '@/lib/useUser'
 
@@ -58,25 +60,96 @@ afterEach(() => {
 })
 
 describe('settings notifications', () => {
-  it('keeps the password success toast visible after signing out and leaving settings', async () => {
+  async function mountPage(path: string) {
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [
         { path: '/', component: { render: () => h('p', '已返回主页') } },
         { path: '/user/me', component: { render: () => null } },
+        { path: '/upload', name: 'resourceUpload', component: ResourceUpload },
         { path: '/user/settings', component: Settings, children: [
           { path: 'password', name: 'passwordSettings', component: PasswordSettings },
-          { path: 'profile', name: 'profileSettings', component: { render: () => null } },
+          { path: 'profile', name: 'profileSettings', component: ProfileSettings },
           { path: 'email', name: 'emailSettings', component: { render: () => null } },
           { path: 'private', name: 'privateSettings', component: { render: () => null } },
         ] },
       ],
     })
-    await router.push('/user/settings/password')
+    await router.push(path)
     await router.isReady()
     app = createApp(RootApp).use(router)
     app.mount(host)
     await flush()
+    return router
+  }
+
+  it('preserves same-user edits on focus but drops the draft after a different account logs in', async () => {
+    await mountPage('/user/settings/profile')
+    const nickname = () => host.querySelector<HTMLInputElement>('#profile-nickname')!
+    const bio = () => host.querySelector<HTMLTextAreaElement>('#profile-bio')!
+    nickname().value = '旧昵称'
+    bio().value = '旧简介'
+    for (const field of [nickname(), bio()]) field.dispatchEvent(new Event('input'))
+    window.dispatchEvent(new Event('focus'))
+    await flush()
+    expect(nickname().value).toBe('旧昵称')
+    expect(bio().value).toBe('旧简介')
+    const oldForm = host.querySelector('form')!
+    const bob = { ...profile, id: 2, username: 'bob', nickname: '新用户', bio: '新简介' }
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 200, content: bob } as never)
+    window.dispatchEvent(new Event('focus'))
+    await flush()
+    expect(nickname().value).toBe(bob.nickname)
+    expect(bio().value).toBe(bob.bio)
+    oldForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flush()
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it.each(['switch', 'guest', 'login'])('isolates pending file selections on %s', async mode => {
+    let owner = mode === 'switch' ? 1 : 0
+    if (!owner) useUser(false).logout()
+    vi.mocked(api.get).mockImplementation(async ({ url }) => {
+      const content = url === '/api/user/profile/' ? { ...profile, id: owner }
+        : url === '/api/upload/config/' ? {
+          anonymous: !owner, max_file_count: 20, max_file_size: 1024, allowed_extensions: ['.pdf'],
+          quota: { limit: 1024, used: 0, remaining: owner ? 1024 : 0 },
+        } : url === '/api/upload/request/' ? { upload_requests: [] }
+          : url === '/api/upload/directories/' ? { path: '/', directories: [] } : profile.unread
+      return { status: url === '/api/user/profile/' && !owner ? 401 : 200, content } as never
+    })
+    await mountPage('/upload')
+    const input = host.querySelector<HTMLInputElement>('input[type="file"]')!
+    Object.defineProperty(input, 'files', { value: [new File(['draft'], 'draft.pdf')] })
+    input.dispatchEvent(new Event('change'))
+    await flush()
+    expect(host.textContent).toContain('draft.pdf')
+    let finishDrop!: (file: File) => void
+    const drop = new Event('drop', { bubbles: true, cancelable: true })
+    Object.defineProperty(drop, 'dataTransfer', { value: { items: [{
+      webkitGetAsEntry: () => ({
+        name: 'pending.pdf', isFile: true, isDirectory: false,
+        file: (callback: typeof finishDrop) => { finishDrop = callback },
+      }),
+    }] } })
+    host.querySelector<HTMLElement>('[aria-label="选择要投稿的文件"]')!.dispatchEvent(drop)
+    if (mode === 'login') {
+      const link = host.querySelector<HTMLAnchorElement>('a[href*="/login"]')!
+      link.addEventListener('click', event => event.preventDefault())
+      link.click()
+    }
+    owner = 2
+    window.dispatchEvent(new Event('focus'))
+    await flush()
+    finishDrop(new File(['pending'], 'pending.pdf'))
+    await flush()
+    expect(host.textContent).not.toContain('pending.pdf')
+    expect(host.textContent?.includes('draft.pdf')).toBe(mode === 'login')
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it('keeps the password success toast visible after signing out and leaving settings', async () => {
+    const router = await mountPage('/user/settings/password')
     vi.mocked(api.post).mockResolvedValue({ status: 200, content: {}, errors: [] } as never)
 
     for (const [name, value] of Object.entries({

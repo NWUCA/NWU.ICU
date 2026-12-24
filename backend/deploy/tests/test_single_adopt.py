@@ -106,6 +106,16 @@ class AdoptionTests(unittest.TestCase):
             self._simulate(run, [b"a", b"b"])
         self.assertFalse(any(c.args[0][0] in {"recount-reviews", "storage", "init", "serve"} for c in run.call_args_list))
 
+    def test_existing_rust_catalogue_accepts_additive_migrations(self):
+        run = Mock(return_value=b"[X] 001\n[ ] download metrics\n[ ] review search")
+        with self.assertRaisesRegex(ValueError, "Original data"):
+            self._simulate(run, [b"a", b"b"])
+        self.assertIn(["reindex"], [c.args[0] for c in run.call_args_list])
+
+    def test_unrecognized_migration_remains_blocked(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported migration plan"):
+            self._simulate(Mock(return_value=b"[X] 001\n[ ] review search\n[ ] other"), [b"a"])
+
     def test_missing_count_receipt_blocks_storage_and_activation(self):
         run = Mock(side_effect=[b"[ ] 001 adopt business tables", b"", b"", b"", b""])
         with self.assertRaisesRegex(ValueError, "review count receipt"):

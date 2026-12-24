@@ -51,7 +51,10 @@ async fn live_terms_follow_reviews_without_becoming_fixed_offerings() -> Result<
     admin.edit(COURSE, id, course.clone(), 200).await?;
 
     form["semester"] = json!(b);
-    admin.api("PUT", REVIEW, Some(form.clone())).await?;
+    let mut edit_form = form.clone();
+    edit_form["review_id"] = owner["review_id"].clone();
+    edit_form["version"] = owner["version"].clone();
+    let owner = admin.api("PUT", REVIEW, Some(edit_form)).await?;
     let page = admin.api("GET", &detail, None).await?;
     assert_eq!(page["semester"], json!([history, second]));
     let filter = &page["reviews"]["facets"]["semesters"];
@@ -96,7 +99,9 @@ async fn live_terms_follow_reviews_without_becoming_fixed_offerings() -> Result<
         json!([history, second])
     );
     form["semester"] = json!(fixed);
-    peer.api("PUT", REVIEW, Some(form)).await?;
+    form["review_id"] = other["review_id"].clone();
+    form["version"] = other["version"].clone();
+    let other = peer.api("PUT", REVIEW, Some(form)).await?;
     assert_eq!(
         peer.api("GET", &detail, None).await?["semester"],
         json!([history])

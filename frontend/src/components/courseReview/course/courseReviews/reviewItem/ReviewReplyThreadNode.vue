@@ -27,12 +27,12 @@
           </div>
         </article>
         <ReviewReplyInput v-if="userId && replyTarget === node.reply.id && !node.reply.is_deleted" :review="review" :reply-to="node.reply.id" :reply-target-name="node.reply.created_by.name" :user-id="userId"
-          @close="emit('close')" @reply-submitted="(content, parent, id) => emit('replySubmitted', content, parent, id)" />
+          @close="emit('close')" @reply-submitted="(content, parent, reply) => emit('replySubmitted', content, parent, reply)" />
         <div v-if="node.children.length" class="space-y-3" :class="depth >= 2 ? '-ml-5' : ''">
           <ReviewReplyThreadNode v-for="child in node.children" :key="child.reply.id" :node="child" :review="review" :depth="depth + 1" :parent-name="node.reply.created_by.name"
             :collapsed-ids="collapsedIds" :reply-target="replyTarget" :user-id="userId" :deleting-ids="deletingIds" :visible-ids="visibleIds"
             @toggle-collapse="emit('toggleCollapse', $event)" @reply="emit('reply', $event)" @delete="emit('delete', $event)" @close="emit('close')"
-            @reply-submitted="(content, parent, id) => emit('replySubmitted', content, parent, id)" />
+            @reply-submitted="(content, parent, reply) => emit('replySubmitted', content, parent, reply)" />
         </div>
       </div>
     </div>
@@ -53,6 +53,7 @@ import { RouterLink } from 'vue-router'
 import Time from '@/components/tinyComponents/Time.vue'
 import ReviewReplyInput from './ReviewReplyInput.vue'
 import type { Review } from '@/types/courseReview'
+import type { APIPostReply } from '@/types/api/courseReview/reply'
 import type { ReviewReplyNode } from '@/lib/reviewReplyThread'
 
 defineOptions({ name: 'ReviewReplyThreadNode' })
@@ -70,7 +71,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'toggleCollapse' | 'reply' | 'delete', id: number): void
   (e: 'close'): void
-  (e: 'replySubmitted', content: string, parent: number, id: number): void
+  (e: 'replySubmitted', content: string, parent: number, reply: APIPostReply['response']): void
 }>()
 const collapsed = computed(() => props.collapsedIds.has(props.node.reply.id))
 </script>

@@ -39,7 +39,7 @@
         </footer>
       </section>
       <section class="min-w-0 flex-1 overflow-hidden bg-white" :class="selectedMessage ? 'flex' : 'hidden sm:flex'" aria-label="当前对话">
-        <ChatView v-if="selectedMessage" :chatTarget="selectedMessage" @read="handleConversationRead" @close="closeConversation" />
+        <ChatView v-if="selectedMessage" :chatTarget="selectedMessage" :sync-summary="syncSummary" @read="handleConversationRead" @close="closeConversation" />
         <div v-else class="flex h-full flex-1 flex-col items-center justify-center gap-3 bg-zinc-50/50 px-6 text-center">
           <span class="flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-200 bg-white"><MessageSquare class="h-5 w-5 text-zinc-400" aria-hidden="true" /></span>
           <p class="text-sm font-medium">{{ messages?.length === 0 ? '暂时还没有消息' : '请选择一个对话' }}</p>
@@ -55,6 +55,7 @@ import { ref, watch, computed, onUnmounted } from 'vue'
 import ChatView from './ChatView.vue'
 import { api } from '@/lib/requests'
 import { useShadcnToast } from '@/lib/useShadcnToast'
+import { useUser } from '@/lib/useUser'
 import { useVisiblePolling } from '@/lib/useVisiblePolling'
 import { useRoute, useRouter } from 'vue-router'
 import { APIUserMessageList } from '@/types/api/messages/inbox'
@@ -66,6 +67,7 @@ import Time from '@/components/tinyComponents/Time.vue'
 const route = useRoute()
 const router = useRouter()
 const message = useShadcnToast()
+const { fetchUnreadCount } = useUser(false)
 const loadError = ref('')
 const loading = ref(true)
 const messages = ref<APIUserMessageList['response']['results'] | null>(null)
@@ -76,6 +78,22 @@ const selectedMessage = ref<
 >(null)
 const isFetchingMessages = ref(false)
 let active = true
+type Conversation = APIUserMessageList['response']['results'][number]
+// The list poll and the open conversation can finish in either order.
+const changesDuringFetch = new Map<number, Conversation>()
+const byLatest = (a: Conversation, b: Conversation) => (b.last_message.id ?? 0) - (a.last_message.id ?? 0)
+
+const syncSummary = (summary: Conversation) => {
+  if (!active) return
+  const id = summary.chatter.id
+  const list = messages.value ?? []
+  const existing = list.find(item => item.chatter.id === id)
+  if (existing && byLatest(existing, summary) <= 0) return
+  const updated = { ...(existing ?? summary), conversation_id: summary.conversation_id, last_message: summary.last_message }
+  messages.value = [...list.filter(item => item.chatter.id !== id), updated].sort(byLatest)
+  if (selectedMessage.value?.chatter.id === id) selectedMessage.value = updated
+  if (isFetchingMessages.value) changesDuringFetch.set(id, updated)
+}
 
 const fetchMessages = async (page: number = 1) => {
   if (isFetchingMessages.value) return
@@ -87,7 +105,19 @@ const fetchMessages = async (page: number = 1) => {
     })
     if (!active) return
     if (resp.status.toString().startsWith('2')) {
-      messages.value = resp.data.contents.results
+      const list = resp.data.contents.results
+      if (page === currentPage.value && changesDuringFetch.size) {
+        for (const update of changesDuringFetch.values()) {
+          const row = list.find(item => item.chatter.id === update.chatter.id)
+          if (!row) list.push(update)
+          else if (byLatest(row, update) >= 0) {
+            row.last_message = update.last_message
+            row.unread_count = update.unread_count
+          }
+        }
+        list.sort(byLatest)
+      }
+      messages.value = list
       totalPages.value = resp.data.contents.max_page
       currentPage.value = page
       const selectedId = selectedMessage.value?.chatter.id
@@ -102,6 +132,7 @@ const fetchMessages = async (page: number = 1) => {
     if (!loadError.value) message.error('获取消息失败，请重试')
     loadError.value = '获取消息失败，请重试'
   } finally {
+    changesDuringFetch.clear()
     isFetchingMessages.value = false
     if (active) loading.value = false
   }
@@ -120,10 +151,13 @@ const closeConversation = () => {
   void router.push({ query: { ...route.query, talkTo: undefined } })
 }
 
-const handleConversationRead = (chatterId: number) => {
-  if (selectedMessage.value?.chatter.id === chatterId) selectedMessage.value.unread_count = 0
+const handleConversationRead = (chatterId: number, throughMessageId: number) => {
   const listed = messages.value?.find(item => item.chatter.id === chatterId)
-  if (listed) listed.unread_count = 0
+  if (listed && (listed.last_message.id ?? 0) <= throughMessageId) {
+    listed.unread_count = 0
+    if (isFetchingMessages.value) changesDuringFetch.set(chatterId, listed)
+  }
+  void fetchUnreadCount()
 }
 
 const newMessage = ref<{

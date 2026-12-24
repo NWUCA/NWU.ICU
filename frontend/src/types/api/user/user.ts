@@ -49,7 +49,7 @@ export type APILogin = {
     avatar: string
     uuid: string
     has_avatar: boolean
-    bio?: string
+    bio?: string | null
   }
   errors: ErrorFactory<'credentials' | 'password' | 'login' | 'user'>[]
 }

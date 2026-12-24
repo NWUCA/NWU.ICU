@@ -9,6 +9,9 @@ use axum::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod messaging;
+mod review_changes;
+
 struct Client {
     user: i32,
     router: Router,
@@ -163,10 +166,12 @@ async fn course_search_history_and_tombstones() -> Result<()> {
     }
     let profile = format!("assessment/user/activities/review/{}/", me.user);
     assert_eq!(peer.get(&profile).await?["count"], 0);
+    form["review_id"] = review.clone();
+    form["version"] = detail["request_user_review"]["version"].clone();
     me.call("PUT", "assessment/review/", form.clone(), 200)
         .await?;
     form["rating"] = json!(3);
-    me.call("PUT", "assessment/review/", form, 200).await?;
+    let updated = me.call("PUT", "assessment/review/", form, 200).await?;
     assert_eq!(
         me.get(&profile).await?["results"][0]["content"]["content_history"]
             .as_array()
@@ -226,13 +231,8 @@ async fn course_search_history_and_tombstones() -> Result<()> {
             .fetch_one(&app.db)
             .await?;
     assert!(!left);
-    me.call(
-        "DELETE",
-        "assessment/review/",
-        json!({"review_id":review}),
-        200,
-    )
-    .await?;
+    me.call("DELETE", "assessment/review/", updated, 200)
+        .await?;
     assert_eq!(
         me.get(&details).await?["reviews"]["results"][0]["author"]["id"],
         0

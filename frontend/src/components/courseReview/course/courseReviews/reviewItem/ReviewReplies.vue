@@ -38,6 +38,7 @@ import { api } from '@/lib/requests'
 import { buildReviewReplyThread } from '@/lib/reviewReplyThread'
 import { focusCourseReviewTarget } from '@/lib/focusCourseReviewTarget'
 import type { Review } from '@/types/courseReview'
+import type { APIPostReply, APIGetReply } from '@/types/api/courseReview/reply'
 import ReviewReplyInput from './ReviewReplyInput.vue'
 import ReviewReplyThreadNode from './ReviewReplyThreadNode.vue'
 
@@ -71,9 +72,14 @@ const visibleIds = computed(() => {
   return ids
 })
 
-const appendReplies = (replies: Review['reply']) => {
-  const existingIds = new Set(review.reply.map((item) => item.id))
-  review.reply.push(...replies.filter((item) => !existingIds.has(item.id)))
+const mergePage = (page: APIGetReply['response']) => {
+  const byId = new Map(review.reply.map(item => [item.id, item]))
+  for (const item of page.results) {
+    // A delayed page must not restore a reply locally deleted in the meantime.
+    if (!byId.get(item.id)?.is_deleted) byId.set(item.id, item)
+  }
+  review.reply = [...byId.values()]
+  review.reply_count = Math.max(review.reply_count, page.count, byId.size)
 }
 const loadReplies = async (query: { after?: number; target?: number }) => {
   const response = await api.get({
@@ -82,7 +88,6 @@ const loadReplies = async (query: { after?: number; target?: number }) => {
     query,
   })
   if (response.status !== 200) throw new Error('加载回复失败')
-  appendReplies(response.content.results)
   return response.content
 }
 const loadMoreReplies = async () => {
@@ -91,6 +96,7 @@ const loadMoreReplies = async () => {
   showAllReplies.value = true
   try {
     const content = await loadReplies({ after: nextCursor.value })
+    mergePage(content)
     nextCursor.value = content.next_cursor
   } catch {
     message.error('加载更多回复失败，请稍后重试')
@@ -142,12 +148,16 @@ const handleDeleteReply = async (id: number) => {
   } finally { deletingIds.value.delete(id) }
 }
 
-const onReplySubmitted = (content: string, parent: number, id: number) => {
+const onReplySubmitted = (content: string, parent: number, reply: APIPostReply['response']) => {
   replyTarget.value = null
+  const { reply_id: id, floor_number, created_time } = reply
   if (!userInfo.value || thread.value.byId.has(id)) return
+  if (nextCursor.value === null && floor_number > review.reply.length + 1) {
+    // Another author posted after the last complete page we loaded.
+    nextCursor.value = review.reply.reduce((last, item) => Math.max(last, item.id), 0)
+  }
   review.reply.push({
-    id, parent, content,
-    created_time: new Date().toISOString(),
+    id, parent, content, created_time, floor_number,
     created_by: {
       id: userInfo.value.id,
       name: userInfo.value.nickname ?? userInfo.value.username,
@@ -155,11 +165,10 @@ const onReplySubmitted = (content: string, parent: number, id: number) => {
       uuid: userInfo.value.uuid,
       has_avatar: userInfo.value.has_avatar,
     },
-    floor_number: Math.max(0, ...review.reply.map((reply) => reply.floor_number || 0)) + 1,
     like: { like: 0, dislike: 0, user_option: 0 },
     is_deleted: false,
   })
-  review.reply_count += 1
+  review.reply_count = Math.max(review.reply_count, floor_number)
   if (visibleIds.value && !visibleIds.value.has(id)) showAllReplies.value = true
   let ancestor: number | undefined = parent
   while (ancestor !== undefined) {
@@ -171,13 +180,16 @@ const onReplySubmitted = (content: string, parent: number, id: number) => {
 // Keep incoming notification/profile links usable; replies have no in-thread jump controls.
 const linkedReplyId = computed(() => Number(/^#reply-(\d+)$/.exec(route.hash)?.[1]) || null)
 let stopFocusAnimation: (() => void) | undefined
-watch([linkedReplyId, () => thread.value.byId.has(linkedReplyId.value ?? -1)], async ([id, exists], _, onCleanup) => {
+watch([linkedReplyId, () => review.focus_reply_id, () => thread.value.byId.has(linkedReplyId.value ?? -1)], async ([id, target, exists], _, onCleanup) => {
   if (!id) return
   let canceled = false
   onCleanup(() => { canceled = true })
   if (!exists) {
+    if (target !== id) return
     try {
-      await loadReplies({ target: id })
+      const page = await loadReplies({ target: id })
+      if (canceled || linkedReplyId.value !== id) return
+      mergePage(page)
     } catch {
       return
     }

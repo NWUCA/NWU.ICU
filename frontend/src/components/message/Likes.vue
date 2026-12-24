@@ -85,7 +85,8 @@
 
 <script setup lang="ts">
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
-import { computed, ref, watch, onUnmounted } from 'vue'
+import { computed, nextTick, ref, watch, onUnmounted } from 'vue'
+import { useUser } from '@/lib/useUser'
 import { useRoute, useRouter } from 'vue-router'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { api } from '@/lib/requests'
@@ -95,6 +96,7 @@ import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import { AlertCircle, ChevronRight, RefreshCw, ThumbsUp, ThumbsDown } from 'lucide-vue-next'
 
 const message = useShadcnToast()
+const { fetchUnreadCount } = useUser(false)
 const loading = ref(true)
 const loadError = ref('')
 const likes = ref<APILikeList['response']['results']>([])
@@ -127,11 +129,17 @@ const fetchLikes = async (page: number) => {
     totalCount.value = response.content.count
     maxPage.value = response.content.max_page
     if (likes.value.length) {
+      await nextTick()
+      if (version !== requestVersion) return
       try {
-        await api.post({
+        const receipt = await api.post({
           url: '/api/message/notifications/read/',
-          query: { ids: likes.value.map(item => item.id) },
+          query: {
+            ids: likes.value.map(item => item.id),
+            versions: Object.fromEntries(likes.value.map(item => [item.id, item.version])),
+          },
         })
+        if (receipt.status === 200) void fetchUnreadCount()
       } catch (error) {
         console.error('Error marking like notifications read:', error)
       }

@@ -167,7 +167,7 @@ python3 deploy/recovery.py verify --snapshot "$RECOVERY_SNAPSHOT" --target "$REC
 
 | 配置 | 默认值 | 含义 |
 |---|---:|---|
-| `R2_DOWNLOADS_PER_MINUTE` | 240 | 每个来源每自然分钟允许的取件次数 |
+| `R2_DOWNLOADS_PER_MINUTE` | 240 | 每个来源每自然分钟的取件上限。R2 直链签发和续签共用另一份同等额度，不占用中继取件次数 |
 | `R2_SMALL_RANGE_BYTES` | 16384 | 按实际可读长度计算，小于此字节数的单段请求额外计数 |
 | `R2_SMALL_RANGES_PER_MINUTE` | 60 | 每个来源每分钟允许的小分段次数，包含在总次数内 |
 

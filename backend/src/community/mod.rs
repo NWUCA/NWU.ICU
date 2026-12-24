@@ -32,6 +32,7 @@ pub use phonetic::{highlight_ranges, pinyin};
 pub use reviews::{
     edit_review_in, recalculate, recalculate_counts, recalculate_in, remove_review_in,
 };
+pub(crate) use search::backfill_reviews;
 pub use search::reindex;
 
 pub fn routes() -> Router<App> {

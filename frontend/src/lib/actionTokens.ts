@@ -2,6 +2,10 @@ export type ActionTokenPurpose = 'password-reset' | 'account-activation' | 'coll
 
 const actionTokens = new Map<ActionTokenPurpose, string>()
 
+export const rememberActionToken = (purpose: ActionTokenPurpose, token: string): void => {
+  actionTokens.set(purpose, token)
+}
+
 const purposeForPath = (pathname: string): ActionTokenPurpose | null => {
   const normalizedPath = pathname.replace(/\/+$/, '')
   if (normalizedPath === '/user/forget-password') return 'password-reset'
@@ -21,7 +25,7 @@ export const captureActionTokenFromUrl = (): void => {
   const token = hashParams.get('token') || url.searchParams.get('token')
   if (!token) return
 
-  actionTokens.set(purpose, token)
+  rememberActionToken(purpose, token)
   url.searchParams.delete('token')
   hashParams.delete('token')
   url.hash = hashParams.toString() ? `#${hashParams.toString()}` : ''

@@ -41,7 +41,7 @@ python3 -B -m scripts.recovery_smoke
 | `init`、`create-admin` | 新站初始化和按环境变量创建管理员。空 R2 新站要求空库、空目录、两个可列举的独立空业务桶。核对持久化的两个头像与账号。 |
 | `passkey enroll USER`、`passkey list USER`、`passkey revoke USER --credential-id ID` | 管理凭据，注册结果只在私有终端使用。全部撤销使用 `--all`。 |
 | `web`、`serve`、`resource-worker`、`cron` | 生产 HTTP、合并开发运行、发布及通知、周期调度。两个后台命令均可用 `--once` 运行一次，cron 会立即执行清理。 |
-| `update-semester`、`recalculate`、`reindex` | 更新学期、重算评分及有效评价数（`recount-reviews` 只修正评价数）、按主键每批 128 行重建课程、教师及评价的拼音与向量。 |
+| `update-semester`、`recalculate`、`reindex` | 更新学期、重算评分和有效评价统计（`recount-reviews` 只修正评价数和最近评价时间）、按主键每批 128 行重建课程、教师及评价的拼音与向量和评价显示文字。 |
 | `crawl-course-list` | [离线教务导入和旧课合并](deploy/course-import.md)。 |
 | `index`、`storage`、`download-node` | 资料索引、[同步、核验、恢复](deploy/recovery.md)和可选只读下载节点。 |
 | `clean-auth`、`clean-uploads`、`clean-unused-file` | 清理到期认证记录和投稿暂存。无引用附件默认仅预览，核对结果和备份后才能给最后一项传 `--yes`。 |

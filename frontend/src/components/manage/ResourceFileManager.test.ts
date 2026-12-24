@@ -3,6 +3,7 @@ import { createApp, nextTick, type App } from 'vue'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import ResourceFileManager from './ResourceFileManager.vue'
 import { api } from '@/lib/requests'
+import { setRequestIdentity } from '@/lib/requestIdentity'
 
 vi.mock('@/lib/requests', () => ({ api: { get: vi.fn(), post: vi.fn() } }))
 const editor = vi.hoisted(() => ({ open: vi.fn() }))
@@ -334,6 +335,35 @@ describe('resource file management', () => {
     await mount(); await click('回收站'); await click('恢复 readme.md')
     await click('恢复文件', document.querySelector<HTMLElement>('[role="dialog"]')!)
     expect(api.post).toHaveBeenCalledWith({ url: '/api/management/resources/action/', query: { action: 'restore', trash_id: 'trash-id' } })
+  })
+
+  it('can recover a legacy file under a different name', async () => {
+    await mount(); await click('回收站'); await click('恢复 readme.md')
+    const input = document.querySelector<HTMLInputElement>('[role="dialog"] input')!
+    expect(input.value).toBe('readme.md')
+    input.value = '旧说明.md'; input.dispatchEvent(new Event('input')); await flush()
+    await click('恢复文件', document.querySelector<HTMLElement>('[role="dialog"]')!)
+    expect(api.post).toHaveBeenCalledWith({ url: '/api/management/resources/action/', query: { action: 'restore', trash_id: 'trash-id', name: '旧说明.md' } })
+  })
+
+  it('stops a batch when the active account changes after the first file', async () => {
+    setRequestIdentity(101)
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 200, content: { path: '/', entries: [
+      file, { ...file, path: '/notes.pdf', name: 'notes.pdf' },
+    ] } } as never)
+    await mount()
+    for (const name of ['readme.md', 'notes.pdf']) {
+      host.querySelector<HTMLInputElement>(`[aria-label="选择 ${name}"]`)!.click()
+      await flush()
+    }
+    await click('批量删除')
+    vi.mocked(api.post).mockImplementationOnce(async () => {
+      setRequestIdentity(102)
+      return { status: 200, content: {} } as never
+    })
+    await click('移入回收站')
+    expect(api.post).toHaveBeenCalledTimes(1)
+    setRequestIdentity(0)
   })
 
   it('requests Passkey revalidation when elevation expires', async () => {

@@ -72,10 +72,10 @@ pub(super) fn batch(rows: &[Notice]) -> (String, String, String) {
                     "{}/upload",
                     env("FRONTEND_URL", "http://localhost:5173").trim_end_matches('/')
                 );
-                lines.push(format!("可在{url}修改/撤回投稿"));
+                lines.push(format!("可在{url}修改后重新提交"));
                 let link = escape(&url);
                 html.push_str(&format!(
-                    "<p>可在<a href=\"{link}\">{link}</a>修改/撤回投稿</p>"
+                    "<p>可在<a href=\"{link}\">{link}</a>修改后重新提交</p>"
                 ));
             }
             previous = Some(rejected);

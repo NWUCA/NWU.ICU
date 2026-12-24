@@ -260,6 +260,33 @@ redact!(
 
 /// Small, non-file forms. File endpoints use streaming Multipart instead.
 pub struct Input(pub Value);
+
+fn add_field(fields: &mut serde_json::Map<String, Value>, key: String, raw: String) -> Result<()> {
+    let bad = || ApiError::invalid("body");
+    if key.len() > 256 {
+        return Err(bad());
+    }
+    // Only list fields may be repeated. Even one selection must be an array.
+    if matches!(key.as_str(), "teacher_ids" | "ids") {
+        fields
+            .entry(key)
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(bad)?
+            .push(Value::String(raw));
+    } else {
+        let value = match (key.as_str(), raw.as_str()) {
+            ("anonymous", "on") => Value::Bool(true),
+            ("anonymous", "off") => Value::Bool(false),
+            _ => Value::String(raw),
+        };
+        if fields.insert(key, value).is_some() {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+
 impl<S: Send + Sync> FromRequest<S> for Input {
     type Rejection = ApiError;
     async fn from_request(req: Request, state: &S) -> Result<Self> {
@@ -286,15 +313,13 @@ impl<S: Send + Sync> FromRequest<S> for Input {
                 .map_err(|_| bad())?;
             let mut fields = serde_json::Map::new();
             let mut remaining = 2 << 20;
+            let mut count = 0;
             while let Some(mut f) = m.next_field().await.map_err(|_| bad())? {
-                if f.file_name().is_some() || fields.len() >= 256 {
+                count += 1;
+                if f.file_name().is_some() || count > 256 {
                     return Err(bad());
                 }
-                let key = f
-                    .name()
-                    .filter(|name| name.len() <= 256 && !fields.contains_key(*name))
-                    .ok_or_else(bad)?
-                    .to_owned();
+                let key = f.name().ok_or_else(bad)?.to_owned();
                 let mut b = Vec::new();
                 while let Some(c) = f.chunk().await.map_err(|_| bad())? {
                     if c.len() > remaining {
@@ -303,7 +328,7 @@ impl<S: Send + Sync> FromRequest<S> for Input {
                     remaining -= c.len();
                     b.extend_from_slice(&c);
                 }
-                fields.insert(key, String::from_utf8(b).map_err(|_| bad())?.into());
+                add_field(&mut fields, key, String::from_utf8(b).map_err(|_| bad())?)?;
             }
             return Ok(Self(fields.into()));
         }
@@ -315,17 +340,58 @@ impl<S: Send + Sync> FromRequest<S> for Input {
         }
         let data: Value = match ty.as_str() {
             "" | "application/json" => serde_json::from_slice(&b).map_err(|_| bad())?,
-            "application/x-www-form-urlencoded" => Value::Object(
-                url::form_urlencoded::parse(&b)
-                    .map(|(k, v)| (k.into_owned(), Value::String(v.into_owned())))
-                    .collect(),
-            ),
+            "application/x-www-form-urlencoded" => {
+                let mut fields = serde_json::Map::new();
+                for (i, (key, value)) in url::form_urlencoded::parse(&b).enumerate() {
+                    if i >= 256 {
+                        return Err(bad());
+                    }
+                    add_field(&mut fields, key.into_owned(), value.into_owned())?;
+                }
+                Value::Object(fields)
+            }
             _ => return Err(ApiError::body(415, json!({"detail":"不支持的媒体类型。"}))),
         };
         if !data.is_object() {
             return Err(bad());
         }
         Ok(Self(data))
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn repeated_selections_and_anonymous_checkbox() -> anyhow::Result<()> {
+        let form = "application/x-www-form-urlencoded";
+        let request = |ty: &str, body: &str| {
+            Request::builder()
+                .header(header::CONTENT_TYPE, ty)
+                .body(axum::body::Body::from(body.to_owned()))
+        };
+        let req = request(form, "teacher_ids=2&teacher_ids=4&anonymous=on&ids=7")?;
+        assert_eq!(
+            Input::from_request(req, &()).await?.0,
+            json!({"teacher_ids":["2","4"],"ids":["7"],"anonymous":true})
+        );
+        let req = request(
+            "multipart/form-data; boundary=x",
+            "--x\r\nContent-Disposition: form-data; name=\"ids\"\r\n\r\n1\r\n--x\r\nContent-Disposition: form-data; name=\"ids\"\r\n\r\n2\r\n--x--\r\n",
+        )?;
+        assert_eq!(
+            Input::from_request(req, &()).await?.0,
+            json!({"ids":["1","2"]})
+        );
+        for body in ["anonymous=on&anonymous=off", &"ids=1&".repeat(257)] {
+            assert!(
+                Input::from_request(request(form, body)?, &())
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 }
 

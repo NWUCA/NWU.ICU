@@ -9,7 +9,7 @@
         v-if="!userReviewed"
         type="button"
         class="inline-flex min-h-10 items-center justify-center rounded-md bg-zinc-950 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 sm:w-auto"
-        @click="handleNewReviewButtonClicked"
+        @click="openEditor"
       >
         写下评价
       </button>
@@ -17,7 +17,7 @@
         v-else
         type="button"
         class="inline-flex min-h-10 items-center justify-center rounded-md bg-zinc-950 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 sm:w-auto"
-        @click="handleEditReviewButtonClicked"
+        @click="openEditor"
       >
         编辑评价
       </button>
@@ -85,9 +85,11 @@
       <div v-for="review in reviewsDisplayed" :key="review.id" class="min-w-0">
         <CourseReviewItem
           :review="review"
+          :review-version="review.id === courseData.request_user_review?.id ? courseData.request_user_review.version : undefined"
           @reviewDeleted="handleReviewDeleted"
+          @review-conflict="handleReviewDeleted"
           @reply-deleted="handleReplyDeleted"
-          @review-edit="handleEditReviewButtonClicked"
+          @review-edit="openEditor"
         />
       </div>
       <div v-if="reviewsDisplayed.length === 0" class="rounded-xl border border-dashed border-zinc-200 bg-white px-4 py-12 text-center text-sm text-zinc-500">
@@ -108,7 +110,10 @@
     v-model="showEditor"
     :course-data="props.courseData"
     :user-id="userInfo.id"
-    :review-id="props.courseData.request_user_review_id ?? null"
+    :review-id="editing?.id ?? null"
+    :review-version="editing?.version"
+    :conflict="conflict"
+    @reload="reloadReview"
     @submit="handleSubmitReview"
     :submitting="isSubmittingReview"
     :init-content="initContent"
@@ -271,17 +276,38 @@ const handlePageChange = (page: number) => router.push({ query: { ...route.query
 const showEditor = ref(false)
 const isSubmittingReview = ref(false)
 const reviewEditor = ref<InstanceType<typeof ReviewEditorModal> | null>(null)
-// New review
-const handleNewReviewButtonClicked = () => {
+// A background refresh must never change the target or revision of an open editor.
+const editing = ref<CourseData['request_user_review']>(null)
+const conflict = ref(false)
+const openEditor = () => {
   if (!isLoggedIn.value) {
     message.error('请先登录')
     return
   }
+  const source = props.courseData.request_user_review
+  editing.value = source ? { ...source } : null
+  conflict.value = false
   showEditor.value = true
 }
 
-const handleReviewDeleted = () => {
-  emit('reloadData')
+const refreshReviews = (content?: ReviewDataBase, reviewId?: number) => {
+  const query: LocationQueryRaw = { ...route.query, page: '1' }
+  for (const field of ['semester', 'rating'] as const) {
+    if (props.reviewQuery[field] !== undefined && props.reviewQuery[field] !== content?.[field]) {
+      delete query[field]
+    }
+  }
+  const target = { path: route.path, query, hash: reviewId ? `#review-${reviewId}` : '' }
+  // Course watches the route and reloads on change. Repeat saves can leave it unchanged.
+  if (router.resolve(target).fullPath === route.fullPath) emit('reloadData')
+  else void router.replace(target)
+}
+
+const handleReviewDeleted = () => refreshReviews()
+
+const reloadReview = () => {
+  showEditor.value = false
+  refreshReviews()
 }
 
 const handleReplyDeleted = () => {
@@ -289,42 +315,37 @@ const handleReplyDeleted = () => {
 }
 
 const handleSubmitReview = async (content: ReviewDataBase) => {
+  const source = editing.value
+  const editor = reviewEditor.value
+  if (!editor || isSubmittingReview.value || conflict.value) return
   isSubmittingReview.value = true
   try {
-    let status: number
-    let targetReviewId: number | null = props.courseData.request_user_review_id ?? null
-    if (initContent.value) {
-      const resp = await api.put({
+    const resp = source
+      ? await api.put({
+        url: '/api/assessment/review/',
+        query: { ...content, review_id: source.id, version: source.version },
+      })
+      : await api.post({
         url: '/api/assessment/review/',
         query: content,
       })
-      status = resp.status
-    } else {
-      const resp = await api.post({
-        url: '/api/assessment/review/',
-        query: content,
-      })
-      status = resp.status
-      targetReviewId = resp.content.review_id
+    if (editor !== reviewEditor.value) return
+    if (resp.errors?.some(error => error.err_code === 'account_changed')) {
+      message.warning('登录账号已变化，本次评价未提交。')
+      return
     }
-
-    if (status !== 200 && status !== 201) {
+    if (resp.status === 409 || resp.errors?.some(error => error.err_code === 'review_has_exist')) {
+      conflict.value = true
+      return
+    }
+    if (resp.status !== 200 && resp.status !== 201) {
       throw new Error('Failed to submit review')
     }
-
-    if (targetReviewId !== null) {
-      await router.replace({
-        path: route.path,
-        query: route.query,
-        hash: `#review-${targetReviewId}`,
-      })
-    }
-    if (!reviewEditor.value?.markPublished()) {
+    if (!editor.markPublished()) {
       message.warning('评价已发布，但浏览器未能清除旧草稿。再次打开时请核对内容。')
     }
-    emit('reloadData')
-
     showEditor.value = false
+    refreshReviews(content, resp.content.review_id)
   } catch (error) {
     console.error('Failed to submit review:', error)
     message.error('评价提交失败，请重试')
@@ -340,7 +361,7 @@ const userReviewed = computed(() => {
 type InitContent = ReviewDataBase | null
 
 const initContent = computed<InitContent>(() => {
-  const userReview = props.courseData.request_user_review
+  const userReview = editing.value
   if (userReview) {
     return {
       course: props.courseData.id,
@@ -356,12 +377,4 @@ const initContent = computed<InitContent>(() => {
   }
   return null
 })
-
-const handleEditReviewButtonClicked = () => {
-  if (!isLoggedIn.value) {
-    message.error('请先登录')
-    return
-  }
-  showEditor.value = true
-}
 </script>

@@ -38,7 +38,7 @@ pub(super) async fn save(
     if action == "remove" && id != 0 {
         match s.table {
             "course_assessment_review" => {
-                community::remove_review_in(db, actor, id, true).await?;
+                community::remove_review_in(db, actor, id, None).await?;
                 return Ok(id);
             }
             "course_assessment_reviewreply" => {
@@ -149,7 +149,8 @@ pub(super) async fn save(
     if code.chars().count() > 30 {
         return Err(ApiError::invalid("course_code"));
     }
-    if community::category(kind).is_none() {
+    let keep_unclassified = id != 0 && old["classification"] == "" && data["classification"] == "";
+    if !keep_unclassified && community::category(kind).is_none() {
         return Err(ApiError::invalid("classification"));
     }
     let teachers = ids(data, "teachers", false)?;

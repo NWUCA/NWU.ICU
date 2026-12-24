@@ -102,7 +102,7 @@ const showSearchModal = ref(false)
 
 // Event handlers
 const handleLoginSuccess = async (data: UserProfile) => {
-  await fetchUserInfo()
+  await fetchUserInfo(true)
   const displayName = data?.nickname ?? data?.username ?? ''
   showMessage(`欢迎${displayName}，已成功登录`, 'success')
   showLoginPopup.value = false

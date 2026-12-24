@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, type App } from 'vue'
-import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
+import { createMemoryHistory, createRouter, createWebHistory, RouterView, type Router } from 'vue-router'
 import ForgetPassword from './ForgetPassword.vue'
 import { api } from '@/lib/requests'
 import { captureActionTokenFromUrl, clearActionToken, getActionToken } from '@/lib/actionTokens'
@@ -51,9 +51,9 @@ function deferredResponse() {
   return { promise, resolve }
 }
 
-async function mountPage(path = '/user/forget-password') {
+async function mountPage(path = '/user/forget-password', history = createMemoryHistory()) {
   const router = createRouter({
-    history: createMemoryHistory(),
+    history,
     routes: [
       { path: '/user/forget-password', name: 'forgetPassword', component: ForgetPassword },
       { path: '/', component: { render: () => null } },
@@ -289,6 +289,50 @@ describe('ForgetPassword email request', () => {
 })
 
 describe('ForgetPassword email link', () => {
+  it('opens a same-tab fragment link from the sent page and immediately removes only the token', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce(captchaResponse('request') as never)
+      .mockResolvedValueOnce(captchaResponse('password') as never)
+    vi.mocked(api.post).mockResolvedValue({ status: 200, content: {} } as never)
+    const history = createWebHistory()
+    const router = await mountPage('/user/forget-password?source=mail', history)
+    await setInput('email', 'student@example.com')
+    await setInput('reset-captcha', 'AB12')
+    await submitForm()
+    expect(container.textContent).toContain('检查你的邮箱')
+    window.location.hash = '#token=next-link&section=help'
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/user/forget-password?source=mail#section=help'))
+    expect(window.location.hash).toBe('#section=help')
+    history.destroy()
+    expect(getActionToken('password-reset')).toBe('next-link')
+    expect(api.post).toHaveBeenLastCalledWith({
+      url: '/api/user/mail-reset/verify/', query: { token: 'next-link' },
+    })
+    expect(input('new-password').value).toBe('')
+    expect(input('reset-captcha').value).toBe('')
+    await fillReset()
+    await submitForm()
+    expect(api.post).toHaveBeenLastCalledWith({
+      url: '/api/user/mail-reset/', query: expect.objectContaining({ token: 'next-link', captcha_key: 'password' }),
+    })
+    expect(container.textContent).toContain('密码重置成功')
+  })
+
+  it('discards a pending verification when another link arrives in the same tab', async () => {
+    rememberToken()
+    const first = deferredResponse()
+    vi.mocked(api.post).mockReturnValueOnce(first.promise).mockResolvedValueOnce({ status: 200 } as never)
+    vi.mocked(api.get).mockResolvedValueOnce(captchaResponse('new') as never)
+    const router = await mountPage()
+    await router.push('/user/forget-password#token=new-link')
+    await flush()
+    first.resolve({ status: 400, errors: [{ err_code: 'invalid_token' }] } as never)
+    await flush()
+    expect(getActionToken('password-reset')).toBe('new-link')
+    expect(input('new-password').value).toBe('')
+    expect(api.get).toHaveBeenCalledOnce()
+    expect(api.post).toHaveBeenCalledTimes(2)
+  })
+
   it('only verifies on entry and waits for verification before loading the password form', async () => {
     rememberToken()
     const verification = deferredResponse()

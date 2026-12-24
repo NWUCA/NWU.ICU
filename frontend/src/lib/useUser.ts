@@ -1,5 +1,6 @@
 import { ref, onMounted, onUnmounted, readonly } from 'vue'
 import { api } from '@/lib/requests'
+import { setRequestIdentity } from './requestIdentity'
 import { APIUserProfile } from '@/types/api/user/profilePage'
 import { APIUnreadMessageCount } from '@/types/api/messages/messages'
 
@@ -22,6 +23,7 @@ const resetUnread = () => {
 }
 
 const login = (data: UserProfile) => {
+  setRequestIdentity(data.id)
   sessionVersion += 1
   profileError.value = ''
   resetUnread()
@@ -30,6 +32,7 @@ const login = (data: UserProfile) => {
 }
 
 const logout = () => {
+  setRequestIdentity(0)
   sessionVersion += 1
   profileError.value = ''
   resetUnread()
@@ -59,8 +62,8 @@ const fetchUnreadCount = async ({ background = false } = {}) => {
   }
 }
 
-const fetchUserInfo = async () => {
-  if (isLoading.value) return
+const fetchUserInfo = async (force = false) => {
+  if (isLoading.value && !force) return
   isLoading.value = true
   profileError.value = ''
   const session = sessionVersion
@@ -68,7 +71,7 @@ const fetchUserInfo = async () => {
   const unreadVersion = unreadRequestVersion
   try {
     const profile = await api.get({ url: '/api/user/profile/' })
-    if (session !== sessionVersion) return
+    if (session !== sessionVersion || requestVersion !== profileRequestVersion) return
     if (profile.status === 401) {
       logout()
       return
@@ -76,6 +79,7 @@ const fetchUserInfo = async () => {
     if (profile.status !== 200) throw new Error('profile unavailable')
     const sameUser = userInfo.value?.id === profile.content.id
     if (!sameUser) resetUnread()
+    setRequestIdentity(profile.content.id)
     const previousCounts = sameUser ? userInfo.value?.unread : undefined
     userInfo.value = {
       ...profile.content,
@@ -87,7 +91,7 @@ const fetchUserInfo = async () => {
     }
   } catch (error) {
     console.error('Error fetching user info:', error)
-    if (session === sessionVersion) profileError.value = '个人资料加载失败，请重试'
+    if (session === sessionVersion && requestVersion === profileRequestVersion) profileError.value = '个人资料加载失败，请重试'
   } finally {
     if (requestVersion === profileRequestVersion) isLoading.value = false
   }
@@ -97,6 +101,9 @@ let setupConsumers = 0
 const handleWindowFocus = () => {
   void fetchUserInfo()
 }
+const handleVisibilityChange = () => {
+  if (!document.hidden) handleWindowFocus()
+}
 
 export function useUser(setup: boolean = true) {
   if (setup) {
@@ -105,6 +112,8 @@ export function useUser(setup: boolean = true) {
       if (setupConsumers === 1) {
         void fetchUserInfo()
         window.addEventListener('focus', handleWindowFocus)
+        window.addEventListener('account-changed', handleWindowFocus)
+        document.addEventListener('visibilitychange', handleVisibilityChange)
       }
     })
 
@@ -112,6 +121,8 @@ export function useUser(setup: boolean = true) {
       setupConsumers = Math.max(0, setupConsumers - 1)
       if (setupConsumers === 0) {
         window.removeEventListener('focus', handleWindowFocus)
+        window.removeEventListener('account-changed', handleWindowFocus)
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
       }
     })
   }

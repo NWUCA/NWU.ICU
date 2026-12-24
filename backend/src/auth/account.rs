@@ -195,13 +195,12 @@ pub(super) async fn edit(
     if let Some(name) = nickname {
         nickname_rules(name)?
     }
-    let bio = data
-        .get("bio")
-        .filter(|v| !v.is_null())
-        .map(|_| field(&data, "bio"));
-    if bio.is_some_and(|s| s.is_empty() || s.chars().count() > 255) {
-        return Err(ApiError::invalid("bio"));
-    }
+    let bio = match data.get("bio") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.trim().is_empty() => None,
+        Some(Value::String(text)) if text.trim().chars().count() <= 255 => Some(text.trim()),
+        _ => return Err(ApiError::invalid("bio")),
+    };
     let mut tx = app.db.begin().await?;
     let avatar = if data.get("avatar_uuid").is_some() {
         let bad = || ApiError::new(400, "avatar_uuid", "avatar_uuid_error", "头像uuid错误");

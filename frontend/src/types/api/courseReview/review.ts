@@ -21,6 +21,7 @@ export type APIPostReview = {
   query: z.infer<typeof APIPostReviewQuery>
   response: {
     review_id: number
+    version: string
   }
   errors: ErrorFactory<'review'>[]
 }
@@ -29,6 +30,7 @@ export type APIPostReview = {
 // 删除课程评价
 const APIDeleteReviewQuery = z.object({
   review_id: z.number(),
+  version: z.string().min(1),
 })
 export type APIDeleteReview = {
   endpoint: '/api/assessment/review/'
@@ -42,22 +44,12 @@ export type APIDeleteReview = {
 
 // PUT
 // 更新课程评价
-export const APIUpdateReviewQuery = z.object({
-  course: z.number(),
-  content: z.string().max(10_000),
-  rating: z.number().min(1).max(5),
-  anonymous: z.boolean(),
-  difficulty: z.number().min(1).max(5),
-  grade: z.number().min(1).max(5),
-  homework: z.number().min(1).max(5),
-  reward: z.number().min(1).max(5),
-  semester: z.number(),
-})
+export const APIUpdateReviewQuery = APIPostReviewQuery.extend(APIDeleteReviewQuery.shape)
 export type APIUpdateReview = {
   endpoint: '/api/assessment/review/'
   method: MethodMap.PUT
   query: z.infer<typeof APIUpdateReviewQuery>
-  response: {}
+  response: APIPostReview['response']
   errors: ErrorFactory<'review'>[]
 }
 

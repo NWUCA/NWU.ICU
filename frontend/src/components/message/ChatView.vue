@@ -124,10 +124,12 @@ import { drainAfterCursor, mergeByMessageId } from '@/lib/messageCursor'
 const message = useShadcnToast()
 const { userInfo } = useUser()
 
+type Conversation = APIUserMessageList['response']['results'][number]
 const props = defineProps<{
-  chatTarget: APIUserMessageList['response']['results'][0]
+  chatTarget: Conversation
+  syncSummary?: (conversation: Conversation) => void
 }>()
-const emit = defineEmits<{ read: [chatterId: number]; close: [] }>()
+const emit = defineEmits<{ read: [chatterId: number, throughMessageId: number]; close: [] }>()
 
 const messageList = ref<APIUserMessageDetail['response']['results']>([])
 const isLoading = ref(true)
@@ -160,6 +162,13 @@ const mergeMessages = (items: APIUserMessageDetail['response']['results']) => {
   messageList.value = mergeByMessageId(messageList.value, items)
 }
 
+const syncLatest = (items: APIUserMessageDetail['response']['results'], conversationId: number) => {
+  const latest = items.at(-1)
+  if (!latest || latest.id <= (props.chatTarget.last_message.id ?? 0)) return
+  const { id, content, datetime } = latest
+  props.syncSummary?.({ ...props.chatTarget, conversation_id: conversationId, last_message: { id, content, datetime } })
+}
+
 const isMissingConversation = (response: { status: number; errors?: { err_code: string }[] }) =>
   response.status === 404 && response.errors?.some(error => error.err_code === 'chat_not_exist')
 
@@ -172,7 +181,7 @@ const markRead = async (context: ConversationContext, throughMessageId: number) 
   })
   if (!isCurrent(context)) return
   if (!response.status.toString().startsWith('2')) throw new Error('Failed to mark conversation read')
-  emit('read', context.id)
+  emit('read', context.id, throughMessageId)
 }
 
 const loadInitMessages = async (context: ConversationContext) => {
@@ -195,6 +204,7 @@ const loadInitMessages = async (context: ConversationContext) => {
     }
     if (resp.status.toString().startsWith('2')) {
       mergeMessages(resp.content.results)
+      syncLatest(resp.content.results, resp.content.conversation_id)
       hasMoreMessages.value = resp.content.has_more
       afterCursor.value = resp.content.snapshot_latest_message_id
       isLoading.value = false
@@ -277,6 +287,7 @@ const fetchNewMessages = async () => {
     const initialCursor = afterCursor.value
     let incoming: APIUserMessageDetail['response']['results']
     let cursor: number
+    let conversationId = props.chatTarget.conversation_id
     if (initialCursor === 0) {
       // An empty conversation needs a first page before it has a valid after cursor.
       const response = await api.get({
@@ -288,6 +299,7 @@ const fetchNewMessages = async () => {
       if (isMissingConversation(response)) return
       if (!response.status.toString().startsWith('2')) throw new Error('Failed to fetch new messages')
       incoming = response.content.results
+      conversationId = response.content.conversation_id
       cursor = response.content.snapshot_latest_message_id
       hasMoreMessages.value = response.content.has_more
     } else {
@@ -308,6 +320,7 @@ const fetchNewMessages = async () => {
     // Keep the cursor unchanged so a background response is read on return.
     if (!isCurrent(context) || document.hidden) return
     mergeMessages(incoming)
+    syncLatest(incoming, conversationId)
     afterCursor.value = cursor
     if (cursor > initialCursor) {
       await nextTick()
@@ -333,6 +346,7 @@ const sendMessage = async () => {
   const context = currentContext()
   const content = newMessage.value
   const sender = userInfo.value
+  const { chatTarget, syncSummary } = props
   if (!sender) {
     message.error('登录状态已失效')
     return
@@ -347,8 +361,16 @@ const sendMessage = async () => {
         content,
       }
     })
-    if (!active) return
     if (resp.status.toString().startsWith('2')) {
+      if (sender.id !== userInfo.value?.id) return
+      // The conversation may already be closed on mobile. The inbox owns the
+      // summary, and can still accept this result while the chat is unmounted.
+      syncSummary?.({
+        ...chatTarget,
+        conversation_id: resp.content.conversation_id,
+        last_message: { id: resp.content.message, content: content.trim(), datetime: resp.content.datetime },
+      })
+      if (!active) return
       // Complete the original draft even when another conversation is now open.
       if (drafts.get(context.id) === content) drafts.delete(context.id)
       if (!isCurrent(context)) return

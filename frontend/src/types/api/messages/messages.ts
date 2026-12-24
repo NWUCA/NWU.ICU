@@ -70,6 +70,7 @@ export type APIUnreadMessageCount = {
 
 export const APIReadNotificationsBody = z.object({
   ids: z.array(z.number().min(1)).min(1).max(100),
+  versions: z.record(z.string(), z.string()).optional(),
 })
 export type APIReadNotifications = {
   endpoint: '/api/message/notifications/read/'

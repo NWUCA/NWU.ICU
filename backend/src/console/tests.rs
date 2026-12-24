@@ -234,7 +234,44 @@ async fn console_permissions_and_writes() -> Result<()> {
         )
         .await?;
     let course = json!({"name":"数学","classification":"general","teachers":teacher.to_string(),"school_id":school,"terms":term.to_string()});
-    let course_id = root.add("course_assessment/course", course).await?;
+    let course_id = root.add("course_assessment/course", course.clone()).await?;
+    // Imported courses may not have a classification. A statistics refresh
+    // must not invalidate the form, but an actual catalog edit still must.
+    query("UPDATE course_assessment_course SET classification='' WHERE id=$1")
+        .bind(course_id)
+        .execute(&app.db)
+        .await?;
+    let path = format!("course_assessment/course/{course_id}/change/");
+    let page = root.call(&path, None, 200).await?;
+    assert!(page.contains(r#"<option value="" selected>未分类</option>"#));
+    let mut edit = course;
+    edit["action"] = json!("save");
+    edit["classification"] = json!("");
+    edit["course_code"] = json!("QA9050x");
+    edit["version"] = json!(
+        page.split("name=\"version\" value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .context("version")?
+    );
+    query("UPDATE course_assessment_course SET normalized_rating=3 WHERE id=$1")
+        .bind(course_id)
+        .execute(&app.db)
+        .await?;
+    root.call(&path, Some(edit.clone()), 200).await?;
+    let saved: (String, String) =
+        query_as("SELECT classification,course_code FROM course_assessment_course WHERE id=$1")
+            .bind(course_id)
+            .fetch_one(&app.db)
+            .await?;
+    assert_eq!(saved, (String::new(), "QA9050x".to_owned()));
+    let previous = root
+        .edit("course_assessment/course", course_id, edit.clone(), 200)
+        .await?;
+    edit["classification"] = json!("professional");
+    root.edit("course_assessment/course", course_id, edit, 200)
+        .await?;
+    root.call(&path, Some(previous), 409).await?;
     root.edit(
         "course_assessment/teacher",
         teacher,

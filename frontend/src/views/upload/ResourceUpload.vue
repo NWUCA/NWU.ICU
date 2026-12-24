@@ -75,7 +75,7 @@
           </dl>
           <div v-if="guestLimit" role="alert" class="mt-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-3 text-sm leading-6 text-amber-950">
             <p>{{ guestLimit }}</p>
-            <a href="/login?redirect=%2Fupload" target="_blank" rel="noopener noreferrer" class="font-medium underline underline-offset-4">注册或登录</a>后可使用个人额度。返回此页可继续提交已选文件。
+            <a href="/login?redirect=%2Fupload" target="_blank" rel="noopener noreferrer" class="font-medium underline underline-offset-4" @click="continueAfterLogin = true">注册或登录</a>后可使用个人额度。返回此页可继续提交已选文件。
           </div>
           <div v-else-if="totalSize > quotaRemaining" role="alert" class="mt-4 rounded-md border border-red-200 bg-red-50/40 px-3 py-2 text-xs leading-5 text-red-600">所选文件超过剩余上传额度，请减少文件后重试。</div>
           <p v-if="configError" role="alert" class="mt-4 text-sm text-red-700">暂时无法获取上传额度。<button type="button" class="underline" @click="loadUploadConfig">重试</button></p>
@@ -388,6 +388,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { api } from '@/lib/requests'
+import { identityRevision, requestIdentity } from '@/lib/requestIdentity'
 import { requestCaptchaProof } from '@/lib/captchaChallenge'
 import type { ResourceUploadRequest, ResourceUploadFile } from '@/types/api/resourceUpload'
 import AppPageLayout from '@/components/layout/AppPageLayout.vue'
@@ -428,6 +429,8 @@ type FileSystemEntryLike = {
 const fileInput = ref<HTMLInputElement | null>(null)
 const folderInput = ref<HTMLInputElement | null>(null)
 const selectedFiles = ref<SelectedFile[]>([])
+const continueAfterLogin = ref(false)
+let formOwner = requestIdentity()
 const fileError = ref('')
 const isDragging = ref(false)
 const currentPath = ref('/')
@@ -479,7 +482,10 @@ let highlightTimer: ReturnType<typeof setTimeout> | undefined
 // A failed submission can be retried after switching back to its directory.
 // Replacing files invalidates all keys, even for the same name, size and timestamp.
 const requestIdsByTarget = new Map<string, string>()
-watch(selectedFiles, () => requestIdsByTarget.clear(), { flush: 'sync' })
+watch(selectedFiles, () => {
+  continueAfterLogin.value = false
+  requestIdsByTarget.clear()
+}, { flush: 'sync' })
 
 // The server normally grants 120 seconds. Count the upload itself against this shorter window.
 const GUEST_PROOF_RETRY_MS = 30_000
@@ -610,12 +616,23 @@ const getFileIcon = (name: string) => {
 const getErrorMessage = (errors: { err_msg: string }[] | undefined, fallback: string) =>
   errors?.map((error) => error.err_msg).filter(Boolean).join('；') || fallback
 
+// Match the publication rules for duplicate names, parent files and differently
+// spelled copies of the same directory. Exact shared directories are allowed.
+const folded = (part: string) => part.normalize('NFC').toLowerCase().replaceAll('ß', 'ss').replaceAll('ς', 'σ')
+const conflictingPath = (a: string, b: string) => {
+  const left = a.split('/')
+  const right = b.split('/')
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    if (left[i] !== right[i]) return folded(left[i]) === folded(right[i])
+  }
+  return true
+}
+
 const addFiles = (incoming: { file: File; relativePath?: string }[]) => {
   if (isSubmitting.value) return 0
   fileError.value = ''
   const next = [...selectedFiles.value]
   const initialCount = next.length
-  const existing = new Set(next.map((item) => item.relativePath))
   const rejected: string[] = []
 
   for (const incomingItem of incoming) {
@@ -633,11 +650,10 @@ const addFiles = (incoming: { file: File; relativePath?: string }[]) => {
       rejected.push(`${file.name} 的格式暂不支持`)
       continue
     }
-    if (existing.has(relativePath)) {
+    if (next.some(item => conflictingPath(item.relativePath, relativePath))) {
       rejected.push(`${relativePath} 已经在列表中`)
       continue
     }
-    existing.add(relativePath)
     next.push({
       id: `${relativePath}-${file.size}-${file.lastModified}`,
       file,
@@ -733,7 +749,9 @@ const handleDrop = async (event: DragEvent) => {
     .filter((entry): entry is FileSystemEntryLike => entry !== null)
 
   if (entries.length) {
+    const { signal } = requestIdentity()
     const nested = await Promise.all(entries.map((entry) => readEntry(entry)))
+    if (signal.aborted) return
     const addedCount = addFiles(nested.flat())
     if (addedCount > 0 && !targetConfirmed.value) openDirectoryModal()
     return
@@ -817,9 +835,22 @@ const openEditDialog = (record: ResourceUploadRequest) => {
 
 const toggleExistingFileRemoval = (fileId: number) => {
   if (editSubmitting.value) return
-  removedExistingFileIds.value = removedExistingFileIds.value.includes(fileId)
-    ? removedExistingFileIds.value.filter((id) => id !== fileId)
-    : [...removedExistingFileIds.value, fileId]
+  if (removedExistingFileIds.value.includes(fileId)) {
+    const original = editingRequest.value?.files.find(file => file.id === fileId)
+    if (!original) return
+    const conflict = editSelectedFiles.value.find(item => conflictingPath(item.relativePath, original.relative_path))
+    if (conflict) {
+      editFileError.value = `请先移除与原文件路径冲突的新增文件「${conflict.relativePath}」，再撤销删除。`
+      return
+    }
+    if (keptExistingFileCount.value + editSelectedFiles.value.length >= maxFileCount.value) {
+      editFileError.value = `每次最多保留和上传 ${maxFileCount.value} 个文件`
+      return
+    }
+    removedExistingFileIds.value = removedExistingFileIds.value.filter(id => id !== fileId)
+  } else {
+    removedExistingFileIds.value = [...removedExistingFileIds.value, fileId]
+  }
   editFileError.value = ''
 }
 
@@ -827,10 +858,10 @@ const addEditFiles = (incoming: { file: File; relativePath?: string }[]) => {
   if (editSubmitting.value) return
   editFileError.value = ''
   const next = [...editSelectedFiles.value]
-  const existingPaths = new Set([
+  const existingPaths = [
     ...keptExistingFiles.value.map((file) => file.relative_path),
     ...next.map((item) => item.relativePath),
-  ])
+  ]
   const rejected: string[] = []
 
   for (const incomingItem of incoming) {
@@ -848,11 +879,11 @@ const addEditFiles = (incoming: { file: File; relativePath?: string }[]) => {
       rejected.push(`${file.name} 的格式暂不支持`)
       continue
     }
-    if (existingPaths.has(relativePath)) {
+    if (existingPaths.some(path => conflictingPath(path, relativePath))) {
       rejected.push(`${relativePath} 已经在投稿中`)
       continue
     }
-    existingPaths.add(relativePath)
+    existingPaths.push(relativePath)
     next.push({
       id: `edit-${relativePath}-${file.size}-${file.lastModified}`,
       file,
@@ -890,8 +921,10 @@ const removeEditFile = (id: string) => {
 }
 
 const loadUploadConfig = async () => {
+  const { signal } = requestIdentity()
   try {
     const response = await api.get({ url: '/api/upload/config/' })
+    if (signal.aborted) return
     if (response.status !== 200) throw new Error('配置加载失败')
     const guest = Boolean(response.content.anonymous)
     if (configReady.value && anonymous.value !== guest) {
@@ -914,15 +947,17 @@ const loadUploadConfig = async () => {
     configReady.value = true
     configError.value = false
   } catch {
-    configError.value = true
+    if (!signal.aborted) configError.value = true
   }
 }
 
 const loadUploadHistory = async () => {
+  const { signal } = requestIdentity()
   historyLoading.value = true
   historyError.value = ''
   try {
     const response = await api.get({ url: '/api/upload/request/' })
+    if (signal.aborted) return
     if (response.status !== 200) {
       historyError.value = getErrorMessage(response.errors, '投稿记录加载失败')
       return
@@ -932,11 +967,29 @@ const loadUploadHistory = async () => {
     )
     return uploadHistory.value
   } catch {
-    historyError.value = '暂时无法加载投稿记录'
+    if (!signal.aborted) historyError.value = '暂时无法加载投稿记录'
   } finally {
-    historyLoading.value = false
+    if (!signal.aborted) historyLoading.value = false
   }
 }
+
+// A signed-in account leaving this route always destroys the component.
+// Only an explicit login from the full guest pool may carry selected files.
+watch(identityRevision, () => {
+  formOwner = requestIdentity()
+  if (!continueAfterLogin.value || isSubmitting.value) resetSelectedFiles()
+  continueAfterLogin.value = false
+  requestIdsByTarget.clear()
+  clearGuestRetryProof()
+  resetEditDialog()
+  uploadHistory.value = []
+  lastSubmittedRequest.value = null
+  expandedRecordIds.value = []
+  submitError.value = ''
+  configReady.value = false
+  void loadUploadConfig()
+  void loadUploadHistory()
+})
 
 const completeSubmission = async (uploadRequest: ResourceUploadRequest) => {
   const existingIndex = uploadHistory.value.findIndex((item) => item.id === uploadRequest.id)
@@ -975,6 +1028,7 @@ const createUploadRequestId = () => {
 }
 
 const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
+  const { signal } = requestIdentity()
   try {
     const headers: Record<string, string> = {}
     const retry = guestRetryProof
@@ -987,7 +1041,7 @@ const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
       } else {
         uploadStage.value = 'verifying'
         const proof = await requestCaptchaProof('guest_upload')
-        if (!proof || generation !== guestProofGeneration) return
+        if (!proof || signal.aborted || generation !== guestProofGeneration) return
         fresh = { requestId, proof, expiresAt: Date.now() + GUEST_PROOF_RETRY_MS }
         headers['X-Captcha-Proof'] = proof
       }
@@ -1005,6 +1059,7 @@ const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
         }
       },
     })
+    if (signal.aborted) return
     if (response.status >= 400 && response.status < 500) {
       // Only this admission rejection precedes proof consumption. Never replay automatically.
       if (fresh && generation === guestProofGeneration && response.status === 429
@@ -1034,6 +1089,7 @@ const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
     }
     return submitted
   } catch (error) {
+    if (signal.aborted) return
     // A proxy error or lost response can arrive after the server commits the upload.
     const records = await loadUploadHistory()
     const recovered = records?.find(item => item.client_request_id === requestId)
@@ -1044,7 +1100,7 @@ const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
 }
 
 const submitUpload = async () => {
-  if (isSubmitting.value) return
+  if (isSubmitting.value || formOwner.signal.aborted) return
   submitError.value = ''
   if (!selectedFiles.value.length) {
     submitError.value = '请先选择要投稿的文件'
@@ -1109,7 +1165,7 @@ const submitUpload = async () => {
 }
 
 const saveEdit = async () => {
-  if (!editingRequest.value || editSubmitting.value) return
+  if (!editingRequest.value || editSubmitting.value || formOwner.signal.aborted) return
   editSubmitError.value = ''
   if (!editResultFileCount.value) {
     editSubmitError.value = '请至少保留或新上传一个文件'
@@ -1135,6 +1191,7 @@ const saveEdit = async () => {
   const requestId = editingRequest.value.id
   const formData = new FormData()
   formData.append('expected_revision', String(editingRequest.value.revision))
+  formData.append('expected_status', editingRequest.value.status)
   formData.append('target_path', editCurrentPath.value)
   if (editCreateNewFolder.value) formData.append('new_folder_name', editNewFolderName.value)
   removedExistingFileIds.value.forEach((fileId) => {
