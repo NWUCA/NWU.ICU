@@ -10,6 +10,137 @@ fn router(app: &App, actor: &Actor) -> Router {
         .layer(Extension(actor.clone()))
         .with_state(app.clone())
 }
+
+#[tokio::test]
+async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    // Run with a private environment. Changing process-wide storage settings
+    // in a running test binary would affect concurrent tests.
+    if !remote() {
+        crate::testing::app().await?.db.close().await;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "files::integration::direct_r2_handoff_to_local_range",
+            ])
+            .env("FILE_STORAGE_MODE", "r2")
+            .env("R2_BROWSER_DIRECT_ENABLED", "true")
+            .env("DOWNLOAD_ACCELERATOR", "local")
+            .env("DOWNLOAD_HK_HOST", "node.invalid")
+            .env("DOWNLOAD_HK_TOKEN", random())
+            .status()?;
+        anyhow::ensure!(status.success(), "isolated handoff test failed");
+        return Ok(());
+    }
+    assert_eq!(env("DB_NAME", ""), "nwuicu_test");
+    assert_eq!(env("DB_HOST", ""), "db");
+    let mut app = App::connect().await?;
+    app.client = reqwest::Client::builder().no_proxy().build()?;
+    app.db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(app.db.connect_options().as_ref().clone())
+        .await?;
+    sqlx::raw_sql(
+        "SET search_path=pg_temp;
+         CREATE TEMP TABLE user_user (LIKE public.user_user);
+         CREATE TEMP TABLE common_storageentry (LIKE public.common_storageentry INCLUDING ALL);
+         CREATE TEMP TABLE common_resourceaccessrule (LIKE public.common_resourceaccessrule INCLUDING ALL);
+         CREATE TEMP TABLE common_resourcedownloadevent (LIKE public.common_resourcedownloadevent INCLUDING ALL);
+         CREATE TEMP TABLE common_r2downloadwindow (LIKE public.common_r2downloadwindow INCLUDING ALL);
+         CREATE TEMP TABLE common_r2dailyusage (LIKE public.common_r2dailyusage INCLUDING ALL);
+         CREATE TEMP TABLE common_storagestate AS SELECT 1 AS id, 'r2'::text AS authority;",
+    )
+    .execute(&app.db)
+    .await?;
+    let path = "/续传.pdf";
+    let key = store::key(path);
+    let hash = digest("abcdefgh");
+    sqlx::query(
+        "INSERT INTO common_storageentry(token,name,parent,directory,size,modified_ns,digest,source)
+         VALUES($1,$2,'',false,8,1,$3,'')",
+    )
+    .bind(digest(&key))
+    .bind(key)
+    .bind(&hash)
+    .execute(&app.db)
+    .await?;
+    let guest = || {
+        router(
+            &app,
+            &Actor {
+                browser: random(),
+                ip: "127.0.0.1".into(),
+                ..Default::default()
+            },
+        )
+    };
+    let client = guest();
+    r2::mock(async {
+        let tmp = tempfile::NamedTempFile::new()?;
+        std::fs::write(tmp.path(), b"abcdefgh")?;
+        r2::put(&app, &format!("blobs/v1/{hash}"), 8, tmp.path()).await?;
+        let endpoint = "/api/resources/file/transfer/";
+        let grant = post(&client, endpoint, json!({"path":path}), 200).await?;
+        assert!(text(&grant["url"]).contains("X-Amz-Signature="));
+        let proof = grant["resume"].as_str().context("missing proof")?;
+        let resume = json!({"path":path,"resume":proof});
+        post(&guest(), endpoint, resume.clone(), 403).await?;
+        let next = post(&client, endpoint, resume.clone(), 200).await?;
+        let url = next["url"].as_str().context("missing handoff URL")?;
+        assert!(url.starts_with("/api/resources/file/?"));
+        assert!(!url.contains(proof));
+        assert_eq!(next["expires_in"], 90);
+        assert_eq!(next["version"], hash);
+        assert!(next["resume"].is_null());
+        let read = || request(url).body(Body::empty());
+        call(&guest(), read()?, 403).await?;
+        call(
+            &client,
+            request(&format!("{url}x")).body(Body::empty())?,
+            403,
+        )
+        .await?;
+        let range = request(url)
+            .header("Range", "bytes=3-")
+            .body(Body::empty())?;
+        let part = client.clone().oneshot(range).await?;
+        assert_eq!(part.status(), 206);
+        assert_eq!(part.headers()["content-range"], "bytes 3-7/8");
+        assert_eq!(part.headers()["etag"], format!("\"{hash}\""));
+        assert_eq!(to_bytes(part.into_body(), 8).await?, "defgh");
+        // Change user-agent so the five-minute deduplication cannot mask a double count.
+        let full = request(url)
+            .header("user-agent", "retry")
+            .body(Body::empty())?;
+        let res = client.clone().oneshot(full).await?;
+        assert_eq!(res.status(), 200);
+        assert_eq!(to_bytes(res.into_body(), 8).await?, "abcdefgh");
+        let totals: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM common_resourcedownloadevent),
+                    (SELECT sum(requests) FROM common_r2downloadwindow)",
+        )
+        .fetch_one(&app.db)
+        .await?;
+        assert_eq!(totals, (1, 3));
+        sqlx::query("UPDATE common_storageentry SET digest=$1")
+            .bind(digest("replaced"))
+            .execute(&app.db)
+            .await?;
+        call(&client, read()?, 412).await?;
+        post(&client, endpoint, resume.clone(), 403).await?;
+        sqlx::query("INSERT INTO common_resourceaccessrule(path,mode) VALUES($1,'login')")
+            .bind(path)
+            .execute(&app.db)
+            .await?;
+        call(&client, read()?, 401).await?;
+        post(&client, endpoint, resume, 401).await?;
+        Ok(())
+    })
+    .await?
+}
+
 async fn guest_with_proof(app: &App) -> anyhow::Result<Router> {
     let actor = Actor {
         browser: random(),

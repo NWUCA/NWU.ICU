@@ -116,6 +116,13 @@ fn local_url(app: &App, a: &Actor, p: &str, inline: bool) -> Result<(String, Opt
     }
     Ok((url, ttl))
 }
+
+const HANDOFF_TTL: i64 = 90;
+
+fn resume_claim(e: &Entry) -> String {
+    format!("{}\n{}\n{}\n{}", gate_enabled(), e.hash, e.ns, e.path)
+}
+
 pub async fn authorize(
     State(app): State<App>,
     Extension(a): Extension<Actor>,
@@ -147,19 +154,33 @@ pub async fn authorize(
     result["version"] = json!(version);
     result["resume"] = Value::Null;
     if remote() && flag("R2_BROWSER_DIRECT_ENABLED", true) {
-        let claim = format!("{}\n{}\n{}\n{p}", gate_enabled(), e.hash, e.ns);
-        let node = accelerator();
+        let claim = resume_claim(&e);
+        let target = accelerator();
         if let Some(t) = resume {
             verify(&app, &a, "resume", &claim, text(t)).map_err(|_| denied())?;
-            let node = node.ok_or_else(denied)?;
-            result["url"] = json!(ticket(&app, &a, &e, &node, TicketKind::Resume, &h).await?);
-            result["expires_in"] = json!(90);
+            let (url, ttl) = match target.ok_or_else(denied)? {
+                Accelerator::Local => {
+                    // Keep the long-lived resume proof out of URLs. The short-lived
+                    // handoff also distinguishes retries from new downloads at byte 0.
+                    let (url, ttl) = local_url(&app, &a, p, false)?;
+                    let ttl = ttl.unwrap_or(HANDOFF_TTL).min(HANDOFF_TTL);
+                    let until = Utc::now().timestamp() + ttl;
+                    let proof = sign(&app, &a, "handoff", &claim, until)?;
+                    (format!("{url}&v={version}&handoff={proof}"), ttl)
+                }
+                Accelerator::Node(node) => (
+                    ticket(&app, &a, &e, &node, TicketKind::Resume, &h).await?,
+                    HANDOFF_TTL,
+                ),
+            };
+            result["url"] = json!(url);
+            result["expires_in"] = json!(ttl);
         } else {
             gate(&app, &a, p).await?;
             limit(&app, &client(&app, &a)?, -1).await?;
             result["url"] = json!(r2::signed(&format!("blobs/v1/{}", e.hash), 300)?.as_str());
             result["expires_in"] = json!(300);
-            if node.is_some() {
+            if target.is_some() {
                 result["resume"] = json!(sign(
                     &app,
                     &a,
@@ -417,9 +438,19 @@ pub async fn serve(
     if q.get("v").is_some_and(|v| *v != version) {
         return Ok(StatusCode::PRECONDITION_FAILED.into_response());
     }
+    let handoff = q.get("handoff");
+    if let Some(proof) = handoff {
+        if !remote() || requested || !q.contains_key("v") || uri.path().ends_with("/legacy/") {
+            return Err(denied());
+        }
+        verify(&app, &a, "handoff", &resume_claim(&e), proof).map_err(|_| denied())?;
+    }
     let etag = format!("\"{version}\"");
     let changed = modified(&e);
-    let public = !gate_enabled() && !q.contains_key("access") && acl.mode(p) == Access::Public;
+    let public = handoff.is_none()
+        && !gate_enabled()
+        && !q.contains_key("access")
+        && acl.mode(p) == Access::Public;
     let mut builder = Response::builder()
         .header(header::ETAG, &etag)
         .header(header::LAST_MODIFIED, &changed)
@@ -461,7 +492,7 @@ pub async fn serve(
     } else {
         (0, size)
     };
-    let track = method == Method::GET && !requested && start == 0;
+    let track = method == Method::GET && !requested && start == 0 && handoff.is_none();
     if public
         && remote()
         && !auto
@@ -570,15 +601,23 @@ fn node_config(n: &str) -> Option<(String, String)> {
     }
     Some((host, secret))
 }
-fn accelerator() -> Option<String> {
+enum Accelerator {
+    Local,
+    Node(String),
+}
+
+fn accelerator() -> Option<Accelerator> {
     let n = env("DOWNLOAD_ACCELERATOR", "");
+    if n == "local" {
+        return Some(Accelerator::Local);
+    }
     if !n.is_empty() {
-        return node_config(&n).map(|_| n);
+        return node_config(&n).map(|_| Accelerator::Node(n));
     }
     ["hk", "us", "origin"]
         .iter()
         .find(|k| node_config(k).is_some())
-        .map(|s| s.to_string())
+        .map(|s| Accelerator::Node(s.to_string()))
 }
 async fn select_node(app: &App, a: &Actor, size: i64, inline: bool) -> Option<String> {
     let mainland = app.network.mainland(a.route_ip).await;
@@ -645,7 +684,7 @@ async fn ticket(
         track,
     };
     let ttl = if resume {
-        90
+        HANDOFF_TTL
     } else {
         number("DOWNLOAD_RESUME_TTL", 86400)
     };

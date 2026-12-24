@@ -72,8 +72,9 @@ export async function* fileBytes(
   let source = readSource(grant, 0, false, direct.signal)
   let offset = 0
   let attempted = false
-  const start = performance.now()
-  let lastByte = start
+  let lastByte = performance.now()
+  let sampleEnd = lastByte + sampleMs
+  let sampleOffset = 0
   let deadline = 0
   let offer: ReturnType<typeof connect> | undefined
 
@@ -129,10 +130,22 @@ export async function* fileBytes(
       const pending = source.next()
       let part
       if (grant.resume && !attempted && offset < grant.size) {
-        const sample = offset < minimumBytes ? start + sampleMs : Infinity
-        const remaining = Math.min(lastByte + stallMs, sample) - performance.now()
-        const readable = pending.catch(() => undefined)
-        if (remaining > 0) part = await within(readable, remaining)
+        const readable = pending.catch(() => null)
+        while (!part && !signal.aborted) {
+          const now = performance.now()
+          if (now >= lastByte + stallMs) break
+          if (now >= sampleEnd) {
+            // A fast start must not mask a subsequent slow window.
+            if (offset - sampleOffset < minimumBytes) break
+            sampleOffset = offset
+            sampleEnd = now + sampleMs
+          }
+          // Keep the same read in flight when only the sample timer expires.
+          const remaining = Math.min(lastByte + stallMs, sampleEnd) - now
+          const result = await within(readable, Math.ceil(remaining))
+          if (result === null) break
+          part = result
+        }
         if (!part && !signal.aborted) {
           attempted = true
           deadline = performance.now() + handoffMs

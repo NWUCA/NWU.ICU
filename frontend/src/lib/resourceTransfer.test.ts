@@ -64,6 +64,13 @@ describe('resource streaming', () => {
     expect(await result).toBe('abcdef')
     expect(fetchFile.mock.calls[1][1].headers).toEqual({})
   })
+  it('retries immediately from zero when the direct connection fails', async () => {
+    fetchFile.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(resumed(0, '"same"', 200, 'abcdef'))
+    expect(await read()).toBe('abcdef')
+    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof')
+    expect(fetchFile.mock.calls[1][1].headers).toEqual({})
+  })
   it('stays direct at 500 KB/s when the file takes longer than the sample window', async () => {
     const writer = stalled()
     const result = (async () => {
@@ -82,6 +89,40 @@ describe('resource streaming', () => {
     writer.close()
     expect(await result).toBe(2_500_001)
     expect(accelerate).not.toHaveBeenCalled()
+  })
+  it('resumes once when a fast first window is followed by continuous slow progress', async () => {
+    const writer = stalled()
+    const size = 2_500_006
+    let handoff!: ReadableStreamDefaultController<Uint8Array>
+    const stream = new ReadableStream<Uint8Array>({ start(c) { handoff = c } })
+    fetchFile.mockResolvedValueOnce(new Response(stream, {
+      status: 206, headers: { ETag: '"same"', 'Content-Range': 'bytes 2500002-2500005/2500006' },
+    }))
+    accelerate.mockResolvedValueOnce({ ...node, size })
+    const source = fileBytes({ ...direct, size }, accelerate, controller.signal)
+    for (let i = 0; i < 2; i++) {
+      const part = source.next()
+      await vi.advanceTimersByTimeAsync(2000)
+      writer.enqueue(new Uint8Array(1_250_000))
+      expect((await part).value).toHaveLength(1_250_000)
+    }
+    const tail = read(source)
+    await vi.advanceTimersByTimeAsync(2000)
+    writer.enqueue(encode('a'))
+    await vi.advanceTimersByTimeAsync(2000)
+    writer.enqueue(encode('b'))
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(accelerate).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchFile.mock.calls[1][1].headers).toEqual({ Range: 'bytes=2500002-' })
+    handoff.enqueue(encode('c'))
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(fetchFile.mock.calls[0][1].signal.aborted).toBe(true)
+    handoff.enqueue(encode('def'))
+    handoff.close()
+    expect(await tail).toBe('abcdef')
+    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof')
+    expect(fetchFile).toHaveBeenCalledTimes(2)
   })
   it.each([
     ['full response', () => resumed(2, '"same"', 200)],
@@ -184,15 +225,18 @@ describe('resource streaming', () => {
     expect(await result).toBe('abcdef')
     expect(accelerate).toHaveBeenCalledOnce()
   })
-  it('recovers a failed original read using the pending handoff', async () => {
+  it.each(['reset', 'early EOF'])('resumes after a direct stream %s at the last received byte', async reason => {
     const writer = stalled()
     writer.enqueue(encode('ab'))
     fetchFile.mockResolvedValueOnce(resumed())
     const result = read()
     await vi.advanceTimersByTimeAsync(10)
-    writer.error(new Error('connection reset'))
+    if (reason === 'reset') writer.error(new Error('connection reset'))
+    else writer.close()
     await vi.advanceTimersByTimeAsync(1)
     expect(await result).toBe('abcdef')
+    expect(fetchFile.mock.calls[1][1].headers).toEqual({ Range: 'bytes=2-' })
+    expect(accelerate).toHaveBeenCalledOnce()
   })
   it('rejects a changed grant before connecting to the node', async () => {
     accelerate.mockResolvedValueOnce({ ...node, version: 'other' })
