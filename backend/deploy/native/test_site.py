@@ -1,6 +1,7 @@
 """Exercise the native lifecycle using real maintenance markers and an isolated release tree."""
 
 from contextlib import redirect_stdout
+import configparser
 import importlib.util
 import io
 import os
@@ -28,6 +29,25 @@ def settings(data):
 
 
 class Environment(unittest.TestCase):
+    def test_packaged_backup_defaults(self):
+        directory = Path(__file__).parent
+        units = configparser.ConfigParser(interpolation=None)
+        for suffix in ("timer", "service"):
+            units.read(directory / f"nwuicu-backup@.{suffix}", encoding="utf-8")
+        self.assertEqual(units["Timer"]["OnCalendar"], "*-*-* 06:00:00")
+        self.assertEqual(units["Timer"]["RandomizedDelaySec"], "5min")
+        self.assertTrue(units["Timer"].getboolean("Persistent"))
+        self.assertEqual(units["Service"]["EnvironmentFile"], "/etc/nwuicu/%i.backup.env")
+        self.assertEqual(units["Service"]["ExecStart"].split()[-5:],
+                         ["--site", "%i", "backup", "--push", "--rotate"])
+        template = (directory / "backup.env.example").read_text().splitlines()
+        settings = dict(line.split("=", 1) for line in template if line and not line.startswith("#"))
+        self.assertIn(".r2.cloudflarestorage.com/", settings["RESTIC_REPOSITORY"])
+        self.assertEqual(settings["RESTIC_PASSWORD_FILE"], "/etc/nwuicu/<site>.restic-key")
+        self.assertEqual(settings["GOMEMLIMIT"], "128MiB")
+        for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+            self.assertEqual(settings[name], "")
+
     def test_live_settings_must_match_values_and_original_keys(self):
         raw = b"K=v\0PASSWORD=123\0PATH=/bin\0"
         cfg = {"K": "v", "PASSWORD": "123"}
@@ -143,7 +163,7 @@ class Lifecycle(unittest.TestCase):
     def operate(self, command="upgrade", **kwargs):
         options = dict(command=command, commit=self.new.name, point=self.app.root / "point",
                        migrate=False, rehearsal=False, from_static=False, from_compose=False,
-                       push=False, ephemeral=False, rotate=False, offline=False)
+                       push=False, ephemeral=False, rotate=False, offline=False, local_only=False)
         self.app.operate(SimpleNamespace(**dict(options, **kwargs)))
 
     def state(self, current, active):
@@ -191,6 +211,65 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.app.check_db.call_count, 2)
         self.assertEqual(self.actions, [])
         self.state(self.old, True)
+
+    def test_configured_manual_backup_defaults_to_site_repository_and_rotation(self):
+        self.live()
+        self.enterContext(patch.object(site, "POINTS", self.app.root))
+        self.app.points = self.app.root / self.app.name
+        private = self.app.env.with_suffix(".backup.env")
+        private.touch()
+        cfg = dict(RESTIC_REPOSITORY="/site-repo", RESTIC_PASSWORD_FILE="/site-key")
+        self.enterContext(patch.dict(os.environ, RESTIC_REPOSITORY="/other", AWS_PROFILE="other"))
+        load = self.enterContext(patch.object(site.backup, "_environment", return_value=cfg))
+        rotate = self.enterContext(patch.object(site.retention, "rotate"))
+
+        def publish(point):
+            self.assertEqual(os.environ["RESTIC_REPOSITORY"], "/site-repo")
+            self.assertNotIn("AWS_PROFILE", os.environ)
+            return "a" * 64
+
+        with patch.object(site.backup, "push", side_effect=publish):
+            self.operate("backup")
+        load.assert_called_once_with(private)
+        rotate.assert_called_once_with(self.app.points, "a" * 64, pushed=self.snapshot.return_value,
+                                       dry_run=False)
+        self.assertEqual(os.environ["RESTIC_REPOSITORY"], "/other")
+        self.assertEqual(os.environ["AWS_PROFILE"], "other")
+        self.assertEqual(self.actions, [])
+
+    def test_local_only_custom_directories_and_unconfigured_sites_do_not_rotate(self):
+        self.live()
+        self.enterContext(patch.object(site, "POINTS", self.app.root))
+        self.app.points = self.app.root / self.app.name
+        with patch.object(site.backup, "push") as push, patch.object(site.retention, "rotate") as rotate:
+            self.operate("backup")
+            self.app.env.with_suffix(".backup.env").touch()
+            self.operate("backup", local_only=True)
+            self.app.points = self.app.root / "isolated"
+            self.operate("backup")
+            push.assert_not_called()
+            rotate.assert_not_called()
+
+    def test_incomplete_configuration_or_failed_upload_never_rotates(self):
+        self.live()
+        self.enterContext(patch.object(site, "POINTS", self.app.root))
+        self.app.points = self.app.root / self.app.name
+        self.app.env.with_suffix(".backup.env").touch()
+        self.snapshot.return_value.mkdir()
+        load = self.enterContext(patch.object(site.backup, "_environment", return_value={}))
+        push = self.enterContext(patch.object(site.backup, "push", side_effect=RuntimeError("offline")))
+        rotate = self.enterContext(patch.object(site.retention, "rotate"))
+        with self.assertRaisesRegex(ValueError, "backup environment"):
+            self.operate("backup")
+        push.assert_not_called()
+        load.return_value = dict(RESTIC_REPOSITORY="/repo", RESTIC_PASSWORD_FILE="/key")
+        with patch.dict(os.environ, RESTIC_REPOSITORY="/other"):
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                self.operate("backup")
+            self.assertEqual(os.environ["RESTIC_REPOSITORY"], "/other")
+        self.assertTrue(self.snapshot.return_value.is_dir())
+        rotate.assert_not_called()
+        self.assertEqual(self.actions, [])
 
     def test_gated_or_restoring_site_cannot_be_backed_up(self):
         self.live()

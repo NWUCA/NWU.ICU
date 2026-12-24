@@ -16,6 +16,8 @@
 | 位置 | 用途 |
 | --- | --- |
 | `/etc/nwuicu/example.env` | root 0600，systemd 和站点工具共同读取 |
+| `/etc/nwuicu/example.backup.env` | root 0600，独立的备份仓库和访问凭据，见[备份模板](backup.env.example) |
+| `/etc/nwuicu/example.restic-key` | root 0600，仓库恢复密码，另存离线副本 |
 | `/srv/nwuicu-example/native/releases/<提交>` | 不可变程序、静态资源和校验清单 |
 | `/srv/nwuicu-example/current` | 相对链接，指向通过校验的版本。反代只开放其 `dist/` |
 | `/srv/nwuicu-example/native/data` | `media`、`resources`、`guest-uploads`、`tmp`。各子目录由专用非登录账户持有，0700 |
@@ -93,6 +95,12 @@ systemd-analyze verify "nwuicu@$SITE.service"
 systemctl enable "nwuicu@$SITE.service"
 ```
 
+## 启用默认备份
+
+全新安装和迁入完成后，按[异地与计划任务](backup.md#异地与计划任务)填写该站的私有备份配置、核验首次加密推送、在空实例取回恢复，再启用定时器。演练副本不要接入源站的备份仓库或定时任务。
+
+默认每天按主机时区 06:00 在线备份，随机延迟 0～5 分钟，错过可补跑。本地留 2 份，R2 按日、周、月分别保留 7、4、12 份，重叠只计一次。已配置站点的 `site_ctl backup` 使用同样的推送与清理策略。临时只做本地快照时执行 `site_ctl backup --local-only`。
+
 ## 升级和回滚
 
 安装候选包不切换服务。先检查备份可读性、容量、队列、候选制品和数据库兼容性。在隔离恢复点演练变更。每次只操作一站，工具持有站点互斥锁。不要先改运行中服务的配置文件。配置单独轮换时，先备份，执行 `site_ctl pause`，保存原件，改好后 `site_ctl resume` 和 `site_ctl status`。配置检查失败应先恢复原件。
@@ -115,6 +123,9 @@ site_ctl status
 
 ```bash
 site_ctl status
+systemctl is-enabled "nwuicu-backup@$SITE.timer"
+systemctl is-active "nwuicu-backup@$SITE.timer"
+systemctl list-timers --all "nwuicu-backup@$SITE.timer"
 systemctl show "nwuicu@$SITE.service" "postgresql@17-nwu$SITE.service" \
   -p Id -p ActiveState -p NRestarts -p MemoryCurrent -p MemoryPeak -p MemoryMax
 for service in "nwuicu@$SITE.service" "postgresql@17-nwu$SITE.service"; do

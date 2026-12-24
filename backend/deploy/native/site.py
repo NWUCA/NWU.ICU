@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Manage one Debian systemd site. Only the application runs continuously."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import fcntl
 import grp
 import http.client
@@ -26,11 +26,38 @@ import release
 import retention
 
 BASE = Path("/srv")
+POINTS = Path("/var/backups/nwuicu")
 
 
 def need(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+@contextmanager
+def backup_environment(path):
+    """Use the site's private settings only for the off-site phase of a manual backup."""
+    cfg = backup._environment(path)
+    need(all(cfg.get(key) for key in ("RESTIC_REPOSITORY", "RESTIC_PASSWORD_FILE"))
+         and all(key.startswith(("RESTIC_", "AWS_")) or key in ("GOMAXPROCS", "GOGC", "GOMEMLIMIT")
+                 for key in cfg)
+         and all("<" not in value and ">" not in value for value in cfg.values()),
+         "complete the private backup environment before uploading")
+    if ".r2.cloudflarestorage.com/" in cfg["RESTIC_REPOSITORY"]:
+        need(cfg.get("AWS_ACCESS_KEY_ID") and cfg.get("AWS_SECRET_ACCESS_KEY"),
+             "configure R2 backup credentials")
+    # A shell may already point to another repository or credentials profile.
+    previous = {k: v for k, v in os.environ.items()
+                if k in cfg or k.startswith(("RESTIC_", "AWS_"))}
+    try:
+        for key in previous:
+            del os.environ[key]
+        os.environ.update(cfg)
+        yield
+    finally:
+        for key in cfg:
+            os.environ.pop(key, None)
+        os.environ.update(previous)
 
 
 def command(*args):
@@ -145,7 +172,7 @@ class Site:
         self.unit = f"nwuicu@{name}.service"
         self.pgunit = f"postgresql@17-nwu{name}.service"
         self.env = Path("/etc/nwuicu") / (name + ".env")
-        self.points = points or Path("/var/backups/nwuicu") / name
+        self.points = points or POINTS / name
         for p in (self.root, self.base, self.base / "releases", self.data, self.env.parent):
             trusted_dir(p)
         self.cfg = backup._environment(self.env)
@@ -332,15 +359,25 @@ class Site:
     def run_backup(self, args, old, pg_pid):
         point = self.change(args, old) if args.offline else self.capture_online(old, pg_pid)
         if args.push:
-            snapshot = backup.push(point)
-            print("Off-site snapshot", snapshot, flush=True)
-            if args.rotate:
-                retention.rotate(self.points, snapshot, pushed=point, dry_run=False)
-            if args.ephemeral:
-                need(point.parent == self.points and not point.is_symlink()
-                     and re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{12}", point.name),
-                     "unexpected temporary recovery path")
-                shutil.rmtree(point)
+            self.publish_backup(point, rotate=args.rotate, ephemeral=args.ephemeral)
+        elif not args.local_only and not args.offline and self.points == POINTS / self.name:
+            private = self.env.with_suffix(".backup.env")
+            if not os.path.lexists(private):
+                print("Local only: no private backup environment configured", flush=True)
+                return
+            with backup_environment(private):
+                self.publish_backup(point, rotate=True)
+
+    def publish_backup(self, point, *, rotate, ephemeral=False):
+        snapshot = backup.push(point)
+        print("Off-site snapshot", snapshot, flush=True)
+        if rotate:
+            retention.rotate(self.points, snapshot, pushed=point, dry_run=False)
+        elif ephemeral:
+            need(point.parent == self.points and not point.is_symlink()
+                 and re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{12}", point.name),
+                 "unexpected temporary recovery path")
+            shutil.rmtree(point)
 
     def operate(self, args):
         pg_pid = self.check_db()
@@ -445,7 +482,11 @@ def main():
     snapshot = sub.add_parser("backup")
     snapshot.add_argument("--offline", action="store_true",
                           help="explicitly stop and restart this application for a frozen backup")
-    snapshot.add_argument("--push", action="store_true")
+    destination = snapshot.add_mutually_exclusive_group()
+    destination.add_argument("--push", action="store_true",
+                             help="use explicit restic environment and opt in to cleanup separately")
+    destination.add_argument("--local-only", action="store_true",
+                             help="skip the configured off-site backup and retention policy")
     cleanup = snapshot.add_mutually_exclusive_group()
     cleanup.add_argument("--ephemeral", action="store_true",
                          help="remove only this temporary local point after verified push")
