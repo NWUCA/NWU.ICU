@@ -143,7 +143,7 @@ class Lifecycle(unittest.TestCase):
     def operate(self, command="upgrade", **kwargs):
         options = dict(command=command, commit=self.new.name, point=self.app.root / "point",
                        migrate=False, rehearsal=False, from_static=False, from_compose=False,
-                       push=False, ephemeral=False, offline=False)
+                       push=False, ephemeral=False, rotate=False, offline=False)
         self.app.operate(SimpleNamespace(**dict(options, **kwargs)))
 
     def state(self, current, active):
@@ -272,6 +272,33 @@ class Lifecycle(unittest.TestCase):
         push.assert_called_once_with(current)
         self.assertTrue(earlier.is_dir())
         self.assertFalse(current.exists())
+        self.assertEqual(self.actions, [])
+        self.state(self.old, True)
+
+    def test_daily_job_rotates_only_after_verified_push(self):
+        self.live()
+        point = self.snapshot.return_value
+        point.mkdir()
+        with patch.object(site.retention, "rotate") as rotate, patch.object(site.backup, "push") as push:
+            push.side_effect = RuntimeError("incomplete")
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                self.operate("backup", push=True, rotate=True)
+            rotate.assert_not_called()
+            push.side_effect = None
+            push.return_value = "f" * 64
+            self.operate("backup", push=True, rotate=True)
+            rotate.assert_called_once_with(self.app.points, push.return_value, pushed=point, dry_run=False)
+        self.assertTrue(point.is_dir())
+        self.assertEqual(self.actions, [])
+        self.state(self.old, True)
+
+    def test_retention_preview_and_retry_do_not_capture_or_restart(self):
+        self.live()
+        with patch.object(site.retention, "rotate") as rotate:
+            for apply in (False, True):
+                self.operate("retention", snapshot="e" * 64, apply=apply)
+                rotate.assert_called_with(self.app.points, "e" * 64, dry_run=not apply)
+        self.snapshot.assert_not_called()
         self.assertEqual(self.actions, [])
         self.state(self.old, True)
 

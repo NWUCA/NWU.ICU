@@ -57,7 +57,20 @@ restic snapshots --tag nwuicu-native-v1
 
 模板默认不启用。启用后按主机时区每天 06:00 备份一次，随机延迟 0～5 分钟。关机期间错过的任务可在开机后补跑一次。先用 `timedatectl` 核对时区，再用 `systemctl list-timers` 确认启用后的下次执行时间。
 
-先准备 `/etc/nwuicu/站点名.backup.env`，只读给 root，包含上述 restic 变量并指向独立仓库。`--push --ephemeral` 只在推送成功并验证后清除本次计划任务的临时明文点，保留历史备份和推送失败的本地点。希望在本机也保留时先去掉 `--ephemeral` 并规划容量。共享模板首次安装前确认没有同名文件。
+先准备 `/etc/nwuicu/站点名.backup.env`，只读给 root，包含上述 restic 变量并指向该站独享的仓库。R2 可使用 `s3:https://<账户ID>.r2.cloudflarestorage.com/<备份桶>/<站点名>`，同时配置 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` 和 `AWS_DEFAULT_REGION=auto`。建议使用仅能读写备份桶的独立凭据。不要让 R2 按对象年龄过期清理 restic 仓库，多份快照可能引用同一个数据包。
+
+计划任务执行 `backup --push --rotate`。本地保留最近 **2 份**完整恢复点，包括同目录下的手工备份和升级前备份。需要长期保留的版本应提前另存。异地按主机时区、原始采集时间归类，每个有备份的自然日、周一开始的自然周和自然月各取最后一份，保留最近 **7 日、4 周、12 个月**的并集。周期重叠只占一份，补传不会改变采集日期。只处理该站目录下带原生发布标签和批次标签的快照。未发布或加有额外保护标签的快照需要人工核对。
+
+工具在新快照发布成功后校验本地各点，按完整 ID 执行 `forget`，再用 `prune --max-repack-size 64M` 回收未引用数据，限制单次重新打包量。仓库检查、剩余快照核对均成功后才清理本地。中途失败时检查日志，先处理损坏、网络或容量问题，下一次成功任务会重新计算。手工 `backup` 和 `backup --push` 本身不会轮换，`--ephemeral` 只删除本次已成功推送的临时点，与 `--rotate` 互斥。
+
+使用相同的 root 备份环境可预演或重试。指定最新的已发布快照完整 ID，本地目录必须仍有对应的最新点。第一条命令只列出计划，复核后才运行第二条。工具仍会重新检查站点状态和清单。
+
+```sh
+python3 -IB site.py --site "$SITE" --points "$POINTS" retention "$SNAPSHOT_ID"
+python3 -IB site.py --site "$SITE" --points "$POINTS" retention "$SNAPSHOT_ID" --apply
+```
+
+首次安装共享模板前确认没有同名文件。旧版已启用的定时器升级时，先切换配套运维工具，再核对并更新备份服务的 `ExecStart`，执行 `systemctl daemon-reload` 并检查服务与定时器。不必重启业务进程。多站主机上仅为已验证的实例切换清理策略。
 
 ```bash
 for file in nwuicu-backup@.service nwuicu-backup@.timer; do

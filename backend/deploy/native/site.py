@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backup
 import db
 import release
+import retention
 
 BASE = Path("/srv")
 
@@ -331,7 +332,10 @@ class Site:
     def run_backup(self, args, old, pg_pid):
         point = self.change(args, old) if args.offline else self.capture_online(old, pg_pid)
         if args.push:
-            print("Off-site snapshot", backup.push(point), flush=True)
+            snapshot = backup.push(point)
+            print("Off-site snapshot", snapshot, flush=True)
+            if args.rotate:
+                retention.rotate(self.points, snapshot, pushed=point, dry_run=False)
             if args.ephemeral:
                 need(point.parent == self.points and not point.is_symlink()
                      and re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{12}", point.name),
@@ -415,6 +419,9 @@ class Site:
             self.freeze()
         elif action == "backup":
             self.run_backup(args, old, pg_pid)
+        elif action == "retention":
+            self.healthy(old)
+            retention.rotate(self.points, args.snapshot, dry_run=not args.apply)
         else:
             self.change(args, old)
 
@@ -439,16 +446,22 @@ def main():
     snapshot.add_argument("--offline", action="store_true",
                           help="explicitly stop and restart this application for a frozen backup")
     snapshot.add_argument("--push", action="store_true")
-    snapshot.add_argument("--ephemeral", action="store_true",
-                          help="remove only this temporary local point after verified push")
+    cleanup = snapshot.add_mutually_exclusive_group()
+    cleanup.add_argument("--ephemeral", action="store_true",
+                         help="remove only this temporary local point after verified push")
+    cleanup.add_argument("--rotate", action="store_true",
+                         help="after verified push keep 2 local and 7 daily, 4 weekly, 12 monthly remote points")
+    policy = sub.add_parser("retention", help="preview or retry retention for the newest verified backup")
+    policy.add_argument("snapshot", help="full published restic ID, matching the latest local point")
+    policy.add_argument("--apply", action="store_true", help="apply the policy instead of previewing")
     restore = sub.add_parser("restore")
     restore.add_argument("point", type=Path)
     restore.add_argument("--rehearsal", action="store_true")
     restore.add_argument("--from-compose", action="store_true",
                          help="accept a verified nwuicu-single-v1 point from PostgreSQL 17")
     args = parser.parse_args()
-    if args.command == "backup" and args.ephemeral and not args.push:
-        parser.error("--ephemeral requires --push")
+    if args.command == "backup" and (args.ephemeral or args.rotate) and not args.push:
+        parser.error("--ephemeral and --rotate require --push")
     need(os.geteuid() == 0, "run as root")
     need(re.fullmatch("[a-z][a-z0-9]{0,15}", args.site), "invalid site")
     if args.points:
