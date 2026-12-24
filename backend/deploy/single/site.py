@@ -38,6 +38,18 @@ def command(*args, **kw):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, **kw).stdout
 
 
+def compose_model(output):
+    # Compose serializes the resolved model as reusable Compose input.
+    # A literal dollar in a quoted password is escaped again in this output,
+    # while Docker inspect reports the actual bytes in the container.
+    model = json.loads(output)
+    for service in model["services"].values():
+        for key, value in service.get("environment", {}).items():
+            if isinstance(value, str):
+                service["environment"][key] = value.replace("$$", "$")
+    return model
+
+
 def inspect(name, kind="container"):
     result, = json.loads(command("docker", "inspect", "--type", kind, name))
     return result
@@ -147,7 +159,7 @@ class Site:
         self.cmd += ["--env-file", str(self.env), "-f", str(folder / "compose.yaml")]
         if args.lab:
             self.cmd += ["-f", str(folder / "lab.yaml")]
-        config = json.loads(self.dc("config", "--format", "json"))
+        config = compose_model(self.dc("config", "--format", "json"))
         self.spec = config["services"]
         web, db, node = (self.spec[k] for k in ("web", "db", "node"))
         check(config["name"] == self.project and not db.get("ports")
@@ -202,7 +214,7 @@ class Site:
         # Resolve quoting and defaults using the same Compose interpreter.
         cmd = [str(env) if v == str(self.env) else v for v in self.cmd]
         values = dict(self.vars, SINGLE_ENV=str(env), ENV_FILE=str(env))
-        cfg = json.loads(command(*cmd, "config", "--format", "json", cwd=self.backend, env=values))
+        cfg = compose_model(command(*cmd, "config", "--format", "json", cwd=self.backend, env=values))
         return cfg["services"]["web"]["environment"]
 
     def container(self, service):

@@ -27,6 +27,17 @@ class Lifecycle(unittest.TestCase):
         self.gate = self.root / "maintenance"
         self.args = SimpleNamespace(action="upgrade", migrate=False)
 
+    def test_compose_dollars_are_decoded_exactly_once(self):
+        rendered = {"services": {
+            "web": {"environment": {"LITERAL": "$$one$$$$two$$$$$$three", "EMPTY": None}},
+            "db": {"environment": {"POSTGRES_PASSWORD": "pass$$$$word"}},
+            "node": {"command": ["$$untouched"]},
+        }}
+        services = site.compose_model(json.dumps(rendered))["services"]
+        self.assertEqual(services["web"]["environment"], {"LITERAL": "$one$$two$$$three", "EMPTY": None})
+        self.assertEqual(services["db"]["environment"]["POSTGRES_PASSWORD"], "pass$$word")
+        self.assertEqual(services["node"]["command"], ["$$untouched"])
+
     def test_site_identity(self):
         site.compatible(self.active, self.target, False)
         for key in site.IDENTITY:

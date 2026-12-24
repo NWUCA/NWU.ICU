@@ -29,6 +29,11 @@ def dev():
                                     "--format", "{{.ID}} {{.Names}} {{.State}}"])
 
 
+def quoted_secret(size):
+    # Exercise both the env_file parser and Compose model re-serialization.
+    return f"'{secrets.token_hex(size)}$fixture$$two$$$three'"
+
+
 def fixture(folder, base):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -96,11 +101,11 @@ FRONTEND_URL=https://hk.test
 SITE_ORIGIN=https://hk.test
 ALLOWED_HOSTS=hk.test,localhost,127.0.0.1
 CSRF_TRUSTED_ORIGINS=https://hk.test
-SECRET_KEY={secrets.token_hex(48)}
+SECRET_KEY={quoted_secret(48)}
 DEBUG=False
 CAPTCHA_TEST_MODE=False
 DB_NAME=nwuicu_test
-DB_PASSWORD={secrets.token_hex(24)}
+DB_PASSWORD={quoted_secret(24)}
 DEFAULT_SUPER_USER_PASSWORD={secrets.token_hex(24)}
 FILE_STORAGE_MODE=local
 EMAIL_HOST=
