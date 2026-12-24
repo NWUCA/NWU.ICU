@@ -133,10 +133,9 @@ function cachedSuffix(ranges: Ranges, offset: number, end: number) {
   return suffix
 }
 
-function rangeBytes(grant: TransferGrant) {
-  if (grant.size < 2 * mib || (grant.route ? grant.route !== 'r2' : !grant.resume)) return 0
-  if (grant.range_bytes === undefined) return grant.size >= 32 * mib ? 4 * mib : mib
-  return grant.range_bytes === mib || grant.range_bytes === 4 * mib ? grant.range_bytes : 0
+function rangeBytes({ route, range_bytes: partSize, size }: TransferGrant) {
+  if (route !== 'r2' || (partSize !== mib && partSize !== 4 * mib)) return 0
+  return size >= 2 * partSize ? partSize : 0
 }
 
 async function* readRanges(

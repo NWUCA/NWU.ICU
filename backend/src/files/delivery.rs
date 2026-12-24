@@ -126,12 +126,12 @@ fn resume_claim(e: &Entry) -> String {
 // The signed URL is valid for any Range of this immutable blob. Estimate
 // class B operations once at grant time, even when the URL is refreshed.
 fn direct_plan(size: i64) -> (i64, i64) {
-    const MIB: i64 = 1 << 20;
-    if size < 2 * MIB {
+    const PART: i64 = 4 << 20;
+    // Avoid extra Range requests and out-of-order buffering on short transfers.
+    if size < 2 * PART {
         return (0, 1);
     }
-    let part = if size >= 32 * MIB { 4 * MIB } else { MIB };
-    (part, 1 + (size - 1) / part)
+    (PART, 1 + (size - 1) / PART)
 }
 
 async fn sign_direct(app: &App, actor: &Actor, e: &Entry, result: &mut Value) -> Result<()> {
@@ -837,9 +837,9 @@ mod tests {
     fn range_plan_counts_tail_once() {
         const MIB: i64 = 1 << 20;
         assert_eq!(super::direct_plan(0), (0, 1));
-        assert_eq!(super::direct_plan(2 * MIB - 1), (0, 1));
-        assert_eq!(super::direct_plan(2 * MIB), (MIB, 2));
-        assert_eq!(super::direct_plan(2 * MIB + 1), (MIB, 3));
+        assert_eq!(super::direct_plan(8 * MIB - 1), (0, 1));
+        assert_eq!(super::direct_plan(8 * MIB), (4 * MIB, 2));
+        assert_eq!(super::direct_plan(8 * MIB + 1), (4 * MIB, 3));
         assert_eq!(super::direct_plan(32 * MIB), (4 * MIB, 8));
         assert_eq!(super::direct_plan(553 * MIB), (4 * MIB, 139));
     }

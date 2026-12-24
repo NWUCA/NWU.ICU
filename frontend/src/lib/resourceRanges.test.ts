@@ -5,13 +5,13 @@ import type { TransferGrant } from '@/types/api/resourceAccess'
 
 const { hash } = await vi.importActual<{ hash(algorithm: string, data: Uint8Array): string }>('node:crypto')
 const mib = 1024 ** 2
-const bytes = new Uint8Array(7 * mib + 37)
+const bytes = new Uint8Array(8 * mib)
 // A period that does not divide the part size makes reordering and overlap observable.
 for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251
 const grant: TransferGrant = {
   path: '/data.bin', name: 'data.bin', modified_at: '2026-01-01T00:00:00Z', size: 3 * mib,
   version: 'version', route: 'r2', url: 'https://r2.invalid/file', expires_in: 300,
-  resume: 'proof', stats_token: 'token',
+  resume: 'proof', stats_token: 'token', range_bytes: mib,
 }
 const relay = { ...grant, route: 'relay' as const, url: 'https://node.invalid/file', resume: null }
 const fetchFile = vi.fn()
@@ -28,9 +28,9 @@ beforeEach(() => {
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
-function part(index: number, size = grant.size) {
-  const start = index * mib
-  const end = Math.min(start + mib, size)
+function part(index: number, size = grant.size, partSize = mib) {
+  const start = index * partSize
+  const end = Math.min(start + partSize, size)
   return new Response(bytes.subarray(start, end), {
     status: 206,
     headers: {
@@ -82,7 +82,7 @@ describe('parallel R2 ranges', () => {
   it('bounds prefetch to three parts while two successive heads stall and commits out-of-order results in order', async () => {
     const first = delayedResponse()
     const fourth = delayedResponse()
-    const size = bytes.length
+    const size = 7 * mib + 37
     fetchFile.mockReturnValueOnce(first.promise)
       .mockResolvedValueOnce(part(1, size)).mockResolvedValueOnce(part(2, size))
       .mockReturnValueOnce(fourth.promise)
@@ -105,14 +105,15 @@ describe('parallel R2 ranges', () => {
     }) })
   })
 
-  it.each([false, true])('splits exactly 2 MiB into two ranges at the threshold (ZIP %s)', async zip => {
-    const file = { ...grant, size: 2 * mib }
-    fetchFile.mockResolvedValueOnce(part(0, file.size)).mockResolvedValueOnce(part(1, file.size))
+  it.each([false, true])('splits 8 MiB into two authorized 4 MiB requests (ZIP %s)', async zip => {
+    const file = { ...grant, size: 8 * mib, range_bytes: 4 * mib }
+    fetchFile.mockResolvedValueOnce(part(0, file.size, file.range_bytes))
+      .mockResolvedValueOnce(part(1, file.size, file.range_bytes))
     const authorize = vi.fn().mockResolvedValue(file)
     const progress = vi.fn()
     const result = await collect(downloadBytes({ zip, files: [file] }, authorize, progress, controller.signal, notify))
     expect(authorize).toHaveBeenCalledExactlyOnceWith(0)
-    expect(ranges()).toEqual(['bytes=0-1048575', 'bytes=1048576-2097151'])
+    expect(ranges()).toEqual(['bytes=0-4194303', 'bytes=4194304-8388607'])
     expect(progress).toHaveBeenLastCalledWith({ index: 0, received: file.size, totalReceived: file.size })
     if (zip) {
       const view = new DataView(result.buffer)
@@ -124,11 +125,14 @@ describe('parallel R2 ranges', () => {
   })
 
   it.each([
-    { route: 'r2', size: 2 * mib - 1, resume: 'proof' },
-    { route: 'r2', size: 3 * mib, resume: 'proof', range_bytes: 0 },
+    { route: 'r2', size: 8 * mib - 1, range_bytes: 0 },
+    { route: 'r2', size: 8 * mib - 1, range_bytes: 4 * mib },
+    { route: 'r2', size: 8 * mib, range_bytes: undefined },
+    { route: 'r2', size: 8 * mib, range_bytes: 2 * mib },
+    { route: undefined, size: 8 * mib, range_bytes: mib },
     { route: 'relay', size: 3 * mib, resume: null },
     { route: 'local', size: 3 * mib, resume: null },
-  ] as const)('uses one whole response for $route at $size bytes', async spec => {
+  ] as const)('uses a single response with grant %o', async spec => {
     fetchFile.mockResolvedValueOnce(new Response(bytes.subarray(0, spec.size)))
     checkContents(await collect(fileBytes({ ...grant, ...spec }, accelerate, controller.signal)), spec.size)
     expect(ranges()).toEqual([null])
@@ -146,11 +150,11 @@ describe('parallel R2 ranges', () => {
   })
 
   it.each([
-    { size: 32 * mib - 1, expected: ['bytes=0-1048575', 'bytes=1048576-2097151', 'bytes=2097152-3145727'] },
-    { size: 32 * mib, expected: ['bytes=0-4194303', 'bytes=4194304-8388607', 'bytes=8388608-12582911'] },
-  ])('bounds concurrent part size at $size bytes and aborts all on cancellation', async ({ size, expected }) => {
+    { range_bytes: mib, expected: ['bytes=0-1048575', 'bytes=1048576-2097151', 'bytes=2097152-3145727'] },
+    { range_bytes: 4 * mib, expected: ['bytes=0-4194303', 'bytes=4194304-8388607', 'bytes=8388608-12582911'] },
+  ])('honors a $range_bytes byte grant and aborts all on cancellation', async ({ range_bytes, expected }) => {
     fetchFile.mockImplementation(pending)
-    const failure = expect(collect(fileBytes({ ...grant, size }, accelerate, controller.signal, notify)))
+    const failure = expect(collect(fileBytes({ ...grant, size: 12 * mib, range_bytes }, accelerate, controller.signal, notify)))
       .rejects.toMatchObject({ name: 'AbortError' })
     await vi.advanceTimersByTimeAsync(1)
     expect(ranges()).toEqual(expected)
