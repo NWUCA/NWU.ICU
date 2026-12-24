@@ -25,6 +25,20 @@ pub async fn read(a: &App, sum: &str, size: i64, mut dst: Option<&mut File>) -> 
     );
     Ok(())
 }
+
+// ListObjectsV2 requests encoding-type=url. R2 escapes even the slashes,
+// while some S3 implementations return them literally. Tokens stay opaque.
+fn listed_digest(key: &str) -> Result<String> {
+    let decoded = percent_encoding::percent_decode_str(key)
+        .decode_utf8()
+        .context("invalid object key encoding")?;
+    let hash = decoded
+        .strip_prefix("blobs/v1/")
+        .context("invalid object prefix")?;
+    ensure!(hash_ok(hash), "invalid object digest");
+    Ok(hash.to_owned())
+}
+
 pub async fn check(a: &App, wanted: &BTreeMap<String, i64>, full: bool) -> Result<()> {
     let (b, c) = r2::bucket(&format!("blobs/v1/{}", "0".repeat(64)))?;
     let mut continuation: Option<String> = None;
@@ -54,16 +68,10 @@ pub async fn check(a: &App, wanted: &BTreeMap<String, i64>, full: bool) -> Resul
         }
         let page = ListObjectsV2::parse_response(std::str::from_utf8(&bytes)?)?;
         for entry in page.contents {
-            let hash = entry
-                .key
-                .strip_prefix("blobs/v1/")
-                .context("invalid object prefix")?;
+            let hash = listed_digest(&entry.key)?;
             ensure!(
-                hash_ok(hash)
-                    && found
-                        .insert(hash.to_owned(), i64::try_from(entry.size)?)
-                        .is_none(),
-                "invalid or duplicate object"
+                found.insert(hash, i64::try_from(entry.size)?).is_none(),
+                "duplicate object"
             );
         }
         let Some(next) = page.next_continuation_token else {
@@ -87,6 +95,27 @@ pub async fn check(a: &App, wanted: &BTreeMap<String, i64>, full: bool) -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn list_keys_decode_once_and_validate_the_entire_path() -> Result<()> {
+    let sum = digest("file");
+    for prefix in ["blobs/v1/", "blobs%2Fv1%2F", "blobs%2fv1%2f"] {
+        assert_eq!(listed_digest(&format!("{prefix}{sum}"))?, sum);
+    }
+    for prefix in [
+        "blobs%252Fv1%252F",
+        "blobs%2Fv1%2F%2E%2E%2F",
+        "blobs/v1/%FF",
+        "blobs%2Gv1%2F",
+        "pending/v1/",
+    ] {
+        assert!(listed_digest(&format!("{prefix}{sum}")).is_err());
+    }
+    assert!(listed_digest(&format!("blobs/v1/{sum}%00")).is_err());
+    assert!(listed_digest("blobs/v1/abc").is_err());
+    Ok(())
+}
+
 pub async fn repair(a: &App, e: &Entry) -> Result<()> {
     ensure!(!e.directory && !e.local_only, "not a mirrored object");
     let d = Disk::new(&e.name)?;

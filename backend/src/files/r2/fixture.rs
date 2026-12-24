@@ -38,13 +38,14 @@ async fn service(
         && p.trim_end_matches('/') == "/primary"
         && query.contains("list-type=2")
     {
-        let mut xml =
-            String::from("<ListBucketResult><Name>primary</Name><IsTruncated>false</IsTruncated>");
+        let mut xml = String::from(
+            "<ListBucketResult><Name>primary</Name><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>",
+        );
         for (path, value) in objects.iter() {
             if let Some(hash) = path.strip_prefix("/primary/blobs/v1/")
                 && valid_hex(hash, 64)
             {
-                xml.push_str(&format!("<Contents><Key>blobs/v1/{hash}</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",etag(value),value.len()));
+                xml.push_str(&format!("<Contents><Key>blobs%2Fv1%2F{hash}</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",etag(value),value.len()));
             }
         }
         xml.push_str("</ListBucketResult>");
