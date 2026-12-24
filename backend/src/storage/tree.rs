@@ -9,15 +9,15 @@ use std::{
 tokio::task_local! {
     pub(super) static TEST_ROOT: PathBuf;
 }
-fn base(root: &str) -> PathBuf {
+pub(super) fn base(root: &str) -> PathBuf {
     #[cfg(test)]
     if let Ok(path) = TEST_ROOT.try_with(|dir| dir.join(root)) {
         return path;
     }
-    if root == "resources" {
-        env("RESOURCE_STORAGE_ROOT", "/resource-storage").into()
-    } else {
-        env("MEDIA_ROOT", "media").into()
+    match root {
+        "resources" => env("RESOURCE_STORAGE_ROOT", "/resource-storage").into(),
+        "guest-uploads" => files::guest_root(),
+        _ => env("MEDIA_ROOT", "media").into(),
     }
 }
 pub fn path(name: &str) -> Result<PathBuf> {
@@ -47,7 +47,7 @@ fn legacy_publish_part(name: &str) -> bool {
                 && (id == "upload" || !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
         })
 }
-fn identity(m: &fs::Metadata) -> [u64; 2] {
+pub(super) fn identity(m: &fs::Metadata) -> [u64; 2] {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

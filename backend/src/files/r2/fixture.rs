@@ -9,11 +9,17 @@ tokio::task_local! {
 type Objects = Arc<Mutex<HashMap<String, Bytes>>>;
 
 pub(crate) async fn mock<F: Future>(f: F) -> anyhow::Result<F::Output> {
+    mock_with(&[], f).await
+}
+
+pub(crate) async fn mock_with<F: Future>(keys: &[&str], f: F) -> anyhow::Result<F::Output> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("http://{}", listener.local_addr()?).parse()?;
-    let router = Router::new()
-        .fallback(service)
-        .with_state(Objects::default());
+    let objects = Objects::default();
+    for &key in keys {
+        objects.lock().await.insert(key.to_owned(), Bytes::new());
+    }
+    let router = Router::new().fallback(service).with_state(objects);
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let outcome = ENDPOINT.scope(url, f).await;
     server.abort();
@@ -34,21 +40,29 @@ async fn service(
     }
     let mut objects = objects.lock().await;
     let etag = |v: &Bytes| format!("\"{}\"", digest(v));
+    let bucket = p.trim_matches('/');
     if method == Method::GET
-        && p.trim_end_matches('/') == "/primary"
+        && matches!(bucket, "primary" | "staging")
         && query.contains("list-type=2")
     {
-        let mut xml = String::from(
-            "<ListBucketResult><Name>primary</Name><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>",
+        let prefix = url::form_urlencoded::parse(query.as_bytes())
+            .find_map(|(name, value)| (name == "prefix").then_some(value))
+            .unwrap_or_default();
+        let mut xml = format!(
+            "<ListBucketResult><Name>{bucket}</Name><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>",
         );
+        let mut count = 0;
         for (path, value) in objects.iter() {
-            if let Some(hash) = path.strip_prefix("/primary/blobs/v1/")
-                && valid_hex(hash, 64)
+            if let Some(key) = path.strip_prefix(&format!("/{bucket}/"))
+                && key.starts_with(prefix.as_ref())
             {
-                xml.push_str(&format!("<Contents><Key>blobs%2Fv1%2F{hash}</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",etag(value),value.len()));
+                let encoded =
+                    percent_encoding::utf8_percent_encode(key, percent_encoding::NON_ALPHANUMERIC);
+                xml.push_str(&format!("<Contents><Key>{encoded}</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",etag(value),value.len()));
+                count += 1;
             }
         }
-        xml.push_str("</ListBucketResult>");
+        xml.push_str(&format!("<KeyCount>{count}</KeyCount></ListBucketResult>"));
         return ([(header::CONTENT_TYPE, "application/xml")], xml).into_response();
     }
     if !(p.starts_with("/primary/blobs/v1/") || p.starts_with("/staging/pending/v1/")) {
@@ -98,6 +112,30 @@ async fn service(
         }
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
+}
+
+#[test]
+fn endpoint_override_is_local_only() -> anyhow::Result<()> {
+    let id = "1".repeat(32);
+    assert_eq!(
+        endpoint(&id, "")?.as_str(),
+        format!("https://{id}.r2.cloudflarestorage.com/")
+    );
+    let url = "http://127.0.0.1:9000/";
+    assert_eq!(endpoint("local", url)?.as_str(), url);
+    assert!(endpoint(&id, url).is_err());
+    for invalid in [
+        "",
+        "http://127.0.0.1:9000/extra",
+        "http://localhost:9000",
+        "http://127.0.0.1@external.example",
+        "http://user@127.0.0.1",
+        "http://127.0.0.1?bucket=a",
+        "http://127.0.0.1#test",
+    ] {
+        assert!(endpoint("local", invalid).is_err());
+    }
+    Ok(())
 }
 #[tokio::test]
 async fn conditional_put_range_and_staging() -> anyhow::Result<()> {

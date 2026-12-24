@@ -65,16 +65,20 @@ fn terms(start: i32, year: i32, month: u32) -> Result<Vec<String>> {
     Ok(terms)
 }
 pub async fn ensure_semesters(pool: &PgPool, year: i32) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    ensure_semesters_in(&mut tx, year).await?;
+    tx.commit().await?;
+    Ok(())
+}
+pub(crate) async fn ensure_semesters_in(tx: &mut PgConnection, year: i32) -> Result<()> {
     let now = Utc::now() + chrono::Duration::hours(8);
     let names = terms(year, now.year(), now.month())?;
-    let mut tx = pool.begin().await?;
     query("LOCK TABLE course_assessment_semeseter IN SHARE ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
     query("INSERT INTO course_assessment_semeseter(name) SELECT n FROM unnest($1::text[]) WITH ORDINALITY AS terms(n,i)
         WHERE NOT EXISTS(SELECT 1 FROM course_assessment_semeseter t WHERE t.name=n) ORDER BY i")
         .bind(names).execute(&mut *tx).await?;
-    tx.commit().await?;
     Ok(())
 }
 const TEACHER_FROM: &str =

@@ -59,6 +59,13 @@ async fn main() -> Result<()> {
         storage::check_authority(&app).await?;
     }
     match command {
+        "init" if flags.is_empty() && env("FILE_STORAGE_MODE", "local") == "r2" => {
+            ensure!(
+                !env("R2_UPLOAD_BUCKET", "").is_empty(),
+                "specify a dedicated R2_UPLOAD_BUCKET for a new site"
+            );
+            db::init_r2(&app).await?;
+        }
         "migrate" | "init" => {
             db::migrate(&app, flags).await?;
             if command == "init" && flags.is_empty() {

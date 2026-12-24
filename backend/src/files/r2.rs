@@ -8,7 +8,7 @@ use std::io::{BufReader, Cursor};
 #[cfg(test)]
 mod fixture;
 #[cfg(test)]
-pub(crate) use fixture::mock;
+pub(crate) use fixture::{mock, mock_with};
 
 pub(super) fn valid_hex(raw: &str, len: usize) -> bool {
     raw.len() == len
@@ -29,6 +29,33 @@ pub(crate) fn bucket(key: &str) -> Result<(Bucket, Credentials)> {
     {
         return Err(unavailable());
     }
+    configured_bucket(stage)
+}
+
+// Local rehearsals must opt into a non-Cloudflare account. Never redirect
+// requests signed for a real account to a configurable hostname.
+fn endpoint(account: &str, override_url: &str) -> Result<url::Url> {
+    if override_url.is_empty() && valid_hex(account, 32) {
+        return format!("https://{account}.r2.cloudflarestorage.com")
+            .parse()
+            .map_err(|_| unavailable());
+    }
+    let url = url::Url::parse(override_url).map_err(|_| unavailable())?;
+    if account != "local"
+        || url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(unavailable());
+    }
+    Ok(url)
+}
+
+pub(crate) fn configured_bucket(stage: bool) -> Result<(Bucket, Credentials)> {
     #[cfg(test)]
     if let Ok(url) = fixture::ENDPOINT.try_with(Clone::clone) {
         let name = if stage { "staging" } else { "primary" };
@@ -42,8 +69,7 @@ pub(crate) fn bucket(key: &str) -> Result<(Bucket, Credentials)> {
     } else {
         primary.clone()
     };
-    if !valid_hex(&id, 32)
-        || (stage && bucket == primary)
+    if (stage && bucket == primary)
         || !(3..=63).contains(&bucket.len())
         || bucket.contains("..")
         || !bucket
@@ -52,9 +78,7 @@ pub(crate) fn bucket(key: &str) -> Result<(Bucket, Credentials)> {
     {
         return Err(unavailable());
     }
-    let url = format!("https://{id}.r2.cloudflarestorage.com")
-        .parse()
-        .map_err(|_| unavailable())?;
+    let url = endpoint(&id, &env("R2_ENDPOINT", ""))?;
     let prefix = if stage
         && (!env("R2_UPLOAD_ACCESS_KEY_ID", "").is_empty()
             || !env("R2_UPLOAD_SECRET_ACCESS_KEY", "").is_empty())

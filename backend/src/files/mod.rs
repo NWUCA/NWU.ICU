@@ -156,7 +156,7 @@ fn random() -> String {
 fn storage_root() -> PathBuf {
     env("RESOURCE_STORAGE_ROOT", "/resource-storage").into()
 }
-fn guest_root() -> PathBuf {
+pub(crate) fn guest_root() -> PathBuf {
     env("GUEST_UPLOAD_ROOT", "guest-uploads").into()
 }
 fn media_root() -> PathBuf {

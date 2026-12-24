@@ -23,12 +23,14 @@ WORKDIR /app
 CMD ["sh", "-ec", "for test in /tests/*; do \"$test\" --test-threads=1; done"]
 
 FROM dependencies AS build
-RUN --mount=type=cache,target=/src/target cargo build --locked --release
+RUN --mount=type=cache,target=/src/target,sharing=locked cargo build --locked --release
 COPY assets/ assets/
 COPY migrations/ migrations/
 COPY src/ src/
-RUN --mount=type=cache,target=/src/target \
-    touch src/main.rs && cargo build --locked --release && \
+# A git archive may carry older timestamps than a cached build of another
+# revision. Rebuild both the library and binary, retaining dependency artifacts.
+RUN --mount=type=cache,target=/src/target,sharing=locked \
+    cargo clean --package nwuicu --profile release && cargo build --locked --release && \
     cp target/release/nwuicu /nwuicu && \
     mkdir -p /runtime && \
     ldd /nwuicu | awk '{for(i=1;i<=NF;i++)if ($i ~ /^\//)print $i}' | xargs -r cp -L --parents -t /runtime && \

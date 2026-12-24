@@ -54,10 +54,13 @@ KEY="/etc/nwuicu/$SITE.restic-key"
 test ! -e "$BACKUP_ENV" && test ! -L "$BACKUP_ENV" || exit 1
 test ! -e "$KEY" && test ! -L "$KEY" || exit 1
 install -m 0600 backup.env.example "$BACKUP_ENV"
+install -d -m 0700 "/var/cache/nwuicu-restic-$SITE"
 python3 -IB -c 'import secrets; print(secrets.token_hex(32))' > "$KEY"
 ```
 
-编辑 [backup.env.example](backup.env.example) 的私有副本。替换账户 ID、专用备份桶和两处站点名，填写该桶的读写凭据。使用不带引号的单行 `KEY=value`，不做 shell 展开。模板限制 restic 并行度，并将 Go 运行时内存软目标设为 128 MiB。备份凭据与网站配置分开，仅在备份进程中加载。不要用 R2 对象年龄规则清理 restic 仓库，多份快照可能引用同一个数据包。
+编辑 [backup.env.example](backup.env.example) 的私有副本。替换账户 ID、专用备份桶和所有 `<site>`，填写该桶的读写凭据。使用不带引号的单行 `KEY=value`，不做 shell 展开。模板限制 restic 并行度，并将 Go 运行时内存软目标设为 128 MiB。备份凭据与网站配置分开，仅在备份进程中加载。不要用 R2 对象年龄规则清理 restic 仓库，多份快照可能引用同一个数据包。
+
+systemd 任务可能没有 `HOME`。手工命令和定时器都通过 `RESTIC_CACHE_DIR` 使用本站的 root 专用缓存。旧站如遇无法定位缓存目录的警告，在无备份运行时单独创建上述缓存目录，在现有备份配置中补上模板的缓存行并替换站点名，保留原密码和仓库。缓存可重建，无需纳入恢复点。
 
 以下 Bash 函数通过 systemd 加载站点私有配置，供初始化、核验和手工恢复使用。
 

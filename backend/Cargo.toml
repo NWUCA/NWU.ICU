@@ -28,6 +28,7 @@ mime_guess = "2"
 minijinja = { version = "2", features = ["json"] }
 pbkdf2 = "0.12"
 percent-encoding = "2"
+quick-xml = { version = "0.38", features = ["serialize"] }
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json","stream","rustls-tls"] }

@@ -44,6 +44,7 @@ class Environment(unittest.TestCase):
         settings = dict(line.split("=", 1) for line in template if line and not line.startswith("#"))
         self.assertIn(".r2.cloudflarestorage.com/", settings["RESTIC_REPOSITORY"])
         self.assertEqual(settings["RESTIC_PASSWORD_FILE"], "/etc/nwuicu/<site>.restic-key")
+        self.assertEqual(settings["RESTIC_CACHE_DIR"], "/var/cache/nwuicu-restic-<site>")
         self.assertEqual(settings["GOMEMLIMIT"], "128MiB")
         for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
             self.assertEqual(settings[name], "")
@@ -162,7 +163,7 @@ class Lifecycle(unittest.TestCase):
 
     def operate(self, command="upgrade", **kwargs):
         options = dict(command=command, commit=self.new.name, point=self.app.root / "point",
-                       migrate=False, rehearsal=False, from_static=False, from_compose=False,
+                       migrate=False, rehearsal=False, from_static=False, from_compose=False, admin_file=None,
                        push=False, ephemeral=False, rotate=False, offline=False, local_only=False)
         self.app.operate(SimpleNamespace(**dict(options, **kwargs)))
 
@@ -544,6 +545,59 @@ class Lifecycle(unittest.TestCase):
             self.operate("activate", from_static=True)
         self.assertFalse(self.running)
         self.assertEqual(os.readlink(self.app.current), "releases/" + self.old.name)
+
+    def configure_fresh_r2(self):
+        self.app.cfg.update(R2_ACCOUNT_ID="local", R2_ENDPOINT="http://127.0.0.1:9000",
+                            R2_ACCESS_KEY_ID="demo", R2_SECRET_ACCESS_KEY="secret",
+                            R2_BUCKET="course", R2_UPLOAD_BUCKET="pending", R2_BROWSER_DIRECT_ENABLED="false")
+        for leaf in ("media", "resources", "guest-uploads", "tmp"):
+            (self.app.data / leaf).mkdir(parents=True)
+
+    def test_empty_r2_site_only_passes_bootstrap_secrets_to_init(self):
+        self.configure_fresh_r2()
+        admin = dict(DEFAULT_SUPER_USER_USERNAME="owner", DEFAULT_SUPER_USER_EMAIL="owner@example.org",
+                     DEFAULT_SUPER_USER_PASSWORD="x" * 32)
+        with patch.object(site.backup, "_environment", return_value=admin), \
+                patch.object(site.backup.Database, "preflight") as preflight:
+            self.operate("init", admin_file=self.app.root / "admin")
+        preflight.assert_called_once_with(empty=True)
+        self.state(self.new, True)
+        self.assertEqual([c.args[1] for c in self.app.run.call_args_list if c.kwargs.get("bootstrap")],
+                         [["init"]])
+        self.app.run.assert_any_call(self.new, ["init"], bootstrap=admin)
+        self.assertFalse(self.app.cfg.keys() & admin.keys())
+
+    def test_invalid_new_site_does_not_touch_database(self):
+        self.configure_fresh_r2()
+        with patch.object(site.backup.Database, "preflight") as preflight:
+            for invalid in (dict(FILE_STORAGE_MODE="mirror"), dict(R2_UPLOAD_BUCKET="course"),
+                            dict(R2_UPLOAD_ACCESS_KEY_ID="half"), dict(R2_ACCESS_KEY_ID=""),
+                            dict(R2_BROWSER_DIRECT_ENABLED="true"), dict(R2_ENDPOINT="http://example.org"),
+                            dict(R2_ACCOUNT_ID="a" * 32), dict(DEFAULT_SUPER_USER_PASSWORD="plaintext")):
+                with self.subTest(invalid=invalid), patch.dict(self.app.cfg, invalid), \
+                        self.assertRaises(ValueError):
+                    self.operate("init")
+            with patch.object(site.backup, "_environment", return_value={"DEBUG": "true"}), \
+                    self.assertRaisesRegex(ValueError, "bootstrap"):
+                self.operate("init", admin_file=self.app.root / "admin")
+            preflight.assert_not_called()
+            preflight.side_effect = ValueError("nonempty db")
+            with self.assertRaisesRegex(ValueError, "nonempty db"):
+                self.operate("init")
+        self.app.run.assert_not_called()
+
+    def test_rejects_unusable_admin_before_initialization(self):
+        self.configure_fresh_r2()
+        admin = dict(DEFAULT_SUPER_USER_USERNAME="operator", DEFAULT_SUPER_USER_EMAIL="test@example.org",
+                     DEFAULT_SUPER_USER_PASSWORD="x" * 32)
+        for field, value in (("USERNAME", " operator"), ("USERNAME", "x" * 31),
+                             ("PASSWORD", "x" * 32 + " "), ("PASSWORD", "长" * 1400),
+                             ("PASSWORD", "'quoted-password'"), ("EMAIL", "@example.org")):
+            bad = {**admin, "DEFAULT_SUPER_USER_" + field: value}
+            with self.subTest(field=field), patch.object(site.backup, "_environment", return_value=bad), \
+                    self.assertRaisesRegex(ValueError, "bootstrap"):
+                self.operate("init", admin_file=self.app.root / "admin")
+        self.app.run.assert_not_called()
 
     def test_init_protects_existing_files_and_interrupted_recovery(self):
         self.app.cfg["FILE_STORAGE_MODE"] = "local"

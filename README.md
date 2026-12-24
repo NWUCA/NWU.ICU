@@ -10,6 +10,8 @@
 
 ## 服务器部署
 
+**全新 Debian 13 主机从[新站安装手册](backend/deploy/native/fresh.md)开始**。使用空数据库、三个独立空桶，无需旧站备份或历史数据。手册包含一键构建、初始管理员、HTTPS、备份取回及重启验收。
+
 **小内存单机推荐使用[原生发布流程](backend/deploy/native/README.md)**。宿主 Caddy 提供入口，systemd 管理一个 Rust 进程和原生 PostgreSQL 17，构建机生成固定制品。参阅[存量迁入](backend/deploy/native/migration.md)、[备份和空机恢复](backend/deploy/native/backup.md)、[原生部署演练](docs/testing.md#原生部署演练)。
 
 新站按[原生备份手册](backend/deploy/native/backup.md#异地与计划任务)配置独立的 R2 加密仓库并启用定时器。默认按主机时区每天 06:00 在线备份，随机延迟 0～5 分钟。本地保留最近 2 份，异地保留 7 个日备份、4 个周备份和 12 个月备份，重叠的快照只保留一份。
@@ -25,7 +27,7 @@
 | 旧站首次切换到 Rust | 先做[历史数据迁移演练](backend/deploy/rust-migration.md)，按[生产手册](backend/deploy/production-runbook.md)停写和核对回退条件 |
 | 已使用 Rust 固定镜像发布的站点 | [日常更新](backend/deploy/quick-update.md), 按摘要拉取同一次发布的两个镜像 |
 
-### 首次安装
+### 独立 gateway 首次安装
 
 1. [准备服务器](backend/deploy/first-install.md#1-准备服务器), 安装 Docker Engine, Buildx, Compose, Git, OpenSSL 和 Python 3.9 或以上版本, 配置域名与 HTTPS 证书.
 2. [检出指定提交](backend/deploy/first-install.md#2-获取前后端代码), 将 `backend/.env.production.example` 复制为 `backend/.env.production`. 按[配置清单](backend/deploy/first-install.md#3-填写配置)填写数据库, 邮件, 域名和存储路径. `DEPLOY_ROOT` 指向包含 `backend/` 和 `frontend/` 的仓库根目录.

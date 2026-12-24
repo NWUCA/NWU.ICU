@@ -1,6 +1,6 @@
 //! One transaction upgrades either a blank database or a restored business schema.
 //! Never execute the table creation script on an unrecognised nonempty database.
-use crate::{App, auth, community, env, number};
+use crate::{App, auth, community, env, number, storage};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use sqlx::{Executor, PgConnection};
@@ -193,6 +193,12 @@ pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
         );
         return Ok(());
     }
+    install(&mut tx, existing).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn install(tx: &mut PgConnection, existing: bool) -> Result<()> {
     if existing {
         tx.execute(IMPORT).await?;
     } else {
@@ -208,20 +214,77 @@ pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
     {
         tx.execute(PERMISSIONS).await?;
     }
-    validate(&mut tx).await?;
-    download_metrics(&mut tx, args).await?;
+    validate(tx).await?;
+    download_metrics(tx, &[]).await?;
     tx.execute("CREATE TABLE nwu_rust_schema(version integer PRIMARY KEY,digest text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())").await?;
     sqlx::query("INSERT INTO nwu_rust_schema(version,digest) VALUES(1,$1)")
         .bind(fingerprint())
         .execute(&mut *tx)
         .await?;
+    Ok(())
+}
+
+/// Only the explicit first-install CLI can grant a new catalog R2 authority.
+/// A failed preflight, migration or seed leaves no partial schema behind.
+pub async fn init_r2(app: &App) -> Result<()> {
+    let mut tx = app.db.begin().await?;
+    tx.execute("SELECT pg_advisory_xact_lock(854733160)")
+        .await?;
+    // Debian preinstalls pg_trgm as the DBA. Allow its routines and types,
+    // but never replace a pre-existing application function on a blank install.
+    let empty: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT FROM pg_namespace WHERE nspname !~ '^pg_'
+                           AND nspname NOT IN ('public','information_schema'))
+         AND NOT EXISTS(SELECT FROM pg_extension WHERE extname NOT IN ('plpgsql','pg_trgm'))
+         AND NOT EXISTS(SELECT FROM pg_class WHERE relnamespace='public'::regnamespace)
+         AND NOT EXISTS(SELECT FROM pg_proc p WHERE pronamespace='public'::regnamespace
+             AND NOT EXISTS(SELECT FROM pg_depend d WHERE d.objid=p.oid
+                 AND d.classid='pg_proc'::regclass AND d.deptype='e'))
+         AND NOT EXISTS(SELECT FROM pg_type t WHERE typnamespace='public'::regnamespace
+             AND typcategory <> 'A' AND NOT EXISTS(SELECT FROM pg_depend d WHERE d.objid=t.oid
+                 AND d.classid='pg_type'::regclass AND d.deptype='e'))",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    ensure!(empty, "R2 initialization requires an empty database");
+    install(&mut tx, false).await?;
+    let uploads = storage::init_empty_r2(app, &mut tx).await?;
+    let staged = tempfile::Builder::new()
+        .prefix(".nwu-init-")
+        .tempdir_in(uploads.parent().context("missing media root")?)?;
+    seed_in(app, &mut tx, staged.path(), true).await?;
+    ensure!(
+        !uploads.try_exists()?,
+        "media changed during initialization"
+    );
+    std::fs::rename(staged.path(), uploads)?;
     tx.commit().await?;
     Ok(())
 }
+
 pub async fn seed(app: &App) -> Result<()> {
     let mut tx = app.db.begin().await?;
     tx.execute("SELECT pg_advisory_xact_lock(854733160)")
         .await?;
+    let uploads = std::path::PathBuf::from(env("MEDIA_ROOT", "media")).join("uploads");
+    seed_in(
+        app,
+        &mut tx,
+        &uploads,
+        env("FILE_STORAGE_MODE", "local") == "r2",
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn seed_in(
+    app: &App,
+    tx: &mut PgConnection,
+    uploads: &std::path::Path,
+    r2: bool,
+) -> Result<()> {
+    community::ensure_semesters_in(tx, number("SEMESTER_START_YEAR", 2017) as i32).await?;
     if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM course_assessment_school)")
         .fetch_one(&mut *tx)
         .await?
@@ -237,12 +300,19 @@ pub async fn seed(app: &App) -> Result<()> {
             .fetch_one(&mut *tx)
             .await?
     {
+        ensure!(
+            username.trim() == username && password.trim() == password && password.len() <= 4096,
+            "initial credentials must be usable by the login form"
+        );
         let hash = auth::hash_password(&password).await?;
         sqlx::query("INSERT INTO user_user(id,password,is_superuser,username,first_name,last_name,email,is_staff,is_active,date_joined,nickname,avatar_uuid,college_email_verified,private_reply,private_review,uuid)
         VALUES($1,$2,true,$3,'','',$4,true,true,now(),$3,$5,false,0,0,$6)").bind(i32::try_from(number("DEFAULT_SUPER_USER_ID",2147483000))?).bind(hash).bind(username).bind(env("DEFAULT_SUPER_USER_EMAIL","")).bind(app.default_avatar).bind(Uuid::new_v4()).execute(&mut *tx).await?;
     }
-    let uploads = std::path::PathBuf::from(env("MEDIA_ROOT", "media")).join("uploads");
-    std::fs::create_dir_all(&uploads)?;
+    ensure!(
+        app.default_avatar != app.anonymous_avatar,
+        "duplicate avatar UUID"
+    );
+    std::fs::create_dir_all(uploads)?;
     for (id, name, data) in [
         (
             app.default_avatar,
@@ -256,7 +326,7 @@ pub async fn seed(app: &App) -> Result<()> {
         ),
     ] {
         ensure!(
-            !name.contains(['/', '\\']) && !name.starts_with('.') && !name.is_empty(),
+            !name.contains(['/', '\\', ':']) && !name.starts_with('.') && !name.is_empty(),
             "invalid default avatar path"
         );
         let hash = hex::encode(Sha256::digest(data));
@@ -276,22 +346,20 @@ pub async fn seed(app: &App) -> Result<()> {
             ensure!(std::fs::read(&target)? == data, "avatar path in use");
         } else {
             use std::io::Write;
-            let mut f = tempfile::NamedTempFile::new_in(&uploads)?;
+            let mut f = tempfile::NamedTempFile::new_in(uploads)?;
             f.write_all(data)?;
             f.persist_noclobber(&target)?;
         }
         sqlx::query("INSERT INTO common_uploadedfile(id,file,uploaded_at,file_hash,file_size,file_type,file_name,ref_count)
         VALUES($1,$2,now(),$3,$4,'avatar',$5,0) ON CONFLICT DO NOTHING")
             .bind(id).bind(&file).bind(&hash).bind(data.len() as i32).bind(name).execute(&mut *tx).await?;
-        if env("FILE_STORAGE_MODE", "local") == "r2" {
+        if r2 {
             let key = format!("media/{file}");
             sqlx::query("INSERT INTO common_storageentry(token,name,parent,directory,size,modified_ns,digest,source,local_only)
               VALUES($1,$2,$3,false,$4,(extract(epoch FROM now())*1e9)::bigint,$5,'',true) ON CONFLICT DO NOTHING")
             .bind(hex::encode(Sha256::digest(&key))).bind(key).bind(hex::encode(Sha256::digest("media/uploads"))).bind(data.len() as i64).bind(hash).execute(&mut *tx).await?;
         }
     }
-    tx.commit().await?;
-    community::ensure_semesters(&app.db, number("SEMESTER_START_YEAR", 2017) as i32).await?;
     Ok(())
 }
 #[cfg(test)]

@@ -4,7 +4,7 @@
 
 | 操作 | 入口 |
 | --- | --- |
-| 创建全新空站 | [构建制品](release.md)、[数据库](database.md)、下文的 `init` |
+| 创建全新空站 | [全新 Debian、空数据库和三个空桶](fresh.md)，含构建、初始化、HTTPS 和恢复验收 |
 | 迁入已有 Rust 单机 | [迁入和一致性核对](migration.md)，先装同一提交 |
 | 恢复原生站点 | [备份、异地和空机恢复](backup.md)，还原到隔离的空实例 |
 | 仍使用容器 | [单站 Compose](../single/README.md) 或 [独立 gateway](../production-runbook.md)，只按对应流程管理 |
@@ -30,22 +30,15 @@ R2 模式下课程原件由私有桶持有，目录、预览和说明存在 Post
 
 ## 安装管理工具
 
-构建机用受信任且干净的固定提交生成运维包。应用包另按 [release.md](release.md) 构建。独立保存两个包的 SHA-256 和提交号，目标机先核对来源和摘要。原生工具复用既有的文件清单与前端校验函数，保留相对布局。
-
-```bash
-set -euo pipefail
-test -z "$(git status --porcelain)"
-git archive --format=tar HEAD:backend/deploy recovery.py single/backup.py \
-  single/pack-frontend.py single/Caddyfile native > "$TOOLS_ARCHIVE"
-sha256sum "$TOOLS_ARCHIVE"
-```
+在受信任的构建机按[一键构建](release.md)同时生成应用包和运维包。独立保存两个包的 SHA-256 和提交号。全新主机按[首次安装](fresh.md)完成依赖检查和安装。已有主机只执行对应的升级或迁入步骤。
 
 以下在目标机运行。预先设置绝对路径 `TOOLS_ARCHIVE` 和独立记录中的 `TOOLS_SHA256`。一次安装一份，已存在的路径先复核。更新共享模板会影响所有同类站点的后续启动，逐项审阅差异并另存旧版后再换。运维工具的 `current` 与业务站点的 `current` 各自独立。
 
 ```bash
 set -euo pipefail
 umask 077
-SITE=example
+SITE=${SITE:-example}
+[[ "$SITE" =~ ^[a-z][a-z0-9]{0,15}$ ]]
 ROOT=/srv/nwuicu-$SITE
 ENV=/etc/nwuicu/$SITE.env
 BASE=/opt/nwuicu-native
@@ -60,9 +53,10 @@ UNIT=/etc/systemd/system/nwuicu@.service
 if test -e "$UNIT"; then cmp "$TOOLS/native/nwuicu@.service" "$UNIT"
 else install -m 0644 "$TOOLS/native/nwuicu@.service" "$UNIT"; fi
 systemctl daemon-reload
-ln -s "$TOOLS" "$BASE/current"
+ln -sT "$TOOLS" "$BASE/current"
 install -d -m 0700 /etc/nwuicu
 test ! -e "$ENV"
+test ! -L "$ENV"
 install -m 0600 "$TOOLS/native/site.env.example" "$ENV"
 ```
 
@@ -72,7 +66,7 @@ install -m 0600 "$TOOLS/native/site.env.example" "$ENV"
 
 1. 编辑 [site.env.example](site.env.example) 的私有副本。每行 `KEY=value`，不要用 shell 加载。无外层引号、反斜杠、多行值或首尾空白。只允许字面值，替换示例域名、四个本地路径和两个回环端口。新站分别随机生成至少 32 字节的签名密钥和数据库口令，编码成十六进制。已有站点保留业务密钥，重新生成数据库口令。
 2. 同步核对允许的 Host、HTTPS 来源、Passkey、站点链接、邮箱、管理地址、通知、限流和统计。可参考 [配置项](../../.env.production.example)，避免照搬容器主机名或带引号的值。`NWU_MODE=web` 用于隔离演练，仅关闭后台任务。只读站还要在反代拒绝写操作、管理入口和外部投递。启用下载 IP 统计前确认访问与保留策略，需完成对应迁移。
-3. 参考 [Caddy 片段](../single/Caddyfile) 和[入口说明](../single/edge.md)，按实际域名和旧域跳转选择路由。给 Caddy 单独配置公开参数 `SITE_ROOT=/srv/nwuicu-example/current/dist`、`MAINTENANCE_ROOT=/srv/nwuicu-example`、`WEB_UPSTREAM=127.0.0.1:18000` 和域名，不给它应用密钥。覆盖外来转发头，应用只信任实际代理地址。确保管理入口只监听回环。先验证配置和维护时的 503，再安排首次启用。日常升级不需要重载反代。未接维护标记的入口可能短时返回 502。
+3. 新单域名站用[原生入口](edge.md)。已有别名参考 [Caddy 片段](../single/Caddyfile) 和[入口说明](../single/edge.md)，按实际域名和旧域跳转选择路由。给 Caddy 单独配置公开参数 `SITE_ROOT=/srv/nwuicu-example/current/dist`、`MAINTENANCE_ROOT=/srv/nwuicu-example`、`WEB_UPSTREAM=127.0.0.1:18000` 和域名，不给它应用密钥。覆盖外来转发头，应用只信任实际代理地址。确保管理入口只监听回环。先验证配置和维护时的 503，再安排首次启用。日常升级不需要重载反代。未接维护标记的入口可能短时返回 502。
 4. 先按 [数据库手册](database.md)准备软件包和 locale。再准备账户、空集群及[安装制品](release.md#服务器安装与复验)。替换 `REV` 为受信任的完整提交号。
 
 ```bash
@@ -86,14 +80,7 @@ python3 -IB "$TOOLS/native/release.py" install --root "$ROOT" \
 
 ### 全新空站
 
-仅用于全新空库、空目录、`FILE_STORAGE_MODE=local`。按需在私有配置中临时设置 `DEFAULT_SUPER_USER_USERNAME`、`DEFAULT_SUPER_USER_EMAIL` 和强随机的 `DEFAULT_SUPER_USER_PASSWORD`。验收后按下文暂停、移除引导参数并恢复，再留存备份。`init` 运行迁移并写入种子数据，生成默认头像。导入或恢复历史业务时跳过本节。
-
-```bash
-site_ctl init "$REV"
-site_ctl status
-systemd-analyze verify "nwuicu@$SITE.service"
-systemctl enable "nwuicu@$SITE.service"
-```
+按[首次安装](fresh.md)使用 `site_ctl init "$REV" --admin-file "$ADMIN"`。支持 `r2` 和 `local`。`r2` 必须使用全新且互不相同的资料、私有投稿桶。只有显式 `init` 可直接初始化空 R2 站，`migrate`、`AUTO_INIT` 不会替旧站更换存储。管理员引导文件不交给常驻服务。导入或恢复历史业务时禁止执行 `init`。
 
 ## 启用默认备份
 

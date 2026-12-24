@@ -23,6 +23,7 @@ mod reviews;
 mod search;
 mod timeline;
 pub use board::delete_entry;
+pub(crate) use catalog::ensure_semesters_in;
 pub use catalog::{category, ensure_semesters};
 pub use interaction::remove_reply_in;
 pub use management::resolve_report;

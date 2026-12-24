@@ -25,6 +25,109 @@ async fn app() -> Result<App> {
     Ok(a)
 }
 
+// Use a distinct template0 database: initialization must inspect the entire
+// database, including non-public schemas, and commit its own transaction.
+#[tokio::test]
+async fn fresh_r2_install_rolls_back_and_cannot_adopt_existing_data() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let mut a = app().await?;
+    let admin = a.db.clone();
+    let name = format!("fresh_test_{}", Uuid::new_v4().simple());
+    let tmp = tempfile::tempdir()?;
+    for dir in ["media", "resources", "guest-uploads"] {
+        fs::create_dir(tmp.path().join(dir))?;
+    }
+    query(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+        .execute(&admin)
+        .await?;
+    let result: Result<()> = tree::TEST_ROOT
+        .scope(tmp.path().to_owned(), async {
+            a.db = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(admin.connect_options().as_ref().clone().database(&name))
+                .await?;
+            query("CREATE EXTENSION pg_trgm WITH SCHEMA public")
+                .execute(&a.db)
+                .await?;
+            query(
+                "CREATE FUNCTION public.nwu_admit(bucket text, quota integer, seconds integer)
+                   RETURNS integer LANGUAGE sql AS 'SELECT 7'",
+            )
+            .execute(&a.db)
+            .await?;
+            let error = crate::db::init_r2(&a).await.expect_err("existing function");
+            assert!(error.to_string().contains("empty database"));
+            let existing: i32 = sqlx::query_scalar("SELECT public.nwu_admit('',1,1)")
+                .fetch_one(&a.db)
+                .await?;
+            assert_eq!(existing, 7);
+            query("DROP FUNCTION public.nwu_admit(text,integer,integer)")
+                .execute(&a.db)
+                .await?;
+            for (key, expected) in [
+                ("/primary/other/readme", "R2_BUCKET"),
+                ("/staging/unexpected", "R2_UPLOAD_BUCKET"),
+            ] {
+                let error = r2::mock_with(&[key], crate::db::init_r2(&a))
+                    .await?
+                    .expect_err("nonempty bucket");
+                assert!(error.to_string().contains(expected), "{error:#}");
+            }
+            r2::mock(async {
+                for dir in ["resources", "media", "guest-uploads"] {
+                    let path = tmp.path().join(dir).join("existing");
+                    fs::write(&path, b"untouched")?;
+                    assert!(crate::db::init_r2(&a).await.is_err());
+                    assert_eq!(fs::read(&path)?, b"untouched");
+                    fs::remove_file(path)?;
+                }
+                let mut invalid = a.clone();
+                invalid.anonymous_avatar = a.default_avatar;
+                assert!(crate::db::init_r2(&invalid).await.is_err());
+                assert!(tmp.path().join("media").read_dir()?.next().is_none());
+                assert!(
+                    sqlx::query_scalar::<_, bool>(
+                        "SELECT NOT EXISTS(SELECT FROM pg_tables WHERE schemaname='public')"
+                    )
+                    .fetch_one(&a.db)
+                    .await?
+                );
+                crate::db::init_r2(&a).await?;
+                crate::db::migrate(&a, &["--check".to_owned()]).await?;
+                let current = state(&a).await?;
+                require_authority("r2", Some(&current.authority))?;
+                assert_eq!(current.mounts, Tree::inspect()?.mounts);
+                let entries = index(&a).await?;
+                assert_eq!(entries.len(), 5);
+                assert_eq!(entries.values().filter(|e| e.local_only).count(), 2);
+                assert!(entries["media/uploads"].directory);
+                verify(&a, &entries, &current, true).await?;
+                assert!(
+                    sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT FROM course_assessment_school)
+                  AND EXISTS(SELECT FROM course_assessment_semeseter)
+                  AND (SELECT count(*) FROM common_uploadedfile)=2"
+                    )
+                    .fetch_one(&a.db)
+                    .await?
+                );
+                let error = crate::db::init_r2(&a).await.expect_err("already installed");
+                assert!(error.to_string().contains("empty database"));
+                assert_eq!(state(&a).await?.epoch, current.epoch);
+                Ok(())
+            })
+            .await?
+        })
+        .await;
+    a.db.close().await;
+    query(&format!("DROP DATABASE {name}"))
+        .execute(&admin)
+        .await?;
+    result
+}
+
 // Keep every mirror write inside a session-private schema, even if another
 // integration test has already created real rows in its own test database.
 #[tokio::test]

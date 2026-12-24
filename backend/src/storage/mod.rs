@@ -87,6 +87,52 @@ fn require_authority(mode: &str, authority: Option<&str>) -> Result<()> {
     );
     Ok(())
 }
+
+// Called only inside first installation, before the new schema is committed.
+// Mirror promotion remains subject to its independent scan and confirmation.
+pub(crate) async fn init_empty_r2(
+    a: &App,
+    tx: &mut sqlx::PgConnection,
+) -> Result<std::path::PathBuf> {
+    let mut roots = HashSet::new();
+    for name in ["media", "resources", "guest-uploads"] {
+        let path = std::path::absolute(tree::base(name))?;
+        ensure!(
+            path.canonicalize()? == path
+                && path.read_dir()?.next().is_none()
+                && roots.insert(tree::identity(&path.metadata()?)),
+            "R2 initialization requires a separate empty {name} directory"
+        );
+    }
+    let tree = Tree::inspect()?;
+    ensure!(
+        tree.files.len() == 2,
+        "storage changed during initialization"
+    );
+    objects::require_empty(a, false)
+        .await
+        .context("R2_BUCKET must be empty and listable")?;
+    objects::require_empty(a, true)
+        .await
+        .context("R2_UPLOAD_BUCKET must be empty and listable")?;
+    for root in tree.files.values() {
+        root.check()?;
+    }
+    sqlx::query(
+        "INSERT INTO common_storagestate(id,authority,mounts,epoch,revision)
+        VALUES(1,'r2',$1,gen_random_uuid(),gen_random_uuid())",
+    )
+    .bind(tree.mounts)
+    .execute(&mut *tx)
+    .await?;
+    for name in ["resources", "media", "media/uploads"] {
+        sqlx::query("INSERT INTO common_storageentry(token,name,parent,directory,size,modified_ns,digest,source,local_only)
+            VALUES($1,$2,$3,true,0,(extract(epoch FROM now())*1e9)::bigint,'','',false)")
+            .bind(digest(name)).bind(name).bind(digest(parent(name))).execute(&mut *tx).await?;
+    }
+    tree::path("media/uploads")
+}
+
 async fn state(a: &App) -> Result<State> {
     Ok(
         sqlx::query_as(

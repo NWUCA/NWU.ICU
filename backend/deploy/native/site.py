@@ -100,6 +100,39 @@ def checked_settings(cfg, data):
     return port
 
 
+def init_settings(cfg, admin_file):
+    mode = cfg["FILE_STORAGE_MODE"]
+    need(mode in ("local", "r2"), "mirror is for migration, not new sites")
+    if mode == "r2":
+        need(all(cfg.get(k) for k in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
+                                       "R2_BUCKET", "R2_UPLOAD_BUCKET"))
+             and cfg["R2_BUCKET"] != cfg["R2_UPLOAD_BUCKET"],
+             "configure two distinct empty buckets and R2 access")
+        need(bool(cfg.get("R2_UPLOAD_ACCESS_KEY_ID")) == bool(cfg.get("R2_UPLOAD_SECRET_ACCESS_KEY")),
+             "supply both or neither of the private staging credentials")
+        if cfg["R2_ACCOUNT_ID"] == "local":
+            need(cfg.get("R2_BROWSER_DIRECT_ENABLED") == "false"
+                 and re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", cfg.get("R2_ENDPOINT", "")),
+                 "local rehearsal requires a loopback S3 endpoint and disabled browser direct mode")
+        else:
+            need(not cfg.get("R2_ENDPOINT"), "use the default R2 endpoint for a real account")
+    need(not cfg.get("DEFAULT_SUPER_USER_PASSWORD"), "keep the initial password in --admin-file only")
+    if not admin_file:
+        return {}
+    admin = backup._environment(admin_file)
+    need(set(admin) == {"DEFAULT_SUPER_USER_USERNAME", "DEFAULT_SUPER_USER_EMAIL",
+                        "DEFAULT_SUPER_USER_PASSWORD"}
+         and all(v and v == v.strip() and not v.startswith(("'", '"')) and "\0" not in v
+                 for v in admin.values())
+         and len(admin["DEFAULT_SUPER_USER_USERNAME"]) <= 30
+         and len(admin["DEFAULT_SUPER_USER_PASSWORD"]) >= 16
+         and len(admin["DEFAULT_SUPER_USER_PASSWORD"].encode()) <= 4096
+         and len(admin["DEFAULT_SUPER_USER_EMAIL"]) <= 254
+         and re.fullmatch(r"[^@\s]+@[^@\s]+", admin["DEFAULT_SUPER_USER_EMAIL"]),
+         "incomplete or invalid bootstrap credentials")
+    return admin
+
+
 def check_account(account):
     group = grp.getgrnam(account.pw_name)
     need(account.pw_uid > 0 and account.pw_gid == group.gr_gid > 0
@@ -206,11 +239,18 @@ class Site:
         need(re.fullmatch(r"native/releases/[0-9a-f]{40}", link), "unexpected active link")
         return self.resolve(Path(link).name)
 
-    def run(self, target, argv, stdin=None):
+    def run(self, target, argv, stdin=None, *, bootstrap=None):
         result = subprocess.run([target / "nwuicu", *argv], cwd=target, user=self.owner.pw_uid,
                                 group=self.owner.pw_gid, extra_groups=[], input=stdin, umask=0o077,
-                                env=dict(self.cfg, PATH="/usr/bin:/bin"), capture_output=True)
+                                env=dict(self.cfg, PATH="/usr/bin:/bin", **(bootstrap or {})),
+                                capture_output=True)
         if result.returncode:
+            if argv == ["init"]:
+                for diagnostic in ("R2_BUCKET must be empty and listable",
+                                   "R2_UPLOAD_BUCKET must be empty and listable",
+                                   "R2 initialization requires an empty database"):
+                    if diagnostic.encode() in result.stderr:
+                        raise RuntimeError(diagnostic)
             raise RuntimeError(f"{argv[0]} failed (exit {result.returncode})")
         return result.stdout
 
@@ -415,12 +455,13 @@ class Site:
                 return
             target = self.resolve(args.commit)
             if action == "init":
-                need(self.cfg["FILE_STORAGE_MODE"] == "local", "initialize new local storage first")
+                admin = init_settings(self.cfg, args.admin_file)
                 need(all(not any((self.data / leaf).iterdir())
                          for leaf in ("media", "resources", "guest-uploads", "tmp")),
                      "initialization requires empty storage")
                 backup.Database(self.cfg).preflight(empty=True)
-                self.run(target, ["init"])
+                self.run(target, ["site-config"])
+                self.run(target, ["init"], bootstrap=admin)
             self.verify_app(target)
             self.freeze()
             self.start(target)
@@ -474,6 +515,8 @@ def main():
     for key in ("init", "activate", "preflight", "upgrade", "rollback"):
         cmd = sub.add_parser(key)
         cmd.add_argument("commit")
+        if key == "init":
+            cmd.add_argument("--admin-file", type=Path, help="root-only first administrator credentials")
         if key == "upgrade":
             cmd.add_argument("--migrate", action="store_true")
         if key == "activate":

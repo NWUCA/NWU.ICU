@@ -18,7 +18,7 @@
 
 ## 开发、命令和测试
 
-按[开发说明](../docs/development.md)核对原有卷、媒体和配置。新安装从 `.env.sample` 开始，更换密钥及测试邮箱参数，确保挂载可写。开发 Compose 仅 `web` 和 `db` 两个服务，`AUTO_INIT=true` 会自动迁移和初始化，切勿指向未经演练的历史库。新单机使用[原生安装](deploy/native/README.md)，独立 gateway 部署使用[首装流程](deploy/first-install.md)，`web` 本身不执行迁移。
+按[开发说明](../docs/development.md)核对原有卷、媒体和配置。新安装从 `.env.sample` 开始，更换密钥及测试邮箱参数，确保挂载可写。开发 Compose 仅 `web` 和 `db` 两个服务，`AUTO_INIT=true` 会自动迁移和初始化，切勿指向未经演练的历史库。新单机使用[原生安装](deploy/native/fresh.md)，独立 gateway 部署使用[首装流程](deploy/first-install.md)，`web` 本身不执行迁移。
 
 从 `backend/` 运行下列检查。工具链由 Dockerfile 固定到 Rust Stable 1.91.1。容器内测试使用临时文件和隔离数据库，不读取真实邮箱、对象桶或通知令牌。
 
@@ -38,7 +38,7 @@ python3 -B -m scripts.recovery_smoke
 | 子命令 | 用途 |
 | --- | --- |
 | `migrate --plan`、`migrate`、`migrate --check` | 查看版本、事务迁移、只读检查。已有业务库不要运行 `init`。 |
-| `init`、`create-admin` | 新站初始化和按环境变量创建管理员。核对持久化的两个头像与账号。 |
+| `init`、`create-admin` | 新站初始化和按环境变量创建管理员。空 R2 新站要求空库、空目录、两个可列举的独立空业务桶。核对持久化的两个头像与账号。 |
 | `passkey enroll USER`、`passkey list USER`、`passkey revoke USER --credential-id ID` | 管理凭据，注册结果只在私有终端使用。全部撤销使用 `--all`。 |
 | `web`、`serve`、`resource-worker`、`cron` | 生产 HTTP、合并开发运行、发布及通知、周期调度。两个后台命令均可用 `--once` 运行一次，cron 会立即执行清理。 |
 | `update-semester`、`recalculate`、`reindex` | 更新学期、重算评分及有效评价数（`recount-reviews` 只修正评价数）、按主键每批 128 行重建课程、教师及评价的拼音与向量。 |

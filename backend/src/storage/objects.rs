@@ -39,8 +39,69 @@ fn listed_digest(key: &str) -> Result<String> {
     Ok(hash.to_owned())
 }
 
+async fn inventory(a: &App, list: &ListObjectsV2<'_>) -> Result<Vec<u8>> {
+    let mut resp = a
+        .client
+        .get(list.sign(Duration::from_secs(90)))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("inventory unavailable"))?;
+    ensure!(resp.status() == 200, "object inventory denied");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
+        ensure!(
+            bytes.len() + chunk.len() <= 8 << 20,
+            "oversized inventory page"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+// rusty-s3's listing model deliberately ignores Name, KeyCount and
+// IsTruncated. Never treat an error document or a partial page as empty.
+fn require_empty_page(body: &[u8], expected: &str) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    enum Response {
+        ListBucketResult(Fields),
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Fields {
+        name: String,
+        key_count: usize,
+        is_truncated: bool,
+        prefix: Option<String>,
+        contents: Option<serde::de::IgnoredAny>,
+        common_prefixes: Option<serde::de::IgnoredAny>,
+        next_continuation_token: Option<serde::de::IgnoredAny>,
+    }
+    let Response::ListBucketResult(page) =
+        quick_xml::de::from_reader(body).map_err(|_| anyhow::anyhow!("invalid bucket listing"))?;
+    ensure!(
+        page.name == expected
+            && !page.is_truncated
+            && page.key_count == 0
+            && page.prefix.as_deref().unwrap_or_default().is_empty()
+            && page.contents.is_none()
+            && page.common_prefixes.is_none()
+            && page.next_continuation_token.is_none(),
+        "expected a complete empty bucket listing"
+    );
+    Ok(())
+}
+
+pub(super) async fn require_empty(a: &App, stage: bool) -> Result<()> {
+    let (bucket, credentials) = r2::configured_bucket(stage)?;
+    let mut list = bucket.list_objects_v2(Some(&credentials));
+    // No prefix or delimiter: even an unrelated key or folder marker counts.
+    list.with_max_keys(1);
+    require_empty_page(&inventory(a, &list).await?, bucket.name())
+}
+
 pub async fn check(a: &App, wanted: &BTreeMap<String, i64>, full: bool) -> Result<()> {
-    let (b, c) = r2::bucket(&format!("blobs/v1/{}", "0".repeat(64)))?;
+    let (b, c) = r2::configured_bucket(false)?;
     let mut continuation: Option<String> = None;
     let mut seen = BTreeSet::new();
     let mut found = BTreeMap::new();
@@ -51,21 +112,7 @@ pub async fn check(a: &App, wanted: &BTreeMap<String, i64>, full: bool) -> Resul
             list.with_continuation_token(key);
         }
         r2::usage(a, 1, 0, 0).await;
-        let mut resp = a
-            .client
-            .get(list.sign(Duration::from_secs(90)))
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!("inventory unavailable"))?;
-        ensure!(resp.status() == 200, "object inventory denied");
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
-            ensure!(
-                bytes.len() + chunk.len() <= 8 << 20,
-                "oversized inventory page"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = inventory(a, &list).await?;
         let page = ListObjectsV2::parse_response(std::str::from_utf8(&bytes)?)?;
         for entry in page.contents {
             let hash = listed_digest(&entry.key)?;
@@ -93,6 +140,30 @@ pub async fn check(a: &App, wanted: &BTreeMap<String, i64>, full: bool) -> Resul
         "{}",
         json!({"objects":wanted.len(),"unreferenced_retained":found.into_keys().collect::<Vec<_>>()})
     );
+    Ok(())
+}
+
+#[test]
+fn empty_bucket_requires_a_complete_matching_inventory() -> Result<()> {
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+       <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+       <Name>primary</Name><Prefix/><MaxKeys>1</MaxKeys><KeyCount>0</KeyCount>
+       <EncodingType>url</EncodingType><IsTruncated>false</IsTruncated></ListBucketResult>"#;
+    require_empty_page(body.as_bytes(), "primary")?;
+    assert!(require_empty_page(body.as_bytes(), "staging").is_err());
+    for bad in [
+        body.replace("ListBucketResult", "Error"),
+        body.replace("false", "true"),
+        body.replace("<KeyCount>0</KeyCount>", ""),
+        body.replace("<Prefix/>", "<Prefix>some/</Prefix>"),
+        body.replace("<Prefix/>", "<Contents><Key>other</Key></Contents>"),
+        body.replace(
+            "<Prefix/>",
+            "<NextContinuationToken>token</NextContinuationToken>",
+        ),
+    ] {
+        assert!(require_empty_page(bad.as_bytes(), "primary").is_err());
+    }
     Ok(())
 }
 

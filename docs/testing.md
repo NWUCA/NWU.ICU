@@ -23,7 +23,9 @@ python -B scripts/test_start_windows.py -v
 python3 -IB -m unittest discover -s backend/deploy/native
 ```
 
-真实演练按[主手册](../backend/deploy/native/README.md)和[恢复说明](../backend/deploy/native/backup.md)使用独立站点、回环地址、空 PG17 集群和新目录。保留旧服务和原始恢复点。记录目标机器配置、提交号、二进制摘要、数据清单及 PostgreSQL 补丁版本。验证从备份恢复到暂停状态、显式启动、兼容版本回滚与再次升级。每轮验证搜索、目录、预览、直连、断流续传和统计。恢复后按[迁入说明](../backend/deploy/native/migration.md)核对内容差异，验收结束停止演练专用实例并核实启动策略。
+验证新站从[全新安装](../backend/deploy/native/fresh.md)开始。需要无上下文复验时，只提供受信任的仓库检出、干净虚拟机访问方式、测试域名和三个空桶的本地模拟地址与合成凭据。禁止复用生产密钥或业务目录。核对制品、登录、重启、维护、异地备份取回、空实例还原和拒绝二次初始化。记录真实可见的 CPU、内存、交换和磁盘容量，单次记录放在 Git 之外。
+
+存量站点的真实演练按[主手册](../backend/deploy/native/README.md)和[恢复说明](../backend/deploy/native/backup.md)使用独立站点、回环地址、空 PG17 集群和新目录。保留旧服务和原始恢复点。记录目标机器配置、提交号、二进制摘要、数据清单及 PostgreSQL 补丁版本。验证从备份恢复到暂停状态、显式启动、兼容版本回滚与再次升级。每轮验证搜索、目录、预览、直连、断流续传和统计。恢复后按[迁入说明](../backend/deploy/native/migration.md)核对内容差异，验收结束停止演练专用实例并核实启动策略。
 
 在线备份额外检查以下场景。
 

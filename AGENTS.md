@@ -10,6 +10,7 @@
 
 ## 生产部署
 
+- 从零创建原生站点只按[全新安装](backend/deploy/native/fresh.md)操作。已有业务、恢复点或非空桶使用迁入或恢复手册，禁止执行新站初始化。
 - 先核实站点类型。systemd 管理的 Rust 和原生 PostgreSQL 站点按[原生发布手册](backend/deploy/native/README.md)和[备份手册](backend/deploy/native/backup.md)操作，使用预构建的固定制品与专属集群。通过 systemctl 检查服务，避免 Docker CLI 激活已停止的套接字。
 - 既有单站容器按[单机 Compose 手册](backend/deploy/single/README.md)操作。禁止混用站点挂载、入口与恢复点。以下拆分进程步骤适用于使用 gateway 的站点。
 
