@@ -6,6 +6,8 @@ use axum::{
 };
 use tower::ServiceExt;
 
+mod semesters;
+
 #[test]
 fn template_escapes_user_markup() -> Result<()> {
     let engine = TEMPLATES
@@ -63,8 +65,19 @@ impl Client {
         })
     }
     async fn call(&self, path: &str, data: Option<Value>, expected: u16) -> Result<String> {
+        let method = if data.is_some() { "POST" } else { "GET" };
+        self.request(method, &format!("/admin/{path}"), data, expected)
+            .await
+    }
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        data: Option<Value>,
+        expected: u16,
+    ) -> Result<String> {
         let request = Request::builder()
-            .uri(format!("/admin/{path}"))
+            .uri(path)
             .header("host", "localhost")
             .header("origin", "http://localhost")
             .header("content-type", "application/json")
@@ -73,7 +86,7 @@ impl Client {
                 "cookie",
                 format!("sessionid={}; csrftoken={}", self.session, self.csrf),
             )
-            .method(if data.is_some() { "POST" } else { "GET" })
+            .method(method)
             .body(data.map_or_else(Body::empty, |v| Body::from(v.to_string())))?;
         let res = self.router.clone().oneshot(request).await?;
         let status = res.status();

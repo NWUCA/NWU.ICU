@@ -3,20 +3,71 @@ use anyhow::anyhow;
 
 fn parse(rate: &str) -> Result<(i32, i32)> {
     let invalid = || anyhow!("invalid request quota");
-    let (n, unit) = rate.split_once('/').ok_or_else(invalid)?;
+    let (n, unit) = rate.trim().split_once('/').ok_or_else(invalid)?;
     let count: i32 = n
+        .trim()
         .parse()
         .ok()
         .filter(|n| (1..=100000).contains(n))
         .ok_or_else(invalid)?;
-    let seconds = match unit {
-        "s" | "second" => 1,
-        "m" | "minute" => 60,
-        "h" | "hour" => 3600,
-        "d" | "day" => 86400,
+    let seconds = match unit.trim().to_ascii_lowercase().as_str() {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+        "d" | "day" | "days" => 86400,
         _ => return Err(invalid().into()),
     };
     Ok((count, seconds))
+}
+
+// An explicitly empty quota disables just this dimension in legacy configs.
+// Reject malformed values during preflight, before the first affected request.
+fn configured(rate: &str) -> Result<Option<(i32, i32)>> {
+    if rate.trim().is_empty() {
+        Ok(None)
+    } else {
+        parse(rate).map(Some)
+    }
+}
+
+pub(crate) fn validate_rates() -> anyhow::Result<()> {
+    for key in [
+        "REGISTER_TARGET_RATE",
+        "REGISTER_ATTEMPT_RATE",
+        "REGISTER_SUCCESS_RATE",
+        "EMAIL_THROTTLE_NOT_LOGIN",
+        "EMAIL_THROTTLE_LOGIN",
+        "EMAIL_THROTTLE_ADDRESS",
+        "LOGIN_EMERGENCY_IP_RATE",
+        "CAPTCHA_ISSUE_IP_RATE",
+        "MESSAGE_WRITE_RATE",
+        "ADMIN_PASSKEY_IP_THROTTLE",
+        "ADMIN_PASSKEY_USER_THROTTLE",
+        "CAPTCHA_VALIDATION_USER_RATE",
+        "CAPTCHA_VALIDATION_ANON_RATE",
+        "SEARCH_USER_RATE",
+        "SEARCH_ANON_RATE",
+        "INTERACTION_USER_RATE",
+        "INTERACTION_ANON_RATE",
+        "RESOURCE_DOWNLOAD_USER_RATE",
+        "RESOURCE_DOWNLOAD_ANON_RATE",
+        "GUESTBOOK_WRITE_DAILY_RATE",
+        "GUESTBOOK_WRITE_BURST_RATE",
+        "REVIEW_WRITE_DAILY_RATE",
+        "REVIEW_WRITE_BURST_RATE",
+        "REPLY_WRITE_DAILY_RATE",
+        "REPLY_WRITE_BURST_RATE",
+        "CATALOG_WRITE_DAILY_RATE",
+        "CATALOG_WRITE_BURST_RATE",
+    ] {
+        if let Some(raw) = std::env::var_os(key) {
+            anyhow::ensure!(
+                raw.to_str().is_some_and(|v| configured(v).is_ok()),
+                "invalid quota in {key}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn key(policy: &str, subject: &str) -> String {
@@ -28,7 +79,9 @@ fn limited(wait: i32) -> ApiError {
 }
 
 async fn admit(db: &mut PgConnection, policy: &str, subject: &str, rate: &str) -> Result<i32> {
-    let (quota, seconds) = parse(rate)?;
+    let Some((quota, seconds)) = configured(rate)? else {
+        return Ok(0);
+    };
     Ok(sqlx::query_scalar("SELECT nwu_admit($1,$2,$3)")
         .bind(key(policy, subject))
         .bind(quota)
@@ -344,6 +397,13 @@ mod tests {
 
     #[test]
     fn bounded_quotas() {
+        assert_eq!(configured("  ").ok(), Some(None));
+        for rate in ["10/hr", "10/h", " 10 / HR ", "10/hours"] {
+            assert_eq!(configured(rate).ok(), Some(Some((10, 3600))));
+        }
+        assert_eq!(parse("5/min").ok(), Some((5, 60)));
+        assert_eq!(parse("1/sec").ok(), Some((1, 1)));
+        assert!(configured("2/malformed").is_err());
         assert_eq!(parse("300/minute").ok(), Some((300, 60)));
         assert_eq!(parse("3/day").ok(), Some((3, 86400)));
         for rate in ["-1/s", "100001/day", "1/week", "2/", "0/minute"] {

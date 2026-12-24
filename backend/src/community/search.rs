@@ -73,27 +73,70 @@ pub(super) async fn catalog(
         ),
         _ => return Err(err(400, "type", "operation_error", "操作错误")),
     };
-    // Rank only ids. Exact count and clamped pagination share the same
-    // snapshot and index lookup; related tables are fetched for one page.
+    // The isolated reading in a mixed keyword may differ from the reading
+    // stored for a phrase. Only then do we need contextual matches in
+    // addition to the regular indexed hits. Keep the normal path at one SQL.
+    let anchors = phonetic::mixed_anchors(keyword);
+    let extra = if anchors.is_some() {
+        " OR id=ANY($7::int[])"
+    } else {
+        ""
+    };
     let stmt=format!("WITH hits AS MATERIALIZED (
         SELECT id,similarity({column},$1)+similarity(pinyin,$2) AS score
         FROM course_assessment_{table} v WHERE {filter}
         (search_vector @@ (plainto_tsquery($1) || plainto_tsquery($2))
-         OR upper({column}) LIKE upper($3) ESCAPE '!' OR upper(pinyin) LIKE upper($4) ESCAPE '!')),
+         OR upper({column}) LIKE upper($3) ESCAPE '!' OR upper(pinyin) LIKE upper($4) ESCAPE '!'{extra})),
         totals AS (SELECT count(*) n FROM hits),
         page AS (SELECT id,score FROM hits ORDER BY score DESC,id LIMIT $5 OFFSET (SELECT least($6,(n-1)/$5)*$5 FROM totals))
         SELECT n,(SELECT row_to_json(card) FROM LATERAL (SELECT {columns}) card)
         FROM page JOIN course_assessment_{table} {alias} ON {alias}.id=page.id CROSS JOIN totals {joins}
         ORDER BY page.score DESC,page.id");
-    let rows: Vec<(i64, Value)> = query_as(&stmt)
+    let ranked = query_as::<_, (i64, Value)>(&stmt)
         .bind(keyword)
         .bind(&py)
         .bind(pattern(keyword))
         .bind(pattern(&py))
         .bind(size)
-        .bind(page - 1)
-        .fetch_all(&app.db)
-        .await?;
+        .bind(page - 1);
+    let rows = if let Some((literal, latin)) = anchors {
+        use futures_util::TryStreamExt;
+        let mut tx = app.db.begin().await?;
+        query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        // Filter by both literal and Latin runs before streaming only the
+        // text that wasn't matched by the indexed phonetic key already.
+        let candidates = format!(
+            "SELECT id,{column} FROM course_assessment_{table} v WHERE {filter}
+            upper({column}) LIKE upper($1) ESCAPE '!' AND upper(pinyin) LIKE upper($2) ESCAPE '!'
+            AND upper(pinyin) NOT LIKE upper($3) ESCAPE '!'"
+        );
+        let mut ids = Vec::new();
+        {
+            let mut rows = query_as::<_, (i32, String)>(&candidates)
+                .bind(pattern(literal))
+                .bind(pattern(latin))
+                .bind(pattern(&py))
+                .fetch(&mut *tx);
+            let needle = keyword.to_ascii_lowercase();
+            while let Some((id, text)) = rows.try_next().await? {
+                let text = if kind == "review" {
+                    html::search_text(&text)
+                } else {
+                    text
+                };
+                if mixed_match(&text, &needle) {
+                    ids.push(id);
+                }
+            }
+        }
+        let rows = ranked.bind(ids).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        rows
+    } else {
+        ranked.fetch_all(&app.db).await?
+    };
     let total = rows.first().map_or(0, |r| r.0);
     let pages = ((total - 1) / size + 1).max(1);
     let page = page.min(pages);

@@ -12,6 +12,7 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, watch } from 'vue'
+import type { Editor } from '@tiptap/core'
 import { useEditor, EditorContent } from '@tiptap/vue-3'
 import StarterKit from '@tiptap/starter-kit'
 import { Placeholder } from '@tiptap/extensions'
@@ -20,7 +21,7 @@ import FileHandler from '@tiptap/extension-file-handler'
 import { useFileUpload } from '@/lib/fileUploads'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import EditorToolbar from './EditorToolbar.vue'
-import { AllowedMimeTypes } from './vars'
+import { prepareEditorImage } from './editorImage'
 import 'prosemirror-view/style/prosemirror.css'
 import TextAlign from '@tiptap/extension-text-align'
 import { TableKit } from '@tiptap/extension-table'
@@ -66,12 +67,12 @@ const editor = useEditor({
       placeholder,
     }),
     FileHandler.configure({
-      allowedMimeTypes: AllowedMimeTypes,
       onPaste: async (currentEditor, files, htmlContent) => {
         if (htmlContent) {
           return
         }
         for (const file of files) {
+          if (!mounted || currentEditor.isDestroyed) return
           await handleFile(
             currentEditor,
             file,
@@ -79,8 +80,12 @@ const editor = useEditor({
           )
         }
       },
-      onDrop: (currentEditor, files, pos) => {
-        files.forEach((file) => handleFile(currentEditor, file, pos))
+      onDrop: async (currentEditor, files, pos) => {
+        // Decode and upload one at a time, even for a multi-file drop.
+        for (const file of files) {
+          if (!mounted || currentEditor.isDestroyed) return
+          if (await handleFile(currentEditor, file, pos)) pos = currentEditor.state.selection.anchor
+        }
       },
     }),
     Image,
@@ -116,14 +121,20 @@ watch(
   }
 )
 
-const handleFile = async (currentEditor: any, file: File, pos: number) => {
+const handleFile = async (currentEditor: Editor, file: File, pos: number) => {
+  const prepared = await prepareEditorImage(file)
+  if (!mounted || currentEditor.isDestroyed) return
+  if ('error' in prepared) {
+    message.error(prepared.error)
+    return
+  }
   const { uploadFile, succeed, imageUrl, errors } = useFileUpload('img')
 
-  await uploadFile(file)
+  await uploadFile(prepared.file)
 
   if (!mounted || currentEditor.isDestroyed) return
   if (succeed.value && imageUrl.value) {
-    currentEditor
+    return currentEditor
       .chain()
       .insertContentAt(pos, {
         type: 'image',

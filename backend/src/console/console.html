@@ -138,8 +138,8 @@
         {% else %}
           {{ field('course_code','课程号',false) }}
           {{ select('classification','类别',[['general','通识'],['pe','体育'],['english','英语'],['professional','专业课'],['politics','政治'],['required','必修'],['optional','选修']]) }}
-          {{ field('teachers','教师 ID') }}{{ field('terms','学期 ID',false) }}
-          <p class="hint">请在教师和学期列表中查找 ID，多个 ID 用逗号分隔。已有评价的学期会保留。</p>
+          {{ field('teachers','教师 ID') }}{{ field('terms','固定开课学期 ID',false) }}
+          <p class="hint">请在教师和学期列表中查找 ID，多个 ID 用逗号分隔。固定学期包括教务导入和历史记录。课程页还会自动显示有效评价所属的学期。</p>
         {% endif %}
         {{ save() }}
       {% elif s.key == 'course_assessment/review' %}

@@ -43,6 +43,7 @@ pub fn site_config() -> Value {
         "frontend_repository_url":env("FRONTEND_GITHUB_URL",""),"backend_repository_url":env("BACKEND_GITHUB_URL","")})
 }
 pub fn validate_site() -> anyhow::Result<url::Url> {
+    crate::auth::validate_rates()?;
     let site = site_config();
     let origin = url::Url::parse(site["site_origin"].as_str().unwrap_or(""))?;
     anyhow::ensure!(

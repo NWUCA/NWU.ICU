@@ -92,13 +92,7 @@ async fn refresh(conn: &mut PgConnection, course: i32, scores_changed: bool) -> 
     if scores_changed {
         query(LOCK_SCORES).execute(&mut *conn).await?;
     }
-    // Catalogue terms also come from registrar imports and manual edits.
-    // Removing a review must never erase those historical offerings.
-    query("WITH terms AS (
-        SELECT DISTINCT semester_id FROM course_assessment_review WHERE course_id=$1 AND NOT is_deleted
-    ), added AS (
-        INSERT INTO course_assessment_course_semester(course_id,semeseter_id) SELECT $1,semester_id FROM terms ON CONFLICT DO NOTHING
-    ) UPDATE course_assessment_course SET review_count=(SELECT count(*) FROM course_assessment_review WHERE course_id=$1 AND NOT is_deleted),
+    query("UPDATE course_assessment_course SET review_count=(SELECT count(*) FROM course_assessment_review WHERE course_id=$1 AND NOT is_deleted),
         last_review_time=now() WHERE id=$1").bind(course).execute(&mut *conn).await?;
     if scores_changed {
         query(SCORES).execute(conn).await?;

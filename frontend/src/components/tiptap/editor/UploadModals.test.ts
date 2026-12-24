@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref, type App, type Component } from 'vue'
 import FileUpload from './FileUpload.vue'
 import ImageUpload from './ImageUpload.vue'
+import * as images from './editorImage'
 
 const { confirm, toastError } = vi.hoisted(() => ({ confirm: vi.fn(), toastError: vi.fn() }))
 vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ error: toastError }) }))
@@ -73,6 +74,11 @@ beforeEach(() => {
   uploadState = makeUploadState()
   container = document.createElement('div')
   document.body.append(container)
+  vi.stubGlobal('Image', class {
+    naturalWidth = 800
+    naturalHeight = 600
+    decode = vi.fn().mockResolvedValue(undefined)
+  })
   vi.stubGlobal('URL', class extends URL {
     static createObjectURL = vi.fn(() => 'blob:preview')
     static revokeObjectURL = vi.fn()
@@ -82,6 +88,7 @@ afterEach(() => {
   app?.unmount()
   app = undefined
   container.remove()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -159,40 +166,55 @@ describe.each([
   })
 })
 
-describe('image compression lifecycle', () => {
-  it.each(['error', 'load'] as const)('ignores a late FileReader %s after closing the upload dialog', async outcome => {
-    let pendingReader!: { onload?: (event: any) => void; onerror?: (event: ProgressEvent) => void }
-    vi.stubGlobal('FileReader', class {
-      onload?: (event: any) => void
-      onerror?: (event: ProgressEvent) => void
-      readAsDataURL() {
-        pendingReader = {
-          onload: event => this.onload?.(event),
-          onerror: event => this.onerror?.(event),
-        }
+describe('image preparation lifecycle', () => {
+  it('previews and submits the resized image from the picker', async () => {
+    const resized = new File(['small'], 'photo.webp', { type: 'image/webp' })
+    vi.spyOn(images, 'prepareEditorImage').mockResolvedValueOnce({ file: resized })
+    mount(ImageUpload)
+    await selectFile('image')
+    expect(URL.createObjectURL).toHaveBeenCalledWith(resized)
+    expect(container.textContent).toContain(resized.name)
+    submit()
+    await flush()
+    expect(uploadState.uploadFile).toHaveBeenCalledWith(resized)
+  })
+
+  it.each(['error', 'load'] as const)('releases the original image after a late %s without creating a preview', async outcome => {
+    const pending = deferred<void>()
+    vi.stubGlobal('Image', class {
+      naturalWidth = 800
+      naturalHeight = 600
+      async decode() {
+        await pending.promise
+        if (outcome === 'error') throw new Error('image rejected')
       }
     })
-    const createPreview = vi.mocked(URL.createObjectURL)
-    const imageConstructor = vi.fn()
-    vi.stubGlobal('Image', imageConstructor)
     mount(ImageUpload)
-    const selected = new File(['image'], '大图片.png', { type: 'image/png' })
-    Object.defineProperty(selected, 'size', { value: 26 * 1024 * 1024 })
-    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!
-    Object.defineProperty(input, 'files', { configurable: true, value: [selected] })
-    input.dispatchEvent(new Event('change', { bubbles: true }))
-    await flush()
-    expect(container.textContent).toContain('正在压缩图片')
+    await selectFile('image')
+    expect(container.textContent).toContain('正在处理图片')
     container.querySelector<HTMLButtonElement>('[aria-label="关闭上传窗口"]')!.click()
     await flush()
     expect(close).toHaveBeenCalledOnce()
-    if (outcome === 'error') pendingReader.onerror!(new ProgressEvent('error'))
-    else pendingReader.onload!({ target: { result: 'data:image/png;base64,eA==' } })
+    pending.resolve()
     await flush()
     expect(toastError).not.toHaveBeenCalled()
-    expect(imageConstructor).not.toHaveBeenCalled()
-    expect(createPreview).not.toHaveBeenCalled()
+    expect(URL.createObjectURL).toHaveBeenCalledOnce()
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview')
     expect(uploaded).not.toHaveBeenCalled()
+    expect(uploadState.uploadFile).not.toHaveBeenCalled()
+  })
+
+  it.each(['paste', 'drop'])('checks unsupported images on %s before allowing submission', async type => {
+    mount(ImageUpload)
+    await selectFile('image')
+    const event = new Event(type, { bubbles: true, cancelable: true })
+    const files = [new File(['x'], 'picture.ico', { type: 'image/x-icon' })]
+    Object.defineProperty(event, type === 'paste' ? 'clipboardData' : 'dataTransfer', { value: { files } })
+    container.querySelector('[role="button"]')!.dispatchEvent(event)
+    await flush()
+    expect(toastError).toHaveBeenCalledWith(expect.stringContaining('其他格式'))
+    expect(container.querySelector('img')).toBeNull()
+    submit()
     expect(uploadState.uploadFile).not.toHaveBeenCalled()
   })
 })

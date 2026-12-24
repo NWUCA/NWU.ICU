@@ -167,7 +167,10 @@ pub async fn stat(db: &PgPool, p: &str) -> Result<Entry> {
         .await?;
     from_record(row.ok_or_else(|| if p == "/" { unavailable() } else { missing() })?)
 }
-pub async fn list(db: &PgPool, p: &str) -> Result<Vec<Entry>> {
+pub async fn list<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    p: &str,
+) -> Result<Vec<Entry>> {
     if !remote() {
         let path = p.to_owned();
         return blocking(move || local_list(&path))
@@ -390,7 +393,7 @@ pub(super) async fn move_page(
 }
 
 pub fn write_local(base: &FsPath, path: &str, src: &FsPath) -> io::Result<()> {
-    write_atomic(base, path, |out| {
+    write_atomic(base, path, None, |out| {
         io::copy(&mut std::fs::File::open(src)?, out)?;
         Ok(())
     })
@@ -415,11 +418,35 @@ pub fn stage_local(base: &FsPath, path: &str, src: &FsPath) -> io::Result<()> {
     }
 }
 
-/// Always write in the destination directory so publication is a single
-/// no-clobber link. No incomplete file or failed verification is exposed.
+/// The publication's hidden name and destination must still refer to the
+/// same inode. Equal content alone cannot identify the submitting job.
+pub(super) fn linked_receipt(path: &str, receipt: &str) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root = storage_root();
+        let file = open(&root, path)?;
+        let marker = match open(&root, receipt) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let (a, b) = (file.metadata()?, marker.metadata()?);
+        Ok(a.dev() == b.dev() && a.ino() == b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, receipt);
+        Ok(false)
+    }
+}
+
+/// Always write in the destination directory so installation is a single
+/// no-clobber link. A publish job keeps the hidden link until SQL commits.
 fn write_atomic<T>(
     base: &FsPath,
     path: &str,
+    receipt: Option<&str>,
     write: impl FnOnce(&mut std::fs::File) -> io::Result<T>,
 ) -> io::Result<T> {
     let d = root(base)?;
@@ -428,7 +455,26 @@ fn write_atomic<T>(
     }
     let dir = parent(path);
     check(&d, dir)?;
-    let tmp = join(dir, &format!(".writing-{}", random()));
+    let tmp = if let Some(marker) = receipt {
+        if !safe(marker) || parent(marker) != dir || !name(marker).starts_with(".nwu-publish-") {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // Interrupted before linking the destination. Never truncate the
+        // inode in place, even when the incomplete marker is ours.
+        match d.symlink_metadata(relative(path)) {
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if let Err(e) = d.remove_file(relative(marker))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+        marker.to_owned()
+    } else {
+        join(dir, &format!(".writing-{}", random()))
+    };
     let mut out = d
         .open_with(
             relative(&tmp),
@@ -439,10 +485,19 @@ fn write_atomic<T>(
         let value = write(&mut out)?;
         out.sync_all()?;
         d.hard_link(relative(&tmp), &d, relative(path))?;
+        #[cfg(unix)]
+        if receipt.is_some()
+            && let Err(error) = d.open(relative(dir)).and_then(|f| f.into_std().sync_all())
+        {
+            let _ = d.remove_file(relative(path));
+            return Err(error);
+        }
         Ok(value)
     })();
     drop(out);
-    let _ = d.remove_file(relative(&tmp));
+    if receipt.is_none() || result.is_err() {
+        let _ = d.remove_file(relative(&tmp));
+    }
     result
 }
 
@@ -454,6 +509,43 @@ pub(super) struct LocalSource {
 }
 
 impl LocalSource {
+    /// Preserve the only intact copy if a crash also damaged private staging.
+    /// Never replace a changed staged file. The recovery copy stays outside
+    /// the public tree until the operator has reconciled the submission.
+    pub(super) fn quarantine(&self) -> io::Result<()> {
+        let media = media_root();
+        std::fs::create_dir_all(media.join("resource_uploads"))?;
+        let path = format!("/resource_uploads/recovered-{}", digest(&self.path));
+        // A crash can leave a partial marker. Preserve the actual bytes,
+        // regardless of whether they match the complete staged file.
+        let mut snapshot = Self {
+            base: self.base.clone(),
+            path: self.path.clone(),
+            size: local_stat(&self.path)?.size,
+            expected: String::new(),
+        };
+        snapshot.expected = snapshot.copy_checked(&mut io::sink())?;
+        match write_atomic(&media, &path, None, |out| snapshot.copy_checked(out)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let private = Self {
+            base: media,
+            path,
+            size: snapshot.size,
+            expected: snapshot.expected,
+        };
+        private.copy_checked(&mut io::sink())?;
+        #[cfg(unix)]
+        root(&private.base)?
+            .open("resource_uploads")?
+            .into_std()
+            .sync_all()?;
+        tracing::error!(recovery=%name(&private.path), "staged file unavailable, preserved private publication copy");
+        Ok(())
+    }
+
     /// Verify exactly the bytes being installed, without a second spool or
     /// hash pass. Legacy uploads may lack a digest, so also pin the source
     /// identity and change time across the copy and re-check the name.
@@ -564,12 +656,12 @@ impl Changes {
         hash: &str,
     ) -> Result<()> {
         if remote() {
-            r2::put(app, &format!("blobs/v1/{hash}"), size, src).await?;
             catalog(c, &key(p), hash, size, epoch_ns(SystemTime::now()), false).await?;
+            r2::put(app, &format!("blobs/v1/{hash}"), size, src).await?;
             return save_page(c, p, hash, src, size).await;
         }
         let source = src.to_path_buf();
-        self.install(c, p, move |out| {
+        self.install(c, p, None, move |out| {
             io::copy(&mut std::fs::File::open(source)?, out)?;
             Ok(())
         })
@@ -579,15 +671,21 @@ impl Changes {
         &mut self,
         c: &mut PgConnection,
         p: &str,
+        receipt: Option<String>,
         write: impl FnOnce(&mut std::fs::File) -> io::Result<T> + Send + 'static,
     ) -> Result<T> {
         let path = p.to_owned();
         // A dropped join handle must not leave an untracked file behind.
         let (mut completed, value) = blocking(move || {
-            let value = write_atomic(&storage_root(), &path, write)?;
+            let value = write_atomic(&storage_root(), &path, receipt.as_deref(), write)?;
+            let mut undo = Vec::with_capacity(2);
+            if let Some(marker) = receipt {
+                undo.push(Undo::Created(marker));
+            }
+            undo.push(Undo::Created(path));
             Ok((
                 Changes {
-                    undo: vec![Undo::Created(path)],
+                    undo,
                     discard: vec![],
                 },
                 value,

@@ -294,22 +294,44 @@ async fn notify_ops(
     else {
         return;
     };
-    let origin = env("SITE_ORIGIN", "https://nwu.icu");
+    let frontend = env("FRONTEND_URL", "");
+    let site = env("SITE_ORIGIN", "");
+    let origin = notification_origin(&frontend, &site);
     let summary: String = html::plain(content).chars().take(800).collect();
     crate::notify(
         app,
         event,
         &format!(
-            "{title}\n用户: {nick} (@{name}, ID {user})\n{detail}\n内容: {summary}\n链接: {}{path}",
-            origin.trim_end_matches('/')
+            "{title}\n用户: {nick} (@{name}, ID {user})\n{detail}\n内容: {summary}\n链接: {origin}{path}"
         ),
     )
     .await;
 }
 
+fn notification_origin<'a>(frontend: &'a str, site: &'a str) -> &'a str {
+    [frontend, site, "http://localhost:5173"]
+        .into_iter()
+        .map(|s| s.trim().trim_end_matches('/'))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn links_follow_the_frontend_even_when_seo_has_another_origin() {
+        let ui = "https://preview.example.org";
+        assert_eq!(notification_origin(ui, ""), ui);
+        assert_eq!(
+            notification_origin(
+                "https://preview.example.org/",
+                "https://canonical.example.org"
+            ),
+            ui
+        );
+        assert_eq!(notification_origin("", ui), ui);
+    }
     #[test]
     fn pagination() {
         let mut q = Params::new();

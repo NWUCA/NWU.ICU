@@ -140,8 +140,10 @@ async fn course_search_history_and_tombstones() -> Result<()> {
     assert!(latest["results"][0]["author"].get("uuid").is_none());
     for (kind, query) in [
         ("review", "yinyue节"),
+        ("review", "yin乐节"),
         ("teacher", "jia"),
         ("course", "chongqing银行"),
+        ("course", "重Qing银行"),
     ] {
         let search = peer
             .post(

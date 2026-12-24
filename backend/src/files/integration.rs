@@ -1046,3 +1046,325 @@ async fn guest_publication_rolls_back_then_allows_manual_retry() -> anyhow::Resu
     assert_eq!(get(&guest, quota).await?["quota"]["used"], before);
     Ok(())
 }
+
+async fn submit_for_review(
+    submitter: &Router,
+    reviewer: &Router,
+    folder: &str,
+    body: String,
+) -> anyhow::Result<i32> {
+    let req = request("/api/upload/request/")
+        .method(Method::POST)
+        .header(
+            "content-type",
+            "multipart/form-data; boundary=test-boundary",
+        )
+        .body(Body::from(body))?;
+    let submitted = call(submitter, req, 201).await?;
+    let id = i32::try_from(
+        submitted["upload_request"]["id"]
+            .as_i64()
+            .context("upload id")?,
+    )?;
+    post(
+        reviewer,
+        &format!("/api/management/uploads/{id}/"),
+        json!({"action":"approve","target_path":folder,"expected_revision":1}),
+        200,
+    )
+    .await?;
+    Ok(id)
+}
+
+async fn check_collision(app: &App, id: i32, relative: &str) -> anyhow::Result<()> {
+    assert!(worker_step(app).await?);
+    let (status, reason, retained, attempts): (String, String, bool, i32) = sqlx::query_as(
+        "SELECT r.status,r.publish_error,r.files_deleted_at IS NULL,j.attempts
+          FROM common_resourceuploadrequest r JOIN common_resourcepublishjob j
+            ON r.id=j.upload_request_id WHERE r.id=$1",
+    )
+    .bind(id)
+    .fetch_one(&app.db)
+    .await?;
+    assert_eq!(status, "publish_failed");
+    assert!(reason.ends_with(relative), "{reason}");
+    assert!(retained);
+    assert_eq!(attempts, 1);
+    let sources = sqlx::query_as::<_, Source>(upload::SOURCES)
+        .bind(id)
+        .fetch_all(&app.db)
+        .await?;
+    assert!(!sources.is_empty());
+    for file in sources {
+        assert!(file.published_path.is_empty());
+        if remote() {
+            assert_eq!(r2::head(app, file.key()).await?, Some(file.size));
+        } else {
+            assert!(media_root().join(file.key()).is_file());
+        }
+    }
+    Ok(())
+}
+
+async fn publication_conflicts(app: &App) -> anyhow::Result<()> {
+    let reviewer = router(app, &admin(app).await?);
+    let submitter = router(app, &admin(app).await?);
+    let folder = format!("/Paper-{}", random());
+    let file = "É.pdf";
+    let path = join(&folder, file);
+    let id = submit_for_review(
+        &reviewer,
+        &reviewer,
+        &folder,
+        form(&folder, file, Uuid::new_v4(), "original"),
+    )
+    .await?;
+    assert!(worker_step(app).await?);
+    let approved:bool=sqlx::query_scalar("SELECT status='approved' AND files_deleted_at IS NOT NULL FROM common_resourceuploadrequest WHERE id=$1")
+        .bind(id).fetch_one(&app.db).await?;
+    assert!(approved);
+    let other = folder.to_lowercase();
+    for (target, leaf, data) in [
+        (&folder, file, "original"),
+        (&folder, file, "replaced"),
+        (&folder, "é.PDF", "case"),
+        (&folder, "E\u{301}.pdf", "decomposed"),
+        (&other, "new.pdf", "wrong-parent"),
+        (&path, "nested.pdf", "parent-is-file"),
+    ] {
+        let next = submit_for_review(
+            &submitter,
+            &reviewer,
+            target,
+            form(target, leaf, Uuid::new_v4(), data),
+        )
+        .await?;
+        assert_ne!(id, next);
+        check_collision(app, next, leaf).await?;
+    }
+
+    let body=form(&folder,"00first.pdf",Uuid::new_v4(),"first").replace(
+        "--test-boundary--",
+        "--test-boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"É.pdf\"\r\n\r\nchanged\r\n--test-boundary--",
+    );
+    let mixed = submit_for_review(&submitter, &reviewer, &folder, body).await?;
+    check_collision(app, mixed, file).await?;
+    if remote() {
+        assert!(
+            r2::head(app, &format!("blobs/v1/{}", digest("first")))
+                .await?
+                .is_none()
+        );
+        // Simulate a valid catalog row whose immutable body was lost. A
+        // matching submission must not lose the only surviving staged bytes.
+        let key = store::key(&join(&folder, "lost.pdf"));
+        sqlx::query("INSERT INTO common_storageentry(token,name,parent,directory,size,modified_ns,digest,source)
+                     VALUES($1,$2,$3,false,10,1,$4,'')")
+            .bind(digest(&key)).bind(key).bind(digest(store::key(&folder))).bind(digest("recover-me"))
+            .execute(&app.db).await?;
+        let id = submit_for_review(
+            &submitter,
+            &reviewer,
+            &folder,
+            form(&folder, "lost.pdf", Uuid::new_v4(), "recover-me"),
+        )
+        .await?;
+        check_collision(app, id, "lost.pdf").await?;
+        assert!(
+            r2::head(app, &format!("blobs/v1/{}", digest("recover-me")))
+                .await?
+                .is_none()
+        );
+        assert_eq!(stat(&app.db, &path).await?.hash, digest("original"));
+    } else {
+        assert_eq!(std::fs::read(storage_root().join(&path[1..]))?, b"original");
+        assert_eq!(
+            std::fs::read_dir(storage_root().join(&folder[1..]))?.count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_submissions_cannot_reuse_existing_names() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    if !remote() {
+        let app = crate::testing::app().await?;
+        publication_conflicts(&app).await?;
+        app.db.close().await;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "files::integration::independent_submissions_cannot_reuse_existing_names",
+            ])
+            .env("FILE_STORAGE_MODE", "r2")
+            .env("R2_ACCOUNT_ID", "")
+            .status()?;
+        anyhow::ensure!(status.success(), "R2 publication fixture failed");
+        return Ok(());
+    }
+    assert_eq!(env("DB_NAME", ""), "nwuicu_test");
+    assert_eq!(env("DB_HOST", ""), "db");
+    let mut app = App::connect().await?;
+    app.client = reqwest::Client::builder().no_proxy().build()?;
+    app.db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(app.db.connect_options().as_ref().clone())
+        .await?;
+    sqlx::raw_sql("SET search_path=pg_temp,public;
+        CREATE TEMP TABLE common_storagestate (LIKE public.common_storagestate INCLUDING ALL);
+        CREATE TEMP TABLE common_storageentry (LIKE public.common_storageentry INCLUDING ALL);
+        INSERT INTO common_storagestate(id,authority,mounts,epoch,revision) VALUES(1,'r2','{}',gen_random_uuid(),gen_random_uuid());")
+        .execute(&app.db).await?;
+    sqlx::query("INSERT INTO common_storageentry(token,name,parent,directory,size,modified_ns,digest,source)
+                 VALUES($1,'resources','',true,0,1,'','')")
+        .bind(digest("resources")).execute(&app.db).await?;
+    r2::mock(publication_conflicts(&app)).await?
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_publication_requires_its_own_linked_receipt() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let reviewer = router(&app, &admin(&app).await?);
+    for before_link in [false, true] {
+        let folder = format!("/resume-{}", random());
+        let file = "resume.txt";
+        let path = join(&folder, file);
+        let id = submit_for_review(
+            &reviewer,
+            &reviewer,
+            &folder,
+            form(&folder, file, Uuid::new_v4(), "complete"),
+        )
+        .await?;
+        let source = sqlx::query_as::<_, Source>(upload::SOURCES)
+            .bind(id)
+            .fetch_one(&app.db)
+            .await?;
+        let marker = worker::receipt(id, 1, &source, &path);
+        assert_ne!(marker, worker::receipt(id, 2, &source, &path));
+        let marker = storage_root().join(&marker[1..]);
+        let destination = storage_root().join(&path[1..]);
+        std::fs::create_dir(storage_root().join(&folder[1..]))?;
+        if before_link {
+            std::fs::write(&marker, b"incomplete")?;
+        } else {
+            std::fs::write(&marker, b"complete")?;
+            std::fs::hard_link(&marker, &destination)?;
+        }
+        assert!(worker_step(&app).await?);
+        let row = get(&reviewer, &format!("/api/management/uploads/{id}/")).await?;
+        assert_eq!(row["upload_request"]["status"], "approved");
+        assert_eq!(std::fs::read(destination)?, b"complete");
+        assert!(!marker.exists());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_batch_rolls_back_before_retarget_or_reject() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let reviewer = router(&app, &admin(&app).await?);
+    for situation in [
+        "conflict",
+        "damaged",
+        "replaced",
+        "missing-source",
+        "partial",
+    ] {
+        let folder = format!("/batch-{}", random());
+        let body=form(&folder,"first.txt",Uuid::new_v4(),"first").replace(
+            "--test-boundary--",
+            "--test-boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"second.txt\"\r\n\r\nsecond\r\n--test-boundary--",
+        );
+        let id = submit_for_review(&reviewer, &reviewer, &folder, body).await?;
+        let files = sqlx::query_as::<_, Source>(upload::SOURCES)
+            .bind(id)
+            .fetch_all(&app.db)
+            .await?;
+        let dir = storage_root().join(&folder[1..]);
+        std::fs::create_dir(&dir)?;
+        let first = dir.join("first.txt");
+        let marker = worker::receipt(id, 1, &files[0], &join(&folder, "first.txt"));
+        let recovery = media_root()
+            .join("resource_uploads")
+            .join(format!("recovered-{}", digest(&marker)));
+        let marker = storage_root().join(&marker[1..]);
+        std::fs::write(&marker, b"first")?;
+        if situation == "partial" {
+            std::fs::write(&marker, b"fir")?;
+        } else if situation == "replaced" {
+            // Replacement with identical bytes still has a different inode.
+            std::fs::write(&first, b"first")?;
+        } else {
+            std::fs::hard_link(&marker, &first)?;
+        }
+        if matches!(situation, "missing-source" | "partial") {
+            std::fs::remove_file(media_root().join(files[0].key()))?;
+        }
+        if matches!(situation, "damaged" | "partial") {
+            std::fs::write(media_root().join(files[1].key()), b"wrong!")?;
+            sqlx::query(
+                "UPDATE common_resourcepublishjob SET attempts=4 WHERE upload_request_id=$1",
+            )
+            .bind(id)
+            .execute(&app.db)
+            .await?;
+        } else {
+            std::fs::write(dir.join("second.txt"), b"reserved")?;
+        }
+        assert!(worker_step(&app).await?);
+        let url = format!("/api/management/uploads/{id}/");
+        let row = get(&reviewer, &url).await?;
+        assert_eq!(row["upload_request"]["status"], "publish_failed");
+        assert!(!marker.exists());
+        assert_eq!(first.exists(), situation == "replaced");
+        if situation == "missing-source" {
+            assert_eq!(std::fs::read(&recovery)?, b"first");
+        } else if situation == "partial" {
+            assert_eq!(std::fs::read(&recovery)?, b"fir");
+        }
+        if situation == "conflict" {
+            let new = format!("/fresh-{}", random());
+            post(
+                &reviewer,
+                &url,
+                json!({"action":"retry","target_path":new,"expected_revision":1}),
+                200,
+            )
+            .await?;
+            assert!(worker_step(&app).await?);
+            assert_eq!(
+                get(&reviewer, &url).await?["upload_request"]["status"],
+                "approved"
+            );
+            assert_eq!(
+                std::fs::read(storage_root().join(&new[1..]).join("first.txt"))?,
+                b"first"
+            );
+            assert_eq!(std::fs::read(dir.join("second.txt"))?, b"reserved");
+        } else {
+            post(
+                &reviewer,
+                &url,
+                json!({"action":"reject","reason":"test","expected_revision":1}),
+                200,
+            )
+            .await?;
+        }
+        assert_eq!(first.exists(), situation == "replaced");
+        assert!(!marker.exists());
+    }
+    Ok(())
+}

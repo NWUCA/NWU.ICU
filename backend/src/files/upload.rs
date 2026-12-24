@@ -893,32 +893,31 @@ async fn edit_delta(
     }
     Ok((kept, kept - old))
 }
+// An exact directory can be shared. A different spelling of the same
+// directory, two equal leaves and a file used as a parent cannot.
+pub(super) fn collides(a: &str, b: &str) -> bool {
+    for (left, right) in a.split('/').zip(b.split('/')) {
+        if left != right {
+            return fold(left) == fold(right);
+        }
+    }
+    true
+}
+
 fn validate(rules: &Rules, black: &[String], target: &str, paths: &[String]) -> Result<()> {
     if paths.len() > COUNT {
         return Err(too_many());
     }
-    let mut seen = HashSet::<String>::new();
-    let nested = |path: &str, prefix: &str| {
-        path.strip_prefix(prefix)
-            .is_some_and(|tail| tail.starts_with('/'))
-    };
     rules.require(target)?;
-    for relative in paths {
+    for (i, relative) in paths.iter().enumerate() {
         if !valid_upload(target, relative) {
             return Err(bad_path());
         }
-        let normalized = fold(relative);
-        if seen
-            .iter()
-            .any(|p| nested(p, &normalized) || nested(&normalized, p))
-        {
-            return Err(bad_path());
-        }
-        if !seen.insert(normalized) {
+        if paths[..i].iter().any(|other| collides(relative, other)) {
             return Err(err(
                 "relative_paths",
                 "resource_upload_duplicate_path",
-                "包含重复的文件路径",
+                "包含重复或冲突的文件路径",
             ));
         }
         let p = join(target, relative);
@@ -1456,9 +1455,24 @@ mod tests {
             level: Access::Public,
             permissions: HashMap::new(),
         };
-        for paths in [["a.pdf", "A.pdf/b.pdf"], ["a.pdf/b.pdf", "a.pdf"]] {
+        for paths in [
+            ["a.pdf", "A.pdf/b.pdf"],
+            ["a.pdf/b.pdf", "a.pdf"],
+            ["Docs/x.pdf", "docs/y.pdf"],
+            ["x/É/a.pdf", "x/e\u{301}/b.pdf"],
+            ["x/é.pdf", "x/e\u{301}.pdf"],
+        ] {
             assert!(validate(&rules, &[], "/目录", &paths.map(str::to_owned)).is_err());
         }
+        assert!(
+            validate(
+                &rules,
+                &[],
+                "/目录",
+                &["Docs/x.pdf", "Docs/y.pdf"].map(str::to_owned)
+            )
+            .is_ok()
+        );
     }
     #[test]
     fn target_length_after_join() {

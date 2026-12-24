@@ -4,9 +4,15 @@ use chrono::{Datelike, Utc};
 pub(super) const NAME: &str = "translate(c.name,'（）','()')";
 pub(super) const SCHOOL: &str = "regexp_replace(s.name,'^[0-9]+','')";
 pub(super) const TERM: &str = r"regexp_replace(coalesce(t.name,''),'^\s+|\s+$','','g')";
-pub(super) const TERMS: &str = r"ARRAY(SELECT regexp_replace(t.name,'^\s+|\s+$','','g') FROM course_assessment_course_semester cs
- JOIN course_assessment_semeseter t ON t.id=cs.semeseter_id
- WHERE cs.course_id=c.id AND t.name ~ '\S' ORDER BY t.id)";
+// Keep registrar, manual and unattributed historical offerings intact. Derive
+// additional terms from live reviews in the same snapshot, deduplicated by ID.
+pub(super) const TERMS: &str = r"ARRAY(
+ SELECT regexp_replace(t.name,'^\s+|\s+$','','g') FROM (
+    SELECT semeseter_id AS id FROM course_assessment_course_semester WHERE course_id=c.id
+    UNION
+    SELECT semester_id FROM course_assessment_review WHERE course_id=c.id AND NOT is_deleted
+ ) offered JOIN course_assessment_semeseter t ON t.id=offered.id
+ WHERE t.name ~ '\S' ORDER BY t.id)";
 pub(super) const TEACHERS:&str="coalesce((SELECT string_agg(t.name,',' ORDER BY t.school_id,t.id)
  FROM course_assessment_course_teachers ct JOIN course_assessment_teacher t ON t.id=ct.teacher_id WHERE ct.course_id=c.id),'')";
 pub(super) const VECTOR: &str =

@@ -29,10 +29,22 @@ pub fn path(name: &str) -> Result<PathBuf> {
 // a process exits between the filesystem change and its SQL commit.
 pub fn unfinished(name: &str) -> bool {
     name.starts_with(".nwu-publish-")
+        || legacy_publish_part(name)
         || [".writing-", ".retired-"].iter().any(|prefix| {
             name.strip_prefix(prefix).is_some_and(|suffix| {
                 suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
             })
+        })
+}
+// The old publisher wrote .<filename>.nwuicu-<request id>.part next to
+// the destination. A crash could leave either a partial copy or a hard link.
+fn legacy_publish_part(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|s| s.strip_suffix(".part"))
+        .and_then(|s| s.rsplit_once(".nwuicu-"))
+        .is_some_and(|(file, id)| {
+            !file.is_empty()
+                && (id == "upload" || !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
         })
 }
 fn identity(m: &fs::Metadata) -> [u64; 2] {
@@ -261,4 +273,34 @@ pub fn compare_scan(
         "cannot promote empty storage"
     );
     confirm(s.epoch, diff, review)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_publication_parts_are_not_migration_inputs() {
+        for leaf in [
+            ".试题.pdf.nwuicu-123.part",
+            ".archive.nwuicu-2.tar.gz.nwuicu-7.part",
+            ".sample.nwuicu-upload.part",
+        ] {
+            assert!(unfinished(leaf), "{leaf}");
+            assert!(!valid(&format!("resources/group/{leaf}")), "{leaf}");
+        }
+        for leaf in [
+            "download.part",
+            ".backup.part",
+            "notes.nwuicu-123.part",
+            "..nwuicu-123.part",
+            ".notes.nwuicu-.part",
+            ".notes.nwuicu-12a.part",
+            ".notes.nwuicu-12.part.txt",
+            ".nwuicu-management",
+        ] {
+            assert!(!unfinished(leaf), "{leaf}");
+            assert!(valid(&format!("resources/group/{leaf}")), "{leaf}");
+        }
+    }
 }

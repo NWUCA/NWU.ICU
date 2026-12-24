@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, ref, type App } from 'vue'
 import Editor from './Editor.vue'
+import * as images from './editorImage'
 
 const { toastError } = vi.hoisted(() => ({ toastError: vi.fn() }))
 vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ error: toastError }) }))
@@ -43,6 +44,15 @@ const makeEditor = () => {
 }
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = vi.fn(() => 'blob:original')
+    static revokeObjectURL = vi.fn()
+  })
+  vi.stubGlobal('Image', class {
+    naturalWidth = 800
+    naturalHeight = 600
+    decode = vi.fn().mockResolvedValue(undefined)
+  })
   uploadState = makeUploadState()
   container = document.createElement('div')
   document.body.append(container)
@@ -53,6 +63,8 @@ afterEach(() => {
   app?.unmount()
   app = undefined
   container.remove()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 describe('editor pasted image uploads', () => {
@@ -80,6 +92,36 @@ describe('editor pasted image uploads', () => {
     expect(editor.chain).not.toHaveBeenCalled()
   })
 
+  it.each(['onPaste', 'onDrop'])('uploads the prepared file in %s instead of sending the oversized original', async event => {
+    const resized = new File(['small'], 'photo.webp', { type: 'image/webp' })
+    vi.spyOn(images, 'prepareEditorImage').mockResolvedValueOnce({ file: resized })
+    await fileHandlerOptions[event](makeEditor(), [pastedFile], event === 'onPaste' ? undefined : 4)
+    expect(uploadState.uploadFile).toHaveBeenCalledWith(resized)
+  })
+
+  it.each(['onPaste', 'onDrop'])('rejects unsupported formats in %s without sending them to the server', async event => {
+    const editor = makeEditor()
+    await fileHandlerOptions[event](editor, [new File(['x'], 'document.tiff', { type: 'image/tiff' })], event === 'onPaste' ? undefined : 4)
+    expect(toastError).toHaveBeenCalledWith(expect.stringContaining('其他格式'))
+    expect(uploadState.uploadFile).not.toHaveBeenCalled()
+    expect(editor.chain).not.toHaveBeenCalled()
+  })
+
+  it('uploads a multi-image drop in order without preparing all files at once', async () => {
+    const editor = makeEditor()
+    const pending = deferred()
+    uploadState.uploadFile.mockImplementationOnce(() => pending.promise)
+    uploadState.succeed.value = true
+    uploadState.imageUrl.value = '/api/download/first/'
+    const drop = fileHandlerOptions.onDrop(editor, [pastedFile, pastedFile], 4)
+    await vi.waitFor(() => expect(uploadState.uploadFile).toHaveBeenCalledOnce())
+    expect(URL.createObjectURL).toHaveBeenCalledOnce()
+    pending.resolve()
+    await drop
+    expect(uploadState.uploadFile).toHaveBeenCalledTimes(2)
+    expect(editor.insertContentAt).toHaveBeenNthCalledWith(1, 4, expect.anything())
+  })
+
   it.each(['destroyed editor', 'unmounted component'] as const)('ignores late uploads after the %s', async reason => {
     const pending = deferred()
     uploadState.uploadFile.mockImplementation(async () => {
@@ -89,6 +131,7 @@ describe('editor pasted image uploads', () => {
     })
     const editor = makeEditor()
     const paste = fileHandlerOptions.onPaste(editor, [pastedFile], null)
+    await vi.waitFor(() => expect(uploadState.uploadFile).toHaveBeenCalledOnce())
     if (reason === 'destroyed editor') editor.isDestroyed = true
     else { app!.unmount(); app = undefined }
     pending.resolve()

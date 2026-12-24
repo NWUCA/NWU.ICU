@@ -117,51 +117,69 @@ pub fn pinyin(text: &str) -> String {
     transliterate(text, None)
 }
 
-/// Non-ASCII characters in a mixed filename query are literal anchors.
-/// Read syllables from the full filename, so 重qing can match 重庆 even
-/// though the standalone reading of 重 would produce zhong.
+/// In a mixed query the Han characters are literal anchors. Use the
+/// surrounding text to read them, e.g. 重 in 重庆 is chong, not zhong.
 pub(crate) fn mixed_match(text: &str, query: &str) -> bool {
-    let Some(first) = query.find(|c: char| !c.is_ascii()) else {
-        return false;
-    };
-    let (prefix, rest) = query.split_at(first);
-    let Some(anchor) = rest.chars().next() else {
-        return false;
-    };
-    if !text.contains(anchor) {
+    if !query
+        .chars()
+        .find(|c| !c.is_ascii())
+        .is_some_and(|anchor| text.contains(anchor))
+    {
         return false;
     }
     let mut ends = Vec::new();
     let py = transliterate(text, Some(&mut ends));
+    mixed_spans(text, query, &py, &ends).next().is_some()
+}
+
+// Share exact scalar offsets between filtering and highlighting.
+fn mixed_spans(
+    text: &str,
+    query: &str,
+    py: &str,
+    ends: &[usize],
+) -> impl Iterator<Item = (usize, usize)> {
+    let (prefix, rest) = query.split_at(query.find(|c: char| !c.is_ascii()).unwrap_or(query.len()));
     let chars: Vec<_> = text.chars().collect();
-    let start = |i: usize| if i == 0 { 0 } else { ends[i - 1] };
-    chars.iter().enumerate().any(|(mut i, &c)| {
-        if c != anchor || !py[..start(i)].ends_with(prefix) {
-            return false;
+    (0..chars.len()).filter_map(move |mut i| {
+        let begin = if i == 0 { 0 } else { ends[i - 1] };
+        if !rest.starts_with(chars[i]) || !py[..begin].ends_with(prefix) {
+            return None;
         }
         let mut q = rest;
         while let Some(literal) = q.chars().next() {
             if chars.get(i) != Some(&literal) {
-                return false;
+                return None;
             }
             q = &q[literal.len_utf8()..];
             let offset = ends[i];
             let len = q.find(|c: char| !c.is_ascii()).unwrap_or(q.len());
             let (latin, remaining) = q.split_at(len);
             if !py[offset..].starts_with(latin) {
-                return false;
+                return None;
             }
             if remaining.is_empty() {
-                return true;
+                let start = ends.partition_point(|&e| e <= begin - prefix.len());
+                let end = ends.partition_point(|&e| e < offset + len) + 1;
+                return Some((start, end));
             }
-            let Ok(last) = ends.binary_search(&(offset + len)) else {
-                return false;
-            };
-            i = last + 1;
+            i = ends.binary_search(&(offset + len)).ok()? + 1;
             q = remaining;
         }
-        true
+        None
     })
+}
+
+pub(super) fn mixed_anchors(query: &str) -> Option<(&str, &str)> {
+    let literal = query
+        .split(|c: char| c.is_ascii())
+        .filter(|s| s.chars().any(|c| single(c) > 1))
+        .max_by_key(|s| s.len())?;
+    let latin = query
+        .split(|c: char| !c.is_ascii())
+        .filter(|s| s.bytes().any(|b| b.is_ascii_alphabetic()))
+        .max_by_key(|s| s.len())?;
+    Some((literal, latin))
 }
 
 // UI consumes Unicode scalar offsets, never UTF-8 byte positions.
@@ -181,11 +199,13 @@ pub fn highlight_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
 pub(super) struct Highlighter {
     literal: String,
     phonetic: String,
+    mixed: bool,
 }
 impl Highlighter {
     pub fn new(query: &str, py: &str) -> Self {
         Self {
             literal: fold(query),
+            mixed: mixed_anchors(query).is_some(),
             phonetic: fold(py),
         }
     }
@@ -206,6 +226,9 @@ impl Highlighter {
         }
         let py = transliterate(text, Some(&mut ends));
         hits(&py, &self.phonetic, &ends, &mut spans);
+        if self.mixed {
+            spans.extend(mixed_spans(text, &self.literal, &py, &ends));
+        }
         spans.sort_unstable();
         let mut merged: Vec<(usize, usize)> = Vec::new();
         for (start, end) in spans {
@@ -228,6 +251,8 @@ mod tests {
     fn mixed_and_polyphonic() {
         assert_eq!(pinyin("NWU重庆银行音乐"), "NWUchongqingyinhangyinyue");
         for (text, q, want) in [
+            ("📚重庆银行", "重Qing银Hang", vec![(1, 5)]),
+            ("音乐和音乐", "yin乐", vec![(0, 2), (3, 5)]),
             ("音乐节", "yue", vec![(1, 2)]),
             ("📚重庆银行", "Qing银", vec![(2, 4)]),
             ("📚重庆银行", "hang", vec![(4, 5)]),

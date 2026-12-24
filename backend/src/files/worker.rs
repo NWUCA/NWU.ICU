@@ -209,15 +209,36 @@ async fn publish(app: &App) -> Result<bool> {
         .await?;
     let mut changes = store::Changes::default();
     let mut sp = tx.begin().await?;
-    if let Err(error) = publish_files(app, &mut sp, &target, &items, &mut changes).await {
-        tracing::warn!(id,job,status=?error.status,"submission publication failed");
+    if let Err(error) = publish_files(app, &mut sp, id, rev, &target, &items, &mut changes).await {
         drop(changes);
         sp.rollback().await?;
-        let issue = "文件发布失败，请核对存储、目标文件冲突和投稿内容";
-        let failed = attempts >= 4;
+        // A prior process may have linked files before its SQL commit. The
+        // current attempt can fail even before seeing those paths. Do not
+        // let a new target or rejection orphan links from the old attempt.
+        let restored =
+            remote() || withdraw_interrupted(app, &mut tx, id, rev, &target, &items).await?;
+        let (issue, failed) = match error {
+            // Only disclose the submission's own validated relative path,
+            // never a server path or another user's file name.
+            PublishIssue::Conflict(relative) => {
+                tracing::warn!(id, job, "submission path conflict");
+                (
+                    format!("目标文件或上级目录存在名称冲突，未覆盖：{relative}"),
+                    true,
+                )
+            }
+            PublishIssue::Temporary(error) => {
+                tracing::warn!(id,job,status=?error.status,"submission publication failed");
+                (
+                    "文件发布失败，请核对存储和投稿内容".to_owned(),
+                    attempts >= 4,
+                )
+            }
+        };
+        let failed = failed && restored;
         sqlx::query("UPDATE common_resourcepublishjob SET attempts=attempts+1,locked_at=NULL,last_error=$2,status=CASE WHEN $3 THEN 'failed' ELSE 'retry' END,updated_at=now(),
             available_at=now()+((ARRAY[1,5,15,60,360])[least(attempts+1,5)])*interval '1 minute' WHERE id=$1")
-            .bind(job).bind(issue).bind(failed).execute(&mut *tx).await?;
+            .bind(job).bind(&issue).bind(failed).execute(&mut *tx).await?;
         sqlx::query("UPDATE common_resourceuploadrequest SET publish_error=$2,status=CASE WHEN $3 THEN 'publish_failed' ELSE 'publishing' END,updated_at=now() WHERE id=$1")
             .bind(id).bind(issue).bind(failed).execute(&mut *tx).await?;
         if failed {
@@ -230,99 +251,279 @@ async fn publish(app: &App) -> Result<bool> {
     sqlx::query("UPDATE common_resourcepublishjob SET status='succeeded',locked_at=NULL,last_error='',updated_at=now() WHERE id=$1").bind(job).execute(&mut *tx).await?;
     sqlx::query("UPDATE common_resourceuploadrequest SET status='approved',publish_error='',updated_at=now() WHERE id=$1").bind(id).execute(&mut *tx).await?;
     enqueue(&mut tx, id, "approved").await?;
-    tx.commit().await?;
+    // A lost commit reply is ambiguous. Leave the linked files in place:
+    // on rollback this job can resume, on commit cleanup removes the links.
     changes.commit();
+    tx.commit().await?;
     browse::invalidate().await;
     if clean(app, id).await.is_err() {
         tracing::warn!(id, "staged source cleanup deferred")
     }
     Ok(true)
 }
-async fn existing(c: &mut PgConnection, path: &str) -> Result<Option<Entry>> {
-    if remote() {
-        let k = store::key(path);
-        let row=sqlx::query_as::<_,(bool,i64,i64,String)>("SELECT directory,size,modified_ns,digest FROM common_storageentry WHERE token=$1 AND name=$2")
-            .bind(digest(&k)).bind(k).fetch_optional(c).await?;
-        return Ok(row.map(|(dir, size, ns, hash)| Entry {
-            path: path.into(),
-            dir,
-            size,
-            ns,
-            hash,
-        }));
-    }
-    match store::local_stat(path) {
-        Ok(e) => Ok(Some(e)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+enum PublishIssue {
+    Conflict(String),
+    Temporary(ApiError),
+}
+impl<E: Into<ApiError>> From<E> for PublishIssue {
+    fn from(value: E) -> Self {
+        Self::Temporary(value.into())
     }
 }
+
+// The filename binds the hidden inode to this job and staged source. The
+// database receipt, target path and file digest are committed together.
+pub(super) fn receipt(id: i32, revision: i32, item: &Source, path: &str) -> String {
+    let token = digest(format!("{id}:{revision}:{}:{}:{path}", item.id, item.key()));
+    join(parent(path), &format!(".nwu-publish-{token}"))
+}
+
+async fn withdraw_interrupted(
+    app: &App,
+    c: &mut PgConnection,
+    id: i32,
+    revision: i32,
+    target: &str,
+    items: &[Source],
+) -> Result<bool> {
+    let mut complete = true;
+    for item in items {
+        if !item.published_path.is_empty() || !upload::valid_upload(target, &item.relative_path) {
+            continue;
+        }
+        let path = join(target, &item.relative_path);
+        let marker = receipt(id, revision, item, &path);
+        match store::local_stat(&marker) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                tracing::error!(id,file=item.id,%error,"cannot inspect publication receipt, will retry");
+                complete = false;
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let verified = match item.local_source()? {
+            Some(source) => store::blocking(move || source.copy_checked(&mut io::sink()))
+                .await
+                .ok(),
+            None => item.verified(app, c).await.ok().map(|(_, hash)| hash),
+        };
+        let backup = store::LocalSource {
+            base: storage_root(),
+            path: marker,
+            size: item.size,
+            expected: verified
+                .clone()
+                .unwrap_or_else(|| item.content_hash.clone()),
+        };
+        let dest = path.clone();
+        let outcome = store::blocking(move || {
+            if verified.is_none() {
+                backup.quarantine()?;
+            }
+            // A different inode (even one holding identical bytes) belongs
+            // to somebody else. Never remove that target or a modified file.
+            let linked = match store::linked_receipt(&dest, &backup.path) {
+                Ok(linked) => linked,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
+            if linked && !backup.expected.is_empty() {
+                match backup.copy_checked(&mut io::sink()) {
+                    Ok(_) if store::linked_receipt(&dest, &backup.path)? => {
+                        store::unlink(&backup.base, &dest)?
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            store::unlink(&backup.base, &backup.path)
+        })
+        .await;
+        if let Err(error) = outcome {
+            tracing::error!(id,file=item.id,%error,"interrupted publication rollback will retry");
+            complete = false;
+        } else {
+            store::mark(c, &store::key(&path)).await?;
+            browse::invalidate().await;
+        }
+    }
+    Ok(complete)
+}
+
+struct Destination<'a> {
+    item: &'a Source,
+    path: String,
+    receipt: Option<String>,
+}
+impl Destination<'_> {
+    fn conflict(&self) -> PublishIssue {
+        PublishIssue::Conflict(self.item.relative_path.clone())
+    }
+}
+
+struct Plan<'a> {
+    directories: Vec<&'a str>,
+    resume: HashSet<i32>,
+}
+
+// Share the file edit lock with management operations. Validate every parent
+// and leaf before the first PUT, including collisions between proposed paths.
+// Sorted parents put ancestors first. Only list each existing directory once.
+async fn preflight<'a>(
+    c: &mut PgConnection,
+    batch: &'a [Destination<'_>],
+) -> std::result::Result<Plan<'a>, PublishIssue> {
+    let mut requested = std::collections::BTreeMap::new();
+    for dest in batch {
+        let path = dest.path.as_str();
+        for end in path
+            .match_indices('/')
+            .skip(1)
+            .map(|(i, _)| i)
+            .chain([path.len()])
+        {
+            let prefix = &path[..end];
+            let children = requested.entry(parent(prefix)).or_insert_with(HashMap::new);
+            if let Some((previous, other)) = children.insert(fold(name(prefix)), (prefix, dest))
+                && (previous != prefix || previous == other.path || prefix == path)
+            {
+                return Err(dest.conflict());
+            }
+        }
+    }
+
+    let mut directories = Vec::new();
+    let mut resume = HashSet::new();
+    let mut existing = HashSet::from(["/"]);
+    for (dir, children) in requested {
+        if existing.contains(dir) {
+            for entry in list(&mut *c, dir).await? {
+                let Some(&(prefix, dest)) = children.get(&fold(name(&entry.path))) else {
+                    continue;
+                };
+                let directory = prefix != dest.path;
+                if prefix != entry.path || directory != entry.dir {
+                    return Err(dest.conflict());
+                }
+                if directory {
+                    existing.insert(prefix);
+                    continue;
+                }
+                // R2 catalog entries and job state commit atomically. Only
+                // local files can survive the rollback of a publication.
+                let Some(marker) = &dest.receipt else {
+                    return Err(dest.conflict());
+                };
+                let item = dest.item;
+                let recorded =
+                    item.published_path == prefix && r2::valid_hex(&item.content_hash, 64);
+                if item.size != entry.size || !(recorded || store::linked_receipt(prefix, marker)?)
+                {
+                    return Err(dest.conflict());
+                }
+                resume.insert(item.id);
+            }
+        }
+        for (prefix, dest) in children.values() {
+            if *prefix != dest.path && !existing.contains(prefix) {
+                directories.push(*prefix);
+            }
+        }
+    }
+    Ok(Plan {
+        directories,
+        resume,
+    })
+}
+
 async fn publish_files(
     app: &App,
     c: &mut PgConnection,
+    id: i32,
+    revision: i32,
     target: &str,
     items: &[Source],
     changes: &mut store::Changes,
-) -> Result<()> {
-    if items.is_empty() {
-        return Err(invalid("files"));
+) -> std::result::Result<(), PublishIssue> {
+    if items.is_empty() || items.len() > COUNT {
+        return Err(invalid("files").into());
     }
-    for f in items {
-        if !upload::valid_upload(target, &f.relative_path) {
-            return Err(invalid("relative_path"));
+    let mut batch = Vec::with_capacity(items.len());
+    for item in items {
+        if !upload::valid_upload(target, &item.relative_path) {
+            return Err(invalid("relative_path").into());
         }
-        let path = join(target, &f.relative_path);
-        let mut here = String::new();
-        for part in parent(&path)[1..].split('/') {
-            here.push('/');
-            here.push_str(part);
-            match existing(c, &here).await? {
-                Some(e) if !e.dir => return Err(invalid("target_path")),
-                Some(_) => {}
-                None => changes.mkdir(c, &here).await?,
-            }
-        }
-        let hash = if let Some(e) = existing(c, &path).await? {
-            // A crash can leave a linked local file without its SQL receipt.
-            // Reuse only verified bytes and never overwrite a different object.
-            if e.dir
-                || e.size != f.size
-                || (!f.published_path.is_empty() && f.published_path != path)
-            {
-                return Err(invalid("target_path"));
-            }
+        let path = join(target, &item.relative_path);
+        batch.push(Destination {
+            receipt: (!remote()).then(|| receipt(id, revision, item, &path)),
+            item,
+            path,
+        });
+    }
+    let plan = preflight(c, &batch).await?;
+    for dir in plan.directories {
+        changes.mkdir(c, dir).await?;
+    }
+    for dest in &batch {
+        let f = dest.item;
+        let path = &dest.path;
+        let hash = if plan.resume.contains(&f.id) {
             let hash = if let Some(source) = f.local_source()? {
                 store::blocking(move || source.copy_checked(&mut io::sink())).await?
             } else {
                 f.verified(app, c).await?.1
             };
-            let previous = if remote() {
-                e.hash
-            } else {
-                let source = store::LocalSource {
-                    base: storage_root(),
-                    path: path.clone(),
-                    size: f.size,
-                    expected: String::new(),
-                };
-                store::blocking(move || source.copy_checked(&mut io::sink())).await?
+            let source = store::LocalSource {
+                base: storage_root(),
+                path: path.clone(),
+                size: f.size,
+                expected: String::new(),
             };
+            let previous = store::blocking(move || source.copy_checked(&mut io::sink())).await?;
             if previous != hash {
-                return Err(invalid("target_path"));
+                return Err(dest.conflict());
             }
-            store::mark(c, &store::key(&path)).await?;
+            store::mark(c, &store::key(path)).await?;
             hash
-        } else if !remote()
-            && let Some(source) = f.local_source()?
-        {
-            changes
-                .install(c, &path, move |out| source.copy_checked(out))
-                .await?
+        } else if let Some(marker) = &dest.receipt {
+            if let Some(source) = f.local_source()? {
+                // Do not replace an orphaned link if its staged source has
+                // also gone missing. Failure handling will first preserve it.
+                let source = if store::local_stat(marker).is_ok() {
+                    store::blocking(move || {
+                        source.copy_checked(&mut io::sink())?;
+                        Ok(source)
+                    })
+                    .await?
+                } else {
+                    source
+                };
+                changes
+                    .install(c, path, Some(marker.clone()), move |out| {
+                        source.copy_checked(out)
+                    })
+                    .await?
+            } else {
+                let (source, hash) = f.verified(app, c).await?;
+                changes
+                    .install(c, path, Some(marker.clone()), move |out| {
+                        io::copy(&mut std::fs::File::open(source)?, out)?;
+                        Ok(hash)
+                    })
+                    .await?
+            }
         } else {
             let (source, hash) = f.verified(app, c).await?;
-            changes
-                .create(c, app, &path, &source, f.size, &hash)
-                .await?;
+            changes.create(c, app, path, &source, f.size, &hash).await?;
             hash
         };
         sqlx::query("UPDATE common_resourceuploadfile SET published_path=$2,content_hash=$3,published_at=coalesce(published_at,now()) WHERE id=$1")
@@ -333,21 +534,28 @@ async fn publish_files(
 const CLEAN: &str = "files_deleted_at IS NULL AND (status='approved' OR (status='rejected' AND (uploaded_by_id IS NULL OR reviewed_at<=now()-interval '30 days')))";
 pub async fn clean(app: &App, id: i32) -> Result<()> {
     let mut tx = app.db.begin().await?;
-    if sqlx::query(&format!(
-        "SELECT id FROM common_resourceuploadrequest WHERE id=$1 AND {CLEAN} FOR UPDATE SKIP LOCKED"
+    let Some(revision) = sqlx::query_scalar::<_, i32>(&format!(
+        "SELECT revision FROM common_resourceuploadrequest WHERE id=$1 AND {CLEAN} FOR UPDATE SKIP LOCKED"
     ))
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?
-    .is_none()
-    {
+    else {
         return Ok(());
-    }
+    };
     for item in sqlx::query_as::<_, Source>(upload::SOURCES)
         .bind(id)
         .fetch_all(&mut *tx)
         .await?
     {
+        if !remote() && !item.published_path.is_empty() && store::safe(&item.published_path) {
+            let marker = receipt(id, revision, &item, &item.published_path);
+            if let Err(e) = store::unlink(&storage_root(), &marker)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        }
         upload::erase(app, &mut tx, item.key()).await?;
     }
     sqlx::query(

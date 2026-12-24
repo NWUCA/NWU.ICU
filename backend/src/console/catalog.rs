@@ -1,7 +1,10 @@
 use super::*;
 
 fn ids(data: &Value, key: &str, optional: bool) -> Result<Vec<i32>> {
-    let raw = field(data, key);
+    let raw = data[key]
+        .as_str()
+        .ok_or_else(|| ApiError::invalid(key))?
+        .trim();
     if optional && raw.is_empty() {
         return Ok(Vec::new());
     }
@@ -150,7 +153,10 @@ pub(super) async fn save(
         return Err(ApiError::invalid("classification"));
     }
     let teachers = ids(data, "teachers", false)?;
-    let terms = ids(data, "terms", true)?;
+    let terms = data
+        .get("terms")
+        .map(|_| ids(data, "terms", true))
+        .transpose()?;
     let sql = if id == 0 {
         format!("INSERT INTO course_assessment_course(name,pinyin,search_vector,school_id,classification,course_code,created_by_id,
           created_time,average_rating,normalized_rating,like_count,dislike_count,review_count)
@@ -174,11 +180,14 @@ pub(super) async fn save(
            INSERT INTO course_assessment_course_teachers(course_id,teacher_id)
            SELECT $1,t FROM unnest($2::int[]) t ON CONFLICT DO NOTHING")
         .bind(course).bind(teachers).execute(&mut *db).await?;
-    query("WITH terms AS (SELECT unnest($2::int[]) AS term UNION SELECT semester_id FROM course_assessment_review
-           WHERE course_id=$1 AND NOT is_deleted), removed AS (
-           DELETE FROM course_assessment_course_semester WHERE course_id=$1 AND semeseter_id NOT IN (SELECT term FROM terms))
-           INSERT INTO course_assessment_course_semester(course_id,semeseter_id) SELECT $1,term FROM terms ON CONFLICT DO NOTHING")
-        .bind(course).bind(terms).execute(db).await?;
+    // Only edit the persistent catalogue. Reviews contribute terms at read time.
+    if let Some(terms) = terms {
+        query("WITH removed AS (
+               DELETE FROM course_assessment_course_semester WHERE course_id=$1 AND NOT semeseter_id=ANY($2::int[]))
+               INSERT INTO course_assessment_course_semester(course_id,semeseter_id)
+               SELECT $1,term FROM unnest($2::int[]) term ON CONFLICT DO NOTHING")
+            .bind(course).bind(terms).execute(db).await?;
+    }
     Ok(course)
 }
 

@@ -26,11 +26,16 @@ fn anchor(out: &mut String, href: &str) -> bool {
         return false;
     }
     let internal = href.starts_with('/') && !href.starts_with("//");
-    if !(internal || href.starts_with("https://") || href.starts_with("http://")) {
-        return false;
-    }
-    if !internal && !url::Url::parse(href).is_ok_and(|url| url.has_host()) {
-        return false;
+    if !internal {
+        let Some((scheme, host)) = href.split_once("://") else {
+            return false;
+        };
+        if host.starts_with('/')
+            || !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            || !url::Url::parse(href).is_ok_and(|url| url.has_host())
+        {
+            return false;
+        }
     }
     out.push_str("<a href=\"");
     escaped(out, href);
@@ -192,5 +197,18 @@ mod tests {
         assert!(!anchor(&mut out, "https://example.org:70000"));
         assert!(anchor(&mut out, "https://example.org"));
         assert!(out.contains("noopener noreferrer"));
+        let saved = clean(
+            &json!({"content":r#"<a href="HtTpS://example.org/Path?a=B">Link</a>"#}),
+            true,
+        );
+        assert!(saved.is_ok_and(|html| html.contains(r#"href="HtTpS://example.org/Path?a=B""#)));
+        for bad in [
+            "http:example.org",
+            "HTTP:///example.org",
+            "JaVaScRiPt://example.org",
+            "https://",
+        ] {
+            assert!(!anchor(&mut String::new(), bad));
+        }
     }
 }

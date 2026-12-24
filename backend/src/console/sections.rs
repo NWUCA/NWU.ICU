@@ -212,6 +212,13 @@ impl Section {
         if id == 0 && self.create {
             return Ok(json!({}));
         }
+        if lock && self.table == "course_assessment_course" {
+            // Take the normal write lock before reading the form version. A
+            // registrar import takes SHARE ROW EXCLUSIVE on this same table.
+            query("LOCK TABLE course_assessment_course IN ROW EXCLUSIVE MODE")
+                .execute(&mut *db)
+                .await?;
+        }
         let guard = if lock { "FOR UPDATE OF v" } else { "" };
         let sql = format!(
             "SELECT to_jsonb(item) FROM (SELECT v.xmin::text AS version,{} FROM {} v WHERE v.id=$1 AND {} {guard}) item",
@@ -226,6 +233,12 @@ impl Section {
                 .bind(access.moderate)
                 .bind(access.root)
         }
-        Ok(stmt.fetch_one(db).await?)
+        let mut record: Value = stmt.fetch_one(db).await?;
+        // Imports can add semesters without updating the course's own xmin.
+        if let (Some(version), Some(terms)) = (record["version"].as_str(), record["terms"].as_str())
+        {
+            record["version"] = json!(format!("{version}-{terms}"));
+        }
+        Ok(record)
     }
 }

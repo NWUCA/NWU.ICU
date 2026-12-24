@@ -7,8 +7,8 @@
         role="button"
         tabindex="0"
         aria-label="选择要上传的图片"
-        :aria-disabled="loading || isCompressing"
-        @dragover.prevent="isDragging = !loading && !isCompressing"
+        :aria-disabled="loading || isPreparing"
+        @dragover.prevent="isDragging = !loading && !isPreparing"
         @dragleave.prevent="isDragging = false"
         @drop.prevent="handleDrop"
         @paste="handlePaste"
@@ -19,18 +19,18 @@
         <div v-if="!selectedFile" class="space-y-3">
           <CloudUpload class="mx-auto h-10 w-10 text-zinc-400" aria-hidden="true" />
           <p class="text-sm font-medium text-zinc-950">{{ isDragging ? '松开以上传图片' : '拖放图片到此处，或点击选择' }}</p>
-          <p class="text-xs leading-5 text-zinc-500">支持 JPEG、PNG、GIF 和 WebP 格式，最大 100MB</p>
-          <p v-if="isCompressing" class="text-xs text-zinc-500" role="status">正在压缩图片，请稍候…</p>
+          <p class="text-xs leading-5 text-zinc-500">支持 JPEG、PNG、WebP、GIF 和 BMP，最大 100 MB。大图会自动压缩，GIF 和动图请控制在 1600 万像素和 25 MB 以内。</p>
+          <p v-if="isPreparing" class="text-xs text-zinc-500" role="status">正在处理图片，请稍候…</p>
         </div>
         <div v-else class="flex flex-col items-center">
           <img :src="previewUrl" alt="预览图片" class="mb-4 max-h-48 max-w-full rounded-md border border-zinc-200" />
           <span class="break-all text-sm text-zinc-700">{{ selectedFile.name }}</span>
-          <button type="button" :disabled="loading || isCompressing" @click.stop="clearSelection"
+          <button type="button" :disabled="loading || isPreparing" @click.stop="clearSelection"
             class="mt-3 rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50">
             重新选择
           </button>
         </div>
-        <input ref="fileInput" type="file" :disabled="loading || isCompressing" @change="handleFileUpload" accept="image/jpeg,image/png,image/gif,image/webp" class="hidden" />
+        <input ref="fileInput" type="file" :disabled="loading || isPreparing" @change="handleFileUpload" :accept="editorImageTypes.join(',')" class="hidden" />
       </div>
       <div v-if="loading || progress > 0" class="space-y-2" role="status" aria-live="polite">
         <div class="flex items-center justify-between text-xs text-zinc-500">
@@ -47,10 +47,10 @@
         class="inline-flex h-10 items-center justify-center rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-950 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:opacity-50">
         取消
       </button>
-      <button type="button" @click="submitImage" :disabled="!selectedFile || loading || isCompressing || confirmingClose"
+      <button type="button" @click="submitImage" :disabled="!selectedFile || loading || isPreparing || confirmingClose"
         class="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50">
-        <Loader2 v-if="loading || isCompressing" class="h-4 w-4 animate-spin" aria-hidden="true" />
-        {{ loading ? '上传中…' : isCompressing ? '压缩中…' : '上传' }}
+        <Loader2 v-if="loading || isPreparing" class="h-4 w-4 animate-spin" aria-hidden="true" />
+        {{ loading ? '上传中…' : isPreparing ? '处理中…' : '上传' }}
       </button>
     </template>
   </ShadcnFormDialog>
@@ -62,6 +62,7 @@ import { useShadcnToast } from '@/lib/useShadcnToast'
 import { useShadcnDialog } from '@/lib/useShadcnDialog'
 import ShadcnFormDialog from '@/components/common/ShadcnFormDialog.vue'
 import { useFileUpload } from '@/lib/fileUploads'
+import { editorImageTypes, prepareEditorImage } from './editorImage'
 
 const {
   loading,
@@ -79,9 +80,9 @@ let mounted = true
 const selectedFile = ref<File | null>(null)
 const previewUrl = ref('')
 const isDragging = ref(false)
-const isCompressing = ref(false)
+const isPreparing = ref(false)
 const fileInput = useTemplateRef<HTMLInputElement>('fileInput')
-const openFilePicker = () => { if (!loading.value && !isCompressing.value) fileInput.value?.click() }
+const openFilePicker = () => { if (!loading.value && !isPreparing.value) fileInput.value?.click() }
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -104,117 +105,46 @@ onBeforeUnmount(() => { mounted = false; releasePreviewUrl() })
 
 const handleFileUpload = (event: Event) => {
   const target = event.target as HTMLInputElement
-  if (target.files) setSelectedFile(target.files[0])
+  const file = target.files?.[0]
+  target.value = ''
+  if (file) setSelectedFile(file)
 }
 
 const handleDrop = (event: DragEvent) => {
   isDragging.value = false
-  if (loading.value || isCompressing.value) return
   const file = event.dataTransfer?.files[0]
-  if (file) {
-    if (ALLOWED_IMAGE_TYPES.includes(file.type)) setSelectedFile(file)
-    else messageAPI.error(MESSAGE_IMAGE_EXTENSION_NOT_ALLOW)
-  }
+  if (file) setSelectedFile(file)
 }
 
 const handlePaste = (event: ClipboardEvent) => {
-  if (loading.value || isCompressing.value) return
-  const items = event.clipboardData?.items
-  if (items) {
-    for (const item of items) {
-      if (ALLOWED_IMAGE_TYPES.includes(item.type)) {
-        const blob = item.getAsFile()
-        if (blob) {
-          setSelectedFile(blob)
-          break
-        }
-      }
-    }
+  const file = event.clipboardData?.files[0]
+  if (file) {
+    event.preventDefault()
+    setSelectedFile(file)
   }
 }
 
 const setSelectedFile = async (file: File) => {
-  if (loading.value || isCompressing.value) return
-  if (file.size > MAX_FILE_SIZE_HARD_LIMIT) {
-    messageAPI.error(MESSAGE_IMAGE_FILE_SIZE_EXCEED_HARD_LIMIT)
-    return
-  }
-  if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
-    messageAPI.error(MESSAGE_IMAGE_EXTENSION_NOT_ALLOW)
-    return
-  }
-
-  let compressedFile = file
-  if (file.size > MAX_FILE_SIZE) {
-    try {
-      isCompressing.value = true
-      let quality = 0.8
-      while (compressedFile.size > MAX_FILE_SIZE && quality > 0.1) {
-        compressedFile = await compressImage(file, quality)
-        if (!mounted) return
-        quality -= 0.1
-      }
-      if (compressedFile.size > MAX_FILE_SIZE) {
-        throw new Error('Unable to compress image to desired size')
-      }
-    } catch (error) {
-      if (mounted) messageAPI.error('图片压缩失败，请尝试使用更小的图片')
+  if (loading.value || isPreparing.value) return
+  isPreparing.value = true
+  clearSelection()
+  try {
+    const prepared = await prepareEditorImage(file)
+    if (!mounted) return
+    if ('error' in prepared) {
+      messageAPI.error(prepared.error)
       return
-    } finally {
-      isCompressing.value = false
     }
+    selectedFile.value = prepared.file
+    previewUrl.value = URL.createObjectURL(prepared.file)
+  } finally {
+    isPreparing.value = false
   }
-
-  if (!mounted) return
-  selectedFile.value = compressedFile
-  releasePreviewUrl()
-  previewUrl.value = URL.createObjectURL(compressedFile)
-}
-
-const compressImage = (file: File, quality: number): Promise<File> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.readAsDataURL(file)
-    reader.onload = (event) => {
-      if (!mounted) { reject(new Error('上传窗口已关闭')); return }
-      const img = new Image()
-      img.src = event.target?.result as string
-      img.onload = () => {
-        if (!mounted) { reject(new Error('上传窗口已关闭')); return }
-        const elem = document.createElement('canvas')
-        const scaleFactor = Math.sqrt(MAX_FILE_SIZE / file.size)
-        elem.width = img.width * scaleFactor
-        elem.height = img.height * scaleFactor
-        const ctx = elem.getContext('2d')
-        ctx?.drawImage(img, 0, 0, elem.width, elem.height)
-        const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent)
-        const imageType = isSafari ? 'image/jpeg' : 'image/webp'
-        const fileExtension = isSafari ? 'jpg' : 'webp'
-        ctx?.canvas.toBlob(
-          (blob) => {
-            if (!mounted) { reject(new Error('上传窗口已关闭')); return }
-            if (blob) {
-              const newFile = new File([blob], file.name.replace(/\.[^/.]+$/, `.${fileExtension}`), {
-                type: imageType,
-                lastModified: Date.now(),
-              })
-              resolve(newFile)
-            } else {
-              reject(new Error('Blob creation failed'))
-            }
-          },
-          imageType,
-          quality
-        )
-      }
-    }
-    reader.onerror = (error) => reject(error)
-  })
 }
 
 const submitImage = async () => {
   const file = selectedFile.value
-  if (!file || loading.value || isCompressing.value || confirmingClose.value) return
+  if (!file || loading.value || isPreparing.value || confirmingClose.value) return
   await uploadFile(file)
   if (!mounted) return
   if (succeed.value) {
@@ -244,10 +174,4 @@ const confirmClose = async () => {
     closeModal()
   }
 }
-
-const MAX_FILE_SIZE = 25 * 1024 * 1024
-const MAX_FILE_SIZE_HARD_LIMIT = 100 * 1024 * 1024
-const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp']
-const MESSAGE_IMAGE_EXTENSION_NOT_ALLOW = '只支持 JPEG, PNG, GIF 和 WebP 格式的图片'
-const MESSAGE_IMAGE_FILE_SIZE_EXCEED_HARD_LIMIT = '图片大小不能超过100MB'
 </script>
