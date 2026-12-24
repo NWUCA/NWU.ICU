@@ -1,0 +1,354 @@
+"""Exercise the native lifecycle using real maintenance markers and an isolated release tree."""
+
+from contextlib import redirect_stdout
+import importlib.util
+import io
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+
+# The stdlib site module has already been imported at interpreter startup.
+spec = importlib.util.spec_from_file_location("native_site", Path(__file__).with_name("site.py"))
+site = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(site)
+
+
+def settings(data):
+    return dict(DB_NAME="catalog", DB_USER="operator", DB_HOST="127.0.0.1",
+                DB_PORT="25777", DB_PASSWORD="0" * 64, SECRET_KEY="x" * 40,
+                SITE_HOST="test.invalid", SITE_ORIGIN="https://test.invalid",
+                NWU_MODE="web", AUTO_INIT="false", DEBUG="false", FILE_STORAGE_MODE="r2",
+                LISTEN_ADDR="127.0.0.1:18000", TMPDIR=str(data / "tmp"),
+                MEDIA_ROOT=str(data / "media"), GUEST_UPLOAD_ROOT=str(data / "guest-uploads"),
+                RESOURCE_STORAGE_ROOT=str(data / "resources"))
+
+
+class Environment(unittest.TestCase):
+    def test_live_settings_must_match_values_and_original_keys(self):
+        raw = b"K=v\0PASSWORD=123\0PATH=/bin\0"
+        cfg = {"K": "v", "PASSWORD": "123"}
+        site.check_environment(cfg, raw, cfg.keys())
+        for changed in ({"K": "v"}, dict(cfg, PASSWORD="234"), dict(cfg, OTHER="123")):
+            with self.assertRaisesRegex(ValueError, "settings differ"):
+                site.check_environment(changed, raw, cfg.keys())
+
+    def test_permitted_modes(self):
+        data = Path("/srv/nwuicu-sample/native/data")
+        for mode in ("web", "serve"):
+            for storage in ("local", "mirror", "r2"):
+                cfg = dict(settings(data), NWU_MODE=mode, FILE_STORAGE_MODE=storage,
+                           SITE_NAVIGATION_LINKS='[{"label":"Info","url":"https://example.org"}]')
+                self.assertEqual(site.checked_settings(cfg, data), 18000)
+
+    def test_rejects_unsafe_settings(self):
+        data = Path("/srv/nwuicu-sample/native/data")
+        bad = [
+            ("NWU_MODE", "migrate"), ("AUTO_INIT", "true"), ("DEBUG", "true"),
+            ("FILE_STORAGE_MODE", "other"), ("SECRET_KEY", ""),
+            ("SITE_ORIGIN", "http://test.invalid"), ("SITE_ORIGIN", "https://other.invalid"),
+            ("SITE_ORIGIN", "https://test.invalid/api"), ("LISTEN_ADDR", "0.0.0.0:18000"),
+            ("LISTEN_ADDR", "127.0.0.1:25777"), ("LISTEN_ADDR", "127.0.0.1:65536"),
+            ("DB_HOST", "localhost"), ("DB_PORT", "5432"), ("DB_USER", "postgres"),
+            ("DB_NAME", "template1"), ("DB_PASSWORD", "bad"),
+            ("LD_PRELOAD", "lib"), ("PGOPTIONS", "foo"), ("PYTHONPATH", "/tmp"),
+            ("PATH", "/tmp"), ("SYSTEMD_LOG_LEVEL", "debug"),
+            ("NAME", " leading"), ("NAME", "value\nDEBUG=true"), ("NAME", "'quoted'"),
+            ("NAME", '"quoted"'), ("NAME", "continued\\"),
+        ]
+        for key in ("TMPDIR", "MEDIA_ROOT", "RESOURCE_STORAGE_ROOT", "GUEST_UPLOAD_ROOT"):
+            bad.append((key, "/srv/nwuicu-other/native/data/media"))
+        for key, value in bad:
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                site.checked_settings(dict(settings(data), **{key: value}), data)
+
+    def test_account_cannot_share_a_group_or_keep_extra_permissions(self):
+        account = SimpleNamespace(pw_name="nwu-sample", pw_uid=10001, pw_gid=10001,
+                                  pw_shell="/usr/sbin/nologin", pw_dir="/nonexistent")
+        group = SimpleNamespace(gr_gid=10001, gr_mem=[])
+        with patch.object(site.grp, "getgrnam", return_value=group), \
+                patch.object(site.pwd, "getpwall", return_value=[account]), \
+                patch.object(site.os, "getgrouplist", return_value=[10001]) as groups:
+            site.check_account(account)
+            groups.return_value = [10001, 0]
+            with self.assertRaises(ValueError):
+                site.check_account(account)
+            groups.return_value = [10001]
+            group.gr_mem = ["another-user"]
+            with self.assertRaises(ValueError):
+                site.check_account(account)
+
+
+class Lifecycle(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(redirect_stdout(io.StringIO()))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        app = self.app = site.Site.__new__(site.Site)
+        app.root = root
+        app.base = root / "native"
+        app.data = app.base / "data"
+        app.env = root / "app.env"
+        app.current = root / "current"
+        app.pause = app.base / "paused"
+        app.restoring = app.base / "restoring"
+        app.gate = root / "maintenance"
+        app.name = "example"
+        app.unit = "nwuicu@example.service"
+        app.owner = SimpleNamespace(pw_uid=10001, pw_gid=10001)
+        app.cfg = settings(app.data)
+        app.port = site.checked_settings(app.cfg, app.data)
+        app.points = root / "points"
+        self.old, self.new = (app.base / "releases" / (char * 40) for char in "ab")
+        for release in (self.old, self.new):
+            release.mkdir(parents=True)
+        app.check_db = Mock()
+        app.run = Mock(return_value=b"[X] 001")
+        app.healthy = Mock()
+        self.running = False
+        self.shutdown = "success"
+        self.actions = []
+        self.enterContext(patch.object(site.time, "sleep"))
+        self.probe = self.enterContext(patch.object(site.socket, "socket")).return_value.__enter__.return_value
+        self.verify = self.enterContext(patch.object(site.release, "verify", return_value="a" * 64))
+        self.control = self.enterContext(patch.object(site, "command", side_effect=self.command))
+        self.snapshot = self.enterContext(patch.object(site.backup, "snapshot", return_value=root / "point"))
+        self.restore = self.enterContext(patch.object(site.backup, "restore"))
+        manifest = {"commit": self.new.name, "files": {"release/native.json": [1, "a" * 64]}}
+        self.enterContext(patch.object(site.backup, "verify", return_value=manifest))
+
+    def command(self, binary, action, *args):
+        self.assertEqual((binary, args[-1]), ("systemctl", self.app.unit))
+        if action == "show":
+            return {"ActiveState": "active" if self.running else "inactive",
+                    "Result": self.shutdown}[args[1]]
+        self.actions.append(action)
+        if action == "reset-failed":
+            self.assertEqual(args, (self.app.unit,))
+            self.assertFalse(self.running)
+            self.assertTrue(self.app.gate.exists())
+            return ""
+        self.assertIn(action, ("start", "stop"))
+        self.assertTrue(self.app.gate.is_file())
+        self.assertEqual(self.app.pause.exists(), action == "stop")
+        self.running = action == "start"
+
+    def live(self):
+        self.app.current.symlink_to(self.old.relative_to(self.app.root))
+        self.running = True
+
+    def operate(self, command="upgrade", **kwargs):
+        options = dict(command=command, commit=self.new.name, point=self.app.root / "point",
+                       migrate=False, rehearsal=False, from_static=False, from_compose=False,
+                       ephemeral=False)
+        self.app.operate(SimpleNamespace(**dict(options, **kwargs)))
+
+    def state(self, current, active):
+        self.assertEqual(self.running, active)
+        self.assertEqual(self.app.pause.exists(), not active)
+        self.assertEqual(self.app.gate.exists(), not active)
+        if current:
+            self.assertEqual(self.app.current.resolve(strict=True), current)
+        else:
+            self.assertFalse(os.path.lexists(self.app.current))
+
+    def test_upgrade_checks_snapshot_before_activation(self):
+        self.live()
+        self.snapshot.side_effect = lambda *a, **kw: self.state(self.old, False)
+        self.operate()
+        self.snapshot.assert_called_once()
+        self.state(self.new, True)
+        self.assertEqual(self.actions, ["stop", "start"])
+
+    def test_capture_failed_resumes_old_release(self):
+        self.live()
+        self.snapshot.side_effect = OSError("out of space")
+        with self.assertRaisesRegex(OSError, "out of space"):
+            self.operate()
+        self.state(self.old, True)
+        self.assertEqual(self.actions, ["stop", "start"])
+
+    def test_offsite_failure_does_not_stop_recovered_service(self):
+        self.live()
+        self.snapshot.return_value.mkdir()
+        with patch.object(site.backup, "push", side_effect=RuntimeError("offline")), \
+                self.assertRaisesRegex(RuntimeError, "offline"):
+            self.operate("backup", push=True, ephemeral=True)
+        self.assertTrue(self.snapshot.return_value.is_dir())
+        self.snapshot.assert_called_once()
+        self.state(self.old, True)
+
+    def test_only_verified_temporary_point_is_discarded(self):
+        self.live()
+        earlier = self.app.points / "20000101T101010Z-111111111111"
+        current = self.app.points / "20000102T101010Z-222222222222"
+        earlier.mkdir(parents=True)
+        current.mkdir()
+        self.snapshot.return_value = current
+        with patch.object(site.backup, "push", return_value="a" * 64) as push:
+            self.operate("backup", push=True, ephemeral=True)
+        push.assert_called_once_with(current)
+        self.assertTrue(earlier.is_dir())
+        self.assertFalse(current.exists())
+        self.state(self.old, True)
+
+    def test_r2_unavailable_during_capture_does_not_block_recovery(self):
+        self.live()
+        self.snapshot.side_effect = RuntimeError("R2 unavailable")
+        self.app.verify_app = Mock(side_effect=RuntimeError("R2 unavailable"))
+        with self.assertRaisesRegex(RuntimeError, "R2 unavailable"):
+            self.operate("backup")
+        self.app.verify_app.assert_not_called()
+        self.app.run.assert_called_once_with(self.old, ["check"])
+        self.state(self.old, True)
+
+    def test_resume_interrupted_start_with_live_or_stopped_process(self):
+        self.live()
+        for running in (True, False):
+            self.running = running
+            self.app.gate.touch()
+            self.operate("resume", commit=None)
+            self.state(self.old, True)
+            self.app.healthy.assert_called_with(self.old)
+        self.assertEqual(self.actions, ["start"])
+
+    def test_resume_cannot_unblock_unchecked_release(self):
+        self.live()
+        self.app.gate.touch()
+        with self.assertRaisesRegex(ValueError, "unexpected release"):
+            self.operate("resume")
+        self.app.restoring.touch()
+        with self.assertRaisesRegex(ValueError, "incomplete restore"):
+            self.operate("resume", commit=None)
+        self.assertTrue(self.app.gate.exists())
+        self.app.healthy.assert_not_called()
+
+    def test_failed_readiness_rolls_back_compatible_upgrade(self):
+        self.live()
+
+        def probe(release):
+            if release == self.new:
+                raise ValueError("invalid response")
+        self.app.healthy.side_effect = probe
+        with self.assertRaises(RuntimeError):
+            self.operate()
+        self.state(self.old, True)
+        self.app.healthy.assert_called_with(self.old)
+        self.assertEqual(self.actions, ["stop", "start", "stop", "reset-failed", "start"])
+
+    def test_pending_migration_rejected_before_freeze(self):
+        self.live()
+        self.app.run.return_value = b"[ ] 002"
+        for action in ("upgrade", "rollback"):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                self.operate(action)
+            self.state(self.old, True)
+            self.snapshot.assert_not_called()
+
+    def test_migration_error_keeps_site_frozen(self):
+        self.live()
+        self.app.run.side_effect = [b"[ ] 002", RuntimeError("migration failed")]
+        with self.assertRaisesRegex(RuntimeError, "migration failed"):
+            self.operate(migrate=True)
+        self.snapshot.assert_called_once()
+        self.app.run.assert_called_with(self.new, ["migrate"])
+        self.state(self.old, False)
+        self.assertEqual(self.actions, ["stop"])
+
+    def test_unhealthy_migrated_release_does_not_start_old_code(self):
+        self.live()
+        self.app.run.return_value = b"[ ] 002"
+        self.app.healthy.side_effect = [None, RuntimeError("bad schema")]
+        with self.assertRaisesRegex(RuntimeError, "bad schema"):
+            self.operate(migrate=True)
+        self.state(self.new, False)
+        self.assertEqual(self.actions, ["stop", "start", "stop"])
+
+    def test_unclean_stop_does_not_back_up_or_restart(self):
+        self.live()
+        self.shutdown = "timeout"
+        with self.assertRaises(ValueError):
+            self.operate("backup")
+        self.snapshot.assert_not_called()
+        self.state(self.old, False)
+
+    def test_restore_requires_explicit_resume(self):
+        self.operate("restore")
+        self.restore.assert_called_once()
+        self.state(self.new, False)
+        self.assertFalse(self.app.restoring.exists())
+        self.app.healthy.assert_not_called()
+        self.operate("resume", commit=None)
+        self.state(self.new, True)
+
+    def test_failed_restore_has_no_current_release(self):
+        self.restore.side_effect = RuntimeError("invalid inventory")
+        with self.assertRaisesRegex(RuntimeError, "invalid inventory"):
+            self.operate("restore", rehearsal=True)
+        self.state(None, False)
+        self.assertTrue(self.app.restoring.exists())
+        with self.assertRaises(ValueError):
+            self.operate("resume")
+        self.state(None, False)
+
+    def test_compose_restore_requires_exact_frontend_before_activating(self):
+        meta = {"commit": self.new.name, "files": {"config/frontend.json": [10, "b" * 64]}}
+        with patch.object(site.backup, "verify_compose", return_value=meta), \
+                patch.object(site.release.frontend, "sha", side_effect=["a" * 64, "b" * 64]):
+            with self.assertRaisesRegex(ValueError, "differs"):
+                self.operate("restore", from_compose=True)
+            self.restore.assert_not_called()
+            self.operate("restore", from_compose=True)
+            self.assertTrue(self.restore.call_args.kwargs["from_compose"])
+            self.state(self.new, False)
+
+    def test_wrong_artifact_rejected_before_restore(self):
+        self.verify.return_value = "c" * 64
+        with self.assertRaises(ValueError):
+            self.operate("restore")
+        self.restore.assert_not_called()
+        self.assertFalse(self.app.restoring.exists())
+
+    def test_port_conflict_does_not_open_gate_or_switch_code(self):
+        self.live()
+        self.operate("pause")
+        self.probe.bind.side_effect = OSError("address in use")
+        with self.assertRaisesRegex(OSError, "address in use"):
+            self.operate("resume")
+        self.state(self.old, False)
+
+    def test_rehearsal_refuses_worker_or_existing_site(self):
+        self.app.cfg["NWU_MODE"] = "serve"
+        with self.assertRaises(ValueError):
+            self.operate("restore", rehearsal=True)
+        self.app.cfg["NWU_MODE"] = "web"
+        self.live()
+        with self.assertRaises(ValueError):
+            self.operate("restore", rehearsal=True)
+        self.restore.assert_not_called()
+        self.state(self.old, True)
+
+    def test_rejects_wrong_legacy_commit_before_activation(self):
+        self.app.current.symlink_to("releases/" + self.old.name)
+        with self.assertRaises(ValueError):
+            self.operate("activate", from_static=True)
+        self.assertFalse(self.running)
+        self.assertEqual(os.readlink(self.app.current), "releases/" + self.old.name)
+
+    def test_init_protects_existing_files_and_interrupted_recovery(self):
+        self.app.cfg["FILE_STORAGE_MODE"] = "local"
+        for leaf in ("media", "resources", "guest-uploads", "tmp"):
+            (self.app.data / leaf).mkdir(parents=True)
+        (self.app.data / "guest-uploads/prior").touch()
+        with self.assertRaisesRegex(ValueError, "empty storage"):
+            self.operate("init")
+        self.app.restoring.touch()
+        with self.assertRaisesRegex(ValueError, "incomplete recovery"):
+            self.operate("init")
+        self.app.run.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

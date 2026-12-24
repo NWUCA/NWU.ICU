@@ -55,6 +55,7 @@ docker-compose.server.yml
 !deploy/
 !deploy/*.md
 !deploy/single/*.md
+!deploy/native/*.md
 *.local.md
 /deployment-records/
 /server-backups/

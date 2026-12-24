@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Manage one Debian systemd site. Only the application runs continuously."""
+import argparse
+from contextlib import closing
+import fcntl
+import grp
+import http.client
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import backup
+import db
+import release
+
+BASE = Path("/srv")
+
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True, cwd="/").strip()
+
+
+def property_of(unit, key):
+    return command("systemctl", "show", "-p", key, "--value", unit)
+
+
+def trusted_dir(path):
+    need(path.is_absolute() and path.resolve(strict=True) == path, "unsafe directory")
+    st = path.stat()
+    need(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
+         f"unsafe owner or permissions: {path}")
+
+
+def checked_settings(cfg, data):
+    db.parse_env("\n".join(f"{k}={v}" for k, v in cfg.items()))
+    for key, val in cfg.items():
+        # systemd preserves quotes inside unquoted values such as JSON arrays.
+        need(val == val.strip() and not any(c in val for c in "\0\n\r\\")
+             and not val.startswith(("'", '"'))
+             and not key.startswith(("LD_", "PG", "PYTHON", "SYSTEMD_"))
+             and key not in ("PATH", "HOME", "BASH_ENV", "ENV"), "unsafe environment syntax or key")
+    need(cfg.get("NWU_MODE") in ("web", "serve") and cfg.get("AUTO_INIT") == "false",
+         "set NWU_MODE=serve or web and AUTO_INIT=false")
+    need(cfg.get("FILE_STORAGE_MODE") in ("local", "mirror", "r2"), "invalid storage mode")
+    need(cfg.get("SECRET_KEY") and cfg.get("DEBUG", "false").lower() == "false",
+         "a private secret and disabled debug are required")
+    need(re.fullmatch(r"127\.0\.0\.1:[1-9]\d{3,4}", cfg["LISTEN_ADDR"]), "use loopback only")
+    port = int(cfg["LISTEN_ADDR"].split(":")[1])
+    need(port <= 65535 and port != int(cfg["DB_PORT"]), "invalid port")
+    host = cfg["SITE_HOST"]
+    need(re.fullmatch(r"[a-z0-9][a-z0-9.-]*", host) and urlsplit(cfg["SITE_ORIGIN"]).netloc == host
+         and cfg["SITE_ORIGIN"].rstrip("/") == "https://" + host, "invalid site origin")
+    for key, name in (("TMPDIR", "tmp"), ("RESOURCE_STORAGE_ROOT", "resources"),
+                      ("MEDIA_ROOT", "media"), ("GUEST_UPLOAD_ROOT", "guest-uploads")):
+        need(cfg.get(key) == str(data / name), f"wrong {key}")
+    return port
+
+
+def check_account(account):
+    group = grp.getgrnam(account.pw_name)
+    need(account.pw_uid > 0 and account.pw_gid == group.gr_gid > 0
+         and account.pw_shell == "/usr/sbin/nologin" and account.pw_dir == "/nonexistent"
+         and set(os.getgrouplist(account.pw_name, account.pw_gid)) == {account.pw_gid}
+         and not set(group.gr_mem) - {account.pw_name}
+         and not any(p.pw_name != account.pw_name and
+                     (p.pw_uid == account.pw_uid or p.pw_gid == account.pw_gid) for p in pwd.getpwall()),
+         "site requires a dedicated unprivileged user and group")
+
+
+def prepare(site):
+    user = "nwu-" + site
+    try:
+        acc = pwd.getpwnam(user)
+    except KeyError:
+        command("useradd", "--system", "--user-group", "--home-dir", "/nonexistent",
+                "--no-create-home", "--shell", "/usr/sbin/nologin", user)
+        acc = pwd.getpwnam(user)
+    check_account(acc)
+    root = BASE / ("nwuicu-" + site)
+    for p in (root, root / "native", root / "native/releases", root / "native/data"):
+        if not p.exists():
+            p.mkdir()
+            p.chmod(0o755)
+        trusted_dir(p)
+    for leaf in ("media", "guest-uploads", "resources", "tmp"):
+        p = root / "native/data" / leaf
+        if not p.exists():
+            p.mkdir(mode=0o700)
+            os.chown(p, acc.pw_uid, acc.pw_gid)
+        need(not p.is_symlink() and p.is_dir() and p.stat().st_uid == acc.pw_uid
+             and not p.stat().st_mode & 0o077, "invalid storage mount")
+    print("Prepared private native data roots for", site)
+
+
+def owns_listener(pid, port):
+    address = f"0100007F:{port:04X}"
+    proc = Path("/proc") / str(pid)
+    sockets = set()
+    for entry in (proc / "fd").iterdir():
+        try:
+            sockets.add(os.readlink(entry))
+        except FileNotFoundError:
+            pass
+    for line in (proc / "net/tcp").read_text().splitlines()[1:]:
+        parts = line.split()
+        if parts[1] == address and parts[3] == "0A" and f"socket:[{parts[9]}]" in sockets:
+            return True
+    return False
+
+
+def check_environment(cfg, raw, keys):
+    actual = set(raw.split(b"\0"))
+    need(set(cfg) == set(keys) and all(f"{k}={v}".encode() in actual for k, v in cfg.items()),
+         "settings differ from the running release, restore the active configuration first")
+
+
+class Site:
+    def __init__(self, name, points=None):
+        need(re.fullmatch("[a-z][a-z0-9]{0,15}", name), "invalid site")
+        self.name = name
+        self.root = BASE / ("nwuicu-" + name)
+        self.base = self.root / "native"
+        self.data = self.base / "data"
+        self.current = self.root / "current"
+        self.gate = self.root / "maintenance"
+        self.pause = self.base / "paused"
+        self.restoring = self.base / "restoring"
+        self.unit = f"nwuicu@{name}.service"
+        self.pgunit = f"postgresql@17-nwu{name}.service"
+        self.env = Path("/etc/nwuicu") / (name + ".env")
+        self.points = points or Path("/var/backups/nwuicu") / name
+        for p in (self.root, self.base, self.base / "releases", self.data, self.env.parent):
+            trusted_dir(p)
+        self.cfg = backup._environment(self.env)
+        self.port = checked_settings(self.cfg, self.data)
+        self.owner = pwd.getpwnam("nwu-" + name)
+        check_account(self.owner)
+        need(self.env.stat().st_nlink == 1, "refuse linked settings")
+        for leaf in ("media", "resources", "guest-uploads", "tmp"):
+            st = (self.data / leaf).lstat()
+            need(stat.S_ISDIR(st.st_mode) and st.st_uid == self.owner.pw_uid
+                 and not st.st_mode & 0o077, "wrong storage ownership or permissions")
+
+    def check_db(self):
+        pid = int(property_of(self.pgunit, "MainPID"))
+        expected = Path("/var/lib/postgresql/17") / ("nwu" + self.name)
+        need(pid > 1 and Path(f"/proc/{pid}/cwd").resolve() == expected,
+             "unexpected PostgreSQL instance")
+        info = (expected / "postmaster.pid").read_text().splitlines()
+        need(info[0] == str(pid) and info[3] == self.cfg["DB_PORT"], "wrong cluster port")
+        need(property_of(self.unit, "LoadState") == "loaded", "install application unit first")
+
+    def resolve(self, rev):
+        need(re.fullmatch("[0-9a-f]{40}", rev), "use a full git SHA")
+        target = self.base / "releases" / rev
+        release.verify(target, rev)
+        return target
+
+    def active_release(self):
+        link = os.readlink(self.current)
+        need(re.fullmatch(r"native/releases/[0-9a-f]{40}", link), "unexpected active link")
+        return self.resolve(Path(link).name)
+
+    def run(self, target, argv, stdin=None):
+        result = subprocess.run([target / "nwuicu", *argv], cwd=target, user=self.owner.pw_uid,
+                                group=self.owner.pw_gid, extra_groups=[], input=stdin, umask=0o077,
+                                env=dict(self.cfg, PATH="/usr/bin:/bin"), capture_output=True)
+        if result.returncode:
+            raise RuntimeError(f"{argv[0]} failed (exit {result.returncode})")
+        return result.stdout
+
+    def verify_app(self, target):
+        self.run(target, ["check"])
+        self.run(target, ["storage", "verify", "--verify-staging"])
+
+    def healthy(self, target):
+        pid = int(property_of(self.unit, "MainPID"))
+        need(pid > 1 and Path(f"/proc/{pid}/exe").samefile(target / "nwuicu")
+             and Path(f"/proc/{pid}").stat().st_uid == self.owner.pw_uid
+             and owns_listener(pid, self.port),
+             "wrong active process")
+        names = self.base / "active-keys"
+        check_environment(self.cfg, Path(f"/proc/{pid}/environ").read_bytes(),
+                          names.read_text().splitlines() if names.exists() else self.cfg)
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)) as conn:
+            conn.request("GET", "/api/user/csrf/", headers={
+                "Host": self.cfg["SITE_HOST"], "X-Forwarded-Proto": "https"})
+            resp = conn.getresponse()
+            need(resp.status == 200 and json.loads(resp.read(16384))["contents"]["csrf_token"],
+                 "unexpected application response")
+        need(property_of(self.unit, "MainPID") == str(pid) and owns_listener(pid, self.port),
+             "service restarted during probe")
+
+    def stopped(self):
+        return property_of(self.unit, "ActiveState") in ("inactive", "failed")
+
+    def freeze(self):
+        need(not self.gate.exists() and not self.pause.exists(), "maintenance already set")
+        with self.gate.open("x") as f:
+            os.fchmod(f.fileno(), 0o644)
+        self.pause.touch(exist_ok=False)
+        if not self.stopped():
+            command("systemctl", "stop", self.unit)
+            need(self.stopped() and property_of(self.unit, "Result") == "success",
+                 "unclean shutdown, inspect logs before resuming")
+
+    def start(self, target, *, unchanged=False):
+        need(self.stopped() and self.gate.is_file() and self.pause.is_file(),
+             "expected a stopped site under maintenance")
+        need(not self.restoring.exists(), "incomplete restore, do not activate")
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", self.port))
+        if unchanged:
+            # Never make a previously healthy, unchanged site wait for R2
+            # to recover after a failed snapshot.
+            need(self.active_release() == target, "unexpected release during backup")
+            self.run(target, ["check"])
+        else:
+            self.verify_app(target)
+        link = self.root / (".next-" + secrets.token_hex(8))
+        link.symlink_to(target.relative_to(self.root))
+        os.replace(link, self.current)
+        keys = self.base / (".keys-" + secrets.token_hex(8))
+        keys.write_text("\n".join(sorted(self.cfg)))
+        os.replace(keys, self.base / "active-keys")
+        self.pause.unlink()
+        try:
+            command("systemctl", "start", self.unit)
+            for _ in range(40):
+                try:
+                    self.healthy(target)
+                    break
+                except (OSError, http.client.HTTPException, ValueError, KeyError):
+                    time.sleep(0.5)
+            else:
+                raise RuntimeError("readiness probe failed")
+        except BaseException:
+            self.pause.touch()
+            command("systemctl", "stop", self.unit)
+            raise
+        self.gate.unlink()
+        print("Ready", self.unit, target.name, flush=True)
+
+    def callbacks(self, target):
+        return dict(run_app=lambda args, stdin: self.run(target, args, stdin),
+                    uid=self.owner.pw_uid, gid=self.owner.pw_gid)
+
+    def capture(self, old):
+        self.points.mkdir(mode=0o700, parents=True, exist_ok=True)
+        point = backup.snapshot(self.data, self.env, old, self.points, **self.callbacks(old))
+        print("Recovery point", point, flush=True)
+        return point
+
+    def change(self, args, old):
+        target = old
+        migrate = False
+        if args.command != "backup":
+            target = self.resolve(args.commit)
+            plan = self.run(target, ["migrate", "--plan"])
+            print(plan.decode().strip(), flush=True)
+            migrate = b"[ ]" in plan
+            if migrate:
+                need(args.command == "upgrade" and args.migrate, "review migration and specify --migrate")
+            else:
+                self.verify_app(target)
+        self.healthy(old)
+        self.freeze()
+        try:
+            point = self.capture(old)
+        except Exception:
+            self.start(old, unchanged=True)
+            raise
+        if migrate:
+            # Never automatically start old code against a changed schema.
+            self.run(target, ["migrate"])
+            self.start(target)
+        else:
+            try:
+                self.start(target, unchanged=old == target)
+            except Exception:
+                if old != target and self.stopped() and self.pause.exists():
+                    command("systemctl", "reset-failed", self.unit)
+                    self.start(old)
+                raise
+        if getattr(args, "push", False):
+            print("Off-site snapshot", backup.push(point), flush=True)
+            if args.ephemeral:
+                need(point.parent == self.points and not point.is_symlink()
+                     and re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{12}", point.name),
+                     "unexpected temporary recovery path")
+                shutil.rmtree(point)
+
+    def operate(self, args):
+        self.check_db()
+        action = args.command
+        if action in ("restore", "init", "activate"):
+            need(self.stopped(), "stop the native application first")
+            need(not any(os.path.lexists(p) for p in (self.gate, self.pause, self.restoring)),
+                 "existing maintenance or incomplete recovery, inspect the previous operation")
+            if action == "activate" and args.from_static:
+                need(os.readlink(self.current) == "releases/" + args.commit,
+                     "expected matching previous static release")
+            else:
+                need(not os.path.lexists(self.current), "site already has a release")
+            if action == "restore":
+                meta = backup.verify_compose(args.point) if args.from_compose else backup.verify(args.point)
+                target = self.resolve(meta["commit"])
+                if args.from_compose:
+                    actual = release.frontend.sha(target / "dist/release.json")
+                    expected = meta["files"]["config/frontend.json"][1]
+                else:
+                    actual = release.verify(target, target.name)
+                    expected = meta["files"]["release/native.json"][1]
+                need(actual == expected,
+                     "installed release differs from recovery point")
+                need(not args.rehearsal or self.cfg["NWU_MODE"] == "web",
+                     "rehearsal requires web-only mode")
+                self.restoring.touch(exist_ok=False)
+                self.freeze()
+                backup.restore(self.data, self.env, args.point, rehearsal=args.rehearsal,
+                               from_compose=args.from_compose, **self.callbacks(target))
+                # Restore has just verified staging and the complete catalog.
+                self.run(target, ["check"])
+                self.current.symlink_to(target.relative_to(self.root))
+                self.restoring.unlink()
+                print("Restored, still stopped and gated", target.name)
+                return
+            target = self.resolve(args.commit)
+            if action == "init":
+                need(self.cfg["FILE_STORAGE_MODE"] == "local", "initialize new local storage first")
+                need(all(not any((self.data / leaf).iterdir())
+                         for leaf in ("media", "resources", "guest-uploads", "tmp")),
+                     "initialization requires empty storage")
+                backup.Database(self.cfg).preflight(empty=True)
+                self.run(target, ["init"])
+            self.verify_app(target)
+            self.freeze()
+            self.start(target)
+            return
+        if action == "preflight":
+            target = self.resolve(args.commit)
+            print(self.run(target, ["migrate", "--plan"]).decode().strip())
+            self.verify_app(target)
+            print("Validated", target.name)
+            return
+        if action == "resume":
+            target = self.resolve(args.commit) if args.commit else self.active_release()
+            need(not self.restoring.exists(), "incomplete restore, do not activate")
+            if self.gate.is_file() and not self.pause.exists():
+                # Lost the supervisor after dropping the start inhibitor.
+                need(self.active_release() == target, "unexpected release after interruption")
+                if not self.stopped():
+                    self.verify_app(target)
+                    self.healthy(target)
+                    self.gate.unlink()
+                    print("Ready", self.unit, target.name, flush=True)
+                    return
+                self.pause.touch(exist_ok=False)
+            self.start(target)
+            return
+        old = self.active_release()
+        if action == "status":
+            self.healthy(old)
+            need(not self.gate.exists() and not self.pause.exists(), "site is gated")
+            print("Healthy", self.name, old.name)
+        elif action == "pause":
+            self.healthy(old)
+            self.freeze()
+        else:
+            self.change(args, old)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--site", required=True)
+    parser.add_argument("--points", type=Path)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for key in ("prepare", "status", "pause"):
+        sub.add_parser(key)
+    for key in ("init", "activate", "preflight", "upgrade", "rollback"):
+        cmd = sub.add_parser(key)
+        cmd.add_argument("commit")
+        if key == "upgrade":
+            cmd.add_argument("--migrate", action="store_true")
+        if key == "activate":
+            cmd.add_argument("--from-static", action="store_true")
+    sub.add_parser("resume").add_argument("commit", nargs="?")
+    snapshot = sub.add_parser("backup")
+    snapshot.add_argument("--push", action="store_true")
+    snapshot.add_argument("--ephemeral", action="store_true",
+                          help="remove only this temporary local point after verified push")
+    restore = sub.add_parser("restore")
+    restore.add_argument("point", type=Path)
+    restore.add_argument("--rehearsal", action="store_true")
+    restore.add_argument("--from-compose", action="store_true",
+                         help="accept a verified nwuicu-single-v1 point from PostgreSQL 17")
+    args = parser.parse_args()
+    if args.command == "backup" and args.ephemeral and not args.push:
+        parser.error("--ephemeral requires --push")
+    need(os.geteuid() == 0, "run as root")
+    need(re.fullmatch("[a-z][a-z0-9]{0,15}", args.site), "invalid site")
+    if args.points:
+        need(args.points.is_absolute(), "use an absolute backup path")
+    with open(f"/run/nwuicu-{args.site}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.command == "prepare":
+            prepare(args.site)
+        else:
+            Site(args.site, args.points).operate(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, RuntimeError, subprocess.SubprocessError, OSError, KeyError) as exc:
+        raise SystemExit(f"Operation stopped: {exc}") from None

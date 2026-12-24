@@ -1,0 +1,9 @@
+\set ON_ERROR_STOP on
+SET TIME ZONE 'UTC';
+SET search_path=public;
+SELECT format('SELECT %L, count(*), encode(sha256(convert_to(coalesce(string_agg(h,'''' ORDER BY h COLLATE "C"),''''),''UTF8'')),''hex'') FROM (SELECT encode(sha256(convert_to(row_to_json(t)::text,''UTF8'')),''hex'') AS h FROM public.%I t) hashes;',tablename,tablename)
+FROM pg_tables WHERE schemaname='public' ORDER BY tablename COLLATE "C"
+\gexec
+SELECT format('SELECT %L, last_value, is_called FROM public.%I;',sequencename,sequencename)
+FROM pg_sequences WHERE schemaname='public' ORDER BY sequencename COLLATE "C"
+\gexec

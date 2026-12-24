@@ -1,6 +1,6 @@
 # 日常更新速查
 
-> 已使用宿主 Caddy 与 Rust `serve` 的小内存单机站点，请从[单机发布手册](single/README.md)进入。以下步骤适用于独立 gateway 部署，两个流程的项目、卷和恢复点格式各自独立。
+> systemd 管理的 Rust 和 PostgreSQL 站点使用[原生部署手册](native/README.md)。单站容器使用[单机 Compose 手册](single/README.md)。下文适用于独立 gateway 部署。
 
 这里按顺序列出从检出到观察结束的命令。适用于已有四个应用服务、站点配置片段和 PostgreSQL 的单仓站点。宿主机 Nginx 或使用 host 网络的 OpenResty 转发到 gateway 的 `127.0.0.1:18080`，端口可配置。日常发布不改动外层代理，不重启数据库，不执行 `docker compose down`，不删除旧镜像、发布、备份和卷。
 

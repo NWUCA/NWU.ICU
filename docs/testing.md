@@ -15,6 +15,18 @@ python -B scripts/test_start_windows.py -v
 
 代码风格检查使用根目录的 [.pre-commit-config.yaml](../.pre-commit-config.yaml)。使用本地 pre-commit 时也选用 Python 3.11，避免旧版 flake8 在更高版本的 Python 下无法启动。
 
+## 原生部署演练
+
+在 Linux 上从仓库根执行下方命令。使用临时文件、模拟数据库与 systemd 操作，覆盖制品校验、权限、既有集群保护、配置漂移、升级回退、中断保护、存储空间和恢复点校验，无需 Docker 或 root。
+
+```sh
+python3 -IB -m unittest discover -s backend/deploy/native
+```
+
+真实演练按[主手册](../backend/deploy/native/README.md)和[恢复说明](../backend/deploy/native/backup.md)使用独立站点、回环地址、空 PG17 集群和新目录。保留旧服务和原始恢复点。记录目标机器配置、提交号、二进制摘要、数据清单及 PostgreSQL 补丁版本。验证从备份恢复到暂停状态、显式启动、兼容版本回滚与再次升级。每轮验证搜索、目录、预览、直连、断流续传和统计。恢复后按[迁入说明](../backend/deploy/native/migration.md)核对内容差异，验收结束停止演练专用实例并核实启动策略。
+
+前后测量固定机器、二进制和请求组合。分别记录应用与数据库 cgroup 的 CPU 时间增量、内存事件和 `smaps_rollup` 的 PSS。辅助进程与共享容器引擎单列，整机另报 `MemAvailable`。同样预热后多轮测量串行及并发 4 的本机请求，分别报告分位延迟、吞吐中位数和离散范围。公网下载、备份和恢复分别计时，避免混入接口测试。一次性日志只保留在 Git 之外。
+
 ## 单机精简部署演练
 
 详见[单机发布手册](../backend/deploy/single/README.md)。在独立 Linux 主机上使用本地 rootful Docker、Compose 2.24.4+、Python 3.11+、Git、OpenSSL、Caddy 与 restic。确保 CPU 0 可用。主机工具测试需从 `backend/` 运行，真实入口测试只在隔离网络中启动。

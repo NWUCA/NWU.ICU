@@ -1,0 +1,14 @@
+[Unit]
+Description=Back up NWU.ICU site %i to a verified restic repository
+Wants=network-online.target
+After=network-online.target nwuicu@%i.service
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=/etc/nwuicu/%i.backup.env
+ExecStart=/usr/bin/python3 -IB /opt/nwuicu-native/current/native/site.py --site %i backup --push --ephemeral
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+TimeoutStartSec=infinity

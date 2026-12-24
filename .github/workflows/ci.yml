@@ -37,6 +37,8 @@ jobs:
           python scripts/check_privacy_test.py
       - name: Test the release image checks
         run: python scripts/verify_gateway_test.py
+      - name: Test native PostgreSQL, systemd releases and recovery
+        run: python -IB -m unittest discover -s backend/deploy/native
       - name: Test Windows startup and storage safeguards
         run: |
           command -v pwsh

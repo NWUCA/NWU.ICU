@@ -10,7 +10,9 @@
 
 ## 服务器部署
 
-**小内存单机推荐使用[精简发布流程](backend/deploy/single/README.md)**。复用宿主 Caddy，Rust 进程共用一个连接池，使用官方 PostgreSQL 17，按需开启备用下载节点。参阅[存量迁入](backend/deploy/single/adopt.md)、[加密备份和空机恢复](backend/deploy/single/backup.md)、[本地隔离演练](docs/testing.md#单机精简部署演练)。只在构建机生成制品。
+**小内存单机推荐使用[原生发布流程](backend/deploy/native/README.md)**。宿主 Caddy 提供入口，systemd 管理一个 Rust 进程和原生 PostgreSQL 17，构建机生成固定制品。参阅[存量迁入](backend/deploy/native/migration.md)、[备份和空机恢复](backend/deploy/native/backup.md)、[原生部署演练](docs/testing.md#原生部署演练)。
+
+已有单机 Compose 站点沿用[容器单站手册](backend/deploy/single/README.md)，在独立空实例中演练迁入。原生站点不需要运行 Docker。
 
 以下表格和步骤供使用独立 gateway 的站点选择。
 

@@ -1,0 +1,41 @@
+[Unit]
+Description=NWU.ICU native instance %i
+Wants=postgresql@17-nwu%i.service
+After=postgresql@17-nwu%i.service network.target
+ConditionPathExists=!/srv/nwuicu-%i/native/paused
+ConditionPathExists=!/srv/nwuicu-%i/native/restoring
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=nwu-%i
+Group=nwu-%i
+WorkingDirectory=/srv/nwuicu-%i/current
+EnvironmentFile=/etc/nwuicu/%i.env
+ExecStart=/srv/nwuicu-%i/current/nwuicu ${NWU_MODE}
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=330s
+MemoryMax=236M
+MemorySwapMax=0
+TasksMax=128
+LimitNOFILE=4096
+LimitCORE=0
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/nwuicu-%i/native/data
+PrivateDevices=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

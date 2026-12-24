@@ -1,6 +1,6 @@
 # 单机恢复与资料存储
 
-> 已使用宿主 Caddy 与 Rust `serve` 的小内存单机站点，请从[单机发布手册](single/README.md)进入。以下步骤适用于独立 gateway 部署，两个流程的项目、卷和恢复点格式各自独立。
+> systemd 管理的 Rust 和 PostgreSQL 站点使用[原生部署手册](native/README.md)。单站容器使用[单机 Compose 手册](single/README.md)。下文适用于独立 gateway 部署。
 
 一台主机运行现有 Compose 项目。PostgreSQL 保存业务数据、权限、文件目录和版本。启用 R2 后，私有资料桶保存不可变文件，独立的备份桶保存 restic 加密恢复点。NAS 主动拉取，网页入口和下载节点单独启用。恢复主站无需启动这些可选服务。
 
