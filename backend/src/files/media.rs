@@ -168,6 +168,7 @@ pub async fn upload(
     m: Multipart,
 ) -> Result {
     a.login()?;
+    let _receiver = intake::admit()?;
     let mut batch = upload::receive(m, "file", 25 << 20, 1, None).await?;
     let kind = match batch.val("file_type") {
         "" | "file" => "file",

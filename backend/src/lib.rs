@@ -38,6 +38,17 @@ pub struct App {
     pub anonymous_avatar: Uuid,
     network: Arc<network::Network>,
 }
+// Private object-store gateways and isolated HTTPS rehearsals can add their
+// own issuer. Keep the public trust roots and normal hostname checks.
+fn outbound_http() -> anyhow::Result<reqwest::ClientBuilder> {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(path) = std::env::var_os("HTTP_EXTRA_CA_FILE").filter(|p| !p.is_empty()) {
+        let pem = std::fs::read(path)?;
+        let cert = reqwest::Certificate::from_pem(&pem)?;
+        builder = builder.add_root_certificate(cert);
+    }
+    Ok(builder)
+}
 impl App {
     pub async fn connect() -> anyhow::Result<Self> {
         let network = Arc::new(network::Network::from_env()?);
@@ -69,8 +80,7 @@ impl App {
                 sqlx::Executor::execute(c,"SET TIME ZONE 'Asia/Shanghai'; SET lock_timeout='5s'; SET idle_in_transaction_session_timeout='60s'; SET search_path=public").await?;
                 Ok(())
             })).connect_with(opts).await?;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let client = outbound_http()?
             .connect_timeout(Duration::from_secs(8))
             .read_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(4)
@@ -159,6 +169,27 @@ impl ApiError {
             json!({"contents":{},"message":"","errors":[{"field":field,"err_code":key,"err_msg":message}]}),
         )
     }
+    /// Report all absent fields together. Present but invalid values still
+    /// go through the endpoint's own validation and length checks.
+    pub(crate) fn require_fields(input: &Value, fields: &[&str]) -> Result<()> {
+        let mut errors = Vec::new();
+        for &field in fields {
+            if input.get(field).is_none() {
+                errors.push(
+                    json!({"field":field, "err_code":"required", "err_msg":"这个字段是必须的"}),
+                );
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(Self::body(
+                400,
+                json!({"contents":{}, "message":"", "errors":errors}),
+            ))
+        }
+    }
+
     pub fn invalid(field: &str) -> Self {
         Self::new(400, field, "invalid", "参数无效")
     }

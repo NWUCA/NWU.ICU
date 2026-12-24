@@ -63,8 +63,8 @@ async fn update(
 pub async fn send_telegram(app: &App, content: &str) -> Result<()> {
     let token = env("TELEGRAM_BOT_API_TOKEN", "");
     let chat = env("TELEGRAM_CHAT_ID", "");
-    if token.is_empty() || chat.is_empty() {
-        return Ok(());
+    if token.trim().is_empty() || chat.trim().is_empty() {
+        return Err(ApiError::internal());
     }
     let response = app
         .client
@@ -117,13 +117,13 @@ mod tests {
         let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM common_resourcenotificationoutbox WHERE event_key LIKE 'operator:%' AND status='pending' AND body=$1)").bind(&text).fetch_one(&app.db).await?;
         assert!(pending);
         crate::files::worker_step(&app).await?;
-        let remaining: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM common_resourcenotificationoutbox WHERE body=$1)",
+        let retrying: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM common_resourcenotificationoutbox WHERE body=$1 AND status='retry' AND attempts=1 AND sent_at IS NULL AND available_at>now())",
         )
         .bind(text)
         .fetch_one(&app.db)
         .await?;
-        assert!(!remaining);
+        assert!(retrying);
         Ok(())
     }
 }

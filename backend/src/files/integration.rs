@@ -10,6 +10,16 @@ fn router(app: &App, actor: &Actor) -> Router {
         .layer(Extension(actor.clone()))
         .with_state(app.clone())
 }
+async fn guest_with_proof(app: &App) -> anyhow::Result<Router> {
+    let actor = Actor {
+        browser: random(),
+        proof: random(),
+        ..Default::default()
+    };
+    sqlx::query("INSERT INTO nwu_proofs(digest,actor,scope,expires_at) VALUES($1,$2,'guest_upload',now()+interval '1 minute')")
+        .bind(digest(&actor.proof)).bind(actor.id()).execute(&app.db).await?;
+    Ok(router(app, &actor))
+}
 fn request(uri: &str) -> axum::http::request::Builder {
     Request::builder().uri(uri)
 }
@@ -273,17 +283,89 @@ async fn idempotent_submission_publication_and_management() -> anyhow::Result<()
     Ok(())
 }
 #[tokio::test]
+async fn invalid_upload_ids_and_malformed_guest_forms_use_json() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let reviewer = router(&app, &admin(&app).await?);
+    for path in [
+        "/api/management/uploads/2147483648/",
+        "/api/management/uploads/files/2147483648/download/",
+        "/api/upload/request/file/2147483648/download/",
+    ] {
+        call(&reviewer, request(path).body(Body::empty())?, 404).await?;
+    }
+    post(
+        &reviewer,
+        "/api/management/uploads/2147483648/",
+        json!({"action":"reject","reason":"重复","expected_revision":1}),
+        404,
+    )
+    .await?;
+    let guest = guest_with_proof(&app).await?;
+    let before = get(&guest, "/api/upload/config/").await?["quota"]["used"].clone();
+    let mut batch = form("/guest", "first.txt", Uuid::new_v4(), "a");
+    batch.truncate(batch.len() - "--test-boundary--\r\n".len());
+    for i in 0..20 {
+        batch.push_str(&format!("--test-boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{i}.txt\"\r\n\r\na\r\n"));
+    }
+    batch.push_str("--test-boundary--\r\n");
+    let submit = "/api/upload/request/";
+    // The invalid content type must not spend the proof. A 21-file batch
+    // then exercises the reservation and releases it on multipart rejection.
+    for (method, path, content_type, body, status, code) in [
+        (
+            Method::PUT,
+            "/api/upload/request/1/",
+            "application/json",
+            "{}".to_owned(),
+            401,
+            "not_login",
+        ),
+        (
+            Method::POST,
+            submit,
+            "application/json",
+            "{\"file\":\"not multipart\"}".to_owned(),
+            400,
+            "guest_invalid_files",
+        ),
+        (
+            Method::POST,
+            submit,
+            "multipart/form-data; boundary=test-boundary",
+            batch,
+            400,
+            "guest_invalid_files",
+        ),
+    ] {
+        let req = request(path)
+            .method(method)
+            .header("content-type", content_type)
+            .header("content-length", body.len())
+            .header("x-upload-bytes", "21")
+            .body(Body::from(body))?;
+        let response = guest.clone().oneshot(req).await?;
+        assert_eq!(response.status().as_u16(), status);
+        let error: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1 << 16).await?)?;
+        assert_eq!(error["errors"][0]["err_code"], code);
+    }
+    assert_eq!(
+        get(&guest, "/api/upload/config/").await?["quota"]["used"],
+        before
+    );
+    assert_eq!(get(&guest, submit).await?["upload_requests"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn guest_isolation_and_staging_quota() -> anyhow::Result<()> {
     if std::env::var_os("NWU_INTEGRATION").is_none() {
         return Ok(());
     }
     let app = crate::testing::app().await?;
-    let a = Actor {
-        browser: random(),
-        proof: random(),
-        ..Default::default()
-    };
-    let guest = router(&app, &a);
+    let guest = guest_with_proof(&app).await?;
     let admin = router(&app, &admin(&app).await?);
     let other = router(
         &app,
@@ -292,8 +374,6 @@ async fn guest_isolation_and_staging_quota() -> anyhow::Result<()> {
             ..Default::default()
         },
     );
-    sqlx::query("INSERT INTO nwu_proofs(digest,actor,scope,expires_at) VALUES($1,$2,'guest_upload',now()+interval '1 minute')")
-        .bind(digest(&a.proof)).bind(a.id()).execute(&app.db).await?;
     let before = get(&guest, "/api/upload/config/").await?["quota"]["used"]
         .as_i64()
         .context("quota")?;
@@ -486,5 +566,182 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
         412,
     )
     .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_guest_body_times_out_and_releases_quota() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let guest = guest_with_proof(&app).await?;
+    let before = get(&guest, "/api/upload/config/").await?["quota"]["used"].clone();
+    let body = form("/guest", "stalled.pdf", Uuid::new_v4(), "hello");
+    let size = body.len();
+    let end = body.find("hello").context("missing file content")? + 2;
+    let stream =
+        futures_util::stream::once(async move { Ok::<_, io::Error>(body[..end].to_owned()) });
+    let stream = futures_util::StreamExt::chain(stream, futures_util::stream::pending());
+    let req = request("/api/upload/request/")
+        .method(Method::POST)
+        .header("x-upload-bytes", "5")
+        .header("content-length", size)
+        .header(
+            "content-type",
+            "multipart/form-data; boundary=test-boundary",
+        )
+        .body(Body::from_stream(stream))?;
+    let limit = number("UPLOAD_IDLE_SECONDS", 60).clamp(5, 600) as u64;
+    tokio::time::timeout(Duration::from_secs(limit + 5), call(&guest, req, 408)).await??;
+    assert_eq!(
+        get(&guest, "/api/upload/config/").await?["quota"]["used"],
+        before
+    );
+    Ok(())
+}
+
+// Hold one body per receiver after admission. No writer, database connection
+// or thread should be tied up waiting for those clients to produce bytes.
+#[tokio::test]
+async fn slow_guests_do_not_spend_an_overflowing_clients_proof() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let capacity = number("UPLOAD_RECEIVERS", 8).clamp(1, 32) as usize;
+    let mut tasks = tokio::task::JoinSet::new();
+    let (arrival, mut arrivals) = tokio::sync::mpsc::channel(capacity);
+    let (release, paused) = tokio::sync::watch::channel(false);
+    for i in 0..=capacity {
+        let r = guest_with_proof(&app).await?;
+        let body = form(
+            "/guest",
+            &format!("concurrent-{i}.pdf"),
+            Uuid::new_v4(),
+            "hello",
+        );
+        let len = body.len();
+        let req = || {
+            request("/api/upload/request/")
+                .method(Method::POST)
+                .header("x-upload-bytes", "5")
+                .header("content-length", len)
+                .header(
+                    "content-type",
+                    "multipart/form-data; boundary=test-boundary",
+                )
+        };
+        if i < capacity {
+            let mut paused = paused.clone();
+            let arrival = arrival.clone();
+            let stream = futures_util::stream::once(async move {
+                let _ = arrival.send(()).await;
+                let _ = paused.changed().await;
+                Ok::<_, io::Error>(body)
+            });
+            let req = req().body(Body::from_stream(stream))?;
+            tasks.spawn(async move { call(&r, req, 201).await });
+        } else {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                for _ in 0..capacity {
+                    arrivals.recv().await.context("body never polled")?;
+                }
+                anyhow::Ok(())
+            })
+            .await??;
+            let retry = || req().body(Body::from(body.clone()));
+            call(&r, retry()?, 429).await?;
+            get(&r, "/api/upload/config/").await?;
+            release.send(true)?;
+            while let Some(result) = tasks.join_next().await {
+                result??;
+            }
+            // Same browser, proof, request ID and bytes.
+            call(&r, retry()?, 201).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guest_publication_rolls_back_then_allows_manual_retry() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let guest = guest_with_proof(&app).await?;
+    let reviewer = router(&app, &admin(&app).await?);
+    let quota = "/api/upload/config/";
+    let before = get(&guest, quota).await?["quota"]["used"]
+        .as_i64()
+        .context("quota")?;
+    let folder = format!("/retry-{}", random());
+    let dest = storage_root().join(&folder[1..]);
+    let body = form(&folder, "first.txt", Uuid::new_v4(), "guest").replace(
+        "--test-boundary--",
+        "--test-boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"second.txt\"\r\n\r\nguest\r\n--test-boundary--",
+    );
+    let req = request("/api/upload/request/")
+        .method(Method::POST)
+        .header("x-upload-bytes", "10")
+        .header("content-length", body.len())
+        .header(
+            "content-type",
+            "multipart/form-data; boundary=test-boundary",
+        )
+        .body(Body::from(body))?;
+    let row = call(&guest, req, 201).await?;
+    let id = i32::try_from(row["upload_request"]["id"].as_i64().context("upload id")?)?;
+    let (file, key): (i32, String) = sqlx::query_as(
+        "SELECT id,staging_key FROM common_resourceuploadfile WHERE upload_request_id=$1 AND relative_path='second.txt'",
+    ).bind(id).fetch_one(&app.db).await?;
+    let source = guest_root().join(key);
+    std::fs::write(&source, b"wrong")?;
+    let url = format!("/api/management/uploads/files/{file}/download/");
+    let response = reviewer
+        .clone()
+        .oneshot(request(&url).body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), 503);
+    let error = to_bytes(response.into_body(), 4096).await?;
+    assert!(!String::from_utf8_lossy(&error).contains("wrong"));
+
+    let review = format!("/api/management/uploads/{id}/");
+    let action = |verb: &str| json!({"action":verb,"target_path":folder,"expected_revision":1});
+    post(&reviewer, &review, action("approve"), 200).await?;
+    assert!(worker_step(&app).await?);
+    assert!(!dest.join("first.txt").exists());
+    // Confirm the first backoff, then advance to the final automatic attempt.
+    let advanced = sqlx::query(
+        "UPDATE common_resourcepublishjob SET attempts=4,available_at=now()
+         WHERE upload_request_id=$1 AND status='retry' AND attempts=1 AND available_at>now()",
+    )
+    .bind(id)
+    .execute(&app.db)
+    .await?;
+    assert_eq!(advanced.rows_affected(), 1);
+    assert!(worker_step(&app).await?);
+    let history = "/api/upload/request/";
+    let failed = &get(&guest, history).await?["upload_requests"][0];
+    assert_eq!(failed["status"], "publish_failed");
+    assert!(failed["files_deleted_at"].is_null());
+    assert!(!dest.join("first.txt").exists());
+    assert!(!dest.join("second.txt").exists());
+    assert_eq!(std::fs::read(&source)?, b"wrong");
+    assert_eq!(get(&guest, quota).await?["quota"]["used"], before + 10);
+
+    std::fs::write(&source, b"guest")?;
+    post(&reviewer, &review, action("retry"), 200).await?;
+    assert!(worker_step(&app).await?);
+    assert_eq!(
+        get(&guest, history).await?["upload_requests"][0]["status"],
+        "approved"
+    );
+    for file in ["first.txt", "second.txt"] {
+        assert_eq!(std::fs::read(dest.join(file))?, b"guest");
+    }
+    assert!(!source.exists());
+    assert_eq!(get(&guest, quota).await?["quota"]["used"], before);
     Ok(())
 }

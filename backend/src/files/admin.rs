@@ -405,6 +405,7 @@ pub async fn upload(
     m: Multipart,
 ) -> Result {
     auth::require_admin(&app, &a, MANAGE).await?;
+    let _receiver = intake::admit()?;
     let batch = upload::receive(m, "files", SINGLE, COUNT, None).await?;
     if batch.files.is_empty() {
         return Err(invalid("files"));

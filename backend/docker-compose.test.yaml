@@ -14,6 +14,7 @@ services:
     env_file: [.env.test]
     environment:
       NWU_INTEGRATION: "1"
+      UPLOAD_IDLE_SECONDS: "5"
       DB_HOST: db
       DB_PORT: 5432
       RESOURCE_STORAGE_ROOT: /tmp/resources

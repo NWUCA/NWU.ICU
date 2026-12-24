@@ -29,6 +29,7 @@ pub(super) async fn catalog(
     Input(data): Input,
 ) -> Result {
     auth::limit(&app, &a, "search").await?;
+    ApiError::require_fields(&data, &["keyword", "type"])?;
     let keyword = text(&data, "keyword", 200)?;
     let kind = text(&data, "type", 30)?;
     let page = paging(&data, "current_page", 1, i32::MAX)?;

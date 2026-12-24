@@ -105,6 +105,13 @@ async fn course_search_history_and_tombstones() -> Result<()> {
     let mut form = json!({"course":course,"semester":term,"rating":5,"anonymous":true,"difficulty":4,"grade":3,"homework":1,"reward":5,"content":format!("<p>📚音乐节{tag}</p>")});
     let review = me.post("assessment/review/", form.clone(), 200).await?["review_id"].clone();
     let details = format!("assessment/course/{course}/");
+    me.call(
+        "GET",
+        &format!("{details}?page=last&sort=time"),
+        Value::Null,
+        400,
+    )
+    .await?;
     let detail = me.get(&details).await?;
     assert_eq!(detail["rating_avg"], "5.0");
     assert_eq!(detail["request_user_review_id"], review);
@@ -338,6 +345,9 @@ async fn announcements_visibility_and_notification_hydration() -> Result<()> {
     let mut form =
         json!({"title":"公告","content":"第一版","priority":2,"submission_id":Uuid::new_v4()});
     peer.post(base, form.clone(), 404).await?;
+    staff
+        .call("PUT", &format!("{base}0/"), form.clone(), 404)
+        .await?;
     let result = staff.post(base, form.clone(), 201).await?;
     let id = &result["entry"]["id"];
     let edit = format!("{base}{id}/");
@@ -392,6 +402,12 @@ async fn messages_first_send_and_read_watermark() -> Result<()> {
     let me = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;
     let other = Client::new(&app, false).await?;
+    me.post(
+        "message/",
+        json!({"receiver":i64::MAX,"content":"超范围编号"}),
+        400,
+    )
+    .await?;
     let send = || {
         me.post(
             "message/",

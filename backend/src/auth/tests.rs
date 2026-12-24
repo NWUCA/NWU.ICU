@@ -95,6 +95,34 @@ fn username() -> String {
 }
 
 #[tokio::test]
+async fn incomplete_requests_identify_all_missing_fields() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = test_app().await?;
+    let mut browser = Browser::new(&app);
+    browser.call("user/csrf/", None, 200).await?;
+    for (path, expected) in [
+        ("user/login/", vec!["password"]),
+        ("user/active/", vec!["password"]),
+        ("search/", vec!["keyword", "type"]),
+    ] {
+        let (status, body) = browser
+            .send(path, Some(json!({"username":"synthetic"})))
+            .await?;
+        assert_eq!(status, 400);
+        let errors = body["errors"].as_array().context("expected field errors")?;
+        assert_eq!(errors.len(), expected.len());
+        for (error, key) in errors.iter().zip(expected) {
+            assert_eq!(error["field"], key);
+            assert_eq!(error["err_code"], "required");
+        }
+    }
+    assert!(!browser.cookies.contains_key("sessionid"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn account_lifecycle() -> Result<()> {
     if std::env::var_os("NWU_INTEGRATION").is_none() {
         return Ok(());
@@ -166,12 +194,17 @@ async fn account_lifecycle() -> Result<()> {
     concurrent
         .call("user/bind-college-email/verify/", bind.clone(), 401)
         .await?;
-    browser
-        .call("user/bind-college-email/verify/", bind.clone(), 200)
-        .await?;
-    browser
-        .call("user/bind-college-email/verify/", bind, 400)
-        .await?;
+    // Two tabs may submit the same verification link before either gets a response.
+    let mut other = browser.clone();
+    let path = "user/bind-college-email/verify/";
+    let (a, b) = tokio::join!(
+        browser.send(path, Some(bind.clone())),
+        other.send(path, Some(bind.clone()))
+    );
+    let mut statuses = [a?.0, b?.0];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 400]);
+    browser.call(path, bind, 400).await?;
     assert_eq!(
         browser.call("user/profile/", None, 200).await?["verified"],
         true

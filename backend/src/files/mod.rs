@@ -3,7 +3,9 @@ mod admin;
 mod browse;
 pub(crate) mod delivery;
 mod document;
+mod intake;
 mod media;
+mod notice;
 pub mod r2;
 pub(crate) mod store;
 mod upload;
@@ -91,7 +93,7 @@ pub fn routes() -> Router<App> {
         .route("/api/management/uploads/", get(upload::all))
         .route(
             "/api/management/uploads/{id}/",
-            get(upload::detail).post(review),
+            get(upload::detail).post(upload::review_http),
         )
         .route(
             "/api/management/uploads/files/{id}/download/",

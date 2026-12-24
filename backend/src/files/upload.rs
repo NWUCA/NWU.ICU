@@ -277,22 +277,13 @@ pub async fn receive(
     count: usize,
     reservation: Option<(TempDir, i64)>,
 ) -> Result<Batch> {
-    // Bound concurrent spool files across media, submissions and management.
-    // Holding the permit through persistence also bounds peak R2 connections.
-    static SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
-        tokio::sync::Semaphore::new(number("UPLOAD_CONCURRENCY", 3).clamp(1, 16) as usize)
-    });
-    let permit = SLOTS.try_acquire().map_err(|_| {
-        ApiError::new(429, "files", "throttled", "当前上传繁忙，请稍后重试").retry_after(5)
-    })?;
     let (guest, limit) = reservation.map_or((None, each * count as i64), |(d, n)| (Some(d), n));
     let mut b = Batch {
-        _permit: Some(permit),
         guest,
         ..Default::default()
     };
     let mut fields = 0;
-    while let Some(mut part) = m.next_field().await.map_err(|_| invalid("body"))? {
+    while let Some(mut part) = intake::read(m.next_field(), "body").await? {
         let key = part.name().ok_or_else(|| invalid("body"))?.to_owned();
         let Some(n) = part.file_name().map(str::to_owned) else {
             fields += 1;
@@ -300,7 +291,7 @@ pub async fn receive(
                 return Err(invalid("body"));
             }
             let mut buf = Vec::new();
-            while let Some(c) = part.chunk().await.map_err(|_| invalid("body"))? {
+            while let Some(c) = intake::read(part.chunk(), "body").await? {
                 if c.len() + buf.len() > 8192 || c.contains(&0) {
                     return Err(invalid("body"));
                 }
@@ -313,6 +304,13 @@ pub async fn receive(
             continue;
         };
         if key != field || b.files.len() >= count {
+            if b.guest.is_some() {
+                return Err(err(
+                    "quota",
+                    "guest_invalid_files",
+                    "每次最多上传 20 个文件。",
+                ));
+            }
             return Err(too_many());
         }
         if n.is_empty() || n.chars().count() > 512 || n.contains(['\0', '/', '\\']) {
@@ -339,7 +337,7 @@ pub async fn receive(
         let mut writer = tokio::io::BufWriter::with_capacity(512 << 10, File::from_std(fd));
         let mut hash = Sha256::new();
         let mut size = 0i64;
-        while let Some(c) = part.chunk().await.map_err(|_| invalid(field))? {
+        while let Some(c) = intake::read(part.chunk(), field).await? {
             size += c.len() as i64;
             b.total += c.len() as i64;
             if size > each {
@@ -378,6 +376,7 @@ pub async fn receive(
     if b.guest.is_some() && b.total != limit {
         return Err(mismatch());
     }
+    b._permit = Some(intake::writer().await?);
     Ok(b)
 }
 pub fn valid_upload(dir: &str, relative: &str) -> bool {
@@ -646,20 +645,35 @@ pub async fn all(
         json!({"page":page,"count":count,"max_page":pages,"results":rows}),
     ))
 }
+// Keep invalid identifiers and multipart headers on the JSON error path. The
+// default Axum rejections are plain text and run before the login checks.
+type UploadId = std::result::Result<Path<i32>, axum::extract::rejection::PathRejection>;
+type UploadForm =
+    std::result::Result<Multipart, <Multipart as axum::extract::FromRequest<App>>::Rejection>;
+
 pub async fn detail(
     State(app): State<App>,
     Extension(a): Extension<Actor>,
-    Path(id): Path<i32>,
+    path: UploadId,
 ) -> Result {
     auth::require_admin(&app, &a, REVIEW).await?;
+    let Path(id) = path.map_err(|_| missing())?;
     one(&app, None, id).await
 }
 pub async fn submit(
     State(app): State<App>,
     Extension(a): Extension<Actor>,
     h: HeaderMap,
-    m: Multipart,
+    form: UploadForm,
 ) -> Result {
+    let m = form.map_err(|_| {
+        if a.user == 0 {
+            err("quota", "guest_invalid_files", "请选择要上传的文件。")
+        } else {
+            invalid("body")
+        }
+    })?;
+    let _receiver = intake::admit()?;
     let reservation = reserve(&app, &a, &h).await?;
     let b = receive(m, "files", SINGLE, COUNT, reservation).await?;
     let response = save(&app, &a, None, b).await?;
@@ -668,11 +682,14 @@ pub async fn submit(
 pub async fn edit(
     State(app): State<App>,
     Extension(a): Extension<Actor>,
-    Path(id): Path<i32>,
+    path: UploadId,
     h: HeaderMap,
-    m: Multipart,
+    form: UploadForm,
 ) -> Result {
     a.login()?;
+    let Path(id) = path.map_err(|_| missing())?;
+    let m = form.map_err(|_| invalid("body"))?;
+    let _receiver = intake::admit()?;
     reserve(&app, &a, &h).await?;
     let b = receive(m, "files", SINGLE, COUNT, None).await?;
     save(&app, &a, Some(id), b).await
@@ -690,8 +707,9 @@ async fn stage(app: &App, b: &mut Batch) -> Result<()> {
     }
     for f in &mut b.files {
         if env("FILE_STORAGE_MODE", "local") != "local" {
-            f.stage = format!("pending/v1/{}", random());
-            track_stage(&app.db, &f.stage).await?;
+            let key = format!("pending/v1/{}", random());
+            track_stage(&app.db, &key).await?;
+            f.stage = key;
             r2::put(app, &f.stage, f.size, &f.path).await.map_err(|_| {
                 ApiError::new(
                     503,
@@ -701,8 +719,9 @@ async fn stage(app: &App, b: &mut Batch) -> Result<()> {
                 )
             })?;
         } else {
-            f.local = format!("resource_uploads/{}", random());
-            track_stage(&app.db, &f.local).await?;
+            let key = format!("resource_uploads/{}", random());
+            track_stage(&app.db, &key).await?;
+            f.local = key;
             let (src, p) = (f.path.to_path_buf(), format!("/{}", f.local));
             store::blocking(move || {
                 let dir = media_root();
@@ -1013,13 +1032,10 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
         if !keys.is_empty()
-            && sqlx::query(
-                "UPDATE pending_cleanup SET created_at=now()-interval '25 hours' WHERE key=ANY($1)",
+            && !matches!(
+                tokio::time::timeout(Duration::from_secs(2), worker::abandon(app, &keys)).await,
+                Ok(Ok(()))
             )
-            .bind(keys)
-            .execute(&app.db)
-            .await
-            .is_err()
         {
             tracing::warn!("staging cleanup deferred to orphan sweep");
         }
@@ -1031,6 +1047,14 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
 pub async fn lock_owner(c: &mut PgConnection, id: i32) -> Result<()> {
     sqlx::query("SELECT id FROM user_user WHERE id=(SELECT uploaded_by_id FROM common_resourceuploadrequest WHERE id=$1) FOR NO KEY UPDATE").bind(id).execute(c).await?;
     Ok(())
+}
+pub async fn review_http(
+    state: State<App>,
+    actor: Extension<Actor>,
+    path: UploadId,
+    input: Input,
+) -> Result {
+    review(state, actor, path.map_err(|_| missing())?, input).await
 }
 pub async fn review(
     State(app): State<App>,
@@ -1203,9 +1227,10 @@ impl Source {
 pub async fn download(
     State(app): State<App>,
     Extension(a): Extension<Actor>,
-    Path(id): Path<i32>,
+    path: UploadId,
 ) -> Result {
     auth::require_admin(&app, &a, REVIEW).await?;
+    let Path(id) = path.map_err(|_| missing())?;
     let mut c = app.db.acquire().await?;
     let item=sqlx::query_as::<_,Source>("SELECT id,file,coalesce(staging_key,'') AS staging_key,original_name,relative_path,content_hash,size,published_path FROM common_resourceuploadfile WHERE id=$1")
         .bind(id).fetch_one(&mut *c).await?;
@@ -1255,6 +1280,60 @@ pub async fn erase(app: &App, c: &mut PgConnection, key: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn failed_member_staging_reclaims_only_unreferenced_objects() -> anyhow::Result<()> {
+        if std::env::var_os("NWU_INTEGRATION").is_none() {
+            return Ok(());
+        }
+        let mut app = crate::testing::app().await?;
+        app.client = reqwest::Client::builder().no_proxy().build()?;
+        r2::mock(async {
+            let file = tempfile::NamedTempFile::new()?;
+            std::fs::write(file.path(), b"part")?;
+            let key = || format!("pending/v1/{}", random());
+            let first = key();
+            let failed = key();
+            let committed = key();
+            let live = key();
+            for k in [&first, &failed, &live] {
+                track_stage(&app.db, k).await?;
+            }
+            for k in [&first, &committed, &live] {
+                r2::put(&app, k, 4, file.path()).await?;
+            }
+            // A failed second PUT leaves no reusable object. Also simulate a
+            // lost commit response and a stale cleanup row on a live object.
+            assert!(r2::put(&app, &failed, 5, file.path()).await.is_err());
+            let id: i32 = sqlx::query_scalar(
+                "WITH r AS (INSERT INTO common_resourceuploadrequest(target_path,status,total_size,
+                created_at,updated_at,rejection_reason,publish_error,creates_new_folder,revision)
+                VALUES('/sample','pending',4,now(),now(),'','',false,1) RETURNING id)
+                INSERT INTO common_resourceuploadfile(upload_request_id,file,staging_key,original_name,
+                relative_path,size,content_hash,published_path)
+                SELECT id,'',$1,'x.txt','x.txt',4,$2,'' FROM r RETURNING upload_request_id",
+            )
+            .bind(&live)
+            .bind(digest("part"))
+            .fetch_one(&app.db)
+            .await?;
+            worker::abandon(&app, &[&first,&failed,&committed,&live]).await?;
+            assert!(r2::head(&app,&first).await?.is_none());
+            assert_eq!(r2::head(&app,&committed).await?,Some(4));
+            assert_eq!(r2::head(&app,&live).await?,Some(4));
+            let journal: Vec<String> = sqlx::query_scalar(
+                "SELECT key FROM pending_cleanup WHERE key IN ($1,$2,$3)",
+            ).bind(&first).bind(&failed).bind(&live).fetch_all(&app.db).await?;
+            assert_eq!(journal, [live.as_str()]);
+            sqlx::query("DELETE FROM common_resourceuploadfile WHERE upload_request_id=$1")
+                .bind(id).execute(&app.db).await?;
+            sqlx::query("DELETE FROM common_resourceuploadrequest WHERE id=$1")
+                .bind(id).execute(&app.db).await?;
+            worker::abandon(&app,&[&live]).await?;
+            assert!(r2::head(&app,&live).await?.is_none());
+            Ok(())
+        }).await?
+    }
+
     #[tokio::test]
     async fn old_submission_replay_and_new_digest_manifest() -> anyhow::Result<()> {
         let mut b = Batch::default();

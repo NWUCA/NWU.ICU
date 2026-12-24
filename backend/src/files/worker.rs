@@ -94,18 +94,14 @@ pub async fn enqueue(c: &mut PgConnection, id: i32, event: &str) -> Result<()> {
 
 const READY: &str = "((status IN ('pending','retry') AND available_at<=now()) OR
     (status='processing' AND (locked_at IS NULL OR locked_at<now()-interval '15 minutes')))";
-#[derive(sqlx::FromRow)]
-struct Notice {
-    id: i32,
-    event_key: String,
-    channel: String,
-    recipient_id: Option<i32>,
-    subject: String,
-    body: String,
-}
 async fn deliver(app: &App) -> Result<bool> {
-    let mut tx = app.db.begin().await?;
-    let Some((id,key))=sqlx::query_as::<_,(i32,String)>(&format!("SELECT id,aggregation_key FROM common_resourcenotificationoutbox WHERE {READY} ORDER BY available_at,id LIMIT 1"))
+    let mut conn = app.db.acquire().await?;
+    deliver_next(app, &mut conn).await
+}
+
+async fn deliver_next(app: &App, conn: &mut PgConnection) -> Result<bool> {
+    let mut tx = conn.begin().await?;
+    let Some((id,key,channel,recipient))=sqlx::query_as::<_,(i32,String,String,Option<i32>)>(&format!("SELECT id,aggregation_key,channel,recipient_id FROM common_resourcenotificationoutbox WHERE {READY} ORDER BY available_at,id LIMIT 1"))
         .fetch_optional(&mut *tx).await? else{return Ok(false)};
     let locked: bool =
         sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,3))")
@@ -119,18 +115,21 @@ async fn deliver(app: &App) -> Result<bool> {
     if !locked {
         return Ok(false);
     }
-    let rows=sqlx::query_as::<_,Notice>(&format!("SELECT id,event_key,channel,recipient_id,subject,body FROM common_resourcenotificationoutbox WHERE {READY}
-        AND (id=$1 OR ($2::text<>'' AND aggregation_key=$2)) ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED"))
-        .bind(id).bind(&key).fetch_all(&mut *tx).await?;
+    // An imported batch key alone must never authorize mixing recipients.
+    let rows=sqlx::query_as::<_,notice::Notice>(&format!("SELECT id,event_key,channel,recipient_id,subject,body,result_snapshot FROM common_resourcenotificationoutbox WHERE {READY}
+        AND channel=$3 AND recipient_id IS NOT DISTINCT FROM $4
+        AND (id=$1 OR ($2::text<>'' AND aggregation_key=$2 AND channel IN ('site_message','email')))
+        ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED"))
+        .bind(id).bind(&key).bind(channel).bind(recipient).fetch_all(&mut *tx).await?;
     let Some(first) = rows.first() else {
         return Ok(false);
     };
     let ids = rows.iter().map(|n| n.id).collect::<Vec<_>>();
-    let body = rows
-        .iter()
-        .map(|n| n.body.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let rendered = (!key.is_empty() && first.channel != "telegram").then(|| notice::batch(&rows));
+    let (subject, body, html) = match &rendered {
+        Some((subject, body, html)) => (subject.as_str(), body.as_str(), html.as_str()),
+        None => (first.subject.as_str(), first.body.as_str(), ""),
+    };
     let send = match first.channel.as_str() {
         "site_message" => {
             let mut keys = rows
@@ -139,7 +138,7 @@ async fn deliver(app: &App) -> Result<bool> {
                 .collect::<Vec<_>>();
             keys.sort_unstable();
             let dedupe = format!("resource-upload:result-batch:{}", digest(keys.join("\n")));
-            let payload = json!({"title":first.subject,"content":body,"datetime":Utc::now()});
+            let payload = json!({"title":subject,"content":body,"datetime":Utc::now()});
             let mut sp = tx.begin().await?;
             let sent=sqlx::query("INSERT INTO common_notification(kind,payload,dedupe_key,recipient_id,created_at,updated_at) VALUES('system',$1,$2,$3,now(),now()) ON CONFLICT(dedupe_key) DO NOTHING")
                 .bind(payload).bind(dedupe).bind(first.recipient_id).execute(&mut *sp).await;
@@ -162,10 +161,10 @@ async fn deliver(app: &App) -> Result<bool> {
             if address.is_empty() {
                 Err(unavailable())
             } else {
-                auth::send_mail(&address, &first.subject, &body, "").await
+                auth::send_mail(&address, subject, body, html).await
             }
         }
-        "telegram" => crate::send_telegram(app, &body).await,
+        "telegram" => crate::send_telegram(app, body).await,
         _ => Err(unavailable()),
     };
     let statement = if send.is_ok() {
@@ -361,14 +360,48 @@ pub async fn clean(app: &App, id: i32) -> Result<()> {
     tx.commit().await?;
     Ok(())
 }
+// Consume the journal entry only if the object is still unreferenced. The
+// journal deletion rolls back on interruption or storage failure.
+async fn discard(app: &App, key: &str) -> Result<()> {
+    let mut tx = app.db.begin().await?;
+    if sqlx::query(
+        "DELETE FROM pending_cleanup WHERE key=$1 AND created_at<now()-interval '24 hours'
+          AND NOT EXISTS(SELECT 1 FROM common_resourceuploadfile WHERE staging_key=$1 OR file=$1)",
+    )
+    .bind(key)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1
+    {
+        upload::erase(app, &mut tx, key).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn abandon(app: &App, keys: &[&str]) -> Result<()> {
+    // A successful submission removes its journal rows in the same transaction
+    // as the new file references. A lost commit response cannot recreate them.
+    let abandoned: Vec<String> = sqlx::query_scalar(
+        "UPDATE pending_cleanup SET created_at=now()-interval '25 hours'
+         WHERE key=ANY($1) RETURNING key",
+    )
+    .bind(keys)
+    .fetch_all(&app.db)
+    .await?;
+    for key in abandoned {
+        discard(app, &key).await?;
+    }
+    Ok(())
+}
+
 async fn orphans(app: &App) -> Result<()> {
     let keys:Vec<String>=sqlx::query_scalar("SELECT key FROM pending_cleanup WHERE created_at<now()-interval '24 hours' ORDER BY created_at LIMIT 100").fetch_all(&app.db).await?;
     for key in keys {
-        let mut tx = app.db.begin().await?;
-        if sqlx::query("DELETE FROM pending_cleanup WHERE key=$1 AND NOT EXISTS(SELECT 1 FROM common_resourceuploadfile WHERE staging_key=$1 OR file=$1)").bind(&key).execute(&mut *tx).await?.rows_affected()==1{
-            upload::erase(app,&mut tx,&key).await?;
+        if discard(app, &key).await.is_err() {
+            tracing::warn!("staged object cleanup will retry");
         }
-        tx.commit().await?;
     }
     if !guest_root().is_dir() {
         return Ok(());
@@ -436,4 +469,46 @@ pub async fn cleanup(app: &App) -> Result<()> {
         }
     }
     orphans(app).await
+}
+
+#[tokio::test]
+async fn result_delivery_keeps_events_scoped_and_retries_missing_recipient() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let mut tx = app.db.begin().await?;
+    sqlx::raw_sql(r#"
+        CREATE TEMP TABLE common_resourcenotificationoutbox (LIKE public.common_resourcenotificationoutbox INCLUDING DEFAULTS);
+        CREATE TEMP TABLE common_notification (LIKE public.common_notification INCLUDING IDENTITY INCLUDING INDEXES);
+        INSERT INTO common_resourcenotificationoutbox(id,event_key,channel,recipient_id,body,result_snapshot,subject,aggregation_key,status,attempts,available_at,last_error,created_at,updated_at)
+        SELECT id,k,ch,u,b,s::jsonb,'','same','pending',0,now(),'',now(),now() FROM (VALUES
+        (1,'notice:rejected:site_message','site_message',1,'历史理由','{}'),
+        (2,'notice:approved:site_message','site_message',1,'未分版','{"id":4,"revision":2,"result":"approved","target_path":"/new"}'),
+        (3,'other','site_message',2,'其他收件人','{}'),
+        (4,'email','email',1,'仅邮件','{}'),
+        (5,'missing','site_message',NULL,'无收件人','{}')) AS t(id,k,ch,u,b,s);
+    "#).execute(&mut *tx).await?;
+    assert!(deliver_next(&app, &mut tx).await?);
+    let msg: String = sqlx::query_scalar(
+        "SELECT payload->>'content' FROM common_notification WHERE recipient_id=1",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert!(
+        msg.contains("历史理由") && msg.contains("#4（第 2 版） 已审核通过并成功发布到 /new。")
+    );
+    assert!(!msg.contains("其他收件人") && !msg.contains("仅邮件"));
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM common_resourcenotificationoutbox WHERE status='pending'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(pending, 3);
+    sqlx::query("UPDATE common_resourcenotificationoutbox SET available_at=now()-interval '1 day' WHERE id=5").execute(&mut *tx).await?;
+    assert!(deliver_next(&app, &mut tx).await?);
+    let retried: bool = sqlx::query_scalar("SELECT status='retry' AND attempts=1 AND available_at>now() FROM common_resourcenotificationoutbox WHERE id=5").fetch_one(&mut *tx).await?;
+    assert!(retried);
+    tx.rollback().await?;
+    Ok(())
 }

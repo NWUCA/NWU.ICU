@@ -49,12 +49,14 @@ bash scripts/test.sh
 
 | 领域 | 对应测试与人工复查项 |
 | --- | --- |
-| 登录、找回、校邮、Passkey、管理后台 | [账号](../backend/src/auth/tests.rs)覆盖账号生命周期、空口令恢复、一次性证明、凭据注册和撤销。[控制台](../backend/src/console/tests.rs)覆盖角色、内容编辑、并发锁与审核。邮件送达与真实设备认证仍需在受控测试站检查。 |
+| 登录、找回、校邮、Passkey、管理后台 | [账号](../backend/src/auth/tests.rs)覆盖账号生命周期、空口令恢复、一次性证明、校邮链接并发消费、凭据注册和撤销。[控制台](../backend/src/console/tests.rs)覆盖角色、内容编辑、并发锁与审核。邮件送达与真实设备认证仍需在受控测试站检查。 |
 | 教师、课程、互动、私信 | [社区](../backend/src/community/integration.rs)覆盖检索、列表、软删除、并发重试、审核、公告可见性、未读状态与通知。[读音与高亮](../backend/src/community/phonetic.rs)覆盖词组与混输，前端另测字符区间。在线教务导入按[导入指南](../backend/deploy/course-import.md)验证。 |
-| 文件、票据和审核 | [投稿测试](../backend/src/files/integration.rs)覆盖匿名归属、配额、幂等、版本、篡改、审核、发布和引用。[浏览器验收](../frontend/scripts/browser-resume/README.md)验证真实传输、过期、续传和本地 ZIP。另在实际移动设备检查临时容量、取消与保存。 |
+| 文件、票据和审核 | [投稿测试](../backend/src/files/integration.rs)覆盖匿名归属、配额、慢速接收、超时、幂等、版本、篡改、审核、发布回滚和人工重试。[通知测试](../backend/src/files/notice.rs)覆盖历史版本、顺序、邮件转义及无快照回退。[浏览器验收](../frontend/scripts/browser-resume/README.md)验证真实传输、过期、续传和本地 ZIP。另在实际移动设备检查临时容量、取消与保存。 |
 | 远端文件和灾备 | [对象存储替身](../backend/src/files/r2/fixture.rs)及[镜像和恢复测试](../backend/src/storage/tests.rs)覆盖条件写、范围读取、暂存、损坏修复和私有数据范围。按[历史迁移](../backend/deploy/rust-migration.md)核对原值与授权。实际桶的权限、时钟、预签名、浏览器跨域和故障切换需用独立测试桶验证。 |
 
 旧框架的调试页、自动生成的管理页面和历史服务端 ZIP 收据不纳入客户端合约。管理入口由新的控制台处理。客户端批量选择仍读取配置，后端只处理各文件的授权和传输。
+
+单核 HTTPS 对照的请求组合、计时范围、投稿核验和内存采样见[单机基准](../backend/bench/README.md#单核-https-和慢速投稿)。
 
 ### 部署专项检查
 

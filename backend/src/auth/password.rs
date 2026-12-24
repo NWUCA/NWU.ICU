@@ -123,6 +123,7 @@ pub(super) async fn login(
     if !resend && actor.user != 0 {
         return Err(ApiError::new(400, "login", "have_login", "已经登录"));
     }
+    ApiError::require_fields(&data, &["username", "password"])?;
     let name = field(&data, "username");
     let password = field(&data, "password");
     if name.is_empty() || name.len() > 600 {

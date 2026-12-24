@@ -231,8 +231,7 @@ pub fn node_routes() -> anyhow::Result<Router> {
         secret: env("NODE_TOKEN", ""),
         host: format!("{account}.r2.cloudflarestorage.com"),
         bucket: env("R2_BUCKET", ""),
-        client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        client: crate::outbound_http()?
             .connect_timeout(Duration::from_secs(5))
             .read_timeout(Duration::from_secs(30))
             .build()?,
