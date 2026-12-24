@@ -68,6 +68,9 @@ importers:
       '@vueuse/core':
         specifier: ^10.11.1
         version: 10.11.1(vue@3.5.45(typescript@5.9.3))
+      client-zip:
+        specifier: 2.6.0
+        version: 2.6.0
       cropperjs:
         specifier: ^1.6.2
         version: 1.6.2
@@ -1173,6 +1176,9 @@ packages:
   chokidar@3.6.0:
     resolution: {integrity: sha512-7VT13fmjotKpGipCW9JEQAusEPE+Ei8nl6/g4FBAmIm0GOOLMua9NDDo/DWp0ZAxCr3cPq5ZpBqmPAQgDda2Pw==}
     engines: {node: '>= 8.10.0'}
+
+  client-zip@2.6.0:
+    resolution: {integrity: sha512-+JDh9eDN24rK1Bk/5zR8jQsiHV7NODTBXgJlvZIdAHGQzZdx9YS3zQegT8i/0Enf0gYIoHABIoaq4FCZzf+/+g==}
 
   color-convert@2.0.1:
     resolution: {integrity: sha512-RRECPsj7iu/xb5oKYcsFHSppFNnsj/52OVTRKb4zP5onXwVF3zVmmToNcOfGC+CRDpfK/U584fMg38ZHCaElKQ==}
@@ -3151,6 +3157,8 @@ snapshots:
       readdirp: 3.6.0
     optionalDependencies:
       fsevents: 2.3.3
+
+  client-zip@2.6.0: {}
 
   color-convert@2.0.1:
     dependencies:

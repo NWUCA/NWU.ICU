@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from botocore.exceptions import ClientError
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
 from django.core.files.base import ContentFile
 from django.core.management import call_command
@@ -21,7 +22,7 @@ from django.core.management.base import CommandError
 from django.http import Http404
 from django.test import TestCase, override_settings
 from PIL import Image
-from rest_framework.test import APIRequestFactory
+from rest_framework.test import APIRequestFactory, force_authenticate
 
 from common.file import blobs, delivery, resource_archives, storage
 from common.file.file_dedup import delete_storage_file_if_unreferenced
@@ -29,6 +30,7 @@ from common.file.models import UploadedFile
 from common.file.resource_browser import (
     ResourceFileAuthorizeView,
     ResourceFileView,
+    ResourceTransferView,
     browse_resource,
 )
 from common.file.resource_directories import read_resource_directory_cache
@@ -36,6 +38,7 @@ from common.file.resource_publish import publish_resource_upload
 from common.models import (
     R2DailyUsage,
     ResourceAccessRule,
+    ResourceDownloadEvent,
     StorageChange,
     StorageEntry,
     StoragePage,
@@ -131,6 +134,174 @@ class CatalogTests(TestCase):
     def get(self, **headers):
         req = APIRequestFactory().get('/', {'path': '/试题.pdf', 'line': 'us'}, **headers)
         return ResourceFileView.as_view()(req)
+
+    def transfer(self, path='/试题.pdf', actor='browser-one', user=None, **kwargs):
+        req = APIRequestFactory().post('/', {'path': path, **kwargs}, format='json')
+        req.nwu_browser_id = actor
+        if user:
+            force_authenticate(req, user=user)
+        return ResourceTransferView.as_view()(req)
+
+    def test_local_transfer_requires_the_authorized_version(self):
+        grant = self.transfer().data['contents']
+        self.assertIsNone(grant['resume'])
+        self.assertEqual(grant['size'], 8)
+        self.assertTrue(grant['url'].startswith('/api/resources/file/?'))
+        view = ResourceFileView.as_view()
+        self.assertEqual(view(APIRequestFactory().get(grant['url'])).status_code, 200)
+        (self.resources / '试题.pdf').write_bytes(b'changed')
+        self.assertEqual(view(APIRequestFactory().get(grant['url'])).status_code, 412)
+
+    @override_settings(
+        FILE_STORAGE_MODE='r2',
+        DOWNLOAD_NODES={'origin': ('origin.example.com', 'x' * 32)},
+        R2_BROWSER_DIRECT_ENABLED=False,
+    )
+    def test_disabled_direct_transfer_pins_same_origin_even_with_nodes(self):
+        self.promote()
+        view = ResourceFileView.as_view()
+        with patch.object(self.bucket, 'generate_presigned_url', side_effect=AssertionError):
+            self.assertEqual(self.transfer(resume='old-proof').status_code, 404)
+            grant = self.transfer().data['contents']
+            self.assertIsNone(grant['resume'])
+            self.assertEqual(grant['version'], hashlib.sha256(b'original').hexdigest())
+            self.assertTrue(grant['url'].startswith('/api/resources/file/?'))
+            self.assertEqual(ResourceDownloadEvent.objects.count(), 0)
+            with patch.object(delivery, 'choose_node', side_effect=AssertionError):
+                response = view(APIRequestFactory().get(grant['url']))
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(b''.join(response.streaming_content), b'original')
+                with override_settings(R2_BROWSER_DIRECT_ENABLED=True):
+                    partial = view(APIRequestFactory().get(grant['url'], HTTP_RANGE='bytes=2-5'))
+                self.assertEqual(partial.status_code, 206)
+                self.assertEqual(partial['Content-Range'], 'bytes 2-5/8')
+                self.assertEqual(b''.join(partial.streaming_content), b'igin')
+            self.assertEqual(ResourceDownloadEvent.objects.count(), 1)
+            rule = ResourceAccessRule.objects.create(path='/试题.pdf', mode='admin')
+            self.assertEqual(view(APIRequestFactory().get(grant['url'])).status_code, 404)
+            rule.delete()
+            StorageEntry.objects.filter(name='resources/试题.pdf').update(digest='a' * 64)
+            self.assertEqual(view(APIRequestFactory().get(grant['url'])).status_code, 412)
+
+    @override_settings(FILE_STORAGE_MODE='r2', R2_BROWSER_DIRECT_ENABLED=False)
+    def test_same_origin_transfer_still_requires_the_download_ticket(self):
+        self.promote()
+        config = deepcopy(settings.API_RATE_LIMITS)
+        config['resource_download'].update(enabled=True, anonymous='1/hour')
+        with override_settings(API_RATE_LIMITS=config):
+            url = self.transfer().data['contents']['url']
+            self.assertIn('access=', url)
+            request = APIRequestFactory().get(url)
+            request.nwu_browser_id = 'another-browser'
+            self.assertEqual(ResourceFileView.as_view()(request).status_code, 429)
+            request = APIRequestFactory().get(url)
+            request.nwu_browser_id = 'browser-one'
+            response = ResourceFileView.as_view()(request)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(b''.join(response.streaming_content), b'original')
+
+    @override_settings(FILE_STORAGE_MODE='r2', DOWNLOAD_NODES={})
+    def test_browser_gets_only_its_selected_object_without_origin_reads(self):
+        self.promote()
+        with patch.object(self.bucket, 'get_object', side_effect=AssertionError), patch.object(
+            self.bucket, 'head_object', side_effect=AssertionError
+        ):
+            for path in ('/readme.md', '/.hidden', '/空目录', '/missing', '/'):
+                self.assertEqual(self.transfer(path).status_code, 404)
+            self.assertEqual(self.transfer(resume='fake').status_code, 403)
+            response = self.transfer()
+            self.assertIn('no-store', response['Cache-Control'])
+            grant = response.data['contents']
+            self.assertEqual(grant['version'], hashlib.sha256(b'original').hexdigest())
+            self.assertEqual(grant['url'], 'https://objects.invalid/blobs/v1/' + grant['version'])
+            self.assertIsNone(grant['resume'])
+            self.assertEqual(ResourceDownloadEvent.objects.count(), 1)
+            ResourceAccessRule.objects.create(path='/试题.pdf', mode='admin')
+            self.assertEqual(self.transfer().status_code, 404)
+
+    @override_settings(FILE_STORAGE_MODE='r2', DOWNLOAD_NODES={'hk': ('hk.example.com', 'x' * 32)})
+    def test_browser_private_transfer_rechecks_active_user_on_redeem(self):
+        self.promote()
+        ResourceAccessRule.objects.create(path='/试题.pdf', mode='login')
+        self.assertIn(self.transfer().status_code, (401, 403))
+        user = get_user_model().objects.create_user(username='transfer-reader', is_active=True)
+        proof = self.transfer(user=user).data['contents']['resume']
+        grant = self.transfer(user=user, resume=proof).data['contents']
+        ticket = parse_qs(urlsplit(grant['url']).query)['t'][0]
+
+        def redeem():
+            return delivery.redeem(
+                APIRequestFactory().post(
+                    '/',
+                    ticket,
+                    content_type='text/plain',
+                    HTTP_X_TRANSFER_NODE='hk',
+                    HTTP_X_TRANSFER_METHOD='GET',
+                    HTTP_AUTHORIZATION='Bearer ' + 'x' * 32,
+                )
+            )
+
+        self.assertEqual(redeem().status_code, 200)
+        user.is_active = False
+        user.save(update_fields=['is_active'])
+        self.assertEqual(redeem().status_code, 403)
+
+    @override_settings(
+        FILE_STORAGE_MODE='r2',
+        DOWNLOAD_ACCELERATOR='us',
+        DOWNLOAD_NODES={key: (key + '.example.com', key * 32) for key in ['hk', 'us']},
+    )
+    def test_browser_switch_binds_actor_gate_version_and_node(self):
+        self.promote()
+        config = deepcopy(settings.API_RATE_LIMITS)
+        config['resource_download'].update(enabled=True, anonymous='1/hour')
+        with override_settings(API_RATE_LIMITS=config):
+            direct = self.transfer().data['contents']
+            proof = direct['resume']
+            self.assertIn('objects.invalid', direct['url'])
+            self.assertEqual(self.transfer(resume=proof, actor='other').status_code, 403)
+            self.assertEqual(self.transfer(resume=proof + 'bad').status_code, 403)
+            with patch(
+                'django.core.signing.time.time',
+                return_value=time.time() + settings.DOWNLOAD_RESUME_TTL + 5,
+            ):
+                self.assertEqual(self.transfer(resume=proof).status_code, 403)
+            with patch('common.file.resource_browser.check_download_gate', side_effect=AssertionError):
+                fallback = self.transfer(resume=proof).data['contents']
+            self.assertEqual(fallback['version'], direct['version'])
+            self.assertIsNone(fallback['resume'])
+            uri = urlsplit(fallback['url'])
+            self.assertEqual(uri.hostname, 'us.example.com')
+            ticket = parse_qs(uri.query)['t'][0]
+
+            def redeem(node='us'):
+                return delivery.redeem(
+                    APIRequestFactory().post(
+                        '/',
+                        ticket,
+                        content_type='text/plain',
+                        HTTP_X_TRANSFER_NODE=node,
+                        HTTP_X_TRANSFER_METHOD='GET',
+                        HTTP_X_TRANSFER_RANGE='1',
+                        HTTP_X_TRANSFER_BYTES='bytes=2-',
+                        HTTP_AUTHORIZATION='Bearer ' + node * 32,
+                    )
+                )
+
+            self.assertEqual(redeem('hk').status_code, 403)
+            with patch.object(delivery, 'limit_download', return_value=None) as limit:
+                grant = json.loads(redeem().content)
+                self.assertEqual(limit.call_args.args[1], 6)
+            self.assertEqual(grant['etag'], f'"{direct["version"]}"')
+            self.assertFalse(grant['track'])
+            self.assertEqual(ResourceDownloadEvent.objects.count(), 1)
+            rule = ResourceAccessRule.objects.create(path='/试题.pdf', mode='admin')
+            self.assertEqual(redeem().status_code, 403)
+            self.assertEqual(self.transfer(resume=proof).status_code, 404)
+            rule.delete()
+            StorageEntry.objects.filter(name='resources/试题.pdf').update(modified_ns=1)
+            self.assertEqual(redeem().status_code, 403)
+            self.assertEqual(self.transfer(resume=proof).status_code, 403)
 
     @override_settings(FILE_STORAGE_MODE='r2')
     def test_readme_and_trash_are_local_on_cold_browse_and_recheck_access(self):

@@ -1,21 +1,29 @@
-"""Short capabilities for public objects. Only a specific node can redeem one."""
+"""Issue short-lived object URLs and node-specific transfer capabilities."""
 
 import hashlib
 import ipaddress
 import logging
+import re
 from functools import lru_cache
 from pathlib import Path
+from uuid import uuid4
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core import signing
+from django.core.cache import cache
+from django.core.exceptions import PermissionDenied
 from django.http import HttpResponse, JsonResponse
 from django.utils.crypto import constant_time_compare
 from django.utils.http import content_disposition_header, http_date
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
+from utils.throttle import actor_identity
+from utils.throttle import digest as actor_digest
+
 from . import blobs, r2_usage, storage
-from .download_trace import TRACE_HEADER
+from .download_trace import TRACE_HEADER, download_trace
 from .r2_limits import client_address, client_key, limit_download, range_bounds
 from .resource_access import ResourceAccess
 from .resource_limits import download_gate_enabled
@@ -23,6 +31,84 @@ from .resource_paths import normalize_visible_path
 from .resource_statistics import confirm_download, pending_download
 
 SALT = 'resources.delivery.v2'
+RESUME_SALT = 'resources.browser-transfer.v1'
+DIRECT_TTL = 300
+NODE_TTL = 90
+
+
+def browser_transfer(request, path, entry, resume):
+    """The browser chooses when to switch. It cannot choose the object or the node."""
+    node = settings.DOWNLOAD_ACCELERATOR or next(iter(settings.DOWNLOAD_NODES), None)
+    gate = download_gate_enabled()
+    binding = [actor_digest(actor_identity(request)), path, entry.digest, entry.modified_ns, gate]
+    if not resume:
+        url = blobs.client().generate_presigned_url(
+            'get_object', Params=blobs.coordinates(entry.digest), ExpiresIn=DIRECT_TTL
+        )
+        return {
+            'url': url,
+            'expires_in': DIRECT_TTL,
+            'resume': signing.dumps(binding, salt=RESUME_SALT, compress=True) if node else None,
+        }
+
+    try:
+        original = signing.loads(resume, salt=RESUME_SALT, max_age=settings.DOWNLOAD_RESUME_TTL)
+    except signing.BadSignature as exc:
+        raise PermissionDenied from exc
+    if not node or original != binding:
+        raise PermissionDenied
+    # Keep the user ID at the origin. The node receives an opaque, short-lived ticket.
+    ticket = 'stream.' + uuid4().hex
+    trace = download_trace(request, kind='attachment', resource=path, version=entry.digest)
+    cache.set(
+        f'transfer:{node}:{ticket}',
+        (
+            path,
+            entry.digest,
+            entry.modified_ns,
+            trace,
+            client_key(request),
+            request.user.pk,
+            gate,
+        ),
+        timeout=NODE_TTL,
+    )
+    return {
+        'url': f'https://{settings.DOWNLOAD_NODES[node][0]}/fetch?t={ticket}',
+        'expires_in': NODE_TTL,
+        'resume': None,
+    }
+
+
+def node_claims(ticket, node, method, ranged):
+    if re.fullmatch(r'stream\.[a-f0-9]{32}', ticket):
+        item = cache.get(f'transfer:{node}:{ticket}')
+        if not item:
+            raise PermissionDenied
+        path, digest, version, trace, client, user_id, gate = item
+        user = get_user_model().objects.filter(pk=user_id, is_active=True).first() if user_id else None
+        if (
+            gate != download_gate_enabled()
+            or (user_id and not user)
+            or not ResourceAccess(user).allowed(path)
+        ):
+            raise PermissionDenied
+        return (path, digest, version, False, trace, False, client), False
+
+    # Legacy preview and native download tickets are only valid for public files.
+    if download_gate_enabled():
+        raise PermissionDenied
+    resumed = False
+    try:
+        claims = signing.loads(ticket, salt=SALT + '.' + node, max_age=300)
+    except signing.SignatureExpired:
+        claims = signing.loads(ticket, salt=SALT + '.' + node, max_age=settings.DOWNLOAD_RESUME_TTL)
+        resumed = not claims[3] and method == 'GET'
+        if resumed and not ranged:
+            raise PermissionDenied
+    if ResourceAccess().mode(normalize_visible_path(claims[0])) != 'public':
+        raise PermissionDenied
+    return claims, resumed
 
 
 @lru_cache(maxsize=2)
@@ -110,7 +196,7 @@ def redeem(request):
     from .resource_browser import INLINE_TYPES
 
     node = request.headers.get('X-Transfer-Node')
-    if not storage.primary() or node not in settings.DOWNLOAD_NODES or download_gate_enabled():
+    if not storage.primary() or node not in settings.DOWNLOAD_NODES:
         return HttpResponse(status=403)
     expected = settings.DOWNLOAD_NODES[node][1]
     if not constant_time_compare(request.headers.get('Authorization', ''), 'Bearer ' + expected):
@@ -120,23 +206,14 @@ def redeem(request):
         return HttpResponse(status=403)
     try:
         ticket = request.body.decode('ascii')
-        resumed = False
-        try:
-            claims = signing.loads(ticket, salt=SALT + '.' + node, max_age=300)
-        except signing.SignatureExpired:
-            # Only existing previews and resume requests have a longer window.
-            # Each new request still validates the live ACL and exact version.
-            claims = signing.loads(ticket, salt=SALT + '.' + node, max_age=settings.DOWNLOAD_RESUME_TTL)
-            resumed = not claims[3] and method == 'GET'
-            if resumed and request.headers.get('X-Transfer-Range') != '1':
-                return HttpResponse(status=403)
+        claims, resumed = node_claims(
+            ticket, node, method, request.headers.get('X-Transfer-Range') == '1'
+        )
         path, digest, version, inline, trace, track, client = claims
-        if ResourceAccess().mode(normalize_visible_path(path)) != 'public':
-            return HttpResponse(status=403)
         entry = storage.get_entry('resources' + path)
         if entry.directory or entry.digest != digest or entry.modified_ns != version:
             return HttpResponse(status=403)
-    except (signing.BadSignature, ValueError, FileNotFoundError):
+    except (signing.BadSignature, ValueError, FileNotFoundError, PermissionDenied):
         return HttpResponse(status=403)
 
     if request.headers.get('X-Transfer-Event') == 'started':

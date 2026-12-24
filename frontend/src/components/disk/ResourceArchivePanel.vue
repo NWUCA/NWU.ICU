@@ -12,7 +12,7 @@
       <button type="button" :disabled="!control.state.selected.length || control.state.busy" class="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50" @click="control.submit()">
         <LoaderCircle v-if="control.state.busy" class="h-4 w-4 animate-spin" aria-hidden="true" />
         <Archive v-else class="h-4 w-4" aria-hidden="true" />
-        {{ control.state.busy ? '正在提交…' : '打包下载' }}
+        {{ control.state.busy ? '正在处理…' : '打包下载' }}
       </button>
     </div>
   </div>
@@ -21,45 +21,35 @@
       <section ref="panel" role="dialog" aria-modal="true" :aria-labelledby="titleId" :aria-describedby="descriptionId" tabindex="-1" class="flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col rounded-xl border border-zinc-200 bg-white text-zinc-950 shadow-[0_20px_60px_-12px_rgba(0,0,0,0.25)] outline-none" @keydown.tab="trapFocus">
         <header class="flex shrink-0 items-start justify-between gap-4 px-5 pt-5 sm:px-6 sm:pt-6">
           <div>
-            <h2 :id="titleId" class="text-lg font-semibold tracking-tight">打包下载</h2>
-            <p :id="descriptionId" class="mt-1.5 text-sm leading-6 text-zinc-500">将所选文件整理为 ZIP 资料包。</p>
+            <h2 :id="titleId" class="text-lg font-semibold tracking-tight">{{ state.zip ? '打包下载' : '下载文件' }}</h2>
+            <p :id="descriptionId" class="mt-1.5 text-sm leading-6 text-zinc-500">{{ state.busy ? '请保持页面打开，关闭窗口将取消任务。' : state.filename }}</p>
           </div>
-          <button type="button" aria-label="关闭打包窗口" class="-mr-1 -mt-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="control.state.panel = false"><X class="h-4 w-4" aria-hidden="true" /></button>
+          <button type="button" :aria-label="state.zip ? '关闭打包窗口' : '关闭下载窗口'" class="-mr-1 -mt-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="control.state.panel = false"><X class="h-4 w-4" aria-hidden="true" /></button>
         </header>
         <div class="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-5 sm:px-6">
           <div v-if="control.state.error" role="alert" class="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm leading-6 text-red-700">
             <CircleAlert class="mt-1 h-4 w-4 shrink-0" aria-hidden="true" /><p>{{ control.state.error }}</p>
           </div>
-          <div v-if="control.state.message" role="status" class="flex items-start gap-2 rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-sm leading-6 text-zinc-600">
-            <CircleCheck class="mt-1 h-4 w-4 shrink-0" aria-hidden="true" /><p>{{ control.state.message }}</p>
-          </div>
-          <div v-if="!control.state.tasks.length" role="status" class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-zinc-200 px-4 py-8 text-center text-sm text-zinc-500">
-            <LoaderCircle v-if="control.state.busy || control.state.loading" class="h-5 w-5 animate-spin text-zinc-400" aria-hidden="true" />
-            <span v-else class="inline-flex h-10 w-10 items-center justify-center rounded-lg bg-zinc-100"><Archive class="h-5 w-5" aria-hidden="true" /></span>
-            <p>{{ control.state.busy ? '正在提交打包任务…' : control.state.loading ? '正在查询…' : '暂无资料包，选择文件后即可打包。' }}</p>
-          </div>
-          <article v-for="task in control.state.tasks" :key="task.id" class="rounded-xl border border-zinc-200 p-4">
-            <div class="flex items-start gap-3">
-              <span class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-zinc-100 text-zinc-600"><FileArchive class="h-5 w-5" aria-hidden="true" /></span>
-              <div class="min-w-0 flex-1">
-                <p class="break-all text-sm font-medium leading-6">{{ task.filename }}</p>
-                <p class="mt-0.5 text-xs leading-5 text-zinc-500">{{ task.file_count }} 个文件 · {{ formatResourceSize(task.status === 'ready' ? task.zip_bytes : task.source_bytes) }}</p>
+          <div v-if="state.busy && file" class="space-y-2 text-sm">
+            <p class="break-all font-medium">{{ file.name }}</p>
+            <div class="flex flex-wrap justify-between gap-1 text-xs text-zinc-600">
+              <span>{{ state.zip ? '第 ' + (state.progress.index + 1) + ' / ' + state.files.length + ' 个文件' : '下载进度' }}</span>
+              <span class="tabular-nums">{{ formatResourceSize(state.progress.received) }} / {{ formatResourceSize(file.size) }}</span>
+            </div>
+            <progress class="archive-progress block h-2 w-full overflow-hidden rounded-full" :value="state.progress.received" :max="Math.max(file.size, 1)" aria-label="当前文件下载进度" />
+            <template v-if="state.zip">
+              <div class="flex flex-wrap justify-between gap-1 pt-2 text-xs text-zinc-600">
+                <span>总进度</span>
+                <span class="tabular-nums">{{ formatResourceSize(state.progress.totalReceived) }} / {{ formatResourceSize(control.totalBytes) }}</span>
               </div>
-            </div>
-            <div role="status" class="mt-4 flex items-start gap-2 text-sm leading-6" :class="task.status === 'failed' ? 'text-red-700' : 'text-zinc-600'">
-              <CircleAlert v-if="task.status === 'failed'" class="mt-1 h-4 w-4 shrink-0" aria-hidden="true" />
-              <CircleCheck v-else-if="task.status === 'ready'" class="mt-1 h-4 w-4 shrink-0 text-zinc-950" aria-hidden="true" />
-              <LoaderCircle v-else-if="activeArchive(task)" class="mt-1 h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
-              <p>{{ archiveLabel(task) }}</p>
-            </div>
-            <progress v-if="task.status === 'running'" class="archive-progress mt-3 block h-2 w-full overflow-hidden rounded-full" :value="task.processed_bytes" :max="Math.max(task.source_bytes, 1)" aria-label="资料包处理进度" />
-            <div class="mt-4 flex flex-wrap gap-2">
-              <button v-if="task.status === 'ready'" type="button" :disabled="control.state.busy" class="inline-flex h-9 items-center justify-center gap-2 rounded-md bg-zinc-950 px-3 text-sm font-medium text-white transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50" @click="control.download(task)"><Download class="h-4 w-4" aria-hidden="true" />下载 ZIP</button>
-              <button v-else-if="task.status === 'queued' || task.status === 'running'" type="button" :disabled="control.state.busy" class="inline-flex h-9 items-center justify-center rounded-md border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-950 transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50" @click="control.cancel(task)">{{ task.status === 'queued' ? '取消排队' : '取消打包' }}</button>
-              <button v-else-if="!activeArchive(task)" type="button" :disabled="control.state.busy" class="inline-flex h-9 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-950 transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50" @click="control.submit(task.paths)"><RotateCcw class="h-4 w-4" aria-hidden="true" />重新打包</button>
-            </div>
-          </article>
-          <details open class="rounded-lg bg-zinc-50 p-3 text-xs leading-6 text-zinc-500">
+              <progress class="archive-progress block h-2 w-full overflow-hidden rounded-full" :value="state.progress.totalReceived" :max="Math.max(control.totalBytes, 1)" aria-label="资料包处理进度" />
+            </template>
+          </div>
+          <p v-else-if="state.ready || state.saved" role="status" class="flex items-center gap-2 text-sm">
+            <CircleCheck class="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+            {{ state.saved ? '已发起保存，请查看浏览器下载记录。' : state.zip ? '打包完成，请保存 ZIP。' : '下载完成，请保存文件。' }}
+          </p>
+          <details v-if="state.zip && state.ready" open class="rounded-lg bg-zinc-50 p-3 text-xs leading-6 text-zinc-500">
             <summary class="cursor-pointer font-medium text-zinc-700 focus-visible:rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">下载后如何打开？</summary>
             <div class="mt-2 space-y-1">
               <p>iPhone：在“文件”中找到 ZIP，点击解压。</p>
@@ -69,7 +59,9 @@
           </details>
         </div>
         <footer class="flex shrink-0 justify-end px-5 pb-5 sm:px-6 sm:pb-6">
-          <button type="button" class="inline-flex h-10 w-full items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-950 transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 sm:w-auto" :disabled="control.state.loading || control.state.busy || !control.state.tasks.length" @click="control.refresh()"><RefreshCw class="h-4 w-4" :class="{ 'animate-spin': control.state.loading }" aria-hidden="true" />{{ control.state.loading ? '刷新中…' : '刷新进度' }}</button>
+          <button v-if="state.busy" type="button" class="action" @click="state.panel = false">{{ state.zip ? '取消打包' : '取消下载' }}</button>
+          <button v-else-if="state.error" type="button" class="action" @click="control.retry()"><RotateCcw class="h-4 w-4" aria-hidden="true" />重试</button>
+          <button v-else-if="state.ready" type="button" class="action primary" @click="control.save()"><Download class="h-4 w-4" aria-hidden="true" />{{ state.saved ? '再次保存' : state.zip ? '保存 ZIP' : '保存文件' }}</button>
         </footer>
       </section>
     </div>
@@ -77,12 +69,14 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
-import { Archive, CircleAlert, CircleCheck, Download, FileArchive, Files, LoaderCircle, RefreshCw, RotateCcw, X } from 'lucide-vue-next'
-import { activeArchive, archiveLabel, type ArchiveController } from '@/lib/useResourceArchives'
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { Archive, CircleAlert, CircleCheck, Download, Files, LoaderCircle, RotateCcw, X } from 'lucide-vue-next'
+import type { ArchiveController } from '@/lib/useResourceArchives'
 import { formatResourceSize } from '@/lib/resourceBrowser'
 
 const props = defineProps<{ control: ArchiveController }>()
+const state = computed(() => props.control.state)
+const file = computed(() => state.value.files[state.value.progress.index])
 const panel = ref<HTMLElement>()
 const id = useId()
 const titleId = `archive-panel-title-${id}`
@@ -121,6 +115,23 @@ onBeforeUnmount(restorePage)
 </script>
 
 <style scoped>
+.action {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: .5rem;
+  min-height: 2.5rem;
+  border: 1px solid #e4e4e7;
+  border-radius: .375rem;
+  padding: 0 1rem;
+  font-size: .875rem;
+  font-weight: 500;
+}
+.action:hover { background: #f4f4f5; }
+.primary { color: #fff; background: #09090b; border-color: transparent; }
+.primary:hover { background: #27272a; }
+@media (width < 40rem) { .action { width: 100%; } }
+
 .archive-progress {
   appearance: none;
   background: #f4f4f5;

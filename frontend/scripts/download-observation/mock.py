@@ -11,6 +11,15 @@ gate = Event()
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/api/resources/file/transfer/":
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "private, no-store")
+        self.end_headers()
+        self.wfile.write(b'{"url":"https://example.invalid/private-ticket"}')
+
     def do_GET(self):
         uri = urlsplit(self.path)
         if uri.path == "/api/resources/legacy-redirect/":

@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref, type App } from 'vue'
 import ResourceArchivePanel from './ResourceArchivePanel.vue'
 import { useResourceArchives, type ArchiveController } from '@/lib/useResourceArchives'
-import type { ArchiveTask } from '@/types/api/resourceArchives'
 
 vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ warning: vi.fn() }) }))
 
@@ -12,12 +11,6 @@ let trigger: HTMLButtonElement
 let control: ArchiveController
 let originalOverflow: string
 const flush = async () => { await nextTick(); await nextTick() }
-const readyTask: ArchiveTask = {
-  id: 'task', status: 'ready', file_count: 2, paths: ['/a', '/b'], source_bytes: 20,
-  zip_bytes: 10, processed_bytes: 20, processed_files: 2, ahead: 0,
-  expires_at: null, created_at: '', filename: '资料.zip', message: '',
-}
-
 beforeEach(() => {
   originalOverflow = document.body.style.overflow
   host = document.createElement('div')
@@ -38,7 +31,7 @@ function mount(open = true) {
     setup() {
       control = useResourceArchives(ref([]), ref('/'))
       control.state.panel = open
-      control.state.tasks = [readyTask]
+      control.state.ready = true
       return () => h(ResourceArchivePanel, { control })
     },
   })

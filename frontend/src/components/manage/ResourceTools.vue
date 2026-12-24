@@ -51,7 +51,7 @@
           </template>
         </template>
         <template v-if="tab === 'statistics'">
-          <div class="flex flex-wrap items-center justify-between gap-3"><p class="text-sm text-zinc-500">下载统计从功能启用后开始积累。</p><div class="flex items-center gap-3"><label for="resource-statistics-days" class="shrink-0 text-sm font-medium">时间范围</label><ShadcnSelect id="resource-statistics-days" :value="days" :options="dayOptions" :disabled="busy" class="w-36" @update:value="updateDays" /></div></div>
+          <div class="flex flex-wrap items-center justify-between gap-3"><p class="text-sm text-zinc-500">按下载请求去重统计，包含 R2 直链签发。实际保存次数无法确认。</p><div class="flex items-center gap-3"><label for="resource-statistics-days" class="shrink-0 text-sm font-medium">时间范围</label><ShadcnSelect id="resource-statistics-days" :value="days" :options="dayOptions" :disabled="busy" class="w-36" @update:value="updateDays" /></div></div>
           <form class="grid gap-4 rounded-lg border border-zinc-200 bg-zinc-50/50 p-4 sm:grid-cols-2" @submit.prevent="applyStatisticsFilters">
             <label class="text-sm font-medium">IP 地址<input v-model="statsIp" placeholder="IPv4 或 IPv6，精确匹配" :class="inputClass" class="mt-2 block h-10 w-full font-normal" /></label>
             <label class="text-sm font-medium">用户 ID<input v-model="statsUser" type="number" min="1" step="1" placeholder="仅此登录用户" :class="inputClass" class="mt-2 block h-10 w-full font-normal" /></label>

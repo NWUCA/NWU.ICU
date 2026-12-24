@@ -36,8 +36,8 @@
         <h2 class="mt-5 break-all text-xl font-semibold text-zinc-900">{{ contents.name }}</h2>
         <p class="mt-3 text-sm text-zinc-500">{{ formatResourceSize(contents.size) }} · {{ formatDate(contents.modified_at) }}</p>
         <div class="mt-7 flex flex-wrap justify-center gap-3">
-          <button type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="openResource(contents.path, false)"><Download class="h-4 w-4" aria-hidden="true" />下载文件</button>
-          <button v-if="canPreview" type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="openResource(contents.path, true)"><ExternalLink class="h-4 w-4" aria-hidden="true" />打开预览</button>
+          <button type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="archives.submit(contents)"><Download class="h-4 w-4" aria-hidden="true" />下载文件</button>
+          <button v-if="canPreview" type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="openPreview(contents.path)"><ExternalLink class="h-4 w-4" aria-hidden="true" />打开预览</button>
           <button type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="copyLink"><Link class="h-4 w-4" aria-hidden="true" />复制链接</button>
         </div>
         <p v-if="previewError" role="status" class="mx-auto mt-5 max-w-lg rounded-md border border-amber-200 bg-amber-50/50 px-4 py-3 text-sm text-amber-700">{{ previewError }}</p>
@@ -98,7 +98,7 @@
               <time :datetime="entry.modified_at || undefined" class="text-xs text-zinc-500">{{ formatDate(entry.modified_at) }}</time>
               <span class="text-right text-xs tabular-nums text-zinc-500">{{ formatResourceSize(entry.size) }}</span>
             </div>
-            <button v-if="entry.type === 'file'" type="button" :aria-label="`下载 ${entry.name}`" class="resource-entry-action inline-flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="openResource(entry.path, false)"><Download class="h-4 w-4" aria-hidden="true" /></button>
+            <button v-if="entry.type === 'file'" type="button" :aria-label="`下载 ${entry.name}`" class="resource-entry-action inline-flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="archives.submit(entry)"><Download class="h-4 w-4" aria-hidden="true" /></button>
             <ChevronRight v-else class="resource-entry-action h-4 w-4 justify-self-center text-zinc-400" aria-hidden="true" />
           </li>
         </ul>
@@ -388,13 +388,13 @@ async function authorizeReadmeImages(root: HTMLElement, signal: AbortSignal) {
   }
 }
 
-async function openResource(path: string, inline: boolean) {
-  const previewWindow = inline ? window.open('', '_blank') : null
+async function openPreview(path: string) {
+  const previewWindow = window.open('', '_blank')
   if (previewWindow) previewWindow.opener = null
   try {
     const url = contents.value?.download_gate_enabled
-      ? await authorizedResourceUrl(path, inline)
-      : newResourceTransferUrl(path, inline)
+      ? await authorizedResourceUrl(path, true)
+      : newResourceTransferUrl(path, true)
     if (previewWindow) previewWindow.location.href = url
     else window.location.assign(url)
   } catch (cause) {

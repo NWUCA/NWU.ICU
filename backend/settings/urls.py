@@ -32,6 +32,7 @@ from common.file.resource_browser import (
     ResourceFileAuthorizeView,
     ResourceFileView,
     ResourceSearchView,
+    ResourceTransferView,
 )
 from common.file.resource_legacy import (
     LegacyResourceFileView,
@@ -240,6 +241,7 @@ api_patterns = [
     path(
         'resources/file/authorize/', ResourceFileAuthorizeView.as_view(), name='resource-file-authorize'
     ),
+    path('resources/file/transfer/', ResourceTransferView.as_view(), name='resource-file-transfer'),
     path('upload/directories/', ResourceDirectoryView.as_view(), name='resource-upload-directories'),
     path('upload/config/', ResourceUploadConfigView.as_view(), name='resource-upload-config'),
     path('download/<uuid:file_uuid>/', FileDownloadView.as_view(), name='file-download'),

@@ -179,6 +179,7 @@ if min(GUEST_UPLOAD_MAX_BYTES, GUEST_UPLOAD_MIN_FREE_BYTES) < 0:
 R2_ACCESS_KEY_ID = env('R2_ACCESS_KEY_ID', default='')
 R2_SECRET_ACCESS_KEY = env('R2_SECRET_ACCESS_KEY', default='')
 R2_TRIAL_PATH = env('R2_TRIAL_PATH', default='').strip()
+R2_BROWSER_DIRECT_ENABLED = env.bool('R2_BROWSER_DIRECT_ENABLED', default=True)
 R2_DOWNLOADS_PER_MINUTE = env.int('R2_DOWNLOADS_PER_MINUTE', default=240)
 R2_SMALL_RANGES_PER_MINUTE = env.int('R2_SMALL_RANGES_PER_MINUTE', default=60)
 R2_SMALL_RANGE_BYTES = env.int('R2_SMALL_RANGE_BYTES', default=16384)
@@ -210,6 +211,9 @@ for _node in ('hk', 'us', 'origin'):
         ):
             raise ImproperlyConfigured('Invalid transfer hostname or non-unique transfer credential')
         DOWNLOAD_NODES[_node] = (_host, _secret)
+DOWNLOAD_ACCELERATOR = env('DOWNLOAD_ACCELERATOR', default='')
+if DOWNLOAD_ACCELERATOR and DOWNLOAD_ACCELERATOR not in DOWNLOAD_NODES:
+    raise ImproperlyConfigured('DOWNLOAD_ACCELERATOR requires a configured download node')
 DOWNLOAD_CN_NETWORKS = env('DOWNLOAD_CN_NETWORKS', default='')
 DOWNLOAD_US_MIN_BYTES = env.int('DOWNLOAD_US_MIN_BYTES', default=10 * 1024**2)
 DOWNLOAD_TRUSTED_PROXIES = env.list('DOWNLOAD_TRUSTED_PROXIES', default=[])

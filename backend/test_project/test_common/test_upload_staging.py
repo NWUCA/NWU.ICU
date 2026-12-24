@@ -1,12 +1,15 @@
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 from django.conf import settings
+from django.contrib.auth.models import Permission
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.test import override_settings
@@ -26,6 +29,8 @@ from common.file.resource_workflow import (
     reject_resource_upload,
 )
 from common.models import ResourceAccessRule, StorageEntry, StorageState
+from management_panel.models import AdminPasskeyCredential
+from management_panel.security import elevate_admin_session
 from test_project.common import create_user
 
 
@@ -45,6 +50,11 @@ class PrivateBuckets:
     def get_object(self, Bucket, Key):
         data = self.objects[Bucket, Key]
         return {'Body': BytesIO(data), 'ContentLength': len(data)}
+
+    def generate_presigned_url(self, method, Params, ExpiresIn):
+        assert Params['Bucket'] == settings.R2_BUCKET
+        assert (Params['Bucket'], Params['Key']) in self.objects
+        return 'https://objects.invalid/' + Params['Key']
 
     def delete_object(self, Bucket, Key):
         assert Bucket == settings.R2_UPLOAD_BUCKET
@@ -151,6 +161,64 @@ class UploadStagingTests(APITestCase):
         self.assertEqual(
             list(ResourceNotificationOutbox.objects.values_list('channel', flat=True)), ['telegram']
         )
+
+    def test_guest_submission_through_review_to_download(self):
+        self.check_review_and_download(guest=True)
+
+    def test_member_submission_through_review_to_download(self):
+        self.client.force_login(self.user)
+        self.check_review_and_download(guest=False)
+
+    def check_review_and_download(self, *, guest):
+        content = b'guest' if guest else b'member'
+        result = self.submit(content, guest=guest)
+        self.assertEqual(result.status_code, 201, result.data)
+        upload = ResourceUploadRequest.objects.get()
+        review_file = reverse('api:resource-upload-file-download', args=[upload.files.get().pk])
+        visitor = APIClient()
+        transfer = reverse('api:resource-file-transfer')
+        selection = {'path': '/final/notes.pdf'}
+        self.assertNotEqual(visitor.get(review_file).status_code, 200)
+        self.assertEqual(visitor.post(transfer, selection, format='json').status_code, 404)
+
+        self.reviewer.user_permissions.add(Permission.objects.get(codename='review_resource_uploads'))
+        credential = AdminPasskeyCredential.objects.create(
+            user=self.reviewer, credential_id=b'test', name='Test key', public_key=b'public-key'
+        )
+        reviewer = APIClient()
+        reviewer.force_login(self.reviewer)
+        session = reviewer.session
+        elevate_admin_session(SimpleNamespace(user=self.reviewer, session=session), credential)
+        session.save()
+        reviewer.cookies[settings.SESSION_COOKIE_NAME] = session.session_key
+        original = reviewer.get(review_file)
+        self.assertEqual(original.status_code, 200)
+        self.assertEqual(b''.join(original.streaming_content), content)
+        approved = reviewer.post(
+            reverse('api:management-upload-detail', args=[upload.pk]),
+            {'action': 'approve', 'expected_revision': upload.revision, 'target_path': '/final'},
+            format='json',
+        )
+        self.assertEqual(approved.status_code, 200, approved.data)
+        self.assertEqual(visitor.post(transfer, selection, format='json').status_code, 404)
+        self.assertTrue(process_one_publish_job())
+        upload.refresh_from_db()
+        self.assertEqual(upload.status, 'approved', upload.publish_jobs.get().last_error)
+        self.assertFalse(upload.files.get().has_source)
+        self.assertEqual(guest_uploads.quota()['used'], 0)
+        digest = hashlib.sha256(content).hexdigest()
+        key = blobs.object_key(digest)
+        self.assertEqual(self.buckets.objects, {('catalog', key): content})
+        with override_settings(R2_BROWSER_DIRECT_ENABLED=True):
+            direct = visitor.post(transfer, selection, format='json').data['contents']
+            self.assertEqual(direct['url'], 'https://objects.invalid/' + key)
+            self.assertEqual(direct['version'], digest)
+        with override_settings(R2_BROWSER_DIRECT_ENABLED=False):
+            grant = visitor.post(transfer, selection, format='json').data['contents']
+            self.assertEqual(grant['version'], digest)
+            saved = visitor.get(grant['url'])
+            self.assertEqual(saved.status_code, 200)
+            self.assertEqual(b''.join(saved.streaming_content), content)
 
     def test_isolated_history_idempotency_no_guest_edits(self):
         key = str(uuid4())

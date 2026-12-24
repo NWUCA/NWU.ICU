@@ -80,10 +80,10 @@ class TestObservation(unittest.TestCase):
                 raise AssertionError(subprocess.run(["docker","logs",container],capture_output=True,text=True).stderr)
 
     @classmethod
-    def get(cls, container, path, host="nwu.icu", **headers):
+    def get(cls, container, path, host="nwu.icu", method="GET", **headers):
         c = http.client.HTTPConnection("127.0.0.1", cls.ports[container], timeout=5)
         try:
-            c.request("GET", path, headers={"Host":host, **headers})
+            c.request(method, path, headers={"Host":host, **headers})
             r=c.getresponse()
             return r.status, r.headers, r.read()
         finally:
@@ -103,6 +103,14 @@ class TestObservation(unittest.TestCase):
                 return result, new[0]
             time.sleep(.05)
         self.fail("missing download access record")
+
+    def test_browser_transfer_is_an_authorization_and_never_logs_the_grant(self):
+        for target in (self.gateway, self.edge):
+            (code, headers, body), row = self.observe(target, "/api/resources/file/transfer/", method="POST")
+            self.assertEqual((code, row["route"], row["method"]), (200, "authorize", "POST"))
+            self.assertIn("no-store", headers["Cache-Control"])
+            self.assertIn(b"private-ticket", body)
+            self.assertNotIn("private-ticket", docker("logs", target))
 
     def test_gateway_and_edge(self):
         for target in (self.gateway, self.edge):

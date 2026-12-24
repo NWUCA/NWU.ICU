@@ -46,13 +46,10 @@ def _ticket(request, path, inline):
     )
 
 
-def authorize_resource(request, path, inline=False):
+def check_download_gate(request, path):
     config = settings.API_RATE_LIMITS['resource_download']
-    query = {'path': path, 'dl': uuid4().hex}
-    if inline:
-        query['inline'] = '1'
     if not config['enabled']:
-        return f"/api/resources/file/?{urlencode(query)}", None
+        return
 
     actor = actor_identity(request)
     # Opening a preview and then downloading the same path is one authorization
@@ -72,8 +69,15 @@ def authorize_resource(request, path, inline=False):
             _record_window(window[2], window[3], parsed[1])
         throttle_cache().set(dedupe_key, True, config['dedupe_ttl'])
 
-    ticket, ttl = _ticket(request, path, inline)
-    query['access'] = ticket
+
+def authorize_resource(request, path, inline=False):
+    query = {'path': path, 'dl': uuid4().hex}
+    if inline:
+        query['inline'] = '1'
+    ttl = None
+    if download_gate_enabled():
+        check_download_gate(request, path)
+        query['access'], ttl = _ticket(request, path, inline)
     return f"/api/resources/file/?{urlencode(query)}", ttl
 
 

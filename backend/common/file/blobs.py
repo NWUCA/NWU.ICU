@@ -1,4 +1,4 @@
-"""Immutable private blobs. No bucket URL or credentials are exposed to clients."""
+"""Immutable private blobs. Browsers receive only object-scoped temporary URLs."""
 
 import hashlib
 import re

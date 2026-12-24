@@ -33,6 +33,7 @@ from .resource_directories import (
 )
 from .resource_limits import (
     authorize_resource,
+    check_download_gate,
     download_gate_enabled,
     require_resource_ticket,
 )
@@ -94,8 +95,8 @@ def resolve_resource(raw_path, *, allow_readme=False):
     return target, path
 
 
-def entry_metadata(target, path):
-    stat = target.stat()
+def entry_metadata(target, path, *, stat=None):
+    stat = stat or target.stat()
     return {
         'name': target.name,
         'path': path,
@@ -284,6 +285,48 @@ class ResourceFileAuthorizeView(APIView):
         )
 
 
+class ResourceTransferSerializer(serializers.Serializer):
+    path = serializers.CharField(max_length=4096, trim_whitespace=False)
+    resume = serializers.CharField(max_length=32768, required=False)
+
+
+class ResourceTransferView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        serializer = ResourceTransferSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        query = serializer.validated_data
+        target, path = resolve_resource(query['path'])
+        ResourceAccess(request.user).require(path)
+        if not target.is_file():
+            raise Http404
+        resume = query.get('resume')
+        try:
+            stat = target.stat()
+        except OSError as error:
+            raise Http404 from error
+        metadata = entry_metadata(target, path, stat=stat)
+        remote = isinstance(target, storage.CatalogPath)
+        version = target.entry.digest if remote else f'{stat.st_mtime_ns:x}-{stat.st_size:x}'
+        if remote and settings.R2_BROWSER_DIRECT_ENABLED:
+            if not resume:
+                check_download_gate(request, path)
+            grant = delivery.browser_transfer(request, path, target.entry, resume)
+            if not resume:
+                # An accepted download, not a measured object read or a completion.
+                record_download(request, path)
+        else:
+            if resume:
+                raise Http404
+            url, ttl = authorize_resource(request, path)
+            grant = {'url': f'{url}&v={version}', 'expires_in': ttl, 'resume': None}
+        response = return_response(contents={**metadata, 'version': version, **grant})
+        response['Cache-Control'] = 'private, no-store'
+        response['Referrer-Policy'] = 'no-referrer'
+        return response
+
+
 def search_resource_page(params, user):
     """Use the same search, visibility rules and pagination for HTML and JSON."""
     serializer = ResourceSearchSerializer(data=params)
@@ -419,6 +462,8 @@ class ResourceFileView(APIView):
             etag = f'"{remote.digest}"'
         elif not automatic:
             remote = storage.trial_entry(path, stat)
+        if 'v' in request.query_params and request.query_params['v'] != etag.strip('"'):
+            return HttpResponse(status=412)
         # Recheck the live ACL and ticket/quota above on every request. Evaluate
         # validators before Range, opening the file, counting it or handing it to nginx.
         revalidate = (
@@ -452,7 +497,8 @@ class ResourceFileView(APIView):
                 response[TRACE_HEADER] = trace
                 return response
         node = None
-        if revalidate and remote:
+        # Version-pinned worker fetches reject redirects, even after a config change.
+        if revalidate and remote and 'v' not in request.query_params:
             node = delivery.choose_node(request, size, inline)
         if node:
             track = request.method == 'GET' and request.query_params.get('inline') != '1' and start == 0
