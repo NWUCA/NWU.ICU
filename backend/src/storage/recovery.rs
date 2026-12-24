@@ -1,0 +1,123 @@
+//! Recovery runs while writes are frozen. Pending submissions are private and
+//! live outside the public resource inventory, so checking them is explicit.
+use super::*;
+use sqlx::PgConnection;
+
+pub(super) async fn staging(a: &App, conn: &mut PgConnection, verify: bool) -> Result<Value> {
+    let (guest, private, missing): (i64,i64,i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE f.staging_key<>'' AND f.staging_key NOT LIKE 'pending/v1/%'),
+                count(*) FILTER (WHERE f.staging_key LIKE 'pending/v1/%'),
+                count(*) FILTER (WHERE coalesce(f.staging_key,'')='' AND f.file=''
+                    AND r.status IN ('pending','publishing','publish_failed'))
+         FROM common_resourceuploadfile f
+         JOIN common_resourceuploadrequest r ON r.id=f.upload_request_id"
+    ).fetch_one(&mut *conn).await?;
+    let mut checked = 0_i64;
+    if verify {
+        ensure!(
+            missing == 0,
+            "{missing} active uploads have no source reference"
+        );
+        let mut last = i32::MIN;
+        loop {
+            let rows:Vec<files::Source> = sqlx::query_as(
+                "SELECT id,file,staging_key,original_name,relative_path,content_hash,size,published_path
+                 FROM common_resourceuploadfile WHERE id>$1 AND staging_key<>'' ORDER BY id LIMIT 64"
+            ).bind(last).fetch_all(&mut *conn).await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                last = row.id;
+                ensure!(
+                    row.file.is_empty(),
+                    "ambiguous source for upload file {last}"
+                );
+                row.verified(a, conn)
+                    .await
+                    .with_context(|| format!("staged file {last} failed verification"))?;
+                checked += 1;
+            }
+        }
+        ensure!(
+            checked == guest + private,
+            "staged files changed during verification"
+        );
+    }
+    Ok(
+        json!({"staging_guest":guest,"staging_private":private,"staging_missing":missing,
+        "staging_unverified":guest+private-checked,"staging_verified":checked}),
+    )
+}
+
+pub(super) async fn require_local(a: &App) -> Result<()> {
+    ensure!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM common_storagestate WHERE authority<>'local')"
+        )
+        .fetch_one(&a.db)
+        .await?,
+        "authority mismatch"
+    );
+    Ok(())
+}
+
+pub(super) fn local_images(items: &Index, snapshot: &Manifest) -> Result<()> {
+    let mut n = 0;
+    for (name, e) in items.iter().filter(|(_, e)| e.local_only) {
+        ensure!(
+            snapshot.get(name) == Some(&e.signature()),
+            "local image absent or changed in snapshot"
+        );
+        n += 1;
+    }
+    ensure!(
+        snapshot.values().flatten().count() == n,
+        "unexpected files in R2 snapshot"
+    );
+    Ok(())
+}
+
+pub(super) async fn prepare(a: &App, args: &[String], mode: &str) -> Result<()> {
+    let manifest = if args.iter().any(|v| v == "--manifest-stdin") {
+        let mut data: Value = serde_json::from_reader(std::io::stdin().lock())?;
+        let files = data.as_object_mut().context("invalid manifest")?;
+        files.retain(|k, _| matches!(k.split('/').next(), Some("media" | "resources")));
+        ensure!(files.keys().all(|k| valid(k)), "invalid snapshot path");
+        Some(serde_json::from_value::<Manifest>(data)?)
+    } else {
+        None
+    };
+    let tree = if mode == "r2" {
+        let s = state(a).await?;
+        ensure!(s.authority == "r2", "authority mismatch");
+        let items = index(a).await?;
+        if let Some(m) = &manifest {
+            local_images(&items, m)?;
+        }
+        verify(a, &items, &s, true).await?;
+        None
+    } else {
+        require_local(a).await?;
+        let m = manifest.as_ref().context("verified manifest required")?;
+        let tree = Tree::inspect()?;
+        tree.compare(m)?;
+        references(a, m).await?;
+        Some(tree)
+    };
+    files::reindex(a).await?;
+    let counts:Value=sqlx::query_scalar("SELECT jsonb_build_object(
+        'publication_waiting',(SELECT count(*) FROM common_resourcepublishjob WHERE status IN ('pending','retry','processing')),
+        'notices_waiting',(SELECT count(*) FROM common_resourcenotificationoutbox WHERE status IN ('pending','retry','processing')))").fetch_one(&a.db).await?;
+    println!("{counts}");
+    // Only rebind the catalog after all recovery checks have passed.
+    if let Some(tree) = tree {
+        for d in tree.files.values() {
+            d.check()?;
+        }
+        sqlx::query("UPDATE common_storagestate SET mounts=$1,epoch=gen_random_uuid(),revision=gen_random_uuid()
+            WHERE authority='local' AND mounts IS DISTINCT FROM $1")
+            .bind(tree.mounts).execute(&a.db).await?;
+    }
+    Ok(())
+}

@@ -37,6 +37,22 @@
     </CustomInput>
 
     <div
+      v-if="activationMessage"
+      class="space-y-2 rounded-lg border border-zinc-200 p-4 text-sm text-zinc-700"
+    >
+      <p role="status">{{ activationMessage }}</p>
+      <button
+        v-if="canResend"
+        type="button"
+        class="rounded-sm font-medium text-zinc-950 underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50"
+        :disabled="loading"
+        @click="resendActivation"
+      >
+        {{ resending ? '正在发送…' : '重新发送激活邮件' }}
+      </button>
+    </div>
+
+    <div
       v-if="errors.general"
       role="alert"
       aria-live="polite"
@@ -53,13 +69,13 @@
       :disabled="loading"
     >
       <LoaderCircle v-if="loading" class="h-4 w-4 animate-spin" aria-hidden="true" />
-      {{ loading ? '登录中…' : '登录' }}
+      {{ loading && !resending ? '登录中…' : '登录' }}
     </button>
   </form>
 </template>
 
 <script lang="ts" setup>
-import { reactive, ref } from 'vue';
+import { reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import CustomInput from './CustomInput.vue';
 import { CircleAlert, LoaderCircle } from 'lucide-vue-next'
@@ -86,7 +102,48 @@ const errors = reactive({
   general: ''
 });
 
+const activationMessage = ref('');
+const canResend = ref(false);
+const resending = ref(false);
+
+const clearActivation = () => {
+  activationMessage.value = '';
+  canResend.value = false;
+};
+watch(formData, clearActivation);
+
+const resendActivation = async () => {
+  if (!canResend.value || props.loading || resending.value || submitting.value) return;
+  resending.value = true;
+  emit('update:loading', true);
+  try {
+    const { status, errors: apiErrors, retryAfter } = await api.post({
+      url: '/api/user/active/',
+      query: { ...formData },
+    });
+    if (status === 200 || status === 204) {
+      canResend.value = false;
+      activationMessage.value = status === 204
+        ? '账号已激活，可以直接登录。'
+        : '激活邮件已发送，请查收并点击邮件中的链接。';
+    } else if (status === 429) {
+      activationMessage.value = retryAfter
+        ? `发送过于频繁，请在 ${retryAfter} 秒后重试。`
+        : '发送过于频繁，请稍后重试。';
+    } else {
+      if (status === 401) canResend.value = false;
+      activationMessage.value = apiErrors?.[0]?.err_msg || '邮件发送失败，请稍后重试。';
+    }
+  } catch {
+    activationMessage.value = '无法发送激活邮件，请检查网络后重试。';
+  } finally {
+    resending.value = false;
+    emit('update:loading', false);
+  }
+};
+
 const validateForm = () => {
+  clearActivation();
   let isValid = true;
 
   // Reset errors
@@ -108,7 +165,7 @@ const validateForm = () => {
 };
 
 const handleLogin = async () => {
-  if (props.loading || submitting.value) return;
+  if (props.loading || submitting.value || resending.value) return;
   if (!validateForm()) return;
   submitting.value = true;
   emit('update:loading', true);
@@ -125,7 +182,10 @@ const handleLogin = async () => {
     if (!status.toString().startsWith('2')) {
       let displayedError = false;
       for (const error of apiErrors || []) {
-        if (error.field === 'user') {
+        if (status === 403 && error.field === 'user' && error.err_code === 'not_active') {
+          activationMessage.value = '账号尚未激活，请点击注册邮件中的激活链接。';
+          canResend.value = true;
+        } else if (error.field === 'user') {
           errors.username = error.err_msg;
         } else if (error.field === 'password') {
           errors.password = error.err_msg;

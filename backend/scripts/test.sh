@@ -17,7 +17,7 @@ dev_state() (
 
 test_dc() (
     # Shell variables take precedence over --env-file during interpolation.
-    unset DB_NAME DB_USER DB_PASSWORD DB_HOST DB_PORT COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
+    unset POSTGRES_IMAGE DB_NAME DB_USER DB_PASSWORD DB_HOST DB_PORT COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
     ENV_FILE=.env.test docker compose --env-file .env.test -p "$project" \
         -f docker-compose.yaml -f docker-compose.test.yaml "$@"
 )
@@ -48,37 +48,17 @@ fi
 
 read -r uuid </proc/sys/kernel/random/uuid
 readonly project="nwuicu-test-$uuid"
-deploy_checks=0
-if [[ ${1:-} == --deploy-checks ]]; then
-    shift
-    deploy_checks=1
-    cli=$(realpath "$(command -v docker)")
-    plugin=$(docker info --format '{{range .ClientInfo.Plugins}}{{if eq .Name "compose"}}{{.Path}}{{end}}{{end}}')
-    [[ -f "$cli" && -x "$plugin" && -f "$plugin" ]] || {
-        echo '需要本机 Linux Docker CLI 和 Compose 插件以单独验证部署配置。' >&2
-        exit 1
-    }
-    plugin=$(realpath "$plugin")
-fi
 printf '测试项目 %s\n' "$project"
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-test_dc run --rm -T test sh -ec '
-    python manage.py check
-    python manage.py makemigrations --check --dry-run
-    pytest -q -rs "$@"
-' test "$@"
-
-if (( deploy_checks )); then
-    # Keep elevated permissions limited to the stubbed first-install guard.
-    extra=(run --rm --no-deps -T -v "$PWD:/app:ro")
-    test_dc "${extra[@]}" --user 0 test python -B -m unittest -v \
-        deploy.tests.test_first_install_guard.FirstInstallGuardTests.test_custom_project_is_used_for_startup_and_all_post_install_checks
-    # Compose config only needs the two executables, never a Docker socket.
-    test_dc "${extra[@]}" -v "$cli:/usr/local/bin/docker:ro" \
-        -v "$plugin:/usr/local/lib/docker/cli-plugins/docker-compose:ro" test sh -ec '
-        docker compose version
-        python -B -m unittest -v deploy.tests.test_registry_compose
-    '
+if [[ ${1:-} == --deploy-checks ]]; then
+    shift
+    test_dc config --quiet
+    docker build --target runtime .
 fi
+test_dc run --build --rm -T test sh -ec '
+    for binary in /tests/nwuicu-*; do
+        "$binary" --test-threads=1 "$@"
+    done
+' test "$@"

@@ -165,13 +165,6 @@ switch_core() (
     docker exec -i "$gateway" sh -s < "$wait_script" || return 1
   fi
   still_paused || return 1
-  dc up -d --no-deps --no-build --pull never --timeout 330 --wait --wait-timeout 120 zip-transfer || return 1
-  # The same container can restart while Compose waits for zip-transfer. Its
-  # entrypoint clears the pause directory, admitting new downloads again.
-  if [[ -n "$gateway" && -z "$marker" ]]; then
-    docker exec -i "$gateway" sh -s < "$wait_script" || return 1
-  fi
-  still_paused || return 1
   local -a up=(up -d --no-deps --no-build --pull never --timeout 330 --wait --wait-timeout 180)
   if [[ "$mode" == --first-download ]]; then
     dc "${up[@]}" gateway || return 1

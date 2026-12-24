@@ -1,58 +1,16 @@
-# 手机端批量资料下载
+# 浏览器批量下载
 
-`/disk` 的“批量下载”支持文件多选和全选本页，默认最多 20 个文件、200 MiB，不递归选择文件夹。跨页保留选择，改变目录或搜索条件清空选择。全选框在选择模式下显示于“名称”左侧，超限通过 toast 提示。底部操作栏的“打包下载”立即打开任务窗口，可取消排队、主动下载 ZIP 或重新打包；没有独立的“我的资料包”入口。窗口仅通过右上角 X 关闭，遮罩点击和 Esc 不关闭，提交响应也不会重新打开已关闭窗口。浏览器负责文件落盘，页面不创建整包 Blob，也不宣称文件已保存完成。
+资料页在点击“批量下载”时读取 `GET /api/resources/archives/config/`。响应中的 `max_files` 和 `max_bytes` 控制选择上限，默认 20 个文件、200 MiB。文件夹不递归，跨页保留选择，切换目录或搜索条件后清空。单文件下载另走单文件流程。
 
-窗口仅显示本次提交返回的一个任务，提交新任务立即清空旧任务。自动轮询和“刷新进度”按钮都只查询该领取记录的详情接口；关闭后停止轮询，页面不恢复历史任务。命中相同资料包直接展示，不额外提示复用；不显示保留时间或闲置过期说明。源文件变化的失败仅在当前窗口提示。内部短期任务记录仍用于防刷计数和幂等，按原清理周期删除，不保留失败 ZIP。
+1. [页面控制器](../../frontend/src/lib/useResourceArchives.ts)启动独立 Worker。页面保管 Cookie、CSRF 和交互验证码，Worker 收到文件描述和短期授权。
+2. Worker 即将读取某个文件时，页面才请求 `POST /api/resources/file/transfer/`。Rust 每次复核路径、访问规则和下载配额。直连、版本校验、Range 和网络切换见[浏览器下载和批量打包](recovery.md#浏览器下载和批量打包)。
+3. [下载逻辑](../../frontend/src/lib/resourceDownload.ts)按选择顺序生成 ZIP，使用 stored 模式，保留从资料根开始的相对路径，拒绝不安全的条目名称。每个浏览器单独生成自己的文件，服务端没有 ZIP 创建、查询、领取、复用或下载接口。
+4. [Worker](../../frontend/src/lib/resourceDownload.worker.ts)优先写入浏览器的私有文件系统 OPFS。如果浏览器无法提供临时文件，最多使用 32 MiB 的源文件内存回退。更大的批量任务需要分批选择，单个大文件可以交给浏览器原生下载。用户点击保存前保持页面打开。取消时中止读取，清理临时文件。保存后的临时对象延迟释放，下一次任务清理中断后遗留超过一天的临时文件。
 
-下载名称取所选文件的共同父目录名，例如 `计算机网络.zip`；共同目录是资料根目录时使用 `学习资料-YYYYMMDD.zip`。下载文件名清理跨平台不安全字符并限制长度，任务卡片与实际下载响应使用同一名称，不改变共享 ZIP 缓存键。
+`RESOURCE_ARCHIVE_ENABLED` 只控制是否开放批量选择，`RESOURCE_ARCHIVE_MAX_FILES` 和 `RESOURCE_ARCHIVE_MAX_BYTES` 控制前端展示的上限。每次下载仍独立鉴权。客户端上限不能替代服务端的单文件权限和限流。ZIP 没有单独的服务器配额或磁盘预算。
 
-## 身份与验证码
+## 验收
 
-复用 `BrowserIdentityMiddleware` 的签名 HttpOnly Cookie；登录用户以账号为主要身份。IP 通过 DRF `NUM_PROXIES`（配置项 `TRUSTED_PROXY_COUNT`）解析，只用于辅助风控；UA 不授予新额度。不采集额外设备指纹。反向代理必须覆盖/规范转发头，并限制后端直连。
+在 `frontend/` 先执行 `pnpm check`，再按[浏览器测试](../../frontend/scripts/browser-resume/README.md)运行 `python3 scripts/browser-resume/run.py --zip-runs 3`。脚本使用同一构建产物、真实 Chrome、临时存储和合成文件，检查条目路径、大小和解压后的 SHA-256。另在实际需要支持的移动端浏览器验证取消、小容量回退和保存。
 
-一个身份同时最多一个排队、执行或正在取消的任务。游客登录后，其匿名领取记录归入账号；退出登录不能继续访问这些账号记录。不同浏览器的游客身份无法保证属于同一个人，因此仍有 IP 限速和全站预算。
-
-滚动 60 分钟内，游客前 4 次、登录用户前 7 次创建新打包工作免验证码，第 5/8 次起每次验证。验证凭证绑定身份、用途和排序后的文件版本清单，一次消费，不清空历史。成功入队即计数，取消或失败不退；相同组合成品命中或正在生成的任务合并不计数。未成功入队、网络幂等重试不重复扣次数。
-
-## 共享缓存与资源上限
-
-缓存键由排序去重后的规范路径、文件版本（设备、inode、大小、纳秒 mtime）与 ZIP 格式版本生成。ctime 仅表示元数据变化；Windows 云文件经 WSL 读取时可能更新它，因此不作为内容变化依据。并非内容去重：不同路径即使字节相同也不合并。修改源文件后的新请求产生新键。生成前后和下载前检查实际路径及版本，排除目录、符号链接、隐藏内容和 README，沿用目录 ACL。资料更新工具必须正常更新 mtime；同大小原地覆写并恢复 mtime 无法通过此版本检查识别。服务器外部修改资料时应遵守现有索引更新流程。旧版五字段任务仍可生成、领取和下载，但不会与新版缓存键合并。
-
-多个用户共享一个物理 ZIP，但领取记录、取消动作、短时凭证独立，所有人均需具有包内全部文件的权限。一人取消不影响其他等待者；最后一人取消后才停止执行。管理员收紧 ACL 后，旧包不能绕过权限。
-
-ZIP 使用 `ZIP_STORED`，分块读取，保留从资料根目录开始的相对目录结构。默认 1 个执行、100 个等待，等待最长 10 分钟，执行最长 120 秒。数据库单例行锁串行化准入、空间预留和淘汰；文件 flock 跨 web、archive-worker 和 zip-transfer 保护活动下载及正在写入的文件。
-
-主站两种 ZIP 下载 URL 的 GET 合计最多 2 个，满额返回 HTTP 429，响应结束后名额释放。Range 续传也占用一个名额。容量不足时，两层网关的 429 均带 `Retry-After: 15` 和中文重试提示。浏览器可能只在下载记录中显示失败。用户可以保持打包窗口打开，15 秒后对同一就绪任务再点“下载 ZIP”，重新签发凭证。等待时间不保证下一次一定取得名额。普通资料、HEAD、打包创建和进度查询不占用 ZIP 下载名额，验证码等业务 429 保留自身的响应与等待策略。部署与验收见[资料下载网关](production-runbook.md#首次启用资料下载网关)。
-
-全站默认预算 4 GiB，生成前预留原始大小及 ZIP 元数据余量，完成后转换为实际占用。空闲 30 分钟过期，无绝对存活期限。主动提交命中及点击下载授权续期，轮询、HEAD、Range 分段和重放下载 URL 不续期。空间不足时先清理过期包，再按 last_used_at 从旧到新淘汰，不删除活动下载；无法释放空间时继续等待。未到期的包也可能因空间压力淘汰，用户再次领取时若包已清理则提示重新打包。
-
-## 配置和运行
-
-配置集中在 `settings/settings.py` 的 `RESOURCE_ARCHIVE`，环境变量示例见 `.env.production.example`。按生产 runbook 切换 web 和 archive-worker 后，应用使用新配置。`queue_limit` 只计等待任务，`concurrency` 控制执行数上限。每个 archive-worker 同时执行一个打包任务。
-
-`archive-worker` 运行 `python -m scripts.run_archive_worker`。空闲时探测进程保持一个 PostgreSQL 连接，新任务提交后通过 `LISTEN/NOTIFY` 唤醒，最多每 5 秒主动查一次队列。初次监听、断线重连和子进程退出后都会重新检查队列。通知不携带任务数据，数据库中的任务记录决定是否需要处理。
-
-有可领取的任务、待清理的记录或文件、到期且可发送的通知时，探测进程关闭连接并启动 `python manage.py process_resource_archives --exit-idle-seconds 15`。Django 负责领取、权限检查、打包、文件锁、清理和通知。连续任务复用同一进程。空闲超过 `RESOURCE_ARCHIVE_EXIT_IDLE_SECONDS`（默认 15 秒）且维护批次和通知线程已完成后退出。设为 0 可恢复常驻模式。直接运行管理命令仍默认常驻，`--once` 保留单次处理语义。
-
-维护间隔由 `RESOURCE_ARCHIVE_CLEANUP_INTERVAL_SECONDS` 控制，默认 60 秒。若正在打包，当前任务完成或超时后进入维护。清理过期文件、陈旧执行记录、历史与孤儿文件时分批处理，每类每批最多 32 条。有积压时约 1 秒后可处理下一批，两批之间允许领取打包任务。文件锁保护正在传输的过期包，下一次扫描再尝试删除。历史记录按配置保留，默认 24 小时，至少覆盖完整的验证码滚动窗口。人工补扫可在 archive-worker 的环境中运行 `python manage.py clean_resource_archives`。
-
-缓存位于 `/app/archive-cache`，源资料对该服务只读。worker 的默认上限为 256 MiB、0.5 CPU，可通过 `RESOURCE_ARCHIVE_MEMORY_LIMIT` 和 `RESOURCE_ARCHIVE_CPU_LIMIT` 调整。这些上限不限制磁盘 I/O。web、archive-worker 和生产 zip-transfer 使用同一缓存卷，zip-transfer 只读挂载。初次部署需运行已有迁移 `0047_resource_archives`。按需启动没有新增迁移。
-
-生产网关将 Django 已核验凭证、领取人、清单版本和权限的下载交给内部 Go 服务 zip-transfer。该服务获取文件共享锁，再在锁内核对文件身份并发送。若交接时文件已被淘汰则返回 410。已开始的传输持锁直至完成或断开。兼容旧网关和本地直连时，ZIP 仍由 Django 持锁发送。生产升级包括新服务和网关的切换及旧 archive-cleaner 的退役，步骤见生产 runbook。
-
-## Telegram
-
-沿用 `TELEGRAM_BOT_API_TOKEN` 和 `TELEGRAM_CHAT_ID`。容量/磁盘门槛触发的清理发送汇总，包含原因、数量、释放空间、预算和当前占用；普通到期清理不通知。短时间事件合并。worker 只在有到期通知时启动一个发送线程，同一缓存卷的发送由文件锁协调。网络等待不占用打包线程或清理锁，发送失败在数据库保留并指数退避重试。文件系统错误和无法释放空间也会通知，不包含用户 IP、文件路径或下载凭证。
-
-配置未提供 Telegram 凭据时不会发送，待发送事件合并保留。通知的端到端验收需在配置好接收方的环境中进行。
-
-## 接口
-
-- `GET /api/resources/archives/config/`：前端限制。
-- `GET/POST /api/resources/archives/`：个人近期任务 / 创建或复用；创建带 `paths`、UUID `request_key`。
-- `GET /api/resources/archives/{receipt_id}/`：状态与队列前方数量。
-- `POST /api/resources/archives/{receipt_id}/cancel/`：取消自己的领取。
-- `POST /api/resources/archives/{receipt_id}/authorize/`：重新检查权限、续期并签发 120 秒凭证。
-- `GET /api/resources/file/archives/{receipt_id}/?access=...`：原生流式下载，单段 Range；复用现有 `/api/resources/file/` 无缓存、无缓冲代理通道。旧 `/api/resources/archives/{receipt_id}/download/` 路由保留兼容，新授权仅签发新通道的 URL。
-
-接口均 private/no-store，写操作包括匿名请求都检查 CSRF。ZIP 初始下载请求按包含的文件计入现有下载统计，沿用五分钟去重口径；不把打包完成算成下载完成。
+从仍有服务端 ZIP 的旧部署升级时先按[维护流程](production-runbook.md)排空旧任务与下载。原有表、缓存卷和旧发布保留供回滚。升级后请刷新旧标签页重新选择文件。

@@ -1,16 +1,16 @@
 // Native Chrome download manager, a fresh profile, and a loopback-only fault injector.
-// Usage: run.py orchestrates the actual Django, PostgreSQL and Nginx and supplies the arguments.
+// Usage: run.py orchestrates the actual Rust, PostgreSQL and Nginx and supplies the arguments.
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {createReadStream, existsSync} from 'node:fs'
-import {mkdtemp, mkdir, readFile, rm, writeFile} from 'node:fs/promises'
+import {copyFile, mkdtemp, mkdir, readFile, readdir, rm, writeFile} from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
 
-const [port, expectedSha, sizeText, ttlText, expiryMode] = process.argv.slice(2)
+const [port, expectedSha, sizeText, ttlText, expiryMode, outputZip] = process.argv.slice(2)
 const size = Number(sizeText), ttl = Number(ttlText)
 assert.ok(['current','legacy'].includes(expiryMode))
 const expectedExpiry=expiryMode==='current'?403:429
@@ -74,9 +74,67 @@ download.onclick=async()=>{
   window.location.assign(data.contents.url);
 };</script></html>`
 
-function faultProxy(s) {
+// This runs in the test tab. Load the exact Vite build, obtain real metadata,
+// and handle each Worker authorization request in the browser's cookie context.
+async function packInBrowser(names, expectedSize) {
+  const get = async (path, init) => {
+    const response = await fetch(path, init)
+    if (!response.ok) throw new Error('HTTP ' + response.status)
+    return (await response.json()).contents
+  }
+  const {csrf_token} = await get('/api/user/csrf/')
+  const {max_files, max_bytes} = await get('/api/resources/archives/config/')
+  const {entries} = await get('/api/resources/browse/?path=%2F')
+  const files = names.map(name => entries.find(e => e.path === '/' + name))
+  const bytes = expectedSize * names.length
+  if (max_files < names.length || max_bytes < bytes || files.some(f => f?.size !== expectedSize)) {
+    throw new Error('ZIP fixture metadata mismatch')
+  }
+  const begin = performance.now()
+  const worker = new Worker('/download-worker.js', {type:'module'})
+  const grants = []
+  try {
+    return await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Worker timed out')), 60000)
+      worker.onerror = () => reject(new Error('Worker failed to start'))
+      worker.onmessage = async ({data}) => {
+        try {
+          if (data.type === 'authorize') {
+            if (data.resume || data.index !== grants.length) throw new Error('Unexpected grant sequence')
+            const {path} = files[data.index]
+            const grant = await get('/api/resources/file/transfer/', {
+              method: 'POST', headers:{'Content-Type':'application/json','X-CSRFToken':csrf_token},
+              body:JSON.stringify({path}),
+            })
+            grants.push(data.index)
+            worker.postMessage({type:'grant', id:data.id, data:grant})
+          } else if (data.type === 'ready') {
+            clearTimeout(timeout)
+            const elapsed = performance.now() - begin
+            const link = document.createElement('a')
+            link.href = URL.createObjectURL(data.blob)
+            link.download = 'worker-output.zip'
+            document.body.appendChild(link)
+            link.click()
+            link.remove()
+            resolve({scenario:'browser_zip', grants:grants.length, source_bytes:bytes, zip_bytes:data.blob.size,
+              worker_ms:elapsed, temporary_storage:data.temporary?'opfs':'memory'})
+          } else if (data.type !== 'progress') {
+            throw new Error('Worker failed')
+          }
+        } catch (error) { reject(error) }
+      }
+      worker.postMessage({type:'start', job:{files, zip:true}})
+    })
+  } finally { worker.terminate() }
+}
+
+function faultProxy(s, worker) {
   const server = http.createServer((req,res) => {
     if (req.url === '/') {res.writeHead(200, {'Content-Type':'text/html'}); res.end(startHtml); return}
+    if (worker && req.url === '/download-worker.js') {
+      res.writeHead(200, {'Content-Type':'text/javascript'}); res.end(worker); return
+    }
     if (!req.url.startsWith('/api/')) {res.writeHead(404);res.end();return}
     const file = new URL(req.url,'http://localhost').pathname === '/api/resources/file/'
     // Chrome can automatically retry while offline. Keep these attempts offline until
@@ -84,7 +142,7 @@ function faultProxy(s) {
     if (file && s.offline) {res.destroy(); return}
     const headers={...req.headers,host:'127.0.0.1',connection:'close'}
     // The real gateway forwards $host without the random test port. Translate only the
-    // local harness origin; Django still verifies the browser CSRF token and cookie.
+    // local harness origin; Rust still verifies the browser CSRF token and cookie.
     if(headers.origin===`http://127.0.0.1:${server.address().port}`) headers.origin='http://127.0.0.1'
     const upstream = http.request({hostname:'127.0.0.1',port,method:req.method,path:req.url, headers}, incoming => {
       res.writeHead(incoming.statusCode, incoming.headers)
@@ -94,7 +152,7 @@ function faultProxy(s) {
         contentRange:incoming.headers['content-range'], etag:incoming.headers.etag, modified:incoming.headers['last-modified']}
       s.events.push(event)
       if(incoming.statusCode>=400) {
-        // Native downloads may negotiate the HTML representation; check the same DRF
+        // Native downloads may negotiate the HTML representation; check the same API
         // error code in either representation. Never buffer any successful file body.
         const chunks=[];let length=0
         incoming.on('data',chunk=>{length+=chunk.length;if(length<=65536)chunks.push(chunk)})
@@ -106,7 +164,7 @@ function faultProxy(s) {
           } else event.expectedCode=body.includes(expectedCode)
         })
       }
-      if (!s.interrupted && incoming.statusCode===200) {
+      if (!worker && !s.interrupted && incoming.statusCode===200) {
         let remaining=firstBytes
         incoming.on('data', chunk => {
           if (remaining===0) return
@@ -138,11 +196,11 @@ const controls = `(() => {
 })()`
 const resumeSelector = `(b => /^(resume|retry)( download)?$/i.test((b.textContent.trim()||b.title||b.getAttribute('aria-label')||'').trim()))`
 
-async function scenario(expired) {
+async function scenario(expired, worker) {
   const root = await mkdtemp(path.join(os.tmpdir(),'nwuicu-native-resume-'))
   const profile = path.join(root,'profile'), downloads=path.join(root,'downloads')
   const file=path.join(downloads,name), tabs=[], state={events:[],offline:false,interrupted:false}
-  const proxy=faultProxy(state)
+  const proxy=faultProxy(state, worker)
   let child, exited
   try {
     await mkdir(path.join(profile,'Default'),{recursive:true});await mkdir(downloads)
@@ -158,6 +216,18 @@ async function scenario(expired) {
       try{return (await readFile(path.join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0]}catch{return null}
     })
     const origin=await tab(debugPort,`http://127.0.0.1:${proxy.address().port}/`);tabs.push(origin)
+    if (worker) {
+      await waitFor('fixture page',()=>origin.evaluate("Boolean(document.querySelector('#download'))"))
+      const info = await origin.evaluate(`(${packInBrowser.toString()})(${JSON.stringify([name,'中文样本.bin'])},${size})`)
+      assert.equal(info.grants, 2)
+      assert.deepEqual(state.events.map(e => e.status), [200,200])
+      assert.notEqual(state.events[0].urlHash, state.events[1].urlHash)
+      const archive = path.join(downloads,'worker-output.zip')
+      await waitFor('ZIP saved by Chrome',()=>existsSync(archive))
+      await copyFile(archive, outputZip)
+      console.log(JSON.stringify({...info, worker_sha256:createHash('sha256').update(worker).digest('hex')}))
+      return
+    }
     const manager=await tab(debugPort,'chrome://downloads/');tabs.push(manager)
     const click = async () => {
       await origin.front()
@@ -189,7 +259,7 @@ async function scenario(expired) {
     assert.equal(resumed.urlHash,first.urlHash,'Native resume must use the original signed URL')
     assert.match(resumed.range??'',/^bytes=[1-9]\d*-$/,'Chrome must retain the downloaded prefix')
     if(expired) {
-      assert.equal(resumed.status,expectedExpiry,'Expired ticket must be refused by real Django')
+      assert.equal(resumed.status,expectedExpiry,'Expired ticket must be refused by the server')
       await waitFor('expired-ticket error representation',()=>resumed.expectedCode!==undefined)
       assert.equal(resumed.expectedCode,true,'Unexpected expired-ticket error code')
       assert.ok(!existsSync(file),'An interrupted download must not be presented as complete')
@@ -221,5 +291,12 @@ async function scenario(expired) {
     await rm(root,{recursive:true,force:true,maxRetries:8,retryDelay:200})
   }
 }
-await scenario(false)
-await scenario(true)
+if (outputZip) {
+  const assets = new URL('../../dist/assets/', import.meta.url)
+  const workers = (await readdir(assets)).filter(n => /^resourceDownload\.worker-[\w-]+\.js$/.test(n))
+  assert.equal(workers.length,1,'Run pnpm build to prepare the production Worker')
+  await scenario(false,await readFile(new URL(workers[0],assets)))
+} else {
+  await scenario(false)
+  await scenario(true)
+}

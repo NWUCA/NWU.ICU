@@ -132,7 +132,7 @@ def verify_fragment(gateway_id):
     return expected
 
 
-QUEUES = ('publish', 'notify', 'archive', 'archive_notice')
+QUEUES = ('publish', 'notify')
 
 
 def check_backlog(before, after):
@@ -142,33 +142,38 @@ def check_backlog(before, after):
 
 
 def queues(baseline=None, *, one_off=False, observation=None, idle=False, capture=False):
-    """Run the same query even when the previous web image predates this verifier."""
-    source = Path(__file__).with_name('release_queue_probe.py').read_text(encoding='utf-8')
-    since = baseline['at'] if baseline else None
-    track_archives = capture or baseline is not None
-    source += f'\nprint(queue_snapshot({since!r}, {observation!r}, {track_archives!r}))'
-    command = ('run', '--rm', '--no-deps', '-T') if one_off else ('exec', '-T')
-    output = dc(*command, 'web', 'python', 'manage.py', 'shell', '-c', source)
-    # Django may print an auto-import banner. Never echo raw Docker or shell output.
-    data = json.loads(output.splitlines()[-1])
+    """Use a read-only, repeatable snapshot before and after cutover."""
+    args = ['web', '/nwuicu', 'queue-probe']
+    if baseline:
+        args += ['--since', baseline['at']]
+    if observation:
+        args += ['--observation', observation]
+    run = ['run', '--rm', '--no-deps', '--pull', 'never', '-T']
+    probe = os.environ.get('ROLLBACK_PROBE_IMAGE')
+    if probe:
+        # Only the one-off probe uses the newer binary. Production services,
+        # network, volumes and DB settings are still from the rollback release.
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as overlay:
+            json.dump({'services': {'web': {'image': probe}}}, overlay)
+            overlay.flush()
+            output = dc('-f', overlay.name, *run, *args)
+    elif one_off or capture or idle:
+        # The currently running service can predate this verifier.
+        output = dc(*run, *args)
+    else:
+        output = dc('exec', '-T', *args)
+    data = json.loads(output)
     if set(data) != {'at', *QUEUES}:
         raise RuntimeError('Invalid queue snapshot.')
-    failed_archives = data['archive'].pop('_failed') if track_archives else []
-    data['archive']['recent_failed'] = (
-        len(set(failed_archives).difference(baseline['archive']['_failed'])) if baseline else 0
-    )
     problems = []
     for name in QUEUES:
         row = data[name]
-        if name != 'archive_notice':
-            previous = baseline[name]['failed'] if baseline else row['failed']
-            row['new_failures'] = max(row.pop('recent_failed'), row['failed'] - previous)
-            if baseline and row['new_failures']:
-                problems.append(name + ' new failures')
-            if row['stale']:
-                problems.append(name + ' stale jobs')
-        elif not row['enabled']:
-            continue
+        previous = baseline[name]['failed'] if baseline else row['failed']
+        row['new_failures'] = max(row.pop('recent_failed'), row['failed'] - previous)
+        if baseline and row['new_failures']:
+            problems.append(name + ' new failures')
+        if row['stale']:
+            problems.append(name + ' stale jobs')
         if idle and (row['due'] or row.get('active')):
             problems.append(name + ' not idle')
         if observation and row['due_since_observation']:
@@ -176,6 +181,4 @@ def queues(baseline=None, *, one_off=False, observation=None, idle=False, captur
     print('Queues', json.dumps(data, sort_keys=True), flush=True)
     if problems:
         raise RuntimeError(', '.join(problems))
-    if capture:
-        data['archive']['_failed'] = failed_archives
     return data

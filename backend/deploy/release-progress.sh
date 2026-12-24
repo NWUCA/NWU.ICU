@@ -66,7 +66,7 @@ _rollback_operation() {
     rollback_workers)
       "${verify[@]}" core "${flags[@]}" || return 1
       "${verify[@]}" queues --idle || return 1
-      dc up -d --no-deps --no-build --pull never --wait resource-worker archive-worker || return 1
+      dc up -d --no-deps --no-build --pull never --wait resource-worker || return 1
       "${verify[@]}" workers ;;
     rollback_cron)
       dc up -d --no-deps --no-build --pull never --wait cron || return 1

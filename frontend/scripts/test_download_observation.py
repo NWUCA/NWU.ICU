@@ -19,7 +19,6 @@ LEGACY_HOSTS = ("resour.nwu.icu", "resource.nwu.icu", "r.nwu.icu")
 IMAGE = os.getenv("GATEWAY_TEST_IMAGE", "nginx:1.30.7-alpine")
 TRACE = "1" + "b" * 31
 FAKE = "f" * 32
-ZIP = "/api/resources/file/archives/cccccccc-cccc-4ccc-aaaa-cccccccccccc/"
 
 
 def docker(*args):
@@ -38,17 +37,15 @@ class TestObservation(unittest.TestCase):
         docker("network", "create", name)
         cls.addClassCleanup(docker, "network", "rm", name)
 
-        def start(label, *args, aliases=()):
+        def start(label, *args):
             container = name + "-" + label
-            flags = [flag for alias in (label, *aliases) for flag in ("--network-alias", alias)]
-            docker("run", "-d", "--network", name, *flags, "--name", container, *args)
+            docker("run", "-d", "--network", name, "--network-alias", label, "--name", container, *args)
             cls.addClassCleanup(docker, "rm", "-f", container)
             return container
 
         start("web", "-v", f"{FRONT}/scripts/download-observation/mock.py:/mock.py:ro",
-              "python:3.11-slim", "python", "/mock.py", aliases=("zip-transfer",))
-        common = ("-p", "127.0.0.1::80", "-v", f"{NGINX}/zip-download-limit.conf:/etc/nginx/conf.d/00-limit.conf:ro",
-                  "-v", f"{NGINX}/snippets:/etc/nginx/snippets:ro")
+              "python:3.11-slim", "python", "/mock.py")
+        common = ("-p", "127.0.0.1::80", "-v", f"{NGINX}/snippets:/etc/nginx/snippets:ro")
         cls.gateway = start("gateway", *common, "-v", f"{NGINX}/default.conf:/etc/nginx/conf.d/default.conf:ro",
                             "-v", f"{root}:/srv/resources:ro", IMAGE)
         cls.edge = None
@@ -120,7 +117,6 @@ class TestObservation(unittest.TestCase):
                 ("/api/resources/file/?path=private-fixture.pdf&inline=1&access=private-ticket",206,"inline",TRACE),
                 ("/api/resources/file/legacy/?path=private-fixture.pdf",206,"attachment",TRACE),
                 ("/api/resources/file/?compat=1",200,"attachment",TRACE),
-                (ZIP+"?access=private-ticket",200,"zip",TRACE),
                 ("/api/resources/file/?denied&nwu_trace="+FAKE,403,"unknown",""),
             ):
                 with self.subTest(layer=target, path=path):
@@ -147,7 +143,7 @@ class TestObservation(unittest.TestCase):
                     else:
                         self.assertEqual(row["layer"],"gateway")
             stdout=docker("logs",target)
-            for sensitive in ("private-fixture.pdf","private-ticket","private-cookie","private-agent",ZIP,FAKE):
+            for sensitive in ("private-fixture.pdf","private-ticket","private-cookie","private-agent",FAKE):
                 self.assertNotIn(sensitive,stdout)
 
     def test_pause_retry_logged_at_both_hops(self):
@@ -221,28 +217,27 @@ class TestObservation(unittest.TestCase):
                         self.assertEqual((code, headers["Content-Range"], body), (206, "bytes 2-5/10", b"cdef"))
                         self.assertEqual(headers.get_content_disposition(), "inline" if kind=="p" else "attachment")
 
-    def test_outer_capacity(self):
-        if not self.edge:
-            self.skipTest("edge template from paired backend not supplied")
-        held=[]
+    def test_drain_only_pauses_new_transfers(self):
+        gate = "/run/nwuicu-drain-downloads"
+        conn = http.client.HTTPConnection("127.0.0.1", self.ports[self.edge], timeout=10)
         try:
-            for path in (ZIP, "/api/resources/archives/cccccccc-cccc-4ccc-aaaa-cccccccccccc/download/"):
-                conn=http.client.HTTPConnection("127.0.0.1",self.ports[self.edge],timeout=5)
-                held.append(conn)
-                conn.request("GET",path+"?slow=1",headers={"Host":"nwu.icu"})
-                resp=conn.getresponse()
-                self.assertEqual(resp.status,200)
-                self.assertEqual(resp.read(1),b"x")
-            (code,h,b), row=self.observe(self.edge,ZIP+"?access=private-ticket")
-            self.assertEqual((code,h["Retry-After"]),(429,"15"))
-            self.assertEqual(h.get_all("Strict-Transport-Security"),["max-age=31536000"])
-            self.assertIn("无需重新打包",b.decode("utf-8"))
-            self.assertNotIn("Content-Disposition",h)
-            self.assertEqual((row["layer"],row["trace"],row["route"]),("edge","","zip"))
-            self.assertFalse(any(g["request_id"]==row["request_id"] for g in self.records(self.gateway)))
+            conn.request("GET", "/api/resources/file/?slow=1", headers={"Host":"nwu.icu"})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(1), b"x")
+            docker("exec", self.gateway, "mkdir", gate)
+            try:
+                code, headers, _ = self.get(self.edge, "/api/resources/file/", Range="bytes=0-1")
+                self.assertEqual((code, headers["Retry-After"]), (503, "15"))
+                self.assertIn("no-store", headers["Cache-Control"])
+                code, _, data = self.get(self.gateway, "/api/resources/archives/config/")
+                self.assertEqual((code, json.loads(data)["contents"]["max_files"]), (200, 20))
+                self.get(self.gateway, "/api/release/")
+                self.assertEqual(response.read(), b"x" * 65535)
+            finally:
+                docker("exec", self.gateway, "rmdir", gate)
         finally:
-            for conn in held: conn.close()
-            self.get(self.gateway,"/api/release/")
+            conn.close()
         code,h,b=self.get(self.edge,"/api/resources/file/?quota")
         self.assertEqual((code,h["Retry-After"],b),(429,"77",b'{"code":"quota"}'))
 

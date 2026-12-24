@@ -27,7 +27,7 @@ const readGitCommit = (directory) => {
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
-  const backendApiUrl = env.VITE_BACKEND_API_URL?.trim() || 'http://127.0.0.1:8000'
+  const backendApiUrl = env.VITE_BACKEND_API_URL?.trim() || 'http://127.0.0.1:18000'
   const frontendOverride = process.env.VITE_FRONTEND_COMMIT || env.VITE_FRONTEND_COMMIT
   const backendOverride = process.env.VITE_BACKEND_COMMIT || env.VITE_BACKEND_COMMIT
   const revision = frontendOverride || backendOverride || readGitCommit(fileURLToPath(new URL('..', import.meta.url))) || 'unknown'
@@ -77,6 +77,11 @@ export default defineConfig(({ mode }) => {
       host: '0.0.0.0',
       proxy: {
         '^/(disk(?:/|\\?|$)|robots\\.txt(?:\\?|$)|sitemap\\.xml(?:\\?|$))': {
+          target: backendApiUrl,
+          changeOrigin: true,
+          xfwd: true,
+        },
+        '^/admin(?:/|\\?|$)': {
           target: backendApiUrl,
           changeOrigin: true,
           xfwd: true,

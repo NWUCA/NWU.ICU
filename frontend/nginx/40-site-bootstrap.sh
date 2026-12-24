@@ -11,13 +11,13 @@ rm -f "$directory/fragment.html"
 digest=${SITE_BOOTSTRAP_SHA256:-}
 [ -n "$digest" ] || exit 0
 case "$digest" in
-  *[!0-9a-f]*) echo 'Invalid site bootstrap digest, using Django' >&2; exit 0 ;;
+  *[!0-9a-f]*) echo 'Invalid site bootstrap digest, using Rust' >&2; exit 0 ;;
 esac
 if [ "${#digest}" -ne 64 ]; then
-    echo 'Invalid site bootstrap digest length, using Django' >&2
+    echo 'Invalid site bootstrap digest length, using Rust' >&2
     exit 0
 fi
-source_file=/srv/django-static/.site-bootstrap/$digest.html
+source_file=/srv/site-static/.site-bootstrap/$digest.html
 temporary=$(mktemp "$directory/fragment.XXXXXX")
 trap 'rm -f "$temporary"' EXIT
 if cp "$source_file" "$temporary" &&
@@ -25,5 +25,5 @@ if cp "$source_file" "$temporary" &&
     chmod 0644 "$temporary"
     mv -f "$temporary" "$directory/fragment.html"
 else
-    echo 'Missing or invalid site bootstrap fragment, using Django' >&2
+    echo 'Missing or invalid site bootstrap fragment, using Rust' >&2
 fi

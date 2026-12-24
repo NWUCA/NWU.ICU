@@ -1,0 +1,510 @@
+use super::*;
+use store::Changes;
+
+fn file_error(status: u16, msg: &str) -> ApiError {
+    ApiError::new(status, "files", "resource_file_operation", msg)
+}
+fn conflict() -> ApiError {
+    file_error(409, "文件已被修改或命名冲突，请刷新列表后重试。")
+}
+fn filename(n: &str) -> Result<()> {
+    let base = n.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (base.len() == 4
+            && (base.starts_with("COM") || base.starts_with("LPT"))
+            && matches!(base.as_bytes()[3], b'1'..=b'9'));
+    if n.is_empty()
+        || n.chars().count() > 255
+        || n.contains(['/', '\\', '<', '>', ':', '"', '|', '?', '*'])
+        || device
+        || check_path(&format!("/{n}"), true).is_err()
+    {
+        return Err(file_error(
+            400,
+            "文件名不合法或无法在 Windows 与 Linux 间通用。",
+        ));
+    }
+    Ok(())
+}
+async fn audit(
+    c: &mut PgConnection,
+    a: &Actor,
+    action: &str,
+    p: &str,
+    dest: &str,
+    detail: Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO common_resourceauditevent(actor,action,path,destination,detail,created_at)
+        SELECT username,$2,$3,$4,$5,now() FROM user_user WHERE id=$1",
+    )
+    .bind(a.user)
+    .bind(action)
+    .bind(p)
+    .bind(dest)
+    .bind(detail)
+    .execute(c)
+    .await?;
+    Ok(())
+}
+async fn children(db: &PgPool, p: &str) -> Result<Vec<Entry>> {
+    check_path(p, false)?;
+    if !stat(db, p).await?.dir {
+        return Err(file_error(400, "请选择文件夹。"));
+    }
+    list(db, p).await
+}
+async fn destination(db: &PgPool, dir: &str, n: &str) -> Result<String> {
+    filename(n)?;
+    let key = fold(n);
+    if children(db, dir)
+        .await?
+        .iter()
+        .any(|e| fold(name(&e.path)) == key)
+    {
+        return Err(conflict());
+    }
+    Ok(join(dir, n))
+}
+pub async fn directory(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    Query(q): Query<Params>,
+) -> Result {
+    auth::require_admin(&app, &a, MANAGE).await?;
+    let dir = param(&q, "path", "/");
+    let mut items = children(&app.db, dir).await?;
+    items.retain(|e| check_path(&e.path, true).is_ok());
+    items.sort_by_cached_key(|e| (!e.dir, fold(&e.path)));
+    let entries: Vec<_> = items
+        .iter()
+        .map(|e| {
+            let mut row = e.file();
+            row["version"] = json!(e.version());
+            row
+        })
+        .collect();
+    Ok(ok(
+        json!({"path":dir,"max_file_size":SINGLE,"max_files":COUNT,"entries":entries}),
+    ))
+}
+pub async fn access(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    Query(q): Query<Params>,
+) -> Result {
+    auth::require_admin(&app, &a, MANAGE).await?;
+    let p = param(&q, "path", "/");
+    check_path(p, false)?;
+    if !stat(&app.db, p).await?.dir {
+        return Err(missing());
+    }
+    let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('path',path,'mode',mode) FROM common_resourceaccessrule ORDER BY path").fetch_all(&app.db).await?;
+    let mode = rows
+        .iter()
+        .find(|r| r["path"] == p)
+        .map_or("public", |r| text(&r["mode"]));
+    let rules = Rules::load(&app, &a).await?;
+    Ok(ok(
+        json!({"path":p,"rules":rows,"mode":mode,"effective":rules.mode(p)}),
+    ))
+}
+pub async fn access_change(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    Input(data): Input,
+) -> Result {
+    auth::require_admin(&app, &a, MANAGE).await?;
+    let p = text(&data["path"]);
+    check_path(p, false)?;
+    if p.chars().count() > 2048 || !stat(&app.db, p).await?.dir {
+        return Err(invalid("path"));
+    }
+    let mode = text(&data["mode"]);
+    let mut tx = app.db.begin().await?;
+    match mode {
+        "public" => {
+            sqlx::query("DELETE FROM common_resourceaccessrule WHERE path=$1")
+                .bind(p)
+                .execute(&mut *tx)
+                .await?;
+        }
+        "login" | "admin" => {
+            sqlx::query("INSERT INTO common_resourceaccessrule(path,mode) VALUES($1,$2) ON CONFLICT(path) DO UPDATE SET mode=excluded.mode").bind(p).bind(mode).execute(&mut *tx).await?;
+        }
+        _ => return Err(invalid("mode")),
+    }
+    audit(&mut tx, &a, "access", p, "", json!({"mode":mode})).await?;
+    tx.commit().await?;
+    let rules = Rules::load(&app, &a).await?;
+    Ok(ok(json!({"effective":rules.mode(p)})))
+}
+pub async fn index(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    method: Method,
+) -> Result {
+    auth::require_admin(&app, &a, MANAGE).await?;
+    let force = method == Method::POST;
+    let idx = browse::snapshot(&app, force).await?;
+    if force {
+        audit(
+            &mut *app.db.acquire().await?,
+            &a,
+            "reindex",
+            "/",
+            "",
+            json!({}),
+        )
+        .await?;
+    }
+    Ok(ok(idx.summary()))
+}
+async fn current(db: &PgPool, dir: &str) -> Result<Vec<Entry>> {
+    let mut files = children(db, dir).await?;
+    files.retain(|f| name(&f.path).eq_ignore_ascii_case("readme.md"));
+    if files.len() > 1 || files.iter().any(|e| e.dir) {
+        return Err(file_error(409, "目录说明冲突，请先整理为一个文件。"));
+    }
+    Ok(files)
+}
+async fn show_readme(db: &PgPool, dir: &str) -> Result {
+    let rows = current(db, dir).await?;
+    let version = rows.first().map(Entry::version).unwrap_or_default();
+    let (content, warning) = store::readme(db, &rows).await;
+    Ok(ok(
+        json!({"path":dir,"content":content,"warning":warning,"version":version}),
+    ))
+}
+pub async fn readme(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    Query(q): Query<Params>,
+) -> Result {
+    auth::require_admin(&app, &a, MANAGE).await?;
+    show_readme(&app.db, param(&q, "path", "/")).await
+}
+async fn manifest(db: &PgPool, id: Uuid) -> Result<Value> {
+    let key = join(TRASH, &id.to_string());
+    let e = stat(db, &format!("{key}.json")).await?;
+    if e.size > 1 << 20 {
+        return Err(missing());
+    }
+    let mut rec: Value = serde_json::from_slice(&store::read_page(db, &e, "trash").await?)?;
+    let file = stat(db, &format!("{key}.data")).await?;
+    if file.dir || check_path(text(&rec["path"]), true).is_err() {
+        return Err(missing());
+    }
+    rec["size"] = json!(file.size);
+    rec["id"] = json!(id);
+    Ok(rec)
+}
+pub async fn trash(State(app): State<App>, Extension(a): Extension<Actor>) -> Result {
+    auth::require_admin(&app, &a, MANAGE).await?;
+    let mut items = Vec::new();
+    if stat(&app.db, TRASH).await.is_ok() {
+        for e in list(&app.db, TRASH).await? {
+            if let Some(id) = name(&e.path)
+                .strip_suffix(".json")
+                .and_then(|s| s.parse::<Uuid>().ok())
+                && let Ok(rec) = manifest(&app.db, id).await
+            {
+                items.push(rec)
+            }
+        }
+    }
+    items.sort_by(|a, b| text(&b["deleted_at"]).cmp(text(&a["deleted_at"])));
+    Ok(ok(json!({"entries":items})))
+}
+async fn edit_tx(db: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(854733162)")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL idle_in_transaction_session_timeout='16min'")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+async fn create_data(
+    ch: &mut Changes,
+    c: &mut PgConnection,
+    app: &App,
+    path: &str,
+    data: &[u8],
+) -> Result<()> {
+    let tmp = tempfile::NamedTempFile::new()?;
+    tokio::fs::write(tmp.path(), data).await?;
+    ch.create(c, app, path, tmp.path(), data.len() as i64, &digest(data))
+        .await
+}
+async fn purge_one(app: &App, a: &Actor, id: Uuid) -> Result<()> {
+    let mut tx = edit_tx(&app.db).await?;
+    let mut changes = Changes::default();
+    let record = manifest(&app.db, id).await?;
+    let key = join(TRASH, &id.to_string());
+    changes.remove(&mut tx, &format!("{key}.data")).await?;
+    changes.remove(&mut tx, &format!("{key}.json")).await?;
+    audit(
+        &mut tx,
+        a,
+        "purge",
+        text(&record["path"]),
+        "",
+        json!({"trash_id":id}),
+    )
+    .await?;
+    tx.commit().await?;
+    changes.commit();
+    Ok(())
+}
+async fn purge(app: &App, a: &Actor, data: &Value) -> Result {
+    let ids = serde_json::from_value::<Vec<Uuid>>(data["trash_ids"].clone())
+        .map_err(|_| invalid("trash_ids"))?;
+    if ids.is_empty() || ids.len() > 10_000 || data["confirmation"] != "永久删除" {
+        return Err(file_error(
+            400,
+            "请输入“永久删除”确认，并指定要删除的回收站文件。",
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut failed = Vec::new();
+    for id in ids {
+        if seen.insert(id) && purge_one(app, a, id).await.is_err() {
+            failed.push(id)
+        }
+    }
+    Ok(ok(
+        json!({"completed":seen.len()-failed.len(),"failed":failed}),
+    ))
+}
+static EDIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+pub async fn change(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    OriginalUri(uri): OriginalUri,
+    Input(data): Input,
+) -> Result {
+    auth::require_admin(&app, &a, MANAGE).await?;
+    let action = if uri.path().ends_with("/readme/") {
+        "readme"
+    } else {
+        text(&data["action"])
+    };
+    let _permit = EDIT.acquire().await.map_err(|_| unavailable())?;
+    if action == "purge" {
+        return purge(&app, &a, &data).await;
+    }
+    let p = text(&data["path"]);
+    let mut tx = edit_tx(&app.db).await?;
+    let mut changes = Changes::default();
+    match action {
+        "readme" => {
+            let content = data["content"]
+                .as_str()
+                .filter(|v| !v.contains('\0') && v.len() <= 1 << 20)
+                .ok_or_else(|| invalid("content"))?;
+            let old = current(&app.db, p).await?.pop();
+            if data["version"] != old.as_ref().map(Entry::version).unwrap_or_default() {
+                return Err(conflict());
+            }
+            let dst = if let Some(e) = old {
+                if e.size > 1 << 20 {
+                    return Err(file_error(
+                        400,
+                        "原目录说明超过 1 MiB，请通过文件管理整理后再编辑。",
+                    ));
+                }
+                changes.remove(&mut tx, &e.path).await?;
+                e.path
+            } else {
+                join(p, "readme.md")
+            };
+            create_data(&mut changes, &mut tx, &app, &dst, content.as_bytes()).await?;
+            audit(&mut tx, &a, action, &dst, "", json!({})).await?;
+        }
+        "mkdir" => {
+            let n = text(&data["name"]);
+            if n.eq_ignore_ascii_case("readme.md") {
+                return Err(invalid("name"));
+            }
+            let dst = destination(&app.db, p, n).await?;
+            changes.mkdir(&mut tx, &dst).await?;
+            audit(&mut tx, &a, action, &dst, "", json!({})).await?;
+        }
+        "restore" => {
+            let id = text(&data["trash_id"])
+                .parse::<Uuid>()
+                .map_err(|_| invalid("trash_id"))?;
+            let original = manifest(&app.db, id).await?;
+            let path = text(&original["path"]);
+            let dst = destination(&app.db, parent(path), name(path)).await?;
+            let key = join(TRASH, &id.to_string());
+            let e = stat(&app.db, &format!("{key}.data")).await?;
+            changes.move_entry(&mut tx, &app, &e, &dst).await?;
+            changes.remove(&mut tx, &format!("{key}.json")).await?;
+            audit(&mut tx, &a, action, &dst, "", json!({"trash_id":id})).await?;
+        }
+        "rename" | "move" | "delete" => {
+            check_path(p, true)?;
+            let e = stat(&app.db, p).await?;
+            if e.dir {
+                return Err(file_error(400, "此操作仅支持文件。"));
+            }
+            if data["version"] != e.version() {
+                return Err(conflict());
+            }
+            let dst = match action {
+                "rename" => destination(&app.db, parent(p), text(&data["name"])).await?,
+                "move" => destination(&app.db, text(&data["destination"]), name(p)).await?,
+                _ => {
+                    if let Err(error) = stat(&app.db, TRASH).await {
+                        if error.status != StatusCode::NOT_FOUND {
+                            return Err(error);
+                        }
+                        changes.mkdir(&mut tx, TRASH).await?;
+                    }
+                    let key = join(TRASH, &Uuid::new_v4().to_string());
+                    let record = json!({"path":p,"name":name(p),"deleted_at":Utc::now(),"deleted_by":a.user});
+                    create_data(
+                        &mut changes,
+                        &mut tx,
+                        &app,
+                        &format!("{key}.json"),
+                        &serde_json::to_vec(&record)?,
+                    )
+                    .await?;
+                    format!("{key}.data")
+                }
+            };
+            changes.move_entry(&mut tx, &app, &e, &dst).await?;
+            audit(
+                &mut tx,
+                &a,
+                action,
+                p,
+                if action == "delete" { "" } else { &dst },
+                json!({}),
+            )
+            .await?;
+        }
+        _ => return Err(invalid("action")),
+    }
+    tx.commit().await?;
+    changes.commit();
+    browse::invalidate().await;
+    match action {
+        "readme" => show_readme(&app.db, p).await,
+        "mkdir" => Ok(ok(json!({"completed":1,"failed":[]}))),
+        _ => Ok(ok(json!({"action":action}))),
+    }
+}
+pub async fn upload(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    m: Multipart,
+) -> Result {
+    auth::require_admin(&app, &a, MANAGE).await?;
+    let batch = upload::receive(m, "files", SINGLE, COUNT, None).await?;
+    if batch.files.is_empty() {
+        return Err(invalid("files"));
+    }
+    let dir = if batch.val("path").is_empty() {
+        "/"
+    } else {
+        batch.val("path")
+    };
+    let _permit = EDIT.acquire().await.map_err(|_| unavailable())?;
+    let mut tx = edit_tx(&app.db).await?;
+    let mut changes = Changes::default();
+    let mut occupied = children(&app.db, dir)
+        .await?
+        .into_iter()
+        .map(|e| fold(name(&e.path)))
+        .collect::<HashSet<_>>();
+    for f in &batch.files {
+        filename(&f.name)?;
+        if !occupied.insert(fold(&f.name)) {
+            return Err(conflict());
+        }
+    }
+    for f in &batch.files {
+        let dst = join(dir, &f.name);
+        changes
+            .create(&mut tx, &app, &dst, &f.path, f.size, &f.hash)
+            .await?;
+        audit(&mut tx, &a, "upload", &dst, "", json!({})).await?;
+    }
+    tx.commit().await?;
+    changes.commit();
+    browse::invalidate().await;
+    Ok((
+        StatusCode::CREATED,
+        ok(json!({"uploaded":batch.files.len()})),
+    )
+        .into_response())
+}
+pub async fn report(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    OriginalUri(uri): OriginalUri,
+    Query(q): Query<Params>,
+) -> Result {
+    auth::require_admin(&app, &a, MANAGE).await?;
+    let page = page_number(&q)?;
+    let term = param(&q, "search", "").trim().to_lowercase();
+    if term.chars().count() > 200 {
+        return Err(invalid("search"));
+    }
+    if uri.path().ends_with("/audit/") {
+        let result:Value=sqlx::query_scalar("WITH audit AS (SELECT * FROM common_resourceauditevent WHERE ($1='' OR action=$1)
+           AND (strpos(lower(path),$2)>0 OR strpos(lower(destination),$2)>0 OR strpos(lower(actor),$2)>0))
+           SELECT jsonb_build_object('page',$3::bigint,'count',(SELECT count(*) FROM audit),
+           'results',coalesce((SELECT jsonb_agg(x) FROM (SELECT * FROM audit ORDER BY id DESC LIMIT 50 OFFSET (($3::bigint-1)*50)) x),'[]'))")
+            .bind(param(&q,"action","")).bind(term).bind(page).fetch_one(&app.db).await?;
+        return Ok(ok(result));
+    }
+    let days = param(&q, "days", "30")
+        .parse::<i32>()
+        .map_err(|_| invalid("days"))?;
+    if !matches!(days, 7 | 30 | 90) {
+        return Err(invalid("days"));
+    }
+    let ip = param(&q, "ip", "").trim();
+    if q.contains_key("ip") && ip.parse::<std::net::IpAddr>().is_err() {
+        return Err(invalid("ip"));
+    }
+    let user = param(&q, "user_id", "0")
+        .parse::<i64>()
+        .map_err(|_| invalid("user_id"))?;
+    if q.contains_key("user_id") && user < 1 {
+        return Err(invalid("user_id"));
+    }
+    let ua = param(&q, "ua", "").trim().to_lowercase();
+    if ua.chars().count() > 2048 {
+        return Err(invalid("ua"));
+    }
+    let result: Value = sqlx::query_scalar(include_str!("statistics.query"))
+        .bind(days)
+        .bind(ip)
+        .bind(user)
+        .bind(ua)
+        .bind(term)
+        .bind(page)
+        .fetch_one(&app.db)
+        .await?;
+    Ok(ok(result))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cross_platform_names() {
+        for n in [
+            "nul.pdf", "../p", "read:me", "name.", "a?", "CON", "com1", "foo\\bar",
+        ] {
+            assert!(filename(n).is_err())
+        }
+        assert!(filename("第 1 章.pdf").is_ok());
+    }
+}

@@ -12,15 +12,22 @@ from deploy import recovery
 
 
 def development_state():
-    return recovery.output(
+    # Match scripts/test.sh. Keep the live project name and never expose
+    # private environment values to either disposable database project.
+    env = dict(os.environ)
+    if not Path('.env').is_file() and not (env.get('ENV_FILE') or env.get('COMPOSE_ENV_FILES')):
+        env.update(ENV_FILE='.env.test', COMPOSE_ENV_FILES='.env.test')
+    env.setdefault('RESOURCE_STORAGE_HOST_PATH', str(Path.cwd() / 'resource-storage'))
+    state = recovery.output(
         'docker',
         'compose',
         'ps',
         '--all',
         '--format',
         '{{.Name}} {{.ID}} {{.State}} {{.Health}}',
-        env=dict(os.environ, ENV_FILE='.env.test', COMPOSE_ENV_FILES='.env.test'),
+        env=env,
     )
+    return '\n'.join(sorted(state.splitlines()))
 
 
 @contextmanager
@@ -74,7 +81,7 @@ def rehearse(stage):
         name = recovery.docker(source, 'printenv', 'POSTGRES_DB').decode().strip()
         recovery.sql(source, user, 'CREATE ROLE stats_owner LOGIN')
         recovery.sql(source, user, 'CREATE DATABASE umami OWNER stats_owner')
-        recovery.sql(source, user, 'CREATE EXTENSION IF NOT EXISTS zhparser', name)
+        recovery.sql(source, user, 'CREATE EXTENSION IF NOT EXISTS pg_trgm', name)
         recovery.sql(
             source,
             user,

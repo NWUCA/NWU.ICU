@@ -1,13 +1,13 @@
 # NWU.ICU 首次安装
 
-一个 Compose 项目管理前端网关、Django 和后台服务。宿主机 Nginx / OpenResty 只需反代 `127.0.0.1:18080`，网页和 `/api/` 共用主站。旧资料域名继续通过这个端口跳到对应的页面、下载或预览地址。
+一个 Compose 项目管理前端网关、Rust API、后台服务和 PostgreSQL。宿主机 Nginx / OpenResty 只需反代 `127.0.0.1:18080`，网页和 `/api/` 共用主站。旧资料域名继续通过这个端口跳到对应的页面、下载或预览地址。
 
 本指南适用于空白 Debian 服务器。已有站点请直接阅读[更新与备份](#更新与备份)，避免新建数据库或覆盖配置。
 
 ## 1. 准备服务器
 
 - 按 [Docker 官方说明](https://docs.docker.com/engine/install/debian/)安装 Docker Engine、Buildx 和 Compose 插件。
-- 安装 Git、OpenSSL 和 Python 3.9 或以上版本，确认服务器可以访问 GitHub 和镜像仓库。
+- 安装 Git、OpenSSL 和用于宿主机运维脚本的 Python 3.9 或以上版本，确认服务器可以访问 GitHub 和镜像仓库。Rust 编译器随多阶段构建镜像提供。
 - 将站点域名解析到服务器，准备 HTTPS 证书和负责续期的 Nginx 或 OpenResty。
 - 开放 HTTP、HTTPS 和所需的 SSH 端口，数据库无需向公网开放。
 - 为数据库、资料和备份预留磁盘空间。
@@ -50,8 +50,9 @@ openssl rand -base64 48
 | --- | --- |
 | `SECRET_KEY` | 上一步生成的随机密钥 |
 | `DB_NAME`、`DB_USER`、`DB_PASSWORD` | 数据库名称、账号和强密码 |
+| `POSTGRES_IMAGE` | 空白主机使用 `postgres:17`。已有实例保持原镜像和卷，按[生产手册](production-runbook.md#1-部署条件)更新 |
 | `DEFAULT_SUPER_USER_*` | 首次创建的管理员账号、密码及邮箱 |
-| `EMAIL_HOST`、`EMAIL_PORT`、`EMAIL_HOST_USER`、`EMAIL_HOST_PASSWORD` | 可用的 SMTP 服务，用于验证邮件和通知 |
+| `EMAIL_HOST`、`EMAIL_PORT`、`EMAIL_HOST_USER`、`EMAIL_HOST_PASSWORD` | 支持隐式 TLS 的 SMTP 服务，默认端口 465。用户名使用发件邮箱地址 |
 | `UNIVERSITY_*`、`WEBSITE_NAME` | 学校名称、邮箱后缀与站点名称 |
 | `MEDIA_STORAGE_HOST_PATH` | 待审核投稿等上传文件的保存目录 |
 | `RESOURCE_STORAGE_HOST_PATH` | 已发布资料的保存目录 |
@@ -107,7 +108,7 @@ install -d -o "$UPLOAD_UID" -g "$UPLOAD_GID" -m 0750 \
 
 ## 4. 构建并启动
 
-健康检查会读取 `FRONTEND_URL`，无需另外修改检查域名。
+容器健康检查使用 `/nwuicu healthcheck` 请求本机 CSRF 接口，Host 取自 `SITE_ORIGIN`，默认沿用 `FRONTEND_URL`。该域名须包含在 `ALLOWED_HOSTS`。
 
 在后端目录定义后续使用的 Compose 命令。仅 gateway 发布宿主机回环端口。
 
@@ -134,25 +135,34 @@ changes=$(git -C .. status --porcelain)
 test -z "$changes"
 export BACKEND_COMMIT="$RELEASE_COMMIT" FRONTEND_COMMIT="$RELEASE_COMMIT"
 
-dc build web cron resource-worker archive-worker zip-transfer
+dc build web cron resource-worker
 dc build \
   --build-arg FRONTEND_COMMIT="$FRONTEND_COMMIT" \
   --build-arg BACKEND_COMMIT="$BACKEND_COMMIT" \
   gateway
 
-dc up -d --no-build --wait --wait-timeout 180 db web zip-transfer
-SITE_BOOTSTRAP_SHA256=$(dc run --rm -T --no-deps web python manage.py publish_site_bootstrap) || exit 1
+dc up -d --no-build --wait --wait-timeout 180 db
+dc run --rm --no-deps -T web /nwuicu site-config >/dev/null
+dc run --rm --no-deps -T web /nwuicu migrate --plan
+dc run --rm --no-deps -T web /nwuicu init
+dc run --rm --no-deps -T web /nwuicu migrate --check
+dc run --rm --no-deps -T web /nwuicu check
+SITE_BOOTSTRAP_SHA256=$(dc run --rm -T --no-deps web /nwuicu publish-site-bootstrap)
+[[ "$SITE_BOOTSTRAP_SHA256" =~ ^[0-9a-f]{64}$ ]]
 export SITE_BOOTSTRAP_SHA256
-dc up -d --no-build --wait --wait-timeout 180 gateway
-dc exec -T web python manage.py check --deploy --fail-level ERROR
-dc up -d --no-build resource-worker cron archive-worker
+dc up -d --no-build --no-deps --wait --wait-timeout 180 web gateway
+dc exec -T web /nwuicu healthcheck
+dc up -d --no-build --no-deps --wait resource-worker
+dc exec -T resource-worker /nwuicu check-resource-access
+dc exec -T web /nwuicu queue-probe
+dc up -d --no-build --no-deps --wait cron
 dc ps
 ```
 
-首次启动会建立数据库表、管理员账号和初始数据。若启动失败，可用以下命令检查日志。
+`init` 建表并初始化管理员、默认头像、学院和学期。`web` 只运行 HTTP 服务。`check-resource-access` 用投稿服务的运行身份在资料根目录创建并立即删除一个临时文件，`queue-probe` 只读查询待处理任务。若启动失败，可用以下命令检查日志。
 
 ```bash
-dc logs --tail 100 web gateway resource-worker archive-worker zip-transfer
+dc logs --tail 100 web gateway resource-worker
 ```
 
 服务器构建内存不足时，先解决构建资源问题并核对已创建的容器和卷。[预构建镜像的服务器更新流程](registry-images.md#3-服务器拉取并固定镜像)仅适用于已有站点。`verify-release-compose.py` 需要通过现有 `web` 容器核对项目身份，并检查正在运行的 PostgreSQL 及其数据卷。空白主机不能直接套用这套流程，也不要跳过预检。
@@ -172,7 +182,7 @@ http://127.0.0.1:18080
 将已有资料放入 `RESOURCE_STORAGE_HOST_PATH` 指向的目录，然后建立搜索索引。
 
 ```bash
-dc exec -T web python manage.py reindex_resources
+dc exec -T web /nwuicu index
 ```
 
 之后通过管理页面上传、移动或删除资料会自动更新索引。直接在服务器修改文件后，需要手动刷新索引。
@@ -180,10 +190,10 @@ dc exec -T web python manage.py reindex_resources
 使用配置中的管理员账号登录网站，在服务器为该账号生成 Passkey 绑定码，请将命令中的用户名替换为实际值。
 
 ```bash
-dc exec web python manage.py admin_passkey_enroll 'your_admin_username'
+dc exec -T web /nwuicu passkey enroll 'your_admin_username'
 ```
 
-访问 `https://campus.example.com/manage`，使用五分钟内有效的绑定码绑定设备。建议绑定两个独立凭据，方便设备丢失时继续管理。
+访问 `https://campus.example.com/manage`，使用五分钟内有效的绑定码绑定设备。建议绑定两个独立凭据。执行 `dc exec -T web /nwuicu passkey list 'your_admin_username'` 核对凭据编号。遗失设备时按编号撤销相应凭据，命令为 `dc exec -T web /nwuicu passkey revoke 'your_admin_username' --credential-id ID`。
 
 ## 7. 检查是否部署成功
 
@@ -203,18 +213,18 @@ dc ps
 
 - 每次更新按[更新前备份](production-runbook.md#7-更新前备份与维护)使用 `pg_dump` 完整备份业务库和已启用的统计库，验证 `pg_restore` 能读取归档，保存对象清单及 SHA-256 校验值，同时备份角色、配置、上传文件和静态文件。
 - [已发布资料](README.md#资料目录预检与备份)每次只核对目录、挂载和权限，并试读 `RESOURCE_TEST_PATH` 指定的已有文件。空站可以留空，脚本会核对实际目录。另行定期备份资料及隐藏回收站，存储迁移或批量变更前制作专项快照。
-- 先更新并验证 `web`、`gateway`，再处理投稿、打包和清理任务。替换后台服务前，检查活动任务是否完成。
+- 先更新并验证 `web`、`gateway`，再处理投稿和清理任务。替换后台服务前，检查活动任务是否完成。
 - 保留旧版本与备份。回退代码前确认它兼容当前数据库，恢复数据库会丢失备份之后的写入。
 - 不使用 `docker compose down` 更新，不删除持久卷，也不重复执行首次安装流程。
 
 ### 首次转入常规更新
 
-第 4 节和首次安装脚本都通过环境变量将站点摘要传给 gateway。它们不会创建发布根目录下的 `docker-compose.server.yaml` 和 `site-bootstrap.env`，`old_dc` 无法直接使用首装目录回滚。重新执行首装的 `web` 启动命令还会运行迁移和业务初始化，不能用它恢复旧服务。
+第 4 节和首装脚本通过环境变量将站点摘要传给 gateway。它们不会创建发布根目录下的 `docker-compose.server.yaml` 和 `site-bootstrap.env`。使用 `old_dc` 回滚前需准备独立的回滚目录。恢复应用时不能重复运行 `init`。
 
 首次更新前，先为**当前运行版本**准备可验证的回滚目录。
 
 1. 记录当前提交、各服务实际使用的镜像 ID、项目名、网络、数据库卷、端口和挂载。保留旧镜像和静态文件，在仓库外保存旧环境文件，设为 `OLD_ENV_FILE`。
-2. 在独立目录检出该旧提交，将 `OLD` 指向此目录。按[服务器覆盖文件](production-runbook.md#5-服务器-compose-override)准备 `$OLD/docker-compose.server.yaml`，逐项固定旧镜像并核对对应 ID，复用原卷和挂载，确保 `web` 只启动 Gunicorn。不要修改运行中的首装目录。
+2. 在独立目录检出该旧提交，将 `OLD` 指向此目录。按[服务器覆盖文件](production-runbook.md#5-服务器-compose-override)准备 `$OLD/docker-compose.server.yaml`，逐项固定服务实际使用的镜像，核对 ID、原卷和挂载，保留原启动命令。Rust 版本的 web 命令为 `["/nwuicu", "web"]`。保持首装目录不变。
 3. 核对旧 gateway 的 `SITE_BOOTSTRAP_SHA256` 和静态目录中[对应片段](site-bootstrap.md)的实际摘要，将匹配的 `SITE_BOOTSTRAP_SHA256=<摘要>` 保存至 `$OLD/site-bootstrap.env`。保留旧片段，不能代入新版本的摘要。
 4. 按[回滚边界](production-runbook.md#12-回滚边界)确认数据库兼容性并在隔离环境演练回退。加载新发布后，按[日常更新速查第 2 节](quick-update.md#2-拉取并验证固定镜像)核对 `old_dc` 的目标，保存发布现场并运行 `rollback_check` 和基线检查，再按后续步骤检查迁移、备份并切换服务。
 

@@ -1,0 +1,58 @@
+# NWU.ICU Rust 后端
+
+`nwuicu` 是一个 Rust 2024 程序。HTTP、管理后台、定时任务、投稿发布、对象存储操作和可选下载节点使用同一份源代码和锁文件。生产镜像仅包含程序、必要动态库、证书、时区和公开的反代模板，使用非 root 用户。Python 仅用于宿主机的发布检查、备份编排、测试及基准工具。服务进程不需要 Python、Go、Redis 或独立消息中间件。
+
+## 结构与资源边界
+
+| 模块 | 责任和约束 |
+| --- | --- |
+| [main](src/main.rs)、[lib](src/lib.rs)、[config](src/config.rs) | Axum 和 Tokio，统一响应、错误、配置、主机名、请求体、CSRF 入口和优雅退出。默认 4 个异步执行线程、128 个并发处理中的请求。长连接与流式正文还应由入口代理限制。 |
+| [db](src/db.rs)、[migrations](migrations/) | 标准 PostgreSQL 17、SQLx、显式事务与行锁。默认每进程 1 到 8 个连接，池上限可调至 4 到 64，获取超时 5 秒。迁移有事务级互斥锁，启动检查版本、关键列、约束和索引。 |
+| [auth](src/auth/)、[console](src/console/)、[admin](src/admin.rs) | 会话摘要、CSRF、注册激活、改密、校邮、验证码、限流、用户资料和隐私设置。旧 PBKDF2-SHA256 口令登录成功后转 Argon2id，散列计算最多同时两项。员工权限、Passkey 临时提升、凭据撤销和后台审计独立检查。 |
+| [community](src/community/)、[import](src/import.rs) | 学院、教师、学期、课程、评价与回复、评分统计、互动、举报、公告、留言、私信、未读通知和教务导入。审核和计数更新在事务内串行处理相同目标。 |
+| [files](src/files/) | 资料目录、权限继承、搜索、SSR 与旧链接、限流与票据、上传和审核、回收站、附件、投稿状态机及后台发布。投稿并行数 `UPLOAD_CONCURRENCY` 默认 3，普通表单限制 2 MiB。 |
+| [storage](src/storage/)、[transfer](src/transfer.rs) | 本地目录、镜像同步、R2 对象目录、内容校验、灾备清单、统计与可选下载节点。读写进程检查数据库权威端，配置与已切换的权威端冲突时停止启动。 |
+| [ops](src/ops.rs) | 按上海时区调度，记录最后成功的时间段，下一轮补做未完成的周期。会话锁保证同一时间只有一个调度器执行。 |
+
+开发用 `serve` 共用连接池，生产按发布顺序将 `web`、`resource-worker`、`cron` 拆成三个独立进程，复用同一镜像。投稿发布和通知使用数据库队列，过期或丢失的处理锁可以恢复。文件按摘要核对，通知写入发件箱，外部系统接收后本地提交前崩溃仍可能重复投递。使用 `queue-probe` 观察等待、重试和失败数量。生产内存紧张时优先在构建机产出镜像，按[发布说明](deploy/registry-images.md)验证固定摘要。
+
+## 开发、命令和测试
+
+按[开发说明](../docs/development.md)核对原有卷、媒体和配置。新安装从 `.env.sample` 开始，更换密钥及测试邮箱参数，确保挂载可写。开发 Compose 仅 `web` 和 `db` 两个服务，`AUTO_INIT=true` 会自动迁移和初始化，切勿指向未经演练的历史库。生产使用[首装流程](deploy/first-install.md)，`web` 本身不执行迁移。
+
+从 `backend/` 运行下列检查。工具链由 Dockerfile 固定到 Rust Stable 1.91.1。容器内测试使用临时文件和隔离数据库，不读取真实邮箱、对象桶或通知令牌。
+
+```bash
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+bash scripts/test.sh --deploy-checks
+python3 -B -m unittest discover -s deploy/tests
+python3 -B -m scripts.recovery_smoke
+```
+
+直接运行 Cargo 不会打开数据库集成用例。完整的隔离约束、前端、网关、Chrome 和恢复步骤见[测试说明](../docs/testing.md)。详细的负载模型与环境变量见[基准方法](bench/README.md)。
+
+在已经过发布预检的容器内使用 `/nwuicu` 及下列子命令。一次性操作使用该发布配套的一次性容器。
+
+| 子命令 | 用途 |
+| --- | --- |
+| `migrate --plan`、`migrate`、`migrate --check` | 查看版本、事务迁移、只读检查。已有业务库不要运行 `init`。 |
+| `init`、`create-admin` | 新站初始化和按环境变量创建管理员。核对持久化的两个头像与账号。 |
+| `passkey enroll USER`、`passkey list USER`、`passkey revoke USER --credential-id ID` | 管理凭据，注册结果只在私有终端使用。全部撤销使用 `--all`。 |
+| `web`、`serve`、`resource-worker`、`cron` | 生产 HTTP、合并开发运行、发布及通知、周期调度。两个后台命令均可用 `--once` 运行一次，cron 会立即执行清理。 |
+| `update-semester`、`recalculate`、`reindex` | 更新学期、重算评分、按主键每批 128 行重建课程、教师及评价的拼音与向量。 |
+| `crawl-course-list` | [离线教务导入和旧课合并](deploy/course-import.md)。 |
+| `index`、`storage`、`download-node` | 资料索引、[同步、核验、恢复](deploy/recovery.md)和可选只读下载节点。 |
+| `clean-auth`、`clean-uploads`、`clean-unused-file` | 清理到期认证记录和投稿暂存。无引用附件默认仅预览，核对结果和备份后才能给最后一项传 `--yes`。 |
+| `site-config`、`publish-site-bootstrap`、`check`、`healthcheck` | 生成公开配置、原子发布页面片段、核对站点和数据库、探测 HTTP 就绪。 |
+
+## 搜索与文件
+
+[词典](src/community/readings/README.md)编入只读区。中文与拉丁字母混合输入按短语匹配读音，记录原文字符边界，统一大小写并合并重叠高亮。PostgreSQL 的 `pg_trgm`、GIN 和全文向量做候选选择，按原文和拼音相似度排序，以主键打破平局。单条查询共享命中集和计数，只补当前页的关联数据。极短检索词、宽泛查询和深分页仍需衡量候选集规模。词典外的人名和歧义读音需要用真实错例持续补充。
+
+[浏览器打包](deploy/resource-archives.md)逐个文件取票，服务器不生成 ZIP。单文件支持 Range，浏览器流式下载校验版本，R2 直连有失败接管。匿名投稿使用独立本地暂存和约 3 GiB 共享预算。登录投稿在配置的对象存储模式下使用私有暂存桶。自动图片和页面预览优先使用本地数据。仅保留 AVIF 原件传输，不引入 AVIF 编解码器。主桶内容与匿名卷、私有暂存桶必须分开核验，业务库备份不能代替文件备份。
+
+## 迁移与回滚
+
+首次升级先完整阅读[历史数据核验](deploy/rust-migration.md)、[生产手册](deploy/production-runbook.md)和[更新速查](deploy/quick-update.md)。核对旧版数据库镜像、数据库卷、文件挂载、暂存桶、权限与两份备份。禁止将已经创建的数据库目录直接换给另一发行版。登录升级口令、管理权限变更和新投稿一旦发生，回滚必须核对并处理切换后的写入。

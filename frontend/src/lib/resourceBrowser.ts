@@ -58,7 +58,7 @@ export const resourceFileUrl = (path: string, inline = false) =>
 export const resourceThumbnailUrl = (path: string, authorizedUrl?: string) =>
   `${authorizedUrl || resourceFileUrl(path, true)}&thumbnail=1`
 
-export const isResourceImage = (path: string) => /\.(png|jpe?g|gif|webp|avif)$/i.test(path)
+export const isResourceImage = (path: string) => /\.(png|jpe?g|gif|webp)$/i.test(path)
 
 // Generate once when handing the URL to the browser. Native Range requests reuse it.
 export function newResourceTransferUrl(path: string, inline = false) {

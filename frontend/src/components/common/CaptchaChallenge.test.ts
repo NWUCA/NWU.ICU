@@ -18,7 +18,7 @@ describe('captcha modal focus', () => {
     document.body.appendChild(host)
     app = createApp({ render: () => h(CaptchaChallenge) })
     app.mount(host)
-    const proof = requestCaptchaProof('resource_archive')
+    const proof = requestCaptchaProof('resource_download')
     for (let n = 0; n < 10; n++) { await Promise.resolve(); await nextTick() }
     const input = document.querySelector<HTMLInputElement>('#step-up-captcha')!
     expect(input).not.toBeNull()

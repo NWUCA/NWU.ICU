@@ -95,13 +95,12 @@ ThreadingHTTPServer(('0.0.0.0', 8000), Handler).serve_forever()
                     '--network-alias', 'gateway',
                     '-e', 'SITE_BOOTSTRAP_SHA256=' + (
                         self.digest if self._testMethodName == 'test_static_release_fragment' else ''),
-                    '-v', f'{static}:/srv/django-static:ro',
+                    '-v', f'{static}:/srv/site-static:ro',
                     '-v', f'{entrypoint}:/docker-entrypoint.d/40-site-bootstrap.sh:ro',
                     '-v', f'{ROOT / "dist"}:/usr/share/nginx/html:ro',
                     '-v', f'{ROOT / "nginx/default.conf"}:/etc/nginx/conf.d/default.conf:ro',
                     '-v', f'{ROOT / "nginx/snippets"}:/etc/nginx/snippets:ro',
                     '-v', f'{resources}:/srv/resources:ro',
-                    '-v', f'{ROOT / "nginx/zip-download-limit.conf"}:/etc/nginx/conf.d/00-zip-download-limit.conf:ro',
                     os.environ.get('GATEWAY_TEST_IMAGE', 'nginx:1.30.7-alpine'))
         for _ in range(30):
             try:

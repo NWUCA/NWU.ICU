@@ -74,19 +74,21 @@ else:
         docker.chmod(0o755)
         self.services = {
             name: {'image': BACKEND, 'pull_policy': 'never'}
-            for name in ('web', 'gateway', 'resource-worker', 'archive-worker', 'cron', 'zip-transfer')
+            for name in ('web', 'gateway', 'resource-worker', 'cron')
         }
         self.services['gateway'].update(
             image=GATEWAY,
             ports=[dict(host_ip='127.0.0.1', published='18080', target=80, protocol='tcp')],
-            networks={'app-network': {}, 'archive-transfer': {}},
+            networks={'app-network': {}},
         )
+        for service in ('web', 'cron', 'resource-worker'):
+            self.services[service]['command'] = ['/nwuicu', service]
         self.services['web'].update(
-            command=['bash', '-c', 'exec gunicorn settings.wsgi:application --workers ${WORKERS:-3}'],
             environment=dict(DB_NAME='business', DB_HOST='db', DB_PORT='5432'),
             networks={'app-network': {}},
         )
         self.services['db'] = {
+            'image': 'abcfy2/zhparser:17',
             'volumes': [dict(type='volume', source='pgdata', target='/var/lib/postgresql/data')]
         }
 
@@ -94,7 +96,6 @@ else:
             source = str(self.resources) if path == 'resources' else f'/private/{path}'
             return dict(type='bind', source=source, target=target, read_only=read_only)
 
-        archive = dict(type='volume', source='archive-cache', target='/app/archive-cache')
         for service in ('web', 'cron', 'resource-worker'):
             self.services[service]['volumes'] = [
                 bind('media', '/app/media'),
@@ -102,22 +103,16 @@ else:
                 bind('resources', '/resource-storage'),
                 dict(type='volume', source='guest-uploads', target='/app/guest-uploads'),
             ]
-        self.services['web']['volumes'].extend([bind('static', '/app/staticfiles'), archive])
+        self.services['web']['volumes'].extend([bind('static', '/app/staticfiles')])
         self.services['gateway']['volumes'] = [
-            bind('static', '/srv/django-static', True),
+            bind('static', '/srv/site-static', True),
             bind('resources', '/srv/resources', True),
         ]
-        self.services['archive-worker']['volumes'] = [
-            archive.copy(),
-            bind('resources', '/resource-storage', True),
-        ]
-        self.services['zip-transfer']['volumes'] = [dict(archive, read_only=True)]
         self.config = {
             'name': 'current',
             'networks': {'app-network': {'name': 'app'}},
             'volumes': {
                 'pgdata': {'external': True, 'name': 'live'},
-                'archive-cache': {'name': 'current_archive-cache'},
                 'guest-uploads': {'name': 'current_guest-uploads'},
             },
             'services': self.services,
@@ -135,12 +130,6 @@ else:
                     Name='current_guest-uploads',
                     RW=True,
                 ),
-                dict(
-                    Type='volume',
-                    Destination='/app/archive-cache',
-                    Name='current_archive-cache',
-                    RW=True,
-                ),
             ],
             'Config': {
                 'Labels': {
@@ -152,7 +141,7 @@ else:
         self.db = {
             'Id': 'pg',
             'Name': '/pgsql',
-            'Config': {'Env': ['POSTGRES_DB=business', 'SECRET=private value']},
+            'Config': {'Image': 'abcfy2/zhparser:17', 'Env': ['POSTGRES_DB=business', 'SECRET=private value']},
             'State': {'Status': 'running', 'Health': {'Status': 'healthy'}},
             'Mounts': [{'Destination': '/var/lib/postgresql/data', 'Name': 'live'}],
             'NetworkSettings': {'Networks': {'app': {'Aliases': ['db']}}},
@@ -227,11 +216,10 @@ dc() {
     case "$*" in
         'ps -q gateway')
             if [[ $failure == missing && ! -f changed ]]; then return 0; fi
-            if [[ $failure == replaced && -f changed || $failure == swap && -f zipped ]]; then
+            if [[ $failure == replaced && -f changed || $failure == swap && -f waited ]]; then
                 echo replacement
             else echo gateway; fi ;;
         'ps -q web') if [[ -f changed ]]; then echo new; else echo old; fi ;;
-        up*zip-transfer) echo zip; touch zipped; [[ $failure != zip ]] ;;
         up*'web gateway') echo web; touch changed ;;
         up*gateway) echo gateway ;;
         up*web) echo web; touch changed ;;
@@ -246,14 +234,14 @@ docker() {
         'inspect --type container --format '*Mounts*) echo '/source false' ;;
         'inspect --type container --format '*)
             if [[ $failure == restart && -f waited ]]; then echo 'running new 0'
-            elif [[ $failure == count && -f zipped ]]; then echo 'running old 1'
-            elif [[ $failure == stopped && -f zipped ]]; then echo 'exited old 0'
+            elif [[ $failure == count && -f waited ]]; then echo 'running old 1'
+            elif [[ $failure == stopped && -f waited ]]; then echo 'exited old 0'
             else echo 'running old 0'; fi ;;
         'exec gateway grep -Fq '*) [[ $failure != legacy ]] ;;
         'exec gateway mkdir /run/nwuicu-drain-downloads') echo pause; [[ $failure != existing ]] ;;
         'exec gateway stat -c %d:%i:%Z /run/nwuicu-drain-downloads')
-            if [[ $failure == cleared && -f zipped ]]; then return 1
-            elif [[ $failure == another && -f zipped ]]; then echo new
+            if [[ $failure == cleared && -f waited ]]; then return 1
+            elif [[ $failure == another && -f waited ]]; then echo new
             else echo ours; fi ;;
         'exec -i gateway sh -s') echo wait; touch waited; [[ $failure != busy ]] ;;
         'exec gateway rmdir /run/nwuicu-drain-downloads') echo resume ;;
@@ -264,30 +252,29 @@ switch_core ${option:-}
 """
         for failure, option, ok, expected in (
             ('missing', '', False, ''),
-            ('missing', '--allow-missing', True, 'zip web'),
+            ('missing', '--allow-missing', True, 'web'),
             ('wrong', '', False, ''),
             ('earlier', '', False, ''),
             ('existing', '', False, 'pause'),
             ('busy', '', False, 'pause wait resume'),
-            ('zip', '', False, 'pause wait zip resume'),
             ('restart', '', False, 'pause wait'),
-            ('count', '', False, 'pause wait zip'),
-            ('stopped', '', False, 'pause wait zip'),
-            ('swap', '', False, 'pause wait zip'),
-            ('cleared', '', False, 'pause wait zip'),
-            ('another', '', False, 'pause wait zip'),
-            ('legacy', '', True, 'wait zip wait web validate reload'),
-            ('replaced', '', True, 'pause wait zip web'),
-            ('none', '', True, 'pause wait zip web validate reload resume'),
+            ('count', '', False, 'pause wait'),
+            ('stopped', '', False, 'pause wait'),
+            ('swap', '', False, 'pause wait'),
+            ('cleared', '', False, 'pause wait'),
+            ('another', '', False, 'pause wait'),
+            ('legacy', '', True, 'wait web validate reload'),
+            ('replaced', '', True, 'pause wait web'),
+            ('none', '', True, 'pause wait web validate reload resume'),
             (
                 'none',
                 '--first-download',
                 True,
-                'pause wait zip gateway sample web validate reload resume',
+                'pause wait gateway sample web validate reload resume',
             ),
         ):
             with self.subTest(failure=failure, option=option):
-                for name in ('changed', 'zipped', 'waited', 'download-windows'):
+                for name in ('changed',  'waited', 'download-windows'):
                     (self.current / name).unlink(missing_ok=True)
                 result = self.shell(f'failure={failure} option={option}\n' + command)
                 self.assertEqual(result.returncode == 0, ok, result.stderr)
@@ -364,7 +351,7 @@ switch_core ${option:-}
         gateway = self.services['gateway']
         for key, value in (
             ('network_mode', 'host'),
-            ('networks', {'app-network': {}}),
+            ('networks', {}),
             ('networks', {**gateway['networks'], 'extra': {}}),
         ):
             with self.subTest(key=key, value=value):
@@ -391,7 +378,7 @@ switch_core ${option:-}
             self.assertIn(key, result.stderr)
             self.env[key] = previous
 
-    def test_changed_bind_or_archive_source_rejected_even_when_all_new_services_agree(self):
+    def test_changed_bind_or_volume_source_rejected_even_when_all_new_services_agree(self):
         for mount in self.web['Mounts']:
             with self.subTest(target=mount['Destination']):
                 key = 'Name' if mount['Type'] == 'volume' else 'Source'
@@ -414,25 +401,15 @@ switch_core ${option:-}
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_archive_can_be_introduced_only_when_no_old_archive_services_exist(self):
-        self.web['Mounts'].pop()
-        probe = 'ps --all -q archive-worker zip-transfer'
-        result = self.check(**{probe: ''})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual(self.check(**{probe: 'worker'}).returncode, 0)
-
     def test_each_target_service_must_use_the_shared_storage_and_expected_permissions(self):
-        self.config['volumes']['other'] = {'name': 'unrelated-archive'}
+        self.config['volumes']['other'] = {'name': 'unrelated-guest'}
         for service, target, change in (
             ('web', '/app/media', {'read_only': True}),
             ('cron', '/app/data', {'source': '/private/other'}),
             ('cron', '/app/guest-uploads', {'read_only': True}),
             ('resource-worker', '/app/guest-uploads', {'source': 'other'}),
             ('resource-worker', '/resource-storage', {'read_only': True}),
-            ('archive-worker', '/resource-storage', {'read_only': False}),
-            ('archive-worker', '/app/archive-cache', {'source': 'other'}),
-            ('zip-transfer', '/app/archive-cache', {'read_only': False}),
-            ('gateway', '/srv/django-static', {'read_only': False}),
+            ('gateway', '/srv/site-static', {'read_only': False}),
             ('gateway', '/srv/resources', {'source': '/private/other'}),
             ('gateway', '/srv/resources', {'read_only': False}),
             ('gateway', '/srv/resources', {'type': 'volume'}),
@@ -468,9 +445,11 @@ switch_core ${option:-}
         for obj, key, invalid in (
             (self.services['cron'], 'image', GATEWAY),
             (self.services['gateway'], 'image', BACKEND),
-            (self.services['web'], 'command', ['bash', '-c', 'python manage.py migrate']),
+            (self.services['web'], 'command', ['/nwuicu', 'migrate']),
+            (self.services['cron'], 'command', ['/nwuicu', 'serve']),
             (self.config, 'name', 'different'),
             (self.services['db']['volumes'][0], 'source', 'other'),
+            (self.services['db'], 'image', 'postgres:17'),
             (self.db['Mounts'][0], 'Name', 'other'),
             (self.db['Config'], 'Env', ['POSTGRES_DB=other']),
             (self.db['State'], 'Status', 'paused'),

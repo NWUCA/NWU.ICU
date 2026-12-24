@@ -1,12 +1,11 @@
-"""Fixed test doubles for authorization and an intentionally slow ZIP response."""
+"""Fixed test doubles for authorization and an intentionally slow file response."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Event, Thread
+from threading import Event
 from urllib.parse import urlsplit
 
 TRACE = "1" + "b" * 31
 ETAG = '"private-validator"'
 MODIFIED = "Sat, 24 Apr 2021 15:36:28 GMT"
-ZIP = "dddddddd-dddd-4ddd-aaaa-dddddddddddd"
 gate = Event()
 
 
@@ -23,7 +22,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         uri = urlsplit(self.path)
         if uri.path == "/api/resources/legacy-redirect/":
-            # Only accept the exact encoded input. Django tests cover the alias mapping.
+            # Only accept the exact encoded input. Rust tests cover the alias mapping.
             raw = self.headers.get("X-Legacy-URI", "")
             valid = (
                 self.headers.get("Host") == "nwu.icu"
@@ -38,17 +37,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Location", "https://nwu.icu/api/resources/file/legacy/?path=%2Fa+%2523.pdf" + preview)
             self.end_headers()
             return
-        if self.server.server_port == 8080:
-            slow = "slow=1" in uri.query
-            body = b"x" * (32768 if slow else 16)
+        if uri.path == "/api/resources/archives/config/":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"contents":{"max_files":20,"max_bytes":104857600}}')
+            return
+        if uri.path == "/api/resources/file/" and uri.query == "slow=1":
+            gate.clear()
+            body = b"x" * 32768
             self.send_response(200)
             self.send_header("Content-Length", str(2 * len(body)))
-            self.send_header("Content-Disposition", 'attachment; filename="private.zip"')
+            self.send_header("Content-Disposition", 'attachment; filename="private-fixture.pdf"')
             self.end_headers()
             self.wfile.write(body)
             self.wfile.flush()
-            if slow:
-                gate.wait(15)
+            gate.wait(15)
             self.wfile.write(body)
             return
         if uri.path == "/api/release/":
@@ -73,10 +77,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(b"abcdefghij")
                 return
-            elif "/archives/" in uri.path:
-                self.send_response(200)
-                slow = "&slow=1" if "slow=1" in uri.query else ""
-                self.send_header("X-Accel-Redirect", f"/_protected/archives/{ZIP}.zip?nwu_trace={TRACE}{slow}")
             else:
                 # The application answers a hit before issuing X-Accel-Redirect.
                 tag = self.headers.get("If-None-Match")
@@ -99,5 +99,4 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-Thread(target=ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever, daemon=True).start()
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()

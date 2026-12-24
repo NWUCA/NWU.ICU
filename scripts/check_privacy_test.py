@@ -112,6 +112,21 @@ class PrivacyCheckTests(unittest.TestCase):
         self.assertEqual(output.count('hardcoded credential'), 2)
         self.assertNotIn(value, output)
 
+    def test_rust_secrets_and_expressions(self):
+        value = 'sensitive-' + 'example'
+        self.stage('auth.rs', '\n'.join([
+            'let password = read_password();',
+            'password::rules(password)?;',
+            'token: digest(name),',
+            f'pub const SECRET_KEY: &str = r#"{value}"#;',
+            f'let mut password: String = "{value}".into();',
+            f'let token = env("TOKEN", "{value}");',
+            f'let token = "{value}";',
+        ]))
+        output = self.scan(success=False)
+        self.assertEqual(output.count('hardcoded credential'), 4)
+        self.assertNotIn(value, output)
+
     def test_environment_lookup_with_hardcoded_default(self):
         value = 'fixture-' * 6
         self.stage('production.py.sample', f"SECRET_KEY = os.getenv('SECRET_KEY','{value}')")
@@ -163,7 +178,7 @@ class PrivacyCheckTests(unittest.TestCase):
                 'data/resource_directories.json',
                 'data/resource_directories.json.lock',
                 'data/resource_directories.json.work.tmp',
-                'logs/django.log',
+                'logs/backend.log',
                 'archive-cache/fixture.bin',
                 'guest-uploads/fixture.bin',
                 'backup/report.csv',
@@ -205,7 +220,7 @@ class PrivacyCheckTests(unittest.TestCase):
             self.stage(f'backend/media/uploads/{name}', '\0image')
             self.stage(f'backend/common/default_avatars/{name}', '\0image')
         self.stage('frontend/src/media/logo.png', '\0image')
-        self.stage('backend/deploy/nwuicu.crontab', '# schedule')
+        self.stage('backend/deploy/nwuicu.schedule', '# schedule')
         self.scan('--all')
         self.stage('media/uploads/default_avatar.jpg', '\0image')
         self.stage('backend/media/default_file/default_avatar.jpg', '\0image')

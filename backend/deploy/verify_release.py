@@ -13,8 +13,8 @@ from urllib.parse import urlsplit
 import release_checks as checks
 from release_docker import dc, inspect_containers
 
-CORE = ('web', 'gateway', 'zip-transfer')
-WORKERS = CORE + ('resource-worker', 'archive-worker')
+CORE = ('web', 'gateway')
+WORKERS = CORE + ('resource-worker',)
 ALL = WORKERS + ('cron',)
 HTTP_CHECK = Path(__file__).with_name('verify-release-http.py')
 
@@ -133,7 +133,7 @@ def verify_phase(phase, loopback_only):
     if phase != 'core' and 'core' not in state['phases']:
         raise RuntimeError('Verify the core services first.')
     if phase == 'all' and 'workers' not in state['phases']:
-        raise RuntimeError('Verify both workers before the complete release.')
+        raise RuntimeError('Verify the resource worker before the complete release.')
     if phase == 'observe' and not state['public_all']:
         raise RuntimeError('Pass a full public all check before observation.')
     services = {'core': CORE, 'workers': WORKERS}.get(phase, ALL)

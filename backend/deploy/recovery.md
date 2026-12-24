@@ -2,7 +2,7 @@
 
 一台主机运行现有 Compose 项目。PostgreSQL 保存业务数据、权限、文件目录和版本。启用 R2 后，私有资料桶保存不可变文件，独立的备份桶保存 restic 加密恢复点。NAS 主动拉取，网页入口和下载节点单独启用。恢复主站无需启动这些可选服务。
 
-所有示例从固定发布的 `backend/` 执行。私有环境、清单、镜像导出、证书和测试记录都放在 Git 外。发布前按[生产手册](production-runbook.md)核对两个数据库、项目、卷、镜像和本次实际挂载。新版本包含 `common.0050_storage_catalog`、`common.0051_r2_usage`、`common.0052_upload_staging` 和 `common.0053_local_page_assets`，沿用原有备份和迁移顺序。启用投稿前核对[投稿暂存与审核](#投稿暂存与审核)。这份文档不自动安排发布、切流或数据删除。
+所有示例从固定发布的 `backend/` 执行。私有环境、清单、镜像导出、证书和测试记录都放在 Git 外。发布前按[生产手册](production-runbook.md)核对两个数据库、项目、卷、镜像和本次实际挂载。恢复工具在宿主机调用 restic 和 Docker。文件目录同步、校验与切换由应用容器中的 Rust 命令 `/nwuicu storage` 执行。启用投稿前核对[投稿暂存与审核](#投稿暂存与审核)。这份文档不自动安排发布、切流或数据删除。
 
 ## 1. 先验证当前网站可以恢复
 
@@ -35,7 +35,7 @@ restic snapshots --tag nwuicu-recovery-v1
 
 使用私有 Standard 桶，禁用公开端点。按[环境示例](../.env.production.example)设置 `R2_ACCOUNT_ID`、`R2_BUCKET`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`。应用凭据只用于资料桶。对象路径为 `blobs/v1/<SHA-256>`，上传使用[条件写入](https://developers.cloudflare.com/r2/api/s3/api/)并回读校验。不要给这个前缀设置自动过期规则。
 
-下文的 `dc` 来自 `source deploy/release-compose.sh registry`。先设置绝对路径 `ENV_FILE`，并按发布手册核对当前服务。每次更改模式都要使 web、两个 worker 和 cron 加载一致的环境。
+下文的 `dc` 来自 `source deploy/release-compose.sh registry`。先设置绝对路径 `ENV_FILE`，并按发布手册核对当前服务。每次更改模式都要使 web、投稿 worker 和 cron 加载一致的环境。
 
 ### 页面浏览与本地空间
 
@@ -53,30 +53,30 @@ restic snapshots --tag nwuicu-recovery-v1
 1. 默认 `FILE_STORAGE_MODE=local`。在应用容器执行清点。清单含权限、来源版本和哈希，按哈希可识别重复内容。修复大小写冲突、符号链接和特殊文件后重新清点。
 
    ```bash
-   dc exec -T web python manage.py storage_catalog scan > "$PRIVATE_DIR/inventory.jsonl"
+   dc exec -T web /nwuicu storage scan > "$PRIVATE_DIR/inventory.jsonl"
    ```
 
 2. 保留上一步的清单至迁移结束。切到 `mirror`。首次同步记录两处根目录的设备和 inode，后续发现挂载变化时停止。同步时将单个文件复制到临时文件，校验和上传共用该副本，容器临时空间需容纳最大单个文件。所有业务读写仍以本地为准。应用记录变更，cron 每五分钟按最新路径处理一批，失败保留待处理记录。先同步存量，再核验。外部直接改盘、任务中断或对账差异都可以重跑全量扫描。并发同步受数据库锁保护。
 
    ```bash
-   dc exec -T web python manage.py storage_catalog sync
-   dc exec -T web python manage.py storage_catalog drain
-   dc exec -T web python manage.py storage_catalog verify --full
+   dc exec -T web /nwuicu storage sync
+   dc exec -T web /nwuicu storage drain
+   dc exec -T web /nwuicu storage verify --full
    ```
 
 3. 可选设置 `R2_TRIAL_PATH` 为一个虚拟目录或文件的绝对路径。只有与本地来源版本匹配的单文件请求才从 R2 试读。清空该值关闭试读。对照同一文件的中文文件名、权限、预览、完整哈希、206、304、416 和 If-Range。存储拒绝读取时终止请求。
-4. 暂停所有写入与定时同步，核查挂载和初始清单。只有在停写后才能使用 `--frozen`。对未记录的删除、目录移除、批量移除或清空整棵树，命令会给出差异路径及确认摘要。先排除漏挂和误删，再给同一命令追加输出中的 `--confirm <摘要>`。差异或批次改变时须重新审查。远端对象会保留。先处理所有 `errors`，核对 `unreferenced_retained`，再生成最后一份本地恢复点。
+4. 暂停所有写入与定时同步，核查挂载和初始清单。只有在停写后才能使用 `--frozen`。对未记录的删除、目录移除、批量移除或清空整棵树，命令会给出差异路径及确认摘要。先排除漏挂和误删，再给同一命令追加输出中的 `--confirm <摘要>`。差异或批次改变时须重新审查。远端对象会保留。先处理校验失败，核对 `unreferenced_retained`，再生成最后一份本地恢复点。
 
    ```bash
-   dc exec -T web python manage.py storage_catalog sync --frozen
-   dc exec -T web python manage.py storage_catalog verify --full
+   dc exec -T web /nwuicu storage sync --frozen
+   dc exec -T web /nwuicu storage verify --full
    python3 deploy/recovery.py snapshot --full
-   dc exec -T web python manage.py storage_catalog promote --frozen --baseline - < "$PRIVATE_DIR/inventory.jsonl"
+   dc exec -T web /nwuicu storage promote --frozen --baseline - < "$PRIVATE_DIR/inventory.jsonl"
    ```
 
-5. `promote` 会再次完整比对本地、目录、业务引用、桶正文与初始清单。迁移期间发生的增删改也要按上一步核实差异后补充确认摘要。成功后数据库会记录 R2 为权威存储，禁止旧目录再次导入。继续保持停写，改为 `r2`，清空试读路径。验证 `storage_catalog verify`、`reindex_resources`、投稿、管理、媒体、ZIP 和旧域名后开始写入。目录记录由业务库管理，改名和移动复用对象。ZIP 缓存、搜索索引与静态产物可重建。本地原目录和迁移清单完整保留。创建第一份 R2 模式快照并重复恢复演练。
-6. 若要回本地，先停写并创建 R2 恢复点。在容器内挂载一个独立输出盘，执行 `python manage.py storage_catalog export --frozen --target /export/new-tree`。目标必须全新。停写期间先把导出的两个目录挂到应用实际使用的 `/app/media` 和 `/resource-storage`，保持 R2 模式。使用同一套新挂载执行 `dc run --rm -T --no-deps web python manage.py storage_catalog adopt-local --frozen`。命令会逐项核对路径、目录类型、SHA-256 和引用，成功后才登记本地挂载并开启新的迁移批次。随后将各服务改回 `local`，执行 `reindex_resources` 再开放流量。以后再次迁移须重新清点，不能复用旧清单。
-7. 如果本地镜像阶段检测到远端对象内容损坏，先用独立备份确认本地原件无误。停写后可用 `dc exec -T web python manage.py storage_catalog repair --frozen --target 'resources/目录/文件.pdf'`。只允许从当前本地挂载修复对应摘要的错误对象，使用远端当前 ETag 作为写入前提。对象缺失时执行 `sync --full`。修复后重跑 `verify --full`。
+5. `promote` 会再次完整比对本地、目录、业务引用、桶正文与初始清单。迁移期间发生的增删改也要按上一步核实差异后补充确认摘要。成功后数据库会记录 R2 为权威存储，禁止旧目录再次导入。继续保持停写，改为 `r2`，清空试读路径。验证 `/nwuicu storage verify`、`/nwuicu index`、投稿、管理、媒体、ZIP 和旧域名后开始写入。目录记录由业务库管理，改名和移动复用对象。搜索索引与静态产物可重建。本地原目录和迁移清单完整保留。创建第一份 R2 模式快照并重复恢复演练。
+6. 若要回本地，先停写并创建 R2 恢复点。在容器内挂载一个独立输出盘，执行 `/nwuicu storage export --frozen --target /export/new-tree`。目标必须全新。停写期间先把导出的两个目录挂到应用实际使用的 `/app/media` 和 `/resource-storage`，保持 R2 模式。使用同一套新挂载执行 `dc run --rm -T --no-deps web /nwuicu storage adopt-local --frozen`。命令会逐项核对路径、目录类型、SHA-256 和引用，成功后才登记本地挂载并开启新的迁移批次。随后将各服务改回 `local`，执行 `/nwuicu index` 再开放流量。以后再次迁移须重新清点，不能复用旧清单。
+7. 如果本地镜像阶段检测到远端对象内容损坏，先用独立备份确认本地原件无误。停写后可用 `dc exec -T web /nwuicu storage repair --frozen --target 'resources/目录/文件.pdf'`。只允许从当前本地挂载修复对应摘要的错误对象，使用远端当前 ETag 作为写入前提。对象缺失时执行 `sync --full`。修复后重跑 `verify --full`。
 
 ### 投稿暂存与审核
 
@@ -113,12 +113,14 @@ python3 deploy/recovery.py restore --snapshot "$RECOVERY_SNAPSHOT" --target "$RE
 python3 deploy/recovery.py verify --snapshot "$RECOVERY_SNAPSHOT" --target "$RECOVERY_TARGET"
 ```
 
-1. 用 inspect 查询提交和镜像，按[镜像说明](registry-images.md)准备新的干净检出和固定镜像，核对数据库镜像实际 ID。预检要求新目录、空项目、空闲回环端口和可用空间。另给数据库展开、镜像及 ZIP 预留空间。
+1. 用 inspect 查询提交和镜像，按[镜像说明](registry-images.md)准备新的干净检出和固定镜像，核对数据库镜像实际 ID。预检要求新目录、空项目、空闲回环端口和可用空间。另给数据库展开和镜像 预留空间。
+
+   恢复时始终使用快照记录的 PostgreSQL 镜像和扩展版本。将 `POSTGRES_IMAGE` 设为清单 `images.db.ref` 中的完整摘要引用，后续启动继续使用同一配置。新安装可用官方 PostgreSQL 17 和 `pg_trgm`。历史快照若包含 `zhparser`，须先用原镜像、原版本恢复到独立卷并完成验证，再单独安排迁移。保留原卷和原镜像，切勿直接用新镜像启动原数据卷。
 2. restore 先解密到新目录，逐文件核对清单，再创建随机命名的新卷，使用无网络的独立容器恢复角色和双库。遇错即停，旧卷不参与。恢复通过后读取 `restored.json` 中的卷名。失败的目录和卷保留，重试使用新目标。
 3. 保留 `snapshot/` 原样，以副本适配新主机。把 `snapshot/config/` 的发布清单、站点摘要和覆盖文件复制到新发布根，另在仓库外复制 `site.env` 及 `private/`。配置新的 `POSTGRES_VOLUME_NAME`、`COMPOSE_PROJECT_NAME`、目录、入口和独立统计环境。先禁用可选下载地址。数据库镜像须与清单一致。设置与环境匹配的上传 UID/GID 和空静态、索引目录。
 4. 本地版把 `snapshot/media` 与 `snapshot/resources` 复制到新的运行目录。R2 版将快照里的 `snapshot/media` 复制到新的媒体目录，空图片清单的快照可创建空媒体目录。资料目录使用空挂载，清空本地探针 `RESOURCE_TEST_PATH`，确认桶凭据和数据库引用。检查媒体目录的所有者和应用的读写权限。
-5. 导出 `ENV_FILE`、`RECOVERY_TARGET`、`RECOVERY_SNAPSHOT` 和 restic 环境，运行 `bash deploy/prepare-restored-site.sh`。首次要求空项目，核对卷及镜像后写入 `preparing.json`。中途出错可原命令重跑，仅接受同一项目、快照、提交及数据库卷，允许已有匹配的 db 和从未启动的 web。它仅启动恢复的数据库，创建停止状态的 web。运行容器会逐项对照快照中的文件、空目录和摘要，R2 版会完整检查桶中引用的正文。通过发布预检后，检查迁移状态和文件引用，失效旧 ZIP 任务，重建索引、静态文件与站点摘要。核对待发通知和未完成投稿。不要执行首次安装初始化。
-6. 按[发布验收](release-validation.md)分阶段启动 zip-transfer、web 和 gateway。验证同源 API、登录、Passkey、课程、资料权限、旧域名、中文下载、续传和 ZIP。确认统计库历史。确认唯一写入者后再启动 worker 和 cron。演练保持后台发送和定时任务禁用，真实切换按发布手册观察。
+5. 导出 `ENV_FILE`、`RECOVERY_TARGET`、`RECOVERY_SNAPSHOT` 和 restic 环境，运行 `bash deploy/prepare-restored-site.sh`。首次要求空项目，核对卷及镜像后写入 `preparing.json`。中途出错可原命令重跑，仅接受同一项目、快照、提交及数据库卷，允许已有匹配的 db 和从未启动的 web。它仅启动恢复的数据库，创建停止状态的 web。运行容器会逐项对照快照中的文件、空目录和摘要，R2 版会完整检查桶中引用的正文。通过发布预检后，检查迁移状态和文件引用，重建索引与站点摘要。核对待发通知和未完成投稿。默认报告待核验暂存数量。`/nwuicu storage verify --verify-staging` 或 `storage prepare --verify-staging` 会逐份核验本地匿名暂存和私有桶正文，产生 R2 读取请求。缺失的暂存需单独找回。不要执行首次安装初始化。
+6. 按[发布验收](release-validation.md)分阶段启动 web 和 gateway。验证同源 API、登录、Passkey、课程、资料权限、旧域名、中文下载、续传和 ZIP。确认统计库历史。确认唯一写入者后再启动 worker 和 cron。演练保持后台发送和定时任务禁用，真实切换按发布手册观察。
 
 ## 5. 可选下载节点
 
@@ -133,9 +135,9 @@ python3 deploy/recovery.py verify --snapshot "$RECOVERY_SNAPSHOT" --target "$REC
 - 在切换到 `r2` 之前，给**私有资料桶**合并一条[只读 CORS 规则](download-node/r2-cors.example.json)，将示例来源替换为网站的完整来源（协议、域名、非默认端口，无路径和尾斜线）。仅在测试桶允许本地开发来源。参考 [Cloudflare 的 CORS 配置](https://developers.cloudflare.com/r2/buckets/cors/)。保持桶私有，投稿桶和备份桶无需网页读取权限。
 - 资料页每次开始读取一个文件才向 `POST /api/resources/file/transfer/` 提交 `path`。主站核查目录权限与下载验证。仅在 `r2` 模式且直连开启时签发该内容版本的 5 分钟 GET 链接，其余情况返回带版本校验的同源附件地址。直链在有效期内可复用，修改目录权限不能立即撤回已签发的 R2 链接。日志和错误报告中不要记录链接、票据或响应正文。
 - 浏览器默认直连，不分地区。下载中连续 3 秒无数据，或前 5 秒未完成且平均速度低于 500 KB/s，浏览器才提交同一路径和 `resume` 凭证。读连接失败也可尝试接管。每个文件最多一次。主站复核权限、请求者和版本后签发 90 秒的加速票据。节点复核权限及版本，沿用 VPS 限流。已收到 N 字节时，节点必须返回从 N 开始的 206、正确的总长度与内容摘要 ETag。申请接管期间原连接继续下载。节点追上进度并返回有效的新字节后才关闭原连接，重叠部分只写一次。如果 10 秒内未追上或校验失败，则继续使用原连接。
-- 使用加速时在主站配置一组 `DOWNLOAD_*_HOST` 和 `DOWNLOAD_*_TOKEN`，按下文准备 Go 节点。将 [HTTPS 模板](download-node/transfer.example.conf) 中允许的来源替换为主站来源，并确认节点暴露 `Content-Range` 和 `ETag`。多组配置可用 `DOWNLOAD_ACCELERATOR` 选定一个节点，留空按 `hk`、`us`、`origin` 顺序取首个已配置的节点。移除全部节点时同时清空该变量。
+- 使用加速时在主站配置一组 `DOWNLOAD_*_HOST` 和 `DOWNLOAD_*_TOKEN`，按下文准备 Rust 节点。将 [HTTPS 模板](download-node/transfer.example.conf) 中允许的来源替换为主站来源，并确认节点暴露 `Content-Range` 和 `ETag`。多组配置可用 `DOWNLOAD_ACCELERATOR` 选定一个节点，留空按 `hk`、`us`、`origin` 顺序取首个已配置的节点。移除全部节点时同时清空该变量。
 - 浏览器按选择顺序生成无压缩 ZIP，沿用 `RESOURCE_ARCHIVE_ENABLED`、`RESOURCE_ARCHIVE_MAX_FILES` 和 `RESOURCE_ARCHIVE_MAX_BYTES`。默认每次最多 20 个文件、共 200 MiB。单文件没有打包上限。临时存储不可用时，32 MiB 以内可使用内存，更大的包需拆分，大单文件走浏览器原生下载。完成后点击保存，在此之前保持页面打开。
-- 上线前在测试域名核对直连文件、中文路径 ZIP、第二个文件中途切换、取消和重新保存。核对完整内容、实际节点请求数以及 iPhone Safari、Android Chrome 和微信的保存及解压。新页面只读取旧打包配置，已停止提交和轮询服务端 ZIP 任务。在实机验证完成前保留旧接口、服务和清理流程，继续按原发布步骤维护。
+- 上线前在测试域名核对直连文件、中文路径 ZIP、第二个文件中途切换、取消和重新保存。核对完整内容、实际节点请求数以及 iPhone Safari、Android Chrome 和微信的保存及解压。批量下载只读取选择上限并逐个授权，临时 ZIP 只在用户浏览器中存在。首次切换前按[旧进程退役步骤](production-runbook.md#首次退役旧版打包进程)排空旧任务。
 
 ### 旧链接、原生附件和预览
 
@@ -143,19 +145,20 @@ python3 deploy/recovery.py verify --snapshot "$RECOVERY_SNAPSHOT" --target "$REC
 
 | 主站配置 | 服务端自动行为 |
 | --- | --- |
-| 三组下载主机均为空 | 同源请求，Django 从私有桶读取。无节点依赖 |
+| 三组下载主机均为空 | 同源请求，主站从私有桶读取。无节点依赖 |
 | `DOWNLOAD_HK_HOST` 和对应 `_TOKEN` | 大陆公开预览和普通附件 |
 | `DOWNLOAD_US_HOST` 和对应 `_TOKEN` | 大陆公开附件大小达到 `DOWNLOAD_US_MIN_BYTES`，默认 10 MiB |
 | `DOWNLOAD_ORIGIN_HOST` 和对应 `_TOKEN` | 非大陆及未知地区直连部署主站的资料虚拟主机。网页入口经中转时必须配置，才能绕开网页入口 |
 
-- 主机名使用中性域名，不带协议或路径。各节点凭据独立随机生成，至少 32 个 ASCII 字符。在主站设置 `DOWNLOAD_CN_NETWORKS` 为容器内可读的大陆 IPv4/IPv6 CIDR 文件，每行一个网段，支持 `#` 注释。保持数据来源可信并定期更新。`DOWNLOAD_TRUSTED_PROXIES` 仅填写实际 gateway 对端及其上游可信跳点的地址或窄网段，逗号分隔。由右向左取首个非代理地址，未知地区不进入大陆线路。
-- 在 `deploy/download-node/` 运行 `go test ./...` 和 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$OUTPUT/nwuicu-download" .`。部署的每个节点使用[独立服务](systemd/nwuicu-download.service)和[HTTPS 传输模板](download-node/transfer.example.conf)，主站直连地址也使用该服务。各自设置 `NODE` 为 `hk`、`us` 或 `origin`，以及自己的 `NODE_TOKEN`、`R2_ACCOUNT_ID`、`R2_BUCKET` 和可到达主站鉴权接口的 `AUTH_HOST`。不分发 Django 密钥、R2 密钥或数据库访问权。
-- 路线在服务端自动确定，页面和链接不提供选线入口。浏览器通过 307 直连目标域名。普通附件首次请求的票据有效 5 分钟。公开预览、HEAD 和单段 Range 允许在 `DOWNLOAD_RESUME_TTL` 内再次授权，默认 86400 秒，从签发时起算。每次均复核节点、权限和文件版本。HEAD、304 和无效分段由节点使用授权元数据回答。需要正文的 GET 使用短时[预签名地址](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)取件。超过有效期须重新打开原地址。限权目录、绑定票据、启用下载验证时的请求和 ZIP 均留在同源。
+- 主机名使用中性域名，不带协议或路径。各节点凭据独立随机生成，至少 32 个 ASCII 字符。在主站设置 `DOWNLOAD_CN_NETWORKS` 为容器内可读的大陆 IPv4/IPv6 CIDR 文件，每行一个网段，支持 `#` 注释，最大 8 MiB。服务在请求时每 10 秒最多检查一次文件，修改时间或长度变化时重载。文件缺失、解析失败或地址未知时使用 origin 线路。
+- `DOWNLOAD_TRUSTED_PROXIES` 仅填写实际 gateway 对端及其上游可信跳点的地址或窄网段，逗号分隔。服务从右向左取首个非代理地址。配置有固定跳数但没有可信网段时，转发地址只供统计和限流，下载不进入大陆线路。代理链和直连行为见[访问统计](resource-browser.md)。
+- 在与目标系统相同的 Linux 架构和兼容的 glibc 环境中，从 `backend/` 运行 `cargo test --locked` 和 `cargo build --release --locked`，把 `target/release/nwuicu` 安装为 `/usr/local/bin/nwuicu-download`，用 `ldd` 验证动态库完整。部署的每个节点使用[独立服务](systemd/nwuicu-download.service)和[HTTPS 传输模板](download-node/transfer.example.conf)，主站直连地址也使用该服务。各自设置 `NODE` 为 `hk`、`us` 或 `origin`，以及自己的 `NODE_TOKEN`、`R2_ACCOUNT_ID`、`R2_BUCKET` 和可到达主站鉴权接口的 `AUTH_HOST`。不分发 主站密钥、R2 密钥或数据库访问权。
+- 路线在服务端自动确定，页面和链接不提供选线入口。浏览器通过 307 直连目标域名。普通附件首次请求的票据有效 5 分钟。公开预览、HEAD 和单段 Range 允许在 `DOWNLOAD_RESUME_TTL` 内再次授权，默认 86400 秒，从签发时起算。每次均复核节点、权限和文件版本。HEAD、304 和无效分段由节点使用授权元数据回答。需要正文的 GET 使用短时[预签名地址](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)取件。超过有效期须重新打开原地址。限权目录、绑定票据和启用下载验证的请求不路由至独立下载节点。浏览器打包按单文件授权决定传输路径。
 - 跳转时只暂存统计归属 10 分钟。节点首次写出从文件开头起算的数据后向主站报告，按原去重规则统计发起下载。回执失败可能少计，预览、HEAD 和非起始分段不计。节点日志用匿名跟踪号、票据摘要前缀关联授权、状态、实际写出字节和耗时，包含失败请求。首字节耗时在节点写出时测量，不能证明用户接收成功。外层反代也要避免记录查询串。关闭某条线路时移除对应配置并按正常流程更新主站。没有故障探测、重试切线或动态权重。
 
 ### 请求限制与缓存
 
-本版本下载票据升级为 v2。启用节点前先更新 Go 服务，再启用对应的主站配置。旧票据需要从资料页重新获取。保持网关与节点的 `proxy_cache off`。目录和搜索使用数据库与本地索引。页面自动显示的图片和目录说明由主站本地提供，无需访问下载节点。媒体和资料原件的 HEAD 只读取目录元数据。
+本版本下载票据升级为 v2。启用节点前先更新 Rust 服务，再启用对应的主站配置。旧票据需要从资料页重新获取。保持网关与节点的 `proxy_cache off`。目录和搜索使用数据库与本地索引。页面自动显示的图片和目录说明由主站本地提供，无需访问下载节点。媒体和资料原件的 HEAD 只读取目录元数据。
 
 主站直读、媒体下载和节点取件在 PostgreSQL 共用每分钟计数。节点使用签发票据时写入的地址摘要，重复使用链接或更换票据仍受限。IPv4 按地址、IPv6 按 /64 计数。优先使用 `DOWNLOAD_TRUSTED_PROXIES`，未配置时限流使用 `TRUSTED_PROXY_COUNT`。确保最外层覆盖访客传入的转发头，检查不同访客的来源能正确区分。校园网共享出口可能需要提高上限。
 
@@ -165,13 +168,13 @@ python3 deploy/recovery.py verify --snapshot "$RECOVERY_SNAPSHOT" --target "$REC
 | `R2_SMALL_RANGE_BYTES` | 16384 | 按实际可读长度计算，小于此字节数的单段请求额外计数 |
 | `R2_SMALL_RANGES_PER_MINUTE` | 60 | 每个来源每分钟允许的小分段次数，包含在总次数内 |
 
-超限返回 429 和 `Retry-After`，不访问 R2。小分段单独超限时仍可使用剩余的整文件额度。HEAD、304、416、307 和下载回执不扣次数。服务端旧 ZIP 接口继续使用独立的任务限制和本地缓存。浏览器打包按文件授权，R2 直连不扣 VPS 的每分钟额度。
+超限返回 429 和 `Retry-After`，不访问 R2。小分段单独超限时仍可使用剩余的整文件额度。HEAD、304、416、307 和下载回执不扣次数。浏览器打包按文件授权，R2 直连不扣 VPS 的每分钟额度。
 
 ### 用量与提醒
 
-在应用容器执行 `python manage.py r2_usage --days 7` 可查看最近七个 UTC 日及对应自然月的汇总。查询只读本地数据库。A 类包括上传、分片和列举，B 类包括对象读取及元数据查询，`node_GET` 已计入 B 类。主站按 SDK 发送尝试计数，包含重试与分页。节点按获准读取正文的次数估算。浏览器直连 R2 的 GET 不经过应用，未计入此命令及其提醒。管理页的下载统计包含去重后的直链签发，无法据此判断实际 GET 次数或保存成功。中途取消、应用事务回滚、独立脚本、NAS、restic 和其他桶都会使估算与账户账单不同，最终以 Cloudflare 为准。
+在应用容器执行 `/nwuicu storage usage --days 7` 可查看最近七个 UTC 日及对应自然月的汇总。查询只读本地数据库。A 类包括上传、分片和列举，B 类包括对象读取及元数据查询，`node_GET` 已计入 B 类。主站按实际发送请求计数，包含分片与分页。节点按获准读取正文的次数估算。浏览器直连 R2 的 GET 不经过应用，未计入此命令及其提醒。管理页的下载统计包含去重后的直链签发，无法据此判断实际 GET 次数或保存成功。中途取消、应用事务回滚、独立脚本、NAS、restic 和其他桶都会使估算与账户账单不同，最终以 Cloudflare 为准。
 
-生产 `cron` 在 `mirror` 和 `r2` 模式下每 15 分钟运行 `python manage.py r2_usage --notify`，清理过期限流记录并检查当日、昨日和相关月份。默认日阈值为 A 类 25,000、B 类 250,000，月阈值为 A 类 800,000、B 类 8,000,000。可在[环境模板](../.env.production.example)中调整 `R2_DAILY_ALERT_A/B` 和 `R2_MONTHLY_ALERT_A/B` 对应的四项配置。每个周期每类达到阈值后记录一次警告。已配置 Telegram 机器人和聊天 ID 时同步发送提醒，失败后下轮重试。告警不会停止网站服务或对账户费用设置硬上限。
+生产 `cron` 在 `mirror` 和 `r2` 模式下每 15 分钟检查当日、昨日和相关月份，并定期清理过期限流记录。也可手动运行 `/nwuicu storage usage --notify` 检查用量。默认日阈值为 A 类 25,000、B 类 250,000，月阈值为 A 类 800,000、B 类 8,000,000。可在[环境模板](../.env.production.example)中调整 `R2_DAILY_ALERT_A/B` 和 `R2_MONTHLY_ALERT_A/B` 对应的四项配置。每个周期每类达到阈值后记录一次警告。已配置 Telegram 机器人和聊天 ID 时同步发送提醒，失败后下轮重试。告警不会停止网站服务或对账户费用设置硬上限。
 
 ## 6. 本地验证
 

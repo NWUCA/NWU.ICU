@@ -36,7 +36,7 @@ elif args[:2] == ['volume', 'ls']:
 elif mode == 'fresh' and args[0] == 'compose':
     assert os.environ['BACKEND_COMMIT'] == os.environ['FRONTEND_COMMIT'] == 'a' * 40
     assert Path(args[args.index('--env-file') + 1]).is_file()
-    if args[-1] == 'publish_site_bootstrap':
+    if args[-1] == 'publish-site-bootstrap':
         print('a' * 64)
 else:
     raise AssertionError('Unexpected mutation: ' + repr(args))
@@ -126,10 +126,11 @@ else:
         for args in compose_calls:
             self.assertEqual(args[args.index('-p') + 1], 'campus-example')
         self.assertIn('up', compose_calls[0])
-        self.assertIn('web', compose_calls[1])
-        self.assertEqual(compose_calls[2][-1], 'publish_site_bootstrap')
+        self.assertEqual(compose_calls[0][-1], 'db')
+        self.assertEqual(compose_calls[1][-3:], ['web', '/nwuicu', 'init'])
+        self.assertEqual(compose_calls[2][-3:], ['web', '/nwuicu', 'publish-site-bootstrap'])
         self.assertIn('gateway', compose_calls[3])
-        self.assertIn('resource-worker', compose_calls[4])
+        self.assertEqual(compose_calls[4][-3:], ['resource-worker', '/nwuicu', 'check-resource-access'])
         self.assertEqual(compose_calls[5][-1], 'ps')
 
     def test_existing_or_unreadable_state_cannot_create_env_or_run_compose(self):

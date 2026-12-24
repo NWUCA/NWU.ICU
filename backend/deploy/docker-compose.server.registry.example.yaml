@@ -7,23 +7,12 @@ services:
     pull_policy: never
     build: !reset null
     # Migrations and initialization run once before the application is switched.
-    command: >-
-      bash -c "exec gunicorn settings.wsgi:application --bind 0.0.0.0:8000
-      --workers $${GUNICORN_WORKERS:-3} --timeout $${GUNICORN_TIMEOUT:-300}
-      --access-logfile - --error-logfile -"
+    command: ["/nwuicu", "web"]
   cron:
     image: ${BACKEND_IMAGE:?source release-images.env before running Compose}
     pull_policy: never
     build: !reset null
   resource-worker:
-    image: ${BACKEND_IMAGE:?source release-images.env before running Compose}
-    pull_policy: never
-    build: !reset null
-  archive-worker:
-    image: ${BACKEND_IMAGE:?source release-images.env before running Compose}
-    pull_policy: never
-    build: !reset null
-  zip-transfer:
     image: ${BACKEND_IMAGE:?source release-images.env before running Compose}
     pull_policy: never
     build: !reset null

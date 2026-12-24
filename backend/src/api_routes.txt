@@ -1,0 +1,115 @@
+/admin/ GET
+/admin/login/ GET
+/admin/upload/ GET
+/api/about/ GET
+/api/announcements/ GET POST
+/api/announcements/1/ GET DELETE
+/api/announcements/1/context/ GET
+/api/announcements/1/like/ PUT
+/api/announcements/1/replies/ GET POST
+/api/announcements/1/reports/ POST
+/api/assessment/course/ POST
+/api/assessment/course/1/ GET
+/api/assessment/course/like/ POST
+/api/assessment/courselist/ GET
+/api/assessment/latest-review/ GET
+/api/assessment/reply/ POST DELETE
+/api/assessment/reply/1/ GET
+/api/assessment/reply/like/ POST
+/api/assessment/review/ PUT POST DELETE
+/api/assessment/review/analysis/ GET
+/api/assessment/review/like/ POST
+/api/assessment/school/ GET
+/api/assessment/semester/ GET
+/api/assessment/teacher/ GET POST
+/api/assessment/teacher/1/ GET
+/api/assessment/teacher_list/ GET
+/api/assessment/user/activities/reply/1/ GET
+/api/assessment/user/activities/review/1/ GET
+/api/blogs/ GET
+/api/blogs/1 GET
+/api/bulletins/ GET
+/api/captcha/ GET POST
+/api/delete/00000000-0000-4000-a000-000000000001/ DELETE
+/api/download/00000000-0000-4000-a000-000000000001/ GET
+/api/guestbook/ GET POST
+/api/guestbook/1/ GET DELETE
+/api/guestbook/1/context/ GET
+/api/guestbook/1/like/ PUT
+/api/guestbook/1/replies/ GET POST
+/api/guestbook/1/reports/ POST
+/api/management/about/ GET PUT
+/api/management/announcements/ GET POST
+/api/management/announcements/1/ PUT DELETE
+/api/management/announcements/1/visibility/ POST
+/api/management/notifications/telegram/ GET POST
+/api/management/passkeys/authentication/options/ POST
+/api/management/passkeys/authentication/verify/ POST
+/api/management/passkeys/registration/options/ POST
+/api/management/passkeys/registration/verify/ POST
+/api/management/reports/ GET
+/api/management/reports/1/resolve/ POST
+/api/management/resources/ GET
+/api/management/resources/access/ GET POST
+/api/management/resources/action/ POST
+/api/management/resources/audit/ GET
+/api/management/resources/index/ GET POST
+/api/management/resources/operations/ POST
+/api/management/resources/readme/ GET POST
+/api/management/resources/statistics/ GET
+/api/management/resources/trash/ GET
+/api/management/resources/upload/ POST
+/api/management/session/ GET
+/api/management/uploads/ GET
+/api/management/uploads/1/ GET POST
+/api/management/uploads/blacklist/ GET POST
+/api/management/uploads/directories/ GET
+/api/management/uploads/files/1/download/ GET
+/api/message/ POST
+/api/message/like/ GET
+/api/message/notifications/read/ POST
+/api/message/reply/ GET
+/api/message/system/ GET
+/api/message/unread/ GET
+/api/message/user/ GET
+/api/message/user/1 GET
+/api/message/user/1/read/ POST
+/api/resources/archives/config/ GET
+/api/resources/browse/ GET
+/api/resources/delivery/ POST
+/api/resources/file/ GET
+/api/resources/file/authorize/ POST
+/api/resources/file/legacy/ GET
+/api/resources/file/transfer/ POST
+/api/resources/legacy-redirect/ GET
+/api/resources/search/ GET
+/api/search/ POST
+/api/site-config/ GET
+/api/site-config/bootstrap/ GET
+/api/upload/ POST
+/api/upload/config/ GET
+/api/upload/directories/ GET
+/api/upload/request/ GET POST
+/api/upload/request/1/ PUT
+/api/upload/request/file/1/download/ GET
+/api/user/active/ POST
+/api/user/bind-college-email/bind/ POST
+/api/user/bind-college-email/verify/ POST
+/api/user/csrf/ GET
+/api/user/login/ POST
+/api/user/logout/ POST
+/api/user/mail-reset/ POST
+/api/user/mail-reset/verify/ POST
+/api/user/private/ GET POST
+/api/user/profile/ GET POST
+/api/user/profile/1/ GET
+/api/user/register/ POST
+/api/user/register/activate/ POST
+/api/user/reset-login/ POST
+/api/user/reset/ POST
+/api/user/username/ POST
+/disk GET
+/disk/ GET
+/disk/test GET
+/robots.txt GET
+/sitemap.xml GET

@@ -9,33 +9,27 @@ import sys
 from pathlib import Path
 
 from release_docker import dc, docker, inspect_containers
+from release_state import command_digest
 from verify_resource_storage import verify_resource_storage
 
-SERVICES = ('web', 'gateway', 'cron', 'resource-worker', 'archive-worker', 'zip-transfer')
+SERVICES = ('web', 'gateway', 'cron', 'resource-worker')
 DATA_DIR = '/var/lib/postgresql/data'
-ARCHIVE_DIR = '/app/archive-cache'
 GUEST_DIR = '/app/guest-uploads'
-VOLUME_DIRS = {ARCHIVE_DIR, GUEST_DIR}
+VOLUME_DIRS = {GUEST_DIR}
 
 # Required container target -> (corresponding path on the existing web, read-only).
-# Older gateways did not mount resources and some releases had no zip-transfer.
+# Older gateways did not mount resources.
 SHARED_BINDS = {path: (path, False) for path in ('/app/media', '/app/data', '/resource-storage')}
 UPLOAD_STORAGE = {**SHARED_BINDS, GUEST_DIR: (GUEST_DIR, False)}
 STORAGE = {
     'web': {
         **UPLOAD_STORAGE,
         '/app/staticfiles': ('/app/staticfiles', False),
-        ARCHIVE_DIR: (ARCHIVE_DIR, False),
     },
     'cron': UPLOAD_STORAGE,
     'resource-worker': UPLOAD_STORAGE,
-    'archive-worker': {
-        ARCHIVE_DIR: (ARCHIVE_DIR, False),
-        '/resource-storage': ('/resource-storage', True),
-    },
-    'zip-transfer': {ARCHIVE_DIR: (ARCHIVE_DIR, True)},
     'gateway': {
-        '/srv/django-static': ('/app/staticfiles', True),
+        '/srv/site-static': ('/app/staticfiles', True),
         '/srv/resources': ('/resource-storage', True),
     },
 }
@@ -54,7 +48,7 @@ def verify_manifest():
         require(os.environ[key] == manifest[key], 'Shell and release manifest disagree.')
 
 
-def verify_services(config, local_build):
+def verify_services(config, local_build, previous_commands=None):
     env = os.environ
     services = config['services']
     require(config['name'] == env['COMPOSE_PROJECT_NAME'], 'Unexpected Compose project.')
@@ -80,8 +74,8 @@ def verify_services(config, local_build):
     gateway = services['gateway']
     require(
         'network_mode' not in gateway
-        and set(gateway.get('networks', {})) == {'app-network', 'archive-transfer'},
-        'Gateway must join only the application and archive transfer networks.',
+        and set(gateway.get('networks', {})) == {'app-network'},
+        'Gateway must join only the application network.',
     )
     for name in SERVICES:
         service = services[name]
@@ -94,35 +88,29 @@ def verify_services(config, local_build):
                 and re.fullmatch(r'[^@\s]+@sha256:[0-9a-f]{64}', expected),
                 f'{name}: expected a pinned local digest without build.',
             )
-    web = services['web']
-    command = web['command']
-    require(
-        not web.get('entrypoint')
-        and len(command) == 3
-        and command[:2] == ['bash', '-c']
-        and re.fullmatch(
-            r'exec +gunicorn +settings\.wsgi:application(?: +[a-zA-Z0-9_$.:{}=/,-]+)*',
-            command[2].strip(),
-        ),
-        'Unexpected web startup command. Use the Gunicorn-only override.',
-    )
+        if name == 'gateway':
+            continue
+        command = service['command']
+        expected_command = ['/nwuicu', name]
+        if previous_commands is None:
+            approved = command == expected_command
+        else:
+            # Older installations can have different binaries. Require the exact
+            # command and image recorded before any containers were switched.
+            approved = command_digest(command) == previous_commands[name]
+        require(not service.get('entrypoint') and approved, f'{name}: unexpected startup command.')
 
 
-def verify_storage(config, web):
+def verify_storage(config, web, previous_static=None):
     sources = {}
     for path in STORAGE['web']:
         mounts = [m for m in web['Mounts'] if m['Destination'] == path]
         if path == GUEST_DIR and not mounts:
+            if previous_static:
+                continue
             # First release with anonymous submissions. Subsequent releases must
             # preserve the volume already attached to the running web service.
             sources[path] = config['volumes']['guest-uploads']['name']
-        elif path == ARCHIVE_DIR and not mounts:
-            # Releases predating ZIP downloads have no archive data to preserve.
-            require(
-                not dc('ps', '--all', '-q', 'archive-worker', 'zip-transfer'),
-                'Existing archive services have no matching web archive mount.',
-            )
-            sources[path] = config['volumes']['archive-cache']['name']
         else:
             require(
                 len(mounts) == 1
@@ -134,6 +122,14 @@ def verify_storage(config, web):
         require(sources[path], f'No persistent storage source for {path}.')
 
     for service, rules in STORAGE.items():
+        if service == 'gateway' and previous_static is not None:
+            require(
+                previous_static.startswith('/srv/') and previous_static != '/srv/resources',
+                'Invalid previous gateway static directory.',
+            )
+            rules = {previous_static: ('/app/staticfiles', True), '/srv/resources': ('/resource-storage', True)}
+        if previous_static and not any(m['Destination'] == GUEST_DIR for m in web['Mounts']):
+            rules = {key: value for key, value in rules.items() if key != GUEST_DIR}
         volumes = config['services'][service].get('volumes', [])
         for target, (path, read_only) in rules.items():
             mounts = [m for m in volumes if m['target'] == target]
@@ -177,6 +173,10 @@ def verify_database(config):
 
 
 def verify_live_database(config, db):
+    require(
+        config['services']['db']['image'] == db['Config']['Image'],
+        'POSTGRES_IMAGE differs from the live database image. Keep the existing image and volume.',
+    )
     state = db['State']
     require(
         state['Status'] == 'running' and state.get('Health', {}).get('Status', 'healthy') == 'healthy',
@@ -234,7 +234,7 @@ def main():
     except (OSError, KeyError, ValueError, TypeError, AttributeError):
         print('Release preflight failed: missing or malformed inputs.', file=sys.stderr)
         return 1
-    print('Release images, Gunicorn command, ports, project, storage and live database verified.')
+    print('Release images, startup commands, ports, project, storage and live database verified.')
     return 0
 
 

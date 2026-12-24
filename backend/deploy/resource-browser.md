@@ -19,11 +19,11 @@ RESOURCE_STORAGE_ROOT=/resource-storage
 
 ```sh
 docker compose up -d --build
-docker compose exec web python manage.py reindex_resources
+docker compose exec web /nwuicu index
 ```
 
 在 `frontend/` 目录执行 `pnpm dev`，`frontend/.env.local` 中设置
-`VITE_BACKEND_API_URL=http://127.0.0.1:8000`。不再需要 `VITE_RESOURCE_SERVICE_URL`。
+`VITE_BACKEND_API_URL=http://127.0.0.1:18000`。不再需要 `VITE_RESOURCE_SERVICE_URL`。
 
 ## Linux 服务器
 
@@ -40,27 +40,20 @@ Compose 将该目录挂载为容器内 `/resource-storage`，因此前后端代�
 现有投稿审批流程仍由 worker 写入该目录。目录需允许容器用户 UID 10001 读取和遍历；
 需要使用投稿发布时，另外给予 worker 所需写入权限。
 
-投稿服务的入口为 `python scripts/run_resource_worker.py`。空闲时探测进程通过现有
-`DB_NAME`、`DB_USER`、`DB_PASSWORD`、`DB_HOST` 和 `DB_PORT` 连接 PostgreSQL。
-它只查询是否有到期的发布任务、通知或超过 15 分钟的旧领取。正常空闲探测间隔为
-1 至 5 秒，数据库失联后重连退避最长 30 秒。有工作时启动 Django 子进程，沿用原有
-锁、文件发布及通知投递逻辑。子进程在连续空闲 15 秒后退出，持续繁忙时不会反复启动。
-
-每个处理轮次最多尝试 8 次发布和 8 批通知，交替领取。每个收件人、每种渠道的
-审核结果依旧等待 10 分钟汇总，每批最多 50 条，超过的记录在随后批次投递。
-如需比较常驻模式，可使用 `python manage.py process_resource_upload_tasks --poll-seconds 5`。
-切换模式时观察到期任务等待时间以及失败、重试数量；未来才到期的通知正常留在数据库中。
+生产投稿服务的入口为 `/nwuicu resource-worker`。开发环境由 `serve` 在进程内启动。发布与通知都以数据库记录为准，队列有积压时连续处理，空闲时每三秒检查一次。进程取消时停止领取新任务。
 
 沿用项目的部署 Compose 文件启动；首次接入已有资料时，执行上面的索引重建命令。
-开发和生产环境均不安排定时扫描。管理上传、删除、移动、重命名、新建目录、恢复和审核发布会同步更新索引；日常使用无需全量重建。手动重建与管理操作共用写锁，索引原子替换，重建失败保留旧索引。
+开发和生产环境均不安排定时扫描。管理文件变更与审核发布更新数据库修订号。各进程在下次需要索引时按修订号重建内存快照，同一进程同时只允许一次扫描。重建失败时请求报错，后续请求可以重试。命令行检查退出后不保留进程内快照。
 首次导入、修复索引或在站外改动文件后，可在管理界面“目录索引”中手动刷新，也可使用上述命令。
 
 ## 目录说明和下载
 
-- 直接打开 `/disk` 下的链接时，Django 先返回带样式的当前页。Vue 加载后复用首屏数据，保留滚动位置和目录说明的展开状态。未开启下载验证时，文件页可以在 JavaScript 加载前下载或打开预览。
+AVIF 可作为资料原件或普通附件上传和下载。服务端不解码或转码，目录、说明和文件页不生成 AVIF 缩略图或内联预览。
+
+- 直接打开 `/disk` 下的链接时，Rust 服务先返回带样式的当前页。Vue 加载后复用首屏数据，保留滚动位置和目录说明的展开状态。未开启下载验证时，文件页可以在 JavaScript 加载前下载或打开预览。
 - 每个目录中的 `readme.md` 大小写不敏感，以 Markdown 渲染在文件列表上方。
 - 文件页在下载和预览区域下方显示所属目录说明。目录没有说明时不继承其他上级目录的说明。
-- 目录说明默认展开。浏览器在本地存储中记住折叠偏好，并通过仅用于 `/disk` 的 `resource_readme_collapsed` Cookie 让 Django 在下次直达时使用相同状态。
+- 目录说明默认展开。浏览器在本地存储中记住折叠偏好，并通过仅用于 `/disk` 的 `resource_readme_collapsed` Cookie 让 Rust 服务在下次直达时使用相同状态。
 - README 不出现在目录列表和搜索结果中，文件访问接口也拒绝直接读取它。
 - 支持 UTF-8（含 BOM），并兼容 GB18030；说明读取上限 1 MiB，超限会显示提示。
 - Markdown 支持相对链接、图片、列表与表格，解析后清理脚本及危险 HTML。
@@ -77,10 +70,10 @@ Compose 将该目录挂载为容器内 `/resource-storage`，因此前后端代�
 接口：`GET /api/resources/browse/?path=/目录`、
 `GET /api/resources/file/?path=/目录/文件`；安全类型添加 `inline=1` 可预览。
 
-生产 Compose 启用 `RESOURCE_DOWNLOAD_X_ACCEL`。Django 校验资料目录权限、路径和下载凭证，
+生产 Compose 启用 `RESOURCE_DOWNLOAD_X_ACCEL`。Rust 服务校验资料目录权限、路径和下载凭证，
 处理下载统计，然后由 gateway 通过内部路径发送文件。gateway 以资料读取用户的 UID/GID
-读取只读挂载，支持中文文件名、预览和断点续传。本地直接访问 Django 时默认由应用发送。
-配对部署时，Django 完成 ZIP 授权后由 Go 传输服务持有共享文件锁并发送正文。旧网关仍可使用 Django 的兼容传输路径。主站的两种 ZIP 下载地址共用 2 个名额，容量已满返回 429 和 `Retry-After: 15`。领取记录仍就绪时可再次点击下载。
+读取只读挂载，支持中文文件名、预览和断点续传。本地直接访问 Rust 服务时默认由应用发送。
+批量操作按文件申请下载授权，由[浏览器生成 ZIP](resource-archives.md)。
 
 ## 管理文件
 
@@ -94,17 +87,17 @@ Compose 将该目录挂载为容器内 `/resource-storage`，因此前后端代�
 
 管理员必须通过现有的 Passkey 验证，并具有独立权限
 `common.manage_resource_files`（Can manage published resource files）。超级管理员默认拥有；
-普通 staff 需在现有 Django Admin 中显式分配，投稿审核权限不会自动包含此权限。
+普通 staff 需在现有 应急管理后台 中显式分配，投稿审核权限不会自动包含此权限。
 更新代码后运行迁移（开发 Compose 启动会自动运行）：
 
 ```sh
-docker compose exec web python manage.py migrate
+docker compose exec web /nwuicu migrate
 ```
 
 管理操作会同步更新本地文件索引，无需定时扫描。
 浏览器携带文件版本，若文件在页面加载后已修改，会提示刷新并拒绝旧操作。
 同名检查不区分大小写，Windows 与 Linux 均不会覆盖已有文件。
-操作写入 `management.security` 日志，记录管理员、动作和资料路径。
+操作写入 `common_resourceauditevent` 审计表，记录管理员、动作和资料路径。
 
 ## 维护工具与访问权限
 
@@ -129,7 +122,7 @@ docker compose exec web python manage.py migrate
 
 新下载记录保存 IP 地址、User-Agent，以及登录用户的 ID 和用户名快照。用户排行按 ID 汇总，显示当前筛选范围内最近一次下载记录的用户名；账号改名或删除不改变历史归属。UA 最长保存 2048 字符，不判断浏览器身份真伪。
 
-IP 依次读取 `X-Forwarded-For` 最左侧地址、`X-Real-IP` 和连接地址；只进行数据库所需的地址格式规范化，不设置可信 IP 或代理白名单。IPv4 与 IPv6 均支持。开发环境 Vite 会转发客户端地址，Linux Nginx 沿用现有转发头配置，无需增加环境变量。
+访问统计和限流使用同一客户端 IP。配置 `DOWNLOAD_TRUSTED_PROXIES` 时，从 TCP 对端开始，仅在当前地址属于可信代理网段时才从右向左继续读取 `X-Forwarded-For`，取遇到的首个非代理地址。缺少该头时才读取 `X-Real-IP`。未配置网段时，`TRUSTED_PROXY_COUNT` 为 0 表示直连，为正数时取从右数对应跳数的地址。链过短、头重复或经过的地址格式异常时使用连接对端。IPv4 映射的 IPv6 地址统一记为 IPv4。固定跳数部署须限制后端直连并由外层代理覆盖转发头。
 
 支持按 IP 精确匹配、用户 ID、UA 关键词和文件路径关键词组合筛选，筛选同时作用于指标、趋势、排行和下载明细。明细每页 50 条，包含时间、文件、用户、IP 和 UA。历史缺失字段显示“未记录”，不回填 IP、UA 或账号；这些记录仍保留在原有下载总数中。
 

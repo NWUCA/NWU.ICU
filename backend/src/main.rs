@@ -1,0 +1,169 @@
+#![forbid(unsafe_code)]
+use anyhow::{Result, ensure};
+use nwuicu::{
+    App, auth, community, db, env, files, flag, number, ops, router, storage, transfer,
+    validate_site,
+};
+use std::{net::SocketAddr, time::Duration};
+use tokio::time::sleep;
+
+#[tokio::main(worker_threads = 4)]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "nwuicu=info".into()),
+        )
+        .init();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let command = args.first().map_or("serve", String::as_str);
+    let flags = args.get(1..).unwrap_or_default();
+    match command {
+        "version" => {
+            println!("NWU.ICU Rust {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        "download-node" => return serve("127.0.0.1:18081", transfer::node_routes()?, None).await,
+        "site-config" | "publish-site-bootstrap" => {
+            validate_site()?;
+            return ops::bootstrap(command == "publish-site-bootstrap");
+        }
+        "healthcheck" => {
+            return ops::health(
+                "http://127.0.0.1:8000/api/user/csrf/",
+                Some(validate_site()?),
+            )
+            .await;
+        }
+        "check-resource-access" => {
+            tempfile::NamedTempFile::new_in(env("RESOURCE_STORAGE_ROOT", "/resource-storage"))?
+                .close()?;
+            return Ok(());
+        }
+        _ => {}
+    }
+    let app = App::connect().await?;
+    if matches!(
+        command,
+        "resource-worker" | "cron" | "index" | "clean-uploads" | "clean-unused-file" | "check"
+    ) {
+        db::migrate(&app, &["--check".into()]).await?;
+        storage::check_authority(&app).await?;
+    }
+    match command {
+        "migrate" | "init" => {
+            db::migrate(&app, flags).await?;
+            if command == "init" && flags.is_empty() {
+                storage::check_authority(&app).await?;
+                db::seed(&app).await?;
+            }
+        }
+        "check" => {
+            validate_site()?;
+        }
+        "queue-probe" => ops::queues(&app, flags).await?,
+        "storage" => storage::run(&app, flags).await?,
+        "index" => files::reindex(&app).await?,
+        "reindex" => community::reindex(&app.db).await?,
+        "crawl-course-list" => nwuicu::import::run(&app, flags).await?,
+        "recalculate" => community::recalculate(&app.db).await?,
+        "update-semester" => {
+            community::ensure_semesters(&app.db, number("SEMESTER_START_YEAR", 2017) as i32).await?
+        }
+        "clean-unused-file" => {
+            ensure!(
+                flags.is_empty() || flags == ["--yes"],
+                "clean-unused-file [--yes]"
+            );
+            println!("{}", files::clean_media(&app, !flags.is_empty()).await?);
+        }
+        "clean-uploads" => files::cleanup(&app).await?,
+        "passkey" | "create-admin" | "clean-auth" => auth::cli(&app, &args).await?,
+        "resource-worker" | "cron" => {
+            let once = flags == ["--once"];
+            ensure!(once || flags.is_empty(), "unexpected worker options");
+            tokio::select! {
+                r=worker(&app,command,once)=>r?,
+                _=shutdown()=>{}
+            }
+        }
+        "web" | "serve" => {
+            validate_site()?;
+            if command == "serve" && flag("AUTO_INIT", false) {
+                db::migrate(&app, &[]).await?;
+                storage::check_authority(&app).await?;
+                db::seed(&app).await?;
+            } else {
+                db::migrate(&app, &["--check".into()]).await?;
+                storage::check_authority(&app).await?;
+            }
+            if command == "serve" && env("FILE_STORAGE_MODE", "local") != "r2" {
+                files::reindex(&app).await?;
+            }
+            let http = router(app.clone());
+            serve(
+                &env("LISTEN_ADDR", "0.0.0.0:8000"),
+                http,
+                (command == "serve").then_some(app.clone()),
+            )
+            .await?;
+        }
+        _ => anyhow::bail!("unknown command, see backend/README.md"),
+    }
+    app.db.close().await;
+    Ok(())
+}
+async fn worker(app: &App, command: &str, once: bool) -> Result<()> {
+    loop {
+        let result = match command {
+            "cron" => ops::scheduled(app, once).await.map(|_| false),
+            _ => files::worker_step(app).await.map_err(Into::into),
+        };
+        if once {
+            result?;
+            return Ok(());
+        }
+        let delay = match result {
+            Ok(true) => continue,
+            Ok(false) => Duration::from_secs(if command == "cron" { 30 } else { 2 }),
+            Err(e) => {
+                tracing::error!(command,error=%e,"worker iteration failed");
+                Duration::from_secs(10)
+            }
+        };
+        sleep(delay).await;
+    }
+}
+async fn shutdown() {
+    #[cfg(unix)]
+    if let Ok(mut signal) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {_=tokio::signal::ctrl_c()=>{},_=signal.recv()=>{}}
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+async fn serve(addr: &str, router: axum::Router, app: Option<App>) -> Result<()> {
+    use axum::serve::ListenerExt;
+    let listener = tokio::net::TcpListener::bind(addr).await?.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::warn!(%error, "TCP_NODELAY unavailable");
+        }
+    });
+    let mut jobs = tokio::task::JoinSet::new();
+    if let Some(app) = app {
+        for name in ["cron", "resource-worker"] {
+            let app = app.clone();
+            jobs.spawn(async move { worker(&app, name, false).await });
+        }
+    }
+    tracing::info!(addr, "listening");
+    tokio::select! {
+        r=axum::serve(listener,router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown())=>r?,
+        _=jobs.join_next(),if !jobs.is_empty()=>anyhow::bail!("worker exited unexpectedly"),
+    }
+    jobs.shutdown().await;
+    Ok(())
+}

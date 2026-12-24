@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# This legacy local-build flow is only for an empty host, never a release update.
+# This local-build flow is only for an empty host, never a release update.
 if [[ "${1:-}" != --fresh-install || $# -gt 2 ]]; then
     echo 'First installation only: deploy-production.sh --fresh-install [env-file]' >&2
     echo 'Existing production: follow deploy/quick-update.md instead.' >&2
@@ -107,15 +107,13 @@ cd "${backend_root}"
 install_compose() {
   docker compose -p "$project_name" --env-file "${env_file}" -f "${compose_file}" "$@"
 }
-install_compose up -d --build --wait db web zip-transfer
-install_compose exec -T web \
-  python manage.py check --deploy --fail-level ERROR
-SITE_BOOTSTRAP_SHA256=$(install_compose exec -T web python manage.py publish_site_bootstrap)
+install_compose up -d --wait db
+install_compose run --rm -T --build --no-deps web /nwuicu init
+SITE_BOOTSTRAP_SHA256=$(install_compose run --rm -T --no-deps web /nwuicu publish-site-bootstrap)
 [[ "$SITE_BOOTSTRAP_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid site bootstrap digest.' >&2; exit 1; }
 export SITE_BOOTSTRAP_SHA256
-install_compose up -d --build --wait gateway cron resource-worker archive-worker
-install_compose exec -T resource-worker \
-  test -w /resource-storage
+install_compose up -d --build --wait web gateway cron resource-worker
+install_compose exec -T resource-worker /nwuicu check-resource-access
 
 install_compose ps
 echo "Application containers are ready. Point the host proxy at http://127.0.0.1:${GATEWAY_PORT:-18080}."

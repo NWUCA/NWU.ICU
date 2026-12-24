@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{% if s %}{{ s.title }} · {% endif %}管理后台</title>
+  <link rel="stylesheet" href="/admin/console.css">
+  <script defer src="/admin/console.js"></script>
+</head>
+<body>
+<header>
+  <a class="brand" href="/admin/"><span>NWU.ICU</span>管理后台</a>
+  <a href="/manage">管理面板 ↗</a>
+  <form method="post" action="/admin/logout/" data-command>
+    <button class="link" type="submit" value="logout">退出登录</button>
+  </form>
+</header>
+<div class="layout">
+  <nav aria-label="管理功能">
+    {% for entry in nav %}
+      {% if loop.first or nav[loop.index0-1].group != entry.group %}<p>{{ entry.group }}</p>{% endif %}
+      <a href="/admin/{{ entry.key|safe }}/" {% if s.key == entry.key %}aria-current="page"{% endif %}>{{ entry.title }}</a>
+    {% endfor %}
+  </nav>
+  <main>
+  {% if not nav %}
+    <h1>管理后台</h1>
+    <p>当前账号没有可用的后台模块。请前往<a href="/manage">管理面板</a>查看其他功能，或联系超级管理员分配权限。</p>
+  {% else %}
+    {% set path = '/admin/' ~ s.key ~ '/' %}
+    <div class="heading">
+      <div>
+      {% if item is defined %}
+        <a href="{{ path|safe }}">← 返回{{ s.title }}</a>
+        <h1>{% if not id %}新增{% endif %}{{ s.title }}{% if id %} · #{{ id }}{% endif %}</h1>
+      {% else %}
+        <span>{{ s.group }}</span>
+        <h1>{{ s.title }}</h1>
+      {% endif %}
+      </div>
+      {% if s.create and item is undefined %}<a class="primary" href="{{ path|safe }}add/">＋ 新增</a>{% endif %}
+    </div>
+    <p role="alert" id="error" hidden></p>
+    {% if item is undefined %}
+    {% if list.hint %}<p class="hint">{{ list.hint }}</p>{% endif %}
+    <form class="search" method="get" action="{{ path|safe }}" role="search">
+      <input type="search" aria-label="搜索{{ s.title }}" maxlength="120" name="q" value="{{ list.q }}" placeholder="搜索编号、名称或内容">
+      <button type="submit">搜索</button>
+      {% if list.q %}<a href="{{ path|safe }}">清除</a>{% endif %}
+    </form>
+    {% if s.key in ['common/resourceuploadrequest','guestbook/guestbookentry'] %}
+    <form class="search" method="post" action="{{ path|safe }}" data-command data-batch>
+      {% if s.key == 'common/resourceuploadrequest' %}
+        <input aria-label="拒绝理由" name="reason" maxlength="2000" placeholder="批量拒绝时填写理由">
+        <button type="submit" value="approve" data-confirm="确认通过所选投稿并发布到各自的投稿目录？">通过所选投稿</button>
+        <button type="submit" class="danger" value="reject" data-confirm="确认拒绝所选投稿？匿名投稿的暂存文件将被清理。">拒绝所选投稿</button>
+      {% else %}
+        <button type="submit" class="danger" value="remove" data-confirm="确认移除所选内容？原文和回复将保留。">移除所选内容</button>
+      {% endif %}
+    </form>
+    {% endif %}
+    <table>
+      <thead><tr><th>编号</th><th>{{ s.title }}</th><th>详情</th><th>状态 / 时间</th></tr></thead>
+      <tbody>
+        {% for row in list.rows %}
+          <tr>
+            <td>{% if row.revision %}<input type="checkbox" aria-label="选择编号 {{ row.id }}" data-id="{{ row.id }}" data-version="{{ row.version }}" data-revision="{{ row.revision }}"> {% endif %}#{{ row.id }}</td>
+            <td>
+              {% if s.edit %}<a href="{{ path|safe }}{{ row.id }}/change/">{{ row.title or '查看详情' }}</a>
+              {% else %}{{ row.title }}{% endif %}
+            </td>
+            <td>{{ row.detail or '—' }}</td>
+            <td>{{ row.state }}</td>
+          </tr>
+        {% else %}
+          <tr><td class="empty" colspan="4">没有符合条件的记录</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <footer>
+      {% if list.page > 1 %}<a href="{{ path|safe }}?page={{ list.page-1 }}&amp;q={{ list.query }}">← 上一页</a>{% endif %}
+      {% if list.more %}<a href="{{ path|safe }}?page={{ list.page+1 }}&amp;q={{ list.query }}">下一页 →</a>{% endif %}
+    </footer>
+    {% else %}
+    {% macro info(key,label) -%}
+      <div class="item"><strong>{{ label }}</strong><div class="value">{% if item[key] is none or item[key] == '' %}—{% elif item[key] is sameas true %}是{% elif item[key] is sameas false %}否{% else %}{{ item[key] }}{% endif %}</div></div>
+    {%- endmacro %}
+    {% macro field(key,label,required=true,kind='text') -%}
+      <label class="item"><strong>{{ label }}</strong>
+      {% if kind == 'textarea' %}
+        <textarea rows="9" name="{{ key }}" {% if required %}required{% endif %}>{{ item[key] or '' }}</textarea>
+      {% else %}
+        <input type="{{ kind }}" name="{{ key }}" value="{% if item[key] is not none %}{{ item[key] }}{% endif %}" {% if required %}required{% endif %}>
+      {% endif %}
+      </label>
+    {%- endmacro %}
+    {% macro select(key,label,choices,optional=false) -%}
+      <label class="item"><strong>{{ label }}</strong>
+        <select name="{{ key }}" {% if not optional %}required{% endif %}>
+        {% if optional %}<option value="">未指定院系</option>{% endif %}
+        {% for value,text in choices %}<option value="{{ value }}" {% if item[key] == value %}selected{% endif %}>{{ text }}</option>{% endfor %}
+        </select>
+      </label>
+    {%- endmacro %}
+    {% macro check(key,label,value) -%}
+      <label class="check"><input type="checkbox" name="{{ key }}" {% if value %}checked{% endif %}> {{ label }}</label>
+    {%- endmacro %}
+    {% macro action(key,label,confirm='',danger=false) -%}
+      <button type="submit" value="{{ key }}" class="{% if danger %}danger{% else %}primary{% endif %}" data-confirm="{{ confirm }}" {% if danger %}formnovalidate{% endif %}>{{ label }}</button>
+    {%- endmacro %}
+    {% macro save(confirm='') -%}
+      <div class="actions">{{ action('save','保存',confirm) }}{% if id %}{{ action('remove','删除记录','确认删除这条记录？此操作无法在本页撤销。',true) }}{% endif %}</div>
+    {%- endmacro %}
+    <form id="editor" method="post" data-command>
+      <input type="hidden" name="version" value="{{ item.version }}">
+      <noscript>保存更改需要启用 JavaScript。</noscript>
+      {% if s.key == 'user/user' %}
+        {{ field('username','用户名') }}{{ field('nickname','昵称') }}{{ field('name','姓名',false) }}
+        {% if id %}
+          {{ info('email','邮箱') }}{{ info('date_joined','注册时间') }}{{ info('last_login','最近登录') }}
+          {{ select('state','账号状态',[['active','正常'],['pending','待激活'],['suspended','封禁']]) }}
+          {{ select('role','身份',[['user','普通用户'],['staff','管理员'],['superuser','超级管理员']]) }}
+          {% for pair,label in permissions %}{{ check('grant_' ~ pair[0],label,pair[1] in item.permissions) }}{% endfor %}
+          <p class="hint">勾选的权限仅适用于管理员。超级管理员拥有全部权限。封禁或取消管理员身份后，此账号需重新绑定 Passkey。</p>
+          <div class="actions">{{ action('save','保存','确认保存？修改权限或状态会注销该账号的全部会话。') }}{% if id != user %}{{ action('revoke','注销全部会话','确认让该账号从所有设备退出？',true) }}{% endif %}</div>
+        {% else %}
+          {{ field('email','登录邮箱',true,'email') }}
+          <p class="hint">新账号为普通用户。账号持有人可通过注册邮箱使用“忘记密码”设置密码。</p>
+          <div class="actions">{{ action('create','创建账号','确认创建普通用户？') }}</div>
+        {% endif %}
+      {% elif s.key in ['course_assessment/school','course_assessment/semeseter'] %}
+        {{ field('name','名称') }}{{ save() }}
+      {% elif s.key in ['course_assessment/course','course_assessment/teacher'] %}
+        {{ field('name','名称') }}
+        {{ select('school_id','院系',options,s.key=='course_assessment/teacher') }}
+        {% if s.key == 'course_assessment/teacher' %}
+          {{ field('avatar_uuid','头像附件 UUID',false) }}
+        {% else %}
+          {{ field('course_code','课程号',false) }}
+          {{ select('classification','类别',[['general','通识'],['pe','体育'],['english','英语'],['professional','专业课'],['politics','政治'],['required','必修'],['optional','选修']]) }}
+          {{ field('teachers','教师 ID') }}{{ field('terms','学期 ID',false) }}
+          <p class="hint">请在教师和学期列表中查找 ID，多个 ID 用逗号分隔。已有评价的学期会保留。</p>
+        {% endif %}
+        {{ save() }}
+      {% elif s.key == 'course_assessment/review' %}
+        {{ info('course','课程') }}{{ info('author','作者') }}{{ info('modify_time','更新时间') }}
+        {% if item.is_deleted %}{{ info('content','已移除的评价') }}
+        {% else %}
+          {{ select('semester_id','学期',options) }}
+          {% for key,label in [['rating','评分'],['difficulty','难度'],['grade','给分'],['homework','作业量'],['reward','收获']] %}
+            {{ select(key,label,[[1,1],[2,2],[3,3],[4,4],[5,5]]) }}
+          {% endfor %}
+          {% if item.anonymous %}{{ info('anonymous','匿名发布') }}{% else %}{{ check('anonymous','匿名发布',false) }}{% endif %}
+          {{ field('content','评价内容',true,'textarea') }}
+          <div class="actions">{{ action('save','保存','确认修改这条评价并保留编辑历史？') }}{{ action('remove','移除评价','确认移除评价？',true) }}</div>
+        {% endif %}
+      {% elif s.key == 'course_assessment/reviewreply' %}
+        {{ info('author','作者') }}{{ info('review_id','评价 ID') }}{{ info('create_time','创建时间') }}{{ info('content','回复内容') }}
+        {% if not item.is_deleted %}<div class="actions">{{ action('remove','移除回复','确认移除回复？',true) }}</div>{% endif %}
+      {% elif s.key in ['common/about','common/announcement','common/bulletin'] %}
+        {% if s.key != 'common/announcement' %}{{ field('title','标题') }}{% endif %}
+        {% if s.key == 'common/about' %}
+          {{ select('type','页面',[['about','关于本站'],['blogs','博文']]) }}
+          <label class="item"><strong>排序权重</strong><input type="number" name="weight" value="{{ item.weight or 0 }}" required></label>
+        {% elif s.key == 'common/announcement' %}
+          {{ select('type','范围',[['all','全站'],['course','课程评价']]) }}
+        {% endif %}
+        {{ field('content','正文',true,'textarea') }}
+        {% if s.key != 'common/about' %}{{ check('enabled','发布',item.enabled) }}{% endif %}
+        {% if s.key == 'common/bulletin' and not item.system_notification_sent %}
+          <p class="hint">首次发布将向所有用户发送系统通知。</p>{{ save('确认保存？首次发布时，所有用户都会收到系统通知。') }}
+        {% else %}{{ save() }}{% endif %}
+      {% elif s.key == 'common/resourceuploadrequest' %}
+        {{ info('submitter','投稿人') }}{{ info('uploaded_by_id','投稿人 ID') }}{{ info('created_at','投稿时间') }}{{ info('updated_at','更新时间') }}
+        {{ info('status','状态') }}{{ info('revision','修订号') }}{{ info('creates_new_folder','新建目录') }}{{ info('total_size','合计字节数') }}
+        {{ info('reviewer','审核人') }}{{ info('reviewed_at','审核时间') }}{{ info('rejection_reason','拒绝理由') }}{{ info('publish_error','发布错误') }}
+        {% if item.files_deleted_at %}{{ info('files_deleted_at','临时文件清理时间') }}{% endif %}
+        <h2>投稿文件</h2>
+        {% for file in files %}
+          <p class="file">{% if file.available and not item.files_deleted_at %}<a href="/api/management/uploads/files/{{ file.id }}/download/">{{ file.relative_path }}</a>{% else %}{{ file.relative_path }}{% endif %} <span>{{ file.size }} 字节</span></p>
+        {% endfor %}
+        {% if item.status in ['pending','publish_failed'] %}
+          <input type="hidden" name="expected_revision" value="{{ item.revision }}">
+          {{ field('target_path','最终目录',false) }}{{ field('reason','拒绝理由',false,'textarea') }}
+          <div class="actions">
+            {% if item.status == 'pending' %}{{ action('approve','通过并发布','确认发布到所选目录？') }}{% else %}{{ action('retry','重新发布','确认重新发布？') }}{% endif %}
+            {{ action('reject','拒绝投稿','确认拒绝投稿？匿名投稿的临时文件将被清理。',true) }}
+          </div>
+        {% else %}{{ info('target_path','最终目录') }}{% endif %}
+      {% elif s.key == 'guestbook/guestbookentry' %}
+        {{ info('board','来源') }}{{ info('title','标题') }}{{ info('author_id','作者 ID') }}{{ info('created_at','发布时间') }}{{ info('parent_id','上级留言 ID') }}{{ info('content','正文') }}
+        {% if not item.is_deleted %}
+          <div class="actions">{% if item.root and item.is_visible %}{{ action('hide','隐藏公告','确认隐藏这条公告？',true) }}{% else %}{{ action('remove','移除内容','确认移除内容？',true) }}{% endif %}</div>
+        {% endif %}
+      {% elif s.key == 'guestbook/guestbookreport' %}
+        {{ info('reporter_id','举报人 ID') }}{{ info('entry_id','留言 ID') }}{{ info('content','被举报的内容') }}{{ info('reason','举报原因') }}{{ info('detail','举报详情') }}{{ info('status','处理状态') }}
+        {% if item.status == 'pending' %}
+          {{ field('note','处理说明',true,'textarea') }}
+          <div class="actions">{{ action('dismiss','驳回举报','确认驳回举报？') }}{{ action('remove','移除内容','确认移除被举报内容？',true) }}</div>
+        {% else %}{{ info('handling_note','处理说明') }}{% endif %}
+      {% endif %}
+    </form>
+    {% endif %}
+  {% endif %}
+  </main>
+</div>
+</body>
+</html>

@@ -41,10 +41,12 @@ def previous_environment(path):
         values['RESOURCE_TEST_PATH'] = settings['RESOURCE_TEST_PATH']
     os.environ.update(values)
     preflight = runpy.run_path(str(Path(__file__).with_name('verify-release-compose.py')))
-    preflight['verify_services'](config, local_build=local)
+    preflight['verify_services'](config, local_build=local, previous_commands=baseline['commands'])
     # A failed replacement may have left no web, or one with incorrect mounts.
     # Anchor the check to the known-good web, never to the failed release.
-    preflight['verify_storage'](config, {'Mounts': baseline['mounts']})
+    preflight['verify_storage'](
+        config, {'Mounts': baseline['mounts']}, previous_static=baseline['gateway_static']
+    )
     (db,) = inspect_containers(values['DB_CONTAINER'])
     require(db['Id'] == baseline['db'], 'Live database container changed.')
     preflight['verify_live_database'](config, db)
@@ -55,6 +57,15 @@ def previous_environment(path):
         if image not in images:
             images[image] = docker('image', 'inspect', '--format', '{{.Id}}', image)
         require(images[image] == baseline['images'][service], f'{service}: original image unavailable.')
+
+    # The restored application may predate the queue-probe command. Use only the
+    # same local probe image pinned during preflight and the old DB configuration.
+    probe = settings['BACKEND_IMAGE']
+    require(
+        docker('image', 'inspect', '--format', '{{.Id}}', probe) == baseline['probe_image_id'],
+        'Queue verifier image changed since the release baseline.',
+    )
+    values['ROLLBACK_PROBE_IMAGE'] = probe
 
     digest = os.environ.get('SITE_BOOTSTRAP_SHA256')
     require(

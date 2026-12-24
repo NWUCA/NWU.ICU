@@ -10,6 +10,7 @@ repos:
         # Compose !reset tags are checked by backend/deploy/tests/test_registry_compose.py.
         exclude: ^backend/deploy/docker-compose\.server\.registry\.example\.yaml$
     -   id: check-added-large-files
+        exclude: ^backend/src/community/readings/(single|pool|tree|fold)\.bin$
 
 - repo: https://github.com/PyCQA/flake8
   rev: 3.9.2

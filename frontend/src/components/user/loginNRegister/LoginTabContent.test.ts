@@ -60,6 +60,46 @@ const mountLoadingForm = async () => {
 }
 
 describe('LoginTabContent', () => {
+  const inactiveLogin = async () => {
+    vi.mocked(api.post).mockResolvedValueOnce({
+      status: 403, errors: [{ field: 'user', err_code: 'not_active', err_msg: '用户尚未激活' }],
+    } as never)
+    const mounted = await mountLoadingForm()
+    mounted.form.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flush()
+    return mounted
+  }
+
+  it.each([
+    [200, '激活邮件已发送'],
+    [204, '账号已激活'],
+    [429, '30 秒后重试'],
+  ] as const)('handles activation resend status %i without logging in', async (status, message) => {
+    const { loginSuccess } = await inactiveLogin()
+    expect(api.post).toHaveBeenCalledOnce()
+    vi.mocked(api.post).mockResolvedValueOnce({ status, retryAfter: 30 } as never)
+    const button = [...container.querySelectorAll('button')].find(b => b.textContent?.includes('重新发送'))!
+    button.click()
+    button.click()
+    await flush()
+    expect(api.post).toHaveBeenCalledTimes(2)
+    expect(api.post).toHaveBeenLastCalledWith({
+      url: '/api/user/active/', query: { username: 'test-user', password: 'test-password' },
+    })
+    expect(container.querySelector('[role="status"]')?.textContent).toContain(message)
+    expect(container.textContent?.includes('重新发送')).toBe(status === 429)
+    expect(loginSuccess).not.toHaveBeenCalled()
+  })
+
+  it('clears the resend action as soon as the credentials change', async () => {
+    const { username } = await inactiveLogin()
+    username.value = 'other'
+    username.dispatchEvent(new Event('input'))
+    await flush()
+    expect(container.textContent).not.toContain('重新发送')
+    expect(api.post).toHaveBeenCalledOnce()
+  })
+
   it('shows the backend credentials error after a rejected login', async () => {
     vi.mocked(api.post).mockResolvedValue({
       status: 401,
@@ -97,6 +137,7 @@ describe('LoginTabContent', () => {
     })
     const alert = container.querySelector('[role="alert"]')
     expect(alert?.textContent).toContain('用户名或密码错误')
+    expect(container.textContent).not.toContain('重新发送')
   })
 
   it('shows a fallback message when a non-success response has no field errors', async () => {

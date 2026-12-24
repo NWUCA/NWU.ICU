@@ -11,7 +11,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from release_docker import dc, inspect_containers
+from release_docker import dc, docker, inspect_containers
 
 FORWARD = ('backup', 'migrate', 'static', 'core', 'workers', 'cron', 'observe', 'complete')
 ROLLBACK = ('rollback_core', 'rollback_workers', 'rollback_cron', 'rollback_verify', 'rolled_back')
@@ -34,8 +34,16 @@ SETTINGS = (
     'FRONTEND_COMMIT',
     'RELEASE_MODE',
 )
-SERVICES = ('web', 'gateway', 'zip-transfer', 'resource-worker', 'archive-worker', 'cron')
-PATHS = ('/app/media', '/app/data', '/app/staticfiles', '/resource-storage', '/app/archive-cache')
+SERVICES = ('web', 'gateway', 'resource-worker', 'cron')
+PATHS = (
+    '/app/media', '/app/data', '/app/staticfiles', '/resource-storage',
+    '/app/guest-uploads',
+)
+
+
+def command_digest(command):
+    # Keep arguments out of the checkpoint, including any embedded credentials.
+    return hashlib.sha256(json.dumps(command, separators=(',', ':')).encode()).hexdigest()
 
 
 def require(condition, message):
@@ -72,6 +80,12 @@ def capture_baseline():
         for m in current['web']['Mounts']
         if m['Destination'] in PATHS
     ]
+    static_source = next(m['Source'] for m in mounts if m['Destination'] == '/app/staticfiles')
+    static_targets = [
+        m['Destination'] for m in gateway['Mounts']
+        if m.get('Source') == static_source and m.get('RW') is False
+    ]
+    require(len(static_targets) == 1, 'Cannot identify previous gateway bootstrap mount.')
     return {
         'project': project,
         'db': db['Id'],
@@ -79,6 +93,12 @@ def capture_baseline():
         'gateway_started': gateway['State']['StartedAt'],
         'gateway_restarts': gateway['RestartCount'],
         'images': {key: app['Image'] for key, app in current.items()},
+        'commands': {
+            key: command_digest(app['Config']['Cmd'])
+            for key, app in current.items() if key != 'gateway'
+        },
+        'gateway_static': static_targets[0],
+        'probe_image_id': docker('image', 'inspect', '--format', '{{.Id}}', os.environ['BACKEND_IMAGE']),
         'mounts': mounts,
         'bootstrap': next(
             (

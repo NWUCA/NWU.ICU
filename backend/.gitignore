@@ -69,3 +69,4 @@ media/uploads/default_avatar_6L9CaNq.jpg
 /data/resource_directories.json
 /data/resource_directories.json.lock
 /data/resource_directories.json.*.tmp
+/target/

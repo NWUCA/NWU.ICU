@@ -15,7 +15,7 @@
         <p class="text-xs font-medium text-zinc-500">首次绑定</p>
         <h1 class="mt-2 text-2xl font-semibold">绑定管理员 Passkey</h1>
         <p class="mt-3 text-sm leading-6 text-zinc-600">
-          请先通过 SSH 执行 <code class="break-all rounded bg-zinc-100 px-1 py-0.5 text-xs">python manage.py admin_passkey_enroll &lt;username&gt;</code>，再输入五分钟内有效的一次性许可码。
+          请先通过 SSH 执行 <code class="break-all rounded bg-zinc-100 px-1 py-0.5 text-xs">/nwuicu passkey enroll &lt;username&gt;</code>，再输入五分钟内有效的一次性许可码。
         </p>
         <label for="manage-passkey-device" class="mt-6 block text-sm font-medium text-zinc-700">设备名称</label>
         <input id="manage-passkey-device" v-model.trim="deviceName" maxlength="100" autocomplete="off" class="mt-2 w-full min-h-10 rounded-md border border-zinc-200 bg-white px-3 py-2 shadow-sm outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" placeholder="例如：Windows Hello" />
@@ -50,7 +50,7 @@
             <button class="btn-secondary" @click="showEnrollmentForm = !showEnrollmentForm">
               {{ showEnrollmentForm ? '取消添加 Passkey' : '添加备用 Passkey' }}
             </button>
-            <a v-if="safeNext" :href="safeNext" class="btn-secondary">继续前往 Django Admin</a>
+            <a v-if="safeNext" :href="safeNext" class="btn-secondary">继续前往应急管理后台</a>
           </div>
         </header>
 

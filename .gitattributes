@@ -7,5 +7,6 @@
 Cargo.toml text eol=lf
 *.rs text eol=lf
 *.go text eol=lf
-go.mod text eol=lf
+*.ddl text eol=lf
+*.bin binary
 package.json text eol=lf

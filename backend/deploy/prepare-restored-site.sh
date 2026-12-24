@@ -5,6 +5,16 @@ set -euo pipefail
 source deploy/release-compose.sh registry
 verify=(python3 deploy/recovery.py verify --snapshot "$RECOVERY_SNAPSHOT" --target "$RECOVERY_TARGET")
 "${verify[@]}"
+# Restore with the immutable database image from the verified snapshot. This
+# also covers databases that still need extensions supplied by an older image.
+if [[ -z ${POSTGRES_IMAGE:-} ]]; then
+    POSTGRES_IMAGE=$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as source:
+    print(json.load(source)["images"]["db"]["ref"])
+' "$RECOVERY_TARGET/snapshot/recovery.json")
+    export POSTGRES_IMAGE
+fi
 exec 9>"$RECOVERY_TARGET/prepare.lock"
 flock -n 9 || { echo 'Recovery preparation already running.' >&2; exit 1; }
 export RECOVERY_TARGET
@@ -41,15 +51,14 @@ export DB_CONTAINER
 # Create only the stopped web container, so the regular release verifier checks actual mounts.
 dc create --no-build --no-recreate --pull never web
 python3 deploy/verify-release-compose.py
-app() { dc run --rm -T --no-deps web python manage.py "$@"; }
+app() { dc run --rm -T --no-deps web /nwuicu "$@"; }
 app migrate --check
 python3 -c '
 import json, sys
 with open(sys.argv[1]) as source:
     print(json.dumps(json.load(source)["files"]))
-' "$RECOVERY_TARGET/snapshot/recovery.json" | app prepare_restored_site --manifest-stdin --invalidate-archives
-app collectstatic --noinput
-digest=$(app publish_site_bootstrap)
+' "$RECOVERY_TARGET/snapshot/recovery.json" | app storage prepare --manifest-stdin
+digest=$(app publish-site-bootstrap)
 [[ "$digest" == "$SITE_BOOTSTRAP_SHA256" ]] || {
     echo 'Restored site configuration differs from the release digest.' >&2
     exit 1

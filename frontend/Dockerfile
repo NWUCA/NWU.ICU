@@ -36,7 +36,6 @@ LABEL org.opencontainers.image.source=$FRONTEND_GITHUB_URL \
     io.nwuicu.backend-commit=$BACKEND_COMMIT \
     io.nwuicu.backend-image=$BACKEND_IMAGE
 
-COPY nginx/zip-download-limit.conf /etc/nginx/conf.d/00-zip-download-limit.conf
 COPY nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY nginx/snippets/ /etc/nginx/snippets/
 COPY --chmod=0755 nginx/40-site-bootstrap.sh /docker-entrypoint.d/40-site-bootstrap.sh

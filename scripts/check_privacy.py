@@ -68,7 +68,7 @@ JSON_KEY = re.compile(
 )
 LITERAL = re.compile(
     r"""(?i)^\s*(?:export\s+)?(?:(?:let|const|var)\s+)?"""
-    r"""(?P<name>SECRET_KEY|DJANGO_SECRET_KEY|PASSWORD|TOKEN|[\w./:-]*(?:_authToken|API_?KEY|"""
+    r"""(?P<name>[\w.-]*SECRET_KEY|PASSWORD|TOKEN|[\w./:-]*(?:_authToken|API_?KEY|"""
     r"""ACCESS_TOKEN|BOT_TOKEN|GITHUB_TOKEN|API_TOKEN|AUTH_TOKEN|CLIENT_SECRET|API_SECRET|APP_SECRET|"""
     r"""AWS_SECRET_ACCESS_KEY|_PASSWORD))"""
     r"""\s*(?::\s*str\s*)?[:=]\s*"""
@@ -146,10 +146,18 @@ def placeholder(value):
 def literal_secret(line, path):
     if any(len(m[1]) >= 16 and not placeholder(m[1]) for m in JSON_KEY.finditer(line)):
         return True
+    # Rust types and raw string delimiters are not part of the secret.
+    # Check literals and env defaults, not expressions such as password::rules().
+    if path.endswith('.rs'):
+        line = re.sub(
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:let(?:\s+mut)?|const|static)\s+"
+            r"(\w+)(?:\s*:\s*(?:&(?:'static\s+)?str|String))?\s*=\s*(?:b?r#+(?=\"))?",
+            r"\1 = ", line,
+        )
     match = LITERAL.match(line)
     if not match:
         return False
-    code = path.endswith(('.py', '.py.sample', '.ts', '.js', '.vue', '.tsx', '.jsx'))
+    code = path.endswith(('.py', '.py.sample', '.ts', '.js', '.vue', '.tsx', '.jsx', '.rs'))
     value = match['quoted'] or match['plain']
     if code and not match['quoted']:
         default = ENV_DEFAULT.match(line, match.start('plain'))

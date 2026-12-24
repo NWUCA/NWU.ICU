@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { newResourceTransferUrl, renderResourceReadme, resourceFileUrl, resourcePageUrl } from './resourceBrowser'
+import { isResourceImage, newResourceTransferUrl, renderResourceReadme, resourceFileUrl, resourcePageUrl } from './resourceBrowser'
 
 describe('resource URLs and Markdown', () => {
   it('keeps each native download action separate without changing the shared resource URL', () => {
@@ -15,6 +15,13 @@ describe('resource URLs and Markdown', () => {
     const path = '/课程.2026/试卷 #1% &答案.pdf'
     expect(decodeURIComponent(resourcePageUrl(path).slice(5))).toBe(path)
     expect(new URL(resourceFileUrl(path), 'https://nwu.icu').searchParams.get('path')).toBe(path)
+  })
+  it('offers AVIF files as downloads without requesting an automatic preview', async () => {
+    expect(isResourceImage('/example.AVIF')).toBe(false)
+    const html = await renderResourceReadme('![图片](example.avif) [下载](example.avif)', '/')
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    expect(doc.querySelector('img[src]')).toBeNull()
+    expect(doc.querySelector('a')?.getAttribute('href')).toBe('/disk/example.avif')
   })
   it('renders Markdown and removes executable HTML', async () => {
     const html = await renderResourceReadme('# 说明\n\n**加粗**<script>alert(1)</script><img src="javascript:alert(1)" onerror="alert(1)"><iframe src="/api"></iframe>', '/')

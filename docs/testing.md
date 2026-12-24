@@ -24,66 +24,49 @@ python -B scripts/test_start_windows.py -v
 ```bash
 python3 scripts/test_gateway_bootstrap.py
 python3 scripts/test_download_observation.py
-python3 scripts/zip-transfer/gateway_integration.py
 python3 scripts/browser-resume/run.py
 ```
 
-后两项也是[手动发布](../.github/workflows/release.yml)前的联调检查。ZIP 测试默认从同一仓库的 `backend/deploy/zip-transfer/` 构建服务。浏览器测试还需 Node.js 和 Chromium，使用独立数据库和合成附件，详见[断点续传说明](../frontend/scripts/browser-resume/README.md)。
+浏览器测试还需 Node.js 和 Chromium，使用独立数据库和合成附件，详见[断点续传说明](../frontend/scripts/browser-resume/README.md)。
 
-网关联调会在普通文件和 ZIP 传输中途暂停新下载，检查在途响应能否传完、连接未结束时切换检查能否按时退出，以及恢复后的 Range 请求。后端的发布脚本测试另用模拟 Docker 命令检查切换顺序、同一 ID 的网关重启、暂停目录丢失、替换和失败清理。
+网关测试核对普通下载、下载观测与暂停新请求时的在途传输。后端的发布脚本测试另用模拟 Docker 命令检查切换顺序、同一 ID 的网关重启、暂停目录丢失、替换和失败清理。
 
 ## 后端
 
-后端应用要求 Python 3.11.5 或更高的 3.x 版本。使用下方 Docker 流程时，镜像会提供所需的 Python 环境。
-
-在有 Docker Engine、Compose、Bash 和 `ss` 的 Linux 或 WSL 环境中，从 `backend/` 执行。
+在有 Docker Engine、Compose、Bash 和 `ss` 的 Linux 或 WSL 环境中，从 `backend/` 运行下列命令。Rust 工具链由构建镜像提供。
 
 ```bash
 bash scripts/test.sh
 ```
 
-脚本在同一个临时容器中依次运行 Django 系统检查、缺失迁移检查和 `pytest -q -rs`。可在命令后追加 pytest 参数，例如 `bash scripts/test.sh test_project/test_assessment`。发布前运行不带参数的完整检查。
+脚本先后检查开发栈，以独立的 `nwuicu-test-<UUID>` 项目启动 PostgreSQL 和 Rust 测试容器。始终显式传递 `--env-file .env.test`、`docker-compose.yaml`、`docker-compose.test.yaml`。测试库只发布回环端口 `55432`，被占用时等待前一个任务结束。脚本只停止本次测试的 `db`，保留卷，不执行 `docker compose down`。如果曾用 `-p`、`-f` 或 `--env-file` 启动开发栈，先按原配置提供 `COMPOSE_PROJECT_NAME`、`COMPOSE_FILE` 或 `COMPOSE_ENV_FILES`。请避开含生产变量的终端。
 
-默认头像迁移可单独运行 `bash scripts/test.sh test_project/test_common/test_create_init_avatar.py`。用例使用临时媒体目录，检查空目录初始化、自定义模板、重复启动和缺失文件恢复。
+可在 `backend/` 用 `bash scripts/test.sh community::` 筛选测试。使用同一锁文件运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked` 做本地检查。未传入隔离环境变量时数据库用例直接返回，必须再用完整脚本验证。历史数据与基准见[后端验证说明](../backend/README.md)。
 
-### 拼音实现
+### 功能核对范围
 
-测试容器默认使用 `PINYIN_BACKEND=rust`，扩展缺失时测试会失败。修改拼音逻辑或升级词典时，在同一终端依次验证两种实现。
+[接口清单](../backend/src/api_routes.txt)以历史客户端可用的路径和请求方法为基础，展开留言、公告和各类消息。隔离测试向真实路由发送 OPTIONS 并核对 Allow，额外检查旧管理入口的重定向和退役的 ZIP 路径。它不验证每一组请求参数、响应正文和权限。下列测试使用构造数据覆盖行为。
 
-```bash
-PINYIN_BACKEND=rust bash scripts/test.sh --deploy-checks
-PINYIN_BACKEND=python bash scripts/test.sh --deploy-checks
-```
+| 领域 | 对应测试与人工复查项 |
+| --- | --- |
+| 登录、找回、校邮、Passkey、管理后台 | [账号](../backend/src/auth/tests.rs)覆盖账号生命周期、空口令恢复、一次性证明、凭据注册和撤销。[控制台](../backend/src/console/tests.rs)覆盖角色、内容编辑、并发锁与审核。邮件送达与真实设备认证仍需在受控测试站检查。 |
+| 教师、课程、互动、私信 | [社区](../backend/src/community/integration.rs)覆盖检索、列表、软删除、并发重试、审核、公告可见性、未读状态与通知。[读音与高亮](../backend/src/community/phonetic.rs)覆盖词组与混输，前端另测字符区间。在线教务导入按[导入指南](../backend/deploy/course-import.md)验证。 |
+| 文件、票据和审核 | [投稿测试](../backend/src/files/integration.rs)覆盖匿名归属、配额、幂等、版本、篡改、审核、发布和引用。[浏览器验收](../frontend/scripts/browser-resume/README.md)验证真实传输、过期、续传和本地 ZIP。另在实际移动设备检查临时容量、取消与保存。 |
+| 远端文件和灾备 | [对象存储替身](../backend/src/files/r2/fixture.rs)及[镜像和恢复测试](../backend/src/storage/tests.rs)覆盖条件写、范围读取、暂存、损坏修复和私有数据范围。按[历史迁移](../backend/deploy/rust-migration.md)核对原值与授权。实际桶的权限、时钟、预签名、浏览器跨域和故障切换需用独立测试桶验证。 |
 
-[拼音测试](../backend/test_project/test_assessment/test_pinyin.py)逐条对比 pypinyin 的单字与词组，检查混合文本高亮、按需加载、自动回退、资料排序和新建及编辑后的搜索结果。调整 pypinyin 版本时需一并检查 [生成脚本](../backend/native/pinyin/make_tables.py) 的版本校验和 Rust 分词规则。CI 从 Docker 的 `pinyin-extension` 阶段导出同一扩展，强制使用 Rust 跑全套测试，再使用 Python 跑拼音专项测试。
-
-### 隔离与退出
-
-- 首次 `docker compose ps --all` 会检查 Docker Engine 是否可连接。连接失败时脚本直接退出。测试结束后再次执行，比较开发栈容器名称、ID、状态和健康情况。
-- 使用原开发环境执行。若启动时另传了 `-p`、`-f` 或 `--env-file`，用对应的 `COMPOSE_PROJECT_NAME`、`COMPOSE_FILE` 或 `COMPOSE_ENV_FILES` 指定原配置。不要在已加载生产变量的终端运行。
-- 测试库使用回环端口 `55432`，端口被占用时等待原任务结束。每次生成独立的 `nwuicu-test-<UUID>` 项目。测试命令固定传入 `--env-file .env.test` 和两份 Compose 文件，避免数据库和测试容器使用不同凭据。凭据异常时检查环境后重跑，保留旧卷。
-- pytest 将上传文件写入本次测试的临时目录，保留 Django 的文件权限检查，避免向开发环境的媒体目录写入测试图片。
-- 正常退出、测试失败或按 Ctrl+C 时，脚本只停止本次测试项目的 `db`，保留数据卷并复查开发栈。测试失败、清理失败或开发栈变化都会返回非零状态。无需执行 `docker compose down`。
-
-### 如何判断结果
-
-系统检查应无问题，迁移检查应报告 `No changes detected`，pytest 应无失败或错误。`settings.test` 清空 Telegram 凭据，`conftest.py` 模拟通知发送。
-
-查看 `SKIPPED` 的原因。常规容器以普通用户运行且不带 Docker CLI，[首次安装测试](../backend/deploy/tests/test_first_install_guard.py)中的 root 用例和[镜像部署配置测试](../backend/deploy/tests/test_registry_compose.py)可能跳过。其他跳过项需单独核对。
+旧框架的调试页、自动生成的管理页面和历史服务端 ZIP 收据不纳入客户端合约。管理入口由新的控制台处理。客户端批量选择仍读取配置，后端只处理各文件的授权和传输。
 
 ### 部署专项检查
 
-改动部署流程时，可直接运行下面的命令。它先执行完整常规检查，再用两个临时容器补测上述用例。已经跑过完整检查时，可在末尾追加 `deploy/tests` 缩小常规检查范围。
-
 ```bash
 bash scripts/test.sh --deploy-checks
+python3 -B -m unittest discover -s deploy/tests
+python3 -B scripts/recovery_smoke.py
 ```
 
-常规检查里的 `deploy/tests` 使用临时目录、合成日志和模拟容器，验证回环入口、资料试读、备份范围、中断后恢复、分阶段回滚、队列、站点摘要及下载中断识别。[队列集成测试](../backend/test_project/test_common/test_release_queue_probe.py)在隔离数据库执行与发布验收相同的 ORM 查询。缩小检查时用 `bash scripts/test.sh --deploy-checks deploy/tests test_project/test_common/test_release_queue_probe.py` 覆盖两部分。
+第一条还会构建正式运行镜像并解析编排。主机侧 Python 标准库测试负责发布检查、快照、回滚、网关和恢复工具。检查跳过原因，部分主机用例需要 Linux 下的 root 权限、Docker CLI 或 restic。最后一条使用另一个独立项目验证双库备份恢复，不要与占用同一测试端口的任务并行执行。
 
-仅在本地可信代码和 Linux Docker 环境中使用。两个补测容器都只读挂载源码，首个容器以 root 运行使用模拟命令的安装保护用例，第二个以普通用户只读挂载本机 Docker CLI 和 Compose 插件，执行配置解析。无需挂载 Docker 套接字。确认常规检查之后的两组补测均报告 `OK`，无额外跳过。
-
-[后端 CI](../.github/workflows/ci.yml) 还对变更文件执行 pre-commit，并单独测试和编译 Linux ZIP 传输服务。
+[CI](../.github/workflows/ci.yml) 通过 Docker 的 checks 阶段执行格式、Clippy 和单元测试，再用 test 阶段连接隔离数据库。发布前核对所有检查均已通过，开发栈前后状态相同。
 
 ### 中断与恢复
 
@@ -110,4 +93,4 @@ read -r -p '本次测试项目全名 ' project
 )
 ```
 
-确认数据库为 `healthy`，原先运行的 `web`、`cron`、`resource-worker`、`archive-worker` 均恢复运行，CSRF 接口返回 HTTP 200。若某个进程仍反复重启，先查看该服务日志，按需单独重启该服务并复查。
+确认数据库为 `healthy`，开发栈的 `web` 已恢复 HTTP、投稿、通知和定时任务，CSRF 接口返回 HTTP 200。若某个进程仍反复重启，先查看该服务日志，按需单独重启该服务并复查。

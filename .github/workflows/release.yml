@@ -114,20 +114,23 @@ jobs:
           revision=$(docker image inspect "$BACKEND_IMAGE" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
           source_url=$(docker image inspect "$BACKEND_IMAGE" --format '{{ index .Config.Labels "org.opencontainers.image.source" }}')
           [[ "$revision" == "$GITHUB_SHA" && "$source_url" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" ]]
-          [[ "$(docker run --rm --entrypoint id "$BACKEND_IMAGE" -u)" == "$UPLOAD_UID" ]]
-          [[ "$(docker run --rm --entrypoint id "$BACKEND_IMAGE" -g)" == "$UPLOAD_GID" ]]
-      - name: Verify ZIP transfers with the published backend
-        env:
-          ZIP_TRANSFER_TEST_IMAGE: ${{ needs.backend.outputs.image }}
-        run: python3 scripts/zip-transfer/gateway_integration.py
+          [[ "$(docker image inspect "$BACKEND_IMAGE" --format '{{.Config.User}}')" == "$UPLOAD_UID:$UPLOAD_GID" ]]
       - name: Verify downloads using the published proxy configuration
         run: |
+          source=$(docker create "$BACKEND_IMAGE")
+          trap 'docker rm "$source" >/dev/null' EXIT
           for fragment in openresty-downloads.locations.conf openresty-site.locations.conf resour-redirect.locations.conf; do
-            docker run --rm --entrypoint cat "$BACKEND_IMAGE" "/app/deploy/$fragment" > "$RUNNER_TEMP/$fragment"
+            docker cp "$source:/app/deploy/$fragment" "$RUNNER_TEMP/$fragment"
           done
           export NWU_EDGE_DOWNLOAD_CONF="$RUNNER_TEMP/openresty-downloads.locations.conf"
           python3 scripts/test_download_observation.py
-      - name: Resume an interrupted attachment in Chromium
+      - name: Build the production download Worker
+        run: |
+          corepack enable
+          corepack prepare pnpm@9.10.0 --activate
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Resume an interrupted attachment and verify a browser ZIP in Chromium
         env:
           RESUME_TEST_BACKEND_IMAGE: ${{ needs.backend.outputs.image }}
         run: python3 scripts/browser-resume/run.py --backend ../backend

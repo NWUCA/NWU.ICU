@@ -1,0 +1,490 @@
+//! Domain tests use a real PostgreSQL database and disk storage. Authentication
+//! middleware is tested separately: use an already-elevated synthetic session.
+use super::*;
+use anyhow::Context;
+use axum::{body::to_bytes, http::Request};
+use tower::ServiceExt;
+
+fn router(app: &App, actor: &Actor) -> Router {
+    routes()
+        .layer(Extension(actor.clone()))
+        .with_state(app.clone())
+}
+fn request(uri: &str) -> axum::http::request::Builder {
+    Request::builder().uri(uri)
+}
+fn form(target: &str, file: &str, client: Uuid, data: &str) -> String {
+    format!(
+        "--test-boundary\r\nContent-Disposition: form-data; name=\"target_path\"\r\n\r\n{target}\r\n--test-boundary\r\nContent-Disposition: form-data; name=\"client_request_id\"\r\n\r\n{client}\r\n--test-boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{file}\"\r\nContent-Type: application/octet-stream\r\n\r\n{data}\r\n--test-boundary--\r\n"
+    )
+}
+async fn post(r: &Router, uri: &str, data: Value, code: u16) -> anyhow::Result<Value> {
+    let req = request(uri)
+        .method(Method::POST)
+        .header("content-type", "application/json")
+        .body(Body::from(data.to_string()))?;
+    call(r, req, code).await
+}
+async fn get(r: &Router, uri: &str) -> anyhow::Result<Value> {
+    call(r, request(uri).body(Body::empty())?, 200).await
+}
+async fn call(r: &Router, req: Request<Body>, code: u16) -> anyhow::Result<Value> {
+    let path = req.uri().path().to_string();
+    let res = r.clone().oneshot(req).await?;
+    let status = res.status();
+    let bytes = to_bytes(res.into_body(), 1 << 20).await?;
+    assert_eq!(
+        status.as_u16(),
+        code,
+        "{path}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    if bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    let payload: Value = serde_json::from_slice(&bytes)?;
+    Ok(payload["contents"].clone())
+}
+async fn admin(app: &App) -> anyhow::Result<Actor> {
+    let session = digest(random());
+    let user: i32 =
+        sqlx::query_scalar("SELECT id FROM user_user WHERE is_superuser AND is_active LIMIT 1")
+            .fetch_one(&app.db)
+            .await?;
+    let revision:i64=sqlx::query_scalar("INSERT INTO management_panel_adminpasskeystate(user_id,revision,updated_at) VALUES($1,1,now()) ON CONFLICT(user_id) DO UPDATE SET updated_at=now() RETURNING revision::bigint").bind(user).fetch_one(&app.db).await?;
+    let credential:i32=sqlx::query_scalar("INSERT INTO management_panel_adminpasskeycredential(name,credential_id,public_key,sign_count,transports,created_at,user_id) VALUES('file-test',$1,$1,0,'[]',now(),$2) RETURNING id")
+        .bind(random().as_bytes()).bind(user).fetch_one(&app.db).await?;
+    sqlx::query("INSERT INTO nwu_sessions(digest,user_id,expires_at,elevated_until,credential_id,revision) VALUES($1,$2,now()+interval '5 minute',now()+interval '5 minute',$3,$4)")
+        .bind(&session).bind(i64::from(user)).bind(i64::from(credential)).bind(revision).execute(&app.db).await?;
+    Ok(Actor {
+        user,
+        staff: true,
+        superuser: true,
+        session,
+        browser: random(),
+        ip: "127.0.0.1".into(),
+        ..Actor::default()
+    })
+}
+#[tokio::test]
+async fn idempotent_submission_publication_and_management() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    assert!(!remote());
+    let a = admin(&app).await?;
+    let admin = router(&app, &a);
+    let guest = router(
+        &app,
+        &Actor {
+            browser: random(),
+            ..Default::default()
+        },
+    );
+    let folder = format!("/folder-{}", random());
+    let file = "微积分-10.avif";
+    let path = join(&folder, file);
+    let id = Uuid::new_v4();
+    let req = |data: &str| {
+        request("/api/upload/request/")
+            .method(Method::POST)
+            .header(
+                "content-type",
+                "multipart/form-data; boundary=test-boundary",
+            )
+            .body(Body::from(form(&folder, file, id, data)))
+    };
+    let (x, y) = tokio::try_join!(
+        call(&admin, req("abcdefgh")?, 201),
+        call(&admin, req("abcdefgh")?, 201)
+    )?;
+    let upload = &x["upload_request"];
+    assert_eq!(upload["id"], y["upload_request"]["id"]);
+    assert_eq!(upload["total_size"], 8);
+    let request_id = upload["id"].as_i64().context("upload id")? as i32;
+    let fingerprint: String = sqlx::query_scalar(
+        "SELECT fingerprint FROM common_resourceuploadsubmission WHERE upload_request_id=$1",
+    )
+    .bind(request_id)
+    .fetch_one(&app.db)
+    .await?;
+    assert!(fingerprint.starts_with("v2:"));
+    call(&admin, req("abcdefgh")?, 201).await?;
+    call(&admin, req("abcdefghx")?, 409).await?;
+    let review = format!("/api/management/uploads/{}/", upload["id"]);
+    get(
+        &admin,
+        "/api/management/uploads/?status=pending&page=1&pageSize=10",
+    )
+    .await?;
+    let file_url = format!(
+        "/api/management/uploads/files/{}/download/",
+        upload["files"][0]["id"]
+    );
+    call(&guest, request(&file_url).body(Body::empty())?, 404).await?;
+    let staged = admin
+        .clone()
+        .oneshot(request(&file_url).body(Body::empty())?)
+        .await?;
+    assert_eq!(to_bytes(staged.into_body(), 100).await?, "abcdefgh");
+    post(
+        &admin,
+        &review,
+        json!({"action":"approve","target_path":folder,"expected_revision":2}),
+        409,
+    )
+    .await?;
+    let approve = json!({"action":"approve","target_path":folder,"expected_revision":1});
+    let approved = post(&admin, &review, approve.clone(), 200).await?;
+    assert_eq!(approved["upload_request"]["status"], "publishing");
+    post(&admin, &review, approve, 409).await?;
+    let private: String =
+        sqlx::query_scalar("SELECT file FROM common_resourceuploadfile WHERE upload_request_id=$1")
+            .bind(request_id)
+            .fetch_one(&app.db)
+            .await?;
+    let private = media_root().join(private);
+    // Replacing a staged file with equally long data between approval and the
+    // worker must leave no published bytes or success receipt. A repaired
+    // source should then publish via the same durable job.
+    std::fs::write(&private, b"ABCDEFGH")?;
+    assert!(worker_step(&app).await?);
+    assert!(!storage_root().join(&path[1..]).exists());
+    let failed: (String, String) = sqlx::query_as("SELECT j.status,f.published_path FROM common_resourcepublishjob j JOIN common_resourceuploadfile f USING(upload_request_id) WHERE j.upload_request_id=$1")
+        .bind(request_id).fetch_one(&app.db).await?;
+    assert_eq!(failed, ("retry".into(), String::new()));
+    std::fs::write(&private, b"abcdefgh")?;
+    // Old in-flight jobs may have lost their lock timestamp during recovery.
+    sqlx::query("UPDATE common_resourcepublishjob SET status='processing',locked_at=NULL,available_at=now() WHERE upload_request_id=$1")
+        .bind(request_id).execute(&app.db).await?;
+    assert!(worker_step(&app).await?);
+    let row = get(&admin, &review).await?;
+    assert_eq!(row["upload_request"]["status"], "approved");
+    assert!(!row["upload_request"]["files_deleted_at"].is_null());
+    assert_eq!(row["upload_request"]["files"][0]["published_path"], path);
+    let grant = post(
+        &guest,
+        "/api/resources/file/transfer/",
+        json!({"path":path}),
+        200,
+    )
+    .await?;
+    let url = grant["url"].as_str().context("no url")?;
+    let partial = guest
+        .clone()
+        .oneshot(
+            request(url)
+                .header("Range", "bytes=2-4")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(partial.status(), 206);
+    assert_eq!(partial.headers()["content-range"], "bytes 2-4/8");
+    assert_eq!(to_bytes(partial.into_body(), 32).await?, "cde");
+    let bad = guest
+        .clone()
+        .oneshot(
+            request(url)
+                .header("Range", "bytes=10-")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(bad.status(), 416);
+    let full = guest
+        .clone()
+        .oneshot(request(url).body(Body::empty())?)
+        .await?;
+    assert_eq!(full.status(), 200);
+    assert_eq!(to_bytes(full.into_body(), 32).await?, "abcdefgh");
+    let search = format!(
+        "/api/resources/search/?q=weijifen&path={}",
+        encoded(&folder)
+    );
+    let results = get(&guest, &search).await?;
+    assert_eq!(results["entries"][0]["path"], path);
+    let base = "/api/management/resources/";
+    for suffix in ["statistics/?days=7", "audit/", "access/", "index/"] {
+        get(&admin, &format!("{base}{suffix}")).await?;
+    }
+    let readme = format!("{base}readme/");
+    let data = json!({"path":folder,"version":"","content":"<script>alert(1)</script>"});
+    post(&admin, &readme, data.clone(), 200).await?;
+    post(&admin, &readme, data, 409).await?;
+    let seo = guest
+        .clone()
+        .oneshot(request(&disk_url(&folder)).body(Body::empty())?)
+        .await?;
+    assert_eq!(seo.status(), 200);
+    let html = String::from_utf8(to_bytes(seo.into_body(), 1 << 20).await?.to_vec())?;
+    assert!(html.contains("resource-bootstrap") && !html.contains("<script>alert(1)</script>"));
+    post(
+        &admin,
+        &format!("{base}access/"),
+        json!({"path":folder,"mode":"admin"}),
+        200,
+    )
+    .await?;
+    assert_eq!(
+        guest
+            .clone()
+            .oneshot(request(url).body(Body::empty())?)
+            .await?
+            .status(),
+        404
+    );
+    let q = get(&guest, "/api/resources/search/?q=weijifen").await?;
+    assert!(
+        q["entries"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(|r| r["path"] != path))
+    );
+    let files = get(&admin, &format!("{base}?path={}", encoded(&folder))).await?;
+    let item = files["entries"]
+        .as_array()
+        .context("no listing")?
+        .iter()
+        .find(|e| e["path"] == path)
+        .context("no file")?;
+    let action = format!("{base}action/");
+    post(
+        &admin,
+        &action,
+        json!({"action":"delete","version":item["version"],"path":path}),
+        200,
+    )
+    .await?;
+    assert!(!storage_root().join(&path[1..]).exists());
+    let trash = get(&admin, &format!("{base}trash/")).await?;
+    let record = trash["entries"]
+        .as_array()
+        .context("no trash")?
+        .iter()
+        .find(|e| e["path"] == path)
+        .context("no record")?;
+    post(
+        &admin,
+        &action,
+        json!({"action":"restore","trash_id":record["id"]}),
+        200,
+    )
+    .await?;
+    assert_eq!(std::fs::read(storage_root().join(&path[1..]))?, b"abcdefgh");
+    Ok(())
+}
+#[tokio::test]
+async fn guest_isolation_and_staging_quota() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let a = Actor {
+        browser: random(),
+        proof: random(),
+        ..Default::default()
+    };
+    let guest = router(&app, &a);
+    let admin = router(&app, &admin(&app).await?);
+    let other = router(
+        &app,
+        &Actor {
+            browser: random(),
+            ..Default::default()
+        },
+    );
+    sqlx::query("INSERT INTO nwu_proofs(digest,actor,scope,expires_at) VALUES($1,$2,'guest_upload',now()+interval '1 minute')")
+        .bind(digest(&a.proof)).bind(a.id()).execute(&app.db).await?;
+    let before = get(&guest, "/api/upload/config/").await?["quota"]["used"]
+        .as_i64()
+        .context("quota")?;
+    let body = form("/guest", "example.pdf", Uuid::new_v4(), "hello");
+    let req = || {
+        request("/api/upload/request/")
+            .method(Method::POST)
+            .header("x-upload-bytes", "5")
+            .header("content-length", body.len())
+            .header(
+                "content-type",
+                "multipart/form-data; boundary=test-boundary",
+            )
+            .body(Body::from(body.clone()))
+    };
+    let mut duplicate = req()?;
+    duplicate
+        .headers_mut()
+        .append("x-upload-bytes", "5".parse()?);
+    call(&guest, duplicate, 413).await?;
+    let mut empty = req()?;
+    empty.headers_mut().insert("x-upload-bytes", "".parse()?);
+    call(&admin, empty, 409).await?;
+    let data = call(&guest, req()?, 201).await?;
+    let id = &data["upload_request"]["id"];
+    assert!(id.is_number());
+    assert_eq!(
+        get(&guest, "/api/upload/config/").await?["quota"]["used"],
+        before + 5
+    );
+    assert_eq!(
+        get(&other, "/api/upload/request/").await?["upload_requests"],
+        json!([])
+    );
+    assert_eq!(
+        get(&guest, "/api/upload/request/").await?["upload_requests"][0]["id"],
+        *id
+    );
+    post(
+        &admin,
+        &format!("/api/management/uploads/{id}/"),
+        json!({"action":"reject","reason":"不符合要求","expected_revision":1}),
+        200,
+    )
+    .await?;
+    assert_eq!(
+        get(&guest, "/api/upload/config/").await?["quota"]["used"],
+        before
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn media_deduplication_and_live_reference_cleanup() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let a = admin(&app).await?;
+    let r = router(&app, &a);
+    let inline = random();
+    let submit = || {
+        request("/api/upload/").method(Method::POST)
+        .header("content-type","multipart/form-data; boundary=test-boundary")
+        .body(Body::from(format!("--test-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"教材.avif\"\r\nContent-Type: image/avif\r\n\r\n{inline}\r\n--test-boundary--\r\n")))
+    };
+    let id1: Uuid = serde_json::from_value(call(&r, submit()?, 201).await?["uuid"].clone())?;
+    let id2: Uuid = serde_json::from_value(call(&r, submit()?, 201).await?["uuid"].clone())?;
+    assert_ne!(id1, id2);
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT file FROM common_uploadedfile WHERE id=ANY($1)")
+            .bind([id1, id2].as_slice())
+            .fetch_all(&app.db)
+            .await?;
+    assert_eq!(paths.len(), 1);
+    let link = format!("/api/download/{id1}/");
+    let record: i32 = sqlx::query_scalar(
+        "INSERT INTO common_about(content,create_time,update_time,type,weight,title)
+            VALUES($1,now(),now(),'test',0,'file-test') RETURNING id",
+    )
+    .bind(format!("[教材]({link}) {link}"))
+    .fetch_one(&app.db)
+    .await?;
+    let preview = clean_media(&app, false).await?;
+    assert_eq!(preview["dry_run"], true);
+    assert!(preview["unused"].as_i64().is_some_and(|n| n >= 1));
+    let delete = || {
+        request(&format!("/api/delete/{id1}/"))
+            .method(Method::DELETE)
+            .body(Body::empty())
+    };
+    call(&r, delete()?, 409).await?;
+    let report = clean_media(&app, true).await?;
+    assert!(report["deleted"].as_i64().is_some_and(|n| n >= 1));
+    let count: i32 = sqlx::query_scalar("SELECT ref_count FROM common_uploadedfile WHERE id=$1")
+        .bind(id1)
+        .fetch_one(&app.db)
+        .await?;
+    assert_eq!(count, 1);
+    let response = r
+        .clone()
+        .oneshot(request(&link).body(Body::empty())?)
+        .await?;
+    assert_eq!(to_bytes(response.into_body(), 64).await?, inline);
+    call(
+        &r,
+        request(&format!("/api/download/{id2}/")).body(Body::empty())?,
+        404,
+    )
+    .await?;
+    sqlx::query("DELETE FROM common_about WHERE id=$1")
+        .bind(record)
+        .execute(&app.db)
+        .await?;
+    call(&r, delete()?, 204).await?;
+    assert!(!media_root().join(&paths[0]).exists());
+    Ok(())
+}
+#[tokio::test]
+async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let r = router(&app, &admin(&app).await?);
+    let target = format!("/{}", random());
+    std::fs::create_dir(storage_root().join(&target[1..]))?;
+    let packet = |link: &str, method: Method, f: &str, revision: i32| {
+        let extra = format!(
+            "--test-boundary\r\nContent-Disposition: form-data; name=\"expected_revision\"\r\n\r\n{revision}\r\n"
+        );
+        let body = format!("{extra}{}", form(&target, f, Uuid::new_v4(), "abc"));
+        request(link)
+            .method(method)
+            .header(
+                "content-type",
+                "multipart/form-data; boundary=test-boundary",
+            )
+            .body(Body::from(body))
+    };
+    let first = call(
+        &r,
+        packet("/api/upload/request/", Method::POST, "第一.pdf", 1)?,
+        201,
+    )
+    .await?;
+    let link = format!("/api/upload/request/{}/", first["upload_request"]["id"]);
+    let count =
+        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pending_cleanup").fetch_one(&app.db);
+    let before = count().await?;
+    call(&r, packet(&link, Method::PUT, "第二.pdf", 2)?, 409).await?;
+    assert_eq!(count().await?, before);
+    let changed = call(&r, packet(&link, Method::PUT, "第二.pdf", 1)?, 200).await?;
+    assert_eq!(changed["upload_request"]["total_size"], 6);
+    assert_eq!(changed["upload_request"]["revision"], 2);
+    let logical = join(&target, "重庆银行.pdf");
+    let query = format!(
+        "/api/resources/search/?path={}&q=chongqingyinhang",
+        encoded(&target)
+    );
+    get(&r, &query).await?;
+    let mut tx = app.db.begin().await?;
+    std::fs::write(storage_root().join(&logical[1..]), "data")?;
+    store::mark(&mut tx, &store::key(&logical)).await?;
+    tx.commit().await?;
+    let results = get(&r, &query).await?;
+    assert_eq!(results["entries"][0]["path"], logical);
+    let grant = post(
+        &r,
+        "/api/resources/file/transfer/",
+        json!({"path":logical}),
+        200,
+    )
+    .await?;
+    let url = grant["url"].as_str().context("no url")?;
+    let path = storage_root().join(&logical[1..]);
+    let old_time = std::fs::metadata(&path)?.modified()?;
+    let opened = r.clone().oneshot(request(url).body(Body::empty())?).await?;
+    assert!(opened.headers().get("x-accel-redirect").is_none());
+    let tmp = path.with_extension("new");
+    std::fs::write(&tmp, b"next")?;
+    std::fs::File::open(&tmp)?.set_modified(old_time)?;
+    std::fs::rename(tmp, &path)?;
+    assert_eq!(to_bytes(opened.into_body(), 32).await?, "data");
+    call(
+        &r,
+        request(url)
+            .header("Range", "bytes=2-")
+            .body(Body::empty())?,
+        412,
+    )
+    .await?;
+    Ok(())
+}

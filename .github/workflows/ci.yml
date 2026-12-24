@@ -15,7 +15,6 @@ concurrency:
 
 env:
   PYTHON_VERSION: '3.11'
-  UV_VERSION: '0.13.4'
 
 jobs:
   lint:
@@ -42,124 +41,27 @@ jobs:
         run: |
           command -v pwsh
           python -B scripts/test_start_windows.py -v
-      - name: Install uv
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
-        with:
-          version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: backend/uv.lock
-      - name: Install locked dependencies
-        run: uv sync --project backend --frozen --all-groups
-      - name: Check changed files with pre-commit
-        env:
-          BASE_COMMIT: ${{ github.event.pull_request.base.sha || github.event.before }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        shell: bash
+      - name: Check formatting of the backend and deployment inputs
         run: |
-          set -euo pipefail
-          # New branches and manual releases can contain more than one commit.
-          if [[ -z "$BASE_COMMIT" || "$BASE_COMMIT" =~ ^0+$ ]] ||
-             ! git cat-file -e "$BASE_COMMIT^{commit}" 2>/dev/null; then
-            BASE_COMMIT=$(git merge-base HEAD "refs/remotes/origin/$DEFAULT_BRANCH" || true)
-            if [[ -z "$BASE_COMMIT" || "$BASE_COMMIT" == "$GITHUB_SHA" ]]; then
-              # For a release already on the default branch, cover changes since
-              # the monorepo move without reformatting unchanged legacy sources.
-              move=$(git log -1 --first-parent --format=%H --diff-filter=A HEAD -- backend/pyproject.toml)
-              BASE_COMMIT=$(git rev-parse --verify "$move^" 2>/dev/null || git hash-object -w -t tree /dev/null)
-            fi
-          fi
-          # During the move into backend/, ignore only byte-for-byte renames.
-          # Later diffs still check renames, including changes to file extensions.
-          filter=ACMRT
-          if git cat-file -e "$BASE_COMMIT:pyproject.toml" 2>/dev/null &&
-             ! git cat-file -e "$BASE_COMMIT:backend/pyproject.toml" 2>/dev/null; then
-            filter=ACMT
-          fi
-          git diff --find-renames=100% --name-only --diff-filter="$filter" -z "$BASE_COMMIT" HEAD \
-            -- . ':(exclude)frontend/' > "$RUNNER_TEMP/changed-files"
-          mapfile -d '' files < "$RUNNER_TEMP/changed-files"
-          if ((${#files[@]})); then
-            uv run --project backend --frozen pre-commit run --files "${files[@]}" --show-diff-on-failure
-          fi
+          git diff --check
+          bash -n backend/scripts/test.sh
+          bash -n backend/scripts/deploy-production.sh
 
   test:
-    name: Backend tests
+    name: Rust backend and PostgreSQL
     defaults:
       run:
         working-directory: backend
-    env:
-      DJANGO_SETTINGS_MODULE: settings.test
-      SECRET_KEY: github-actions-only-secret-key
-      DEBUG: 'True'
-      ALLOWED_HOSTS: localhost,127.0.0.1,testserver
-      DB_NAME: nwuicu_test
-      DB_USER: postgres
-      # These values belong only to this runner's disposable database.
-      DB_PASSWORD: ${{ format('{0}-{1}-{2}', github.run_id, github.run_attempt, github.sha) }}
-      DB_HOST: 127.0.0.1
-      DB_PORT: '5432'
-      UNIVERSITY_MAIL_SUFFIX: nwu.edu.cn
-      UNIVERSITY_TEACHER_MAIL_SUFFIX: nwu.edu.cn
-      UNIVERSITY_STUDENT_MAIL_SUFFIX: stumail.nwu.edu.cn
-      UNIVERSITY_CHINESE_NAME: 西北大学
-      UNIVERSITY_ENGLISH_NAME: Northwest University
-      UNIVERSITY_ENGLISH_ABBREVIATION_NAME: NWU
-      DEFAULT_SUPER_USER_ID: '2147483000'
-      DEFAULT_SUPER_USER_USERNAME: ci_admin
-      DEFAULT_SUPER_USER_PASSWORD: ci-only-password
-      DEFAULT_SUPER_USER_EMAIL: ci-admin@example.com
-      DEFAULT_USER_AVATAR_FILE_NAME: default_avatar.jpg
-      DEFAULT_USER_AVATAR_UUID: c3fd49e2-87ce-4980-9719-ac745774b6d3
-      ANONYMOUS_USER_AVATAR_FILE_NAME: anonymous_avatar.jpg
-      ANONYMOUS_USER_AVATAR_UUID: c3fd49e2-87ce-4980-9719-ac745774b6d2
-      RESOURCES_WEBSITE_URL: https://resources.example.com
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    services:
-      postgres:
-        # Match the development/test database: migrations require zhparser.
-        image: abcfy2/zhparser:17
-        env:
-          POSTGRES_DB: nwuicu_test
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: ${{ format('{0}-{1}-{2}', github.run_id, github.run_attempt, github.sha) }}
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d nwuicu_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-      - name: Install uv
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
-        with:
-          version: ${{ env.UV_VERSION }}
-          enable-cache: true
-          cache-dependency-glob: backend/uv.lock
-      - name: Install locked dependencies
-        run: uv sync --frozen --all-groups
-      - name: Run Django system checks
-        run: uv run --frozen python manage.py check
-      - name: Check for missing migrations
-        run: uv run --frozen python manage.py makemigrations --check --dry-run
-      - name: Build the Docker pinyin extension
-        run: docker build --target pinyin-extension --output "type=local,dest=$RUNNER_TEMP/pinyin" .
-      - name: Run all tests with Rust and check the Python fallback
-        run: |
-          export PYTHONPATH="$RUNNER_TEMP/pinyin"
-          PINYIN_BACKEND=rust uv run --frozen pytest
-          PINYIN_BACKEND=python uv run --frozen pytest test_project/test_assessment/test_pinyin.py
-      - name: Test and compile the Linux ZIP transfer service
-        run: docker build --target build deploy/zip-transfer
+      - name: Verify PostgreSQL, migrations and runtime image
+        run: bash scripts/test.sh --deploy-checks
+      - name: Test release tools
+        run: python3 -B -m unittest discover -s deploy/tests
 
   frontend:
     name: Frontend and gateway tests

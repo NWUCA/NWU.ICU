@@ -30,6 +30,8 @@ elif args[:2] == ['compose', 'ps']:
     if os.getenv('OFFLINE'):
         sys.exit(1)
     print('web', 'changed' if Path('changed').exists() else 'original', 'running')
+elif args[0]=='build' or args[-2:]==['config','--quiet']:
+    pass
 elif 'run' in args:
     if os.getenv('CHANGE_DEV'):
         Path('changed').touch()
@@ -45,7 +47,7 @@ else:
             docker.chmod(0o755)
             ss.chmod(0o755)
             result = subprocess.run(
-                ['bash', 'scripts/test.sh', *options, '-k', 'one or two'],
+                ['bash', 'scripts/test.sh', *options, '-test.run', 'TestOne|TestTwo'],
                 cwd=root,
                 env={
                     'PATH': f"{root}:{os.environ['PATH']}",
@@ -82,28 +84,20 @@ else:
                 '-f',
                 'docker-compose.test.yaml',
             ]
-            run_command = base + ['run', '--rm', '-T', 'test']
+            run_command = base + ['run', '--build', '--rm', '-T', 'test']
             self.assertEqual(run[0][: len(run_command)], run_command)
-            self.assertEqual(run[0][-2:], ['-k', 'one or two'])
+            self.assertEqual(run[0][-2:], ['-test.run', 'TestOne|TestTwo'])
             self.assertEqual(run[1:], [None, None])
             self.assertEqual(stop, [base + ['stop', 'db'], None, None])
         self.assertEqual(len(projects), 2)
 
-    def test_deploy_checks_limit_root_and_cli_to_separate_read_only_runs(self):
+    def test_deploy_checks_build_runtime_without_docker_socket(self):
         result, calls = self.run_checks('--deploy-checks')
         self.assertEqual(result.returncode, 0, result.stderr)
-        runs = [args for args, *_ in calls if 'run' in args]
-        self.assertEqual(len(runs), 3)
-        standard, guard, config = runs
-        self.assertNotIn('--deploy-checks', standard)
-        self.assertNotIn('--user', standard)
-        self.assertEqual(guard[guard.index('--user') + 1], '0')
-        self.assertNotIn('--user', config)
-        self.assertIn('docker-compose:ro', ' '.join(config))
-        for args in (guard, config):
-            self.assertEqual(args[:9], standard[:9])
-            self.assertIn(':/app:ro', ' '.join(args))
-            self.assertNotIn('docker.sock', ' '.join(args))
+        self.assertEqual(calls[1][0][-2:], ['config', '--quiet'])
+        self.assertEqual(calls[2][0], ['build', '--target', 'runtime', '.'])
+        self.assertEqual(calls[1][0][:9], calls[3][0][:9])
+        self.assertNotIn('docker.sock', str(calls))
 
     def test_unavailable_engine_or_busy_port_never_starts_or_stops_containers(self):
         for case in ({'OFFLINE': '1'}, {'BUSY': 'LISTEN'}):

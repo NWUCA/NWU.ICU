@@ -4,7 +4,7 @@
 
 ![NWU.ICU 首页, 展示最近评价, 留言板, 公告栏和常用校内入口](docs/images/homepage.png)
 
-本仓库同时包含 [Vue 前端](frontend/)和 [Django 后端](backend/). 每次部署选定一个通过 CI 的提交, `FRONTEND_COMMIT` 和 `BACKEND_COMMIT` 都使用该提交的 40 位 SHA. 除非另有说明, 服务器上的部署命令都在 `backend/` 目录执行.
+本仓库包含 [Vue 前端](frontend/) 和 [Rust 后端](backend/)。每次部署选定一个通过 CI 的提交，`FRONTEND_COMMIT` 和 `BACKEND_COMMIT` 都使用该提交的 40 位 SHA。服务器上的部署命令默认在 `backend/` 执行。
 
 ## 服务器部署
 
@@ -25,7 +25,7 @@
 
 1. 在 GitHub Actions 手动运行 [Publish release images](.github/workflows/release.yml). 成功后按[镜像发布说明](backend/deploy/registry-images.md#2-在-github-发布一组固定版本)保存提交号和两个镜像的完整引用 (含 `@sha256:`). 镜像面向 `linux/amd64`, 发布后需在服务器上单独执行更新.
 2. 按[日常更新速查](backend/deploy/quick-update.md)创建独立发布目录, 核验配套镜像和旧版回滚条件, 检查数据库卷, 存储挂载及迁移计划. 迁移前[备份并校验](backend/deploy/production-runbook.md#7-更新前备份与维护)业务库和已启用的统计库, 保存角色, 配置, 上传文件和静态文件.
-3. [分阶段切换服务](backend/deploy/quick-update.md#4-迁移和切换). 先启动 `zip-transfer`, 再切换 `web` 和 `gateway`. 核心验收通过后切换两个 worker, 最后确认清理任务并单独切换 `cron`.
+3. [分阶段切换服务](backend/deploy/quick-update.md#4-迁移和切换). 切换 `web` 和 `gateway`. 核心验收通过后切换投稿 worker, 最后确认清理任务并单独切换 `cron`.
 4. 按[发布验收说明](backend/deploy/release-validation.md)核对前端版本, 同源 API, 下载, 队列和容器状态. 即时验收通过后连续观察至少 15 分钟. 需要停写或回滚时按[生产发布手册](backend/deploy/production-runbook.md)操作.
 
 [已发布资料](backend/deploy/README.md#资料目录预检与备份)每次更新只核对挂载来源和权限, 试读一个已有文件. 另行定期备份整个目录及隐藏回收站, 在迁移存储或批量修改资料前制作专项快照.

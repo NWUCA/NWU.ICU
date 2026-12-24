@@ -15,7 +15,7 @@
 
 后端按 [.env.sample](../.env.sample) 配置数据库和存储路径，启动方式见[资料目录配置](resource-browser.md#开发环境)。测试使用[隔离测试流程](../../docs/testing.md)。
 
-Windows 绑定挂载的权限由宿主机文件系统决定。调试时可将 [.env.windows.example](../.env.windows.example) 复制为 `.env.windows`，前端使用相应的 `.env.windows.local`。模板用 `DISABLE_FILE_UPLOAD_CHMOD=True` 跳过 Linux 文件模式设置。若 PowerShell 可直接调用 Docker CLI，可从后端目录执行以下命令。
+Windows 绑定挂载的权限由宿主机文件系统决定。调试时可将 [.env.windows.example](../.env.windows.example) 复制为 `.env.windows`，前端使用相应的 `.env.windows.local`。若 PowerShell 可直接调用 Docker CLI，可从后端目录执行以下命令。
 
 ```powershell
 pwsh -File ./scripts/start-windows.ps1
@@ -39,7 +39,7 @@ sudo bash scripts/deploy-production.sh --fresh-install .env.production
 主站的 OpenResty 对公网 `/admin` 和 `/admin/` 下的所有路径返回 404。
 站点配置见 [生产 Runbook](production-runbook.md#公网管理入口)。
 
-管理操作和 Django Admin 均要求一次
+管理操作和 应急管理后台 均要求一次
 Passkey 验证，提权有效期为 10 分钟，每次通过校验的管理请求都会重新计时；连续 10 分钟
 没有管理请求后需重新验证。生产环境需将 `WEBAUTHN_RP_ID` 设为站点域名，
 并在 `WEBAUTHN_EXPECTED_ORIGINS` 中逐项填写精确的 HTTPS origin。
@@ -47,10 +47,10 @@ Passkey 验证，提权有效期为 10 分钟，每次通过校验的管理请�
 沿用部署步骤中的 `dc` 函数。首次绑定或添加设备时，将 `ADMIN_USERNAME` 设为目标管理员账号，在服务器签发五分钟有效的许可码。
 
 ```bash
-dc exec web python manage.py admin_passkey_enroll "${ADMIN_USERNAME:?请指定管理员账号}"
+dc exec web /nwuicu passkey enroll "${ADMIN_USERNAME:?请指定管理员账号}"
 ```
 
-用 `dc exec web python manage.py admin_passkey_list "$ADMIN_USERNAME"` 查询凭据。仅在需要撤销时执行 `admin_passkey_revoke`，通过 `--credential-id` 指定凭据，或用 `--all` 撤销该账号的所有凭据。
+用 `dc exec web /nwuicu passkey list "$ADMIN_USERNAME"` 查询凭据。仅在需要撤销时执行 `/nwuicu passkey revoke "$ADMIN_USERNAME"`，通过 `--credential-id` 指定凭据，或用 `--all` 撤销该账号的所有凭据。
 
 许可码只显示一次且服务端仅保存摘要。设备全部丢失时，不提供在线降级恢复；通过服务器
 撤销旧凭据后重新签发许可码。建议每位管理员至少绑定两个独立凭据。
@@ -66,34 +66,18 @@ dc exec web python manage.py admin_passkey_enroll "${ADMIN_USERNAME:?请指定�
 分路径设置请求体上限，关闭请求缓冲并把上传代理超时设为 300 秒。
 
 不要通过 Nginx 直接暴露 `/media/resource_uploads/`。投稿原件处于待审核状态，必须经过
-Django 的归属与状态检查。审核通过后的文件由资源 worker 发布到已配置的资料目录。
+Rust 服务的归属与状态检查。审核通过后的文件由资源 worker 发布到已配置的资料目录。
 
-## 内存与资料索引
+## 进程、数据库和资料索引
 
-- Web 默认保留 3 个 Gunicorn worker。主进程预加载 Django、拼音字典和路由，在派生 worker 前冻结已加载对象，子进程恢复垃圾回收。可分别设置 `GUNICORN_WARM_URLS=false` 和 `GUNICORN_GC_FREEZE=false` 关闭路由预热和冻结。设置 `GUNICORN_PRELOAD_APP=false` 会一起关闭这三项优化。预加载期间避免在模块顶层启动线程或打开数据库连接。更改代码或相关配置后需要重新启动主进程才能使用新配置。
-- [ZIP 归档服务](resource-archives.md)默认按需启动 Django。后台命令用到拼音时才加载词典。
-- 资料索引在生成和增量更新时按拼音、数字和路径预排序。查询仍实时检查权限。旧索引或未知排序版本继续在查询时排序，下一次写入会更新格式。需要提前启用预排序时，可在配置了资料目录的后端容器内运行 `python manage.py reindex_resources`。独立导出脚本没有安装 pypinyin 时仍可生成兼容的旧格式。
-- 头像裁剪最长边为 512 像素，接口拒绝超过 4,194,304 像素的头像。较大头像等比缩小，压缩后最多 66 KiB。
-
-### 拼音处理与回退
-
-Docker 构建时从 `uv.lock` 锁定的 pypinyin 词典生成查找表，按 `Cargo.lock` 编译 [Rust 扩展](../native/pinyin)，并验证多音词转换和搜索高亮。运行镜像保留 Python 回退实现，无需安装 Rust 工具链。
-
-课程、教师、评价的拼音字段，搜索和高亮，以及资料排序共用 [拼音入口](../course_assessment/pinyin.py)。在后端环境文件中设置 `PINYIN_BACKEND`。
-
-| 值 | 行为 |
-| --- | --- |
-| `auto`（默认） | 优先使用 Rust。扩展无法导入或缺少接口时记录警告，改用 Python。 |
-| `python` | 直接使用 pypinyin，最多缓存 4096 个单字读音。 |
-| `rust` | 强制使用 Rust，扩展不可用时直接报错。 |
-
-每个进程首次加载时选定实现。修改环境文件后需重新创建使用该配置的后端容器。切换实现无需迁移数据库或重建已有索引。
-
-词典与站内数据无关。新增或编辑课程、教师和评价时，正常的 `create()` 和 `save()` 会根据当前文本更新拼音和搜索向量，无需重编译。若用 `save(update_fields=...)` 修改名称或正文，需同时包含 `pinyin`。批量写入绕过保存信号时，可运行 `python manage.py update_module_pinyin_name course` 补齐对应数据，参数也可用 `teacher` 或 `review`。
+- 开发使用 `/nwuicu serve`，在一个进程内运行 HTTP、两个后台队列和调度器。生产的 `web`、`resource-worker` 和 `cron` 复用同一镜像，允许分阶段切换。每个进程按需建连，`DB_POOL_SIZE` 默认上限为 8。
+- 新装默认使用官方 `postgres:17`。既有数据库继续指定其原镜像和卷。原文、全拼和多音词处理使用 Rust 内嵌词典与 PostgreSQL 自带的 `pg_trgm`。历史数据升级步骤和兼容边界见 [Rust 服务说明](../README.md)。
+- 资料索引按拼音、数字、路径预排序。查询实时核对目录权限。首次导入资料和在站外改动目录后，执行 `dc exec web /nwuicu index`。本地模式的命令更新数据库中的修订号并扫描目录。各 web 进程在下次搜索发现修订号变化时，重建自己的只读内存快照。R2 模式按对象目录版本刷新。
+- [批量下载](resource-archives.md)在浏览器完成，服务端按文件授权。
 
 ## 文件权限与数据保护
 
-生产使用 `DISABLE_FILE_UPLOAD_CHMOD=False`，新文件模式为 `0640`，目录为 `0750`。对照 `UPLOAD_UID` 和 `UPLOAD_GID` 检查挂载权限。多个服务共享资料时，通过共享组或 ACL 授予所需权限。
+生产新文件模式为 `0640`，目录为 `0750`。对照 `UPLOAD_UID` 和 `UPLOAD_GID` 检查挂载权限。多个服务共享资料时，通过共享组或 ACL 授予所需权限。
 
 定期备份 PostgreSQL、生产配置和 `MEDIA_STORAGE_HOST_PATH` 中的上传文件，在隔离环境演练恢复。每次更新还须执行[更新前备份](production-runbook.md#7-更新前备份与维护)，包括业务库、已启用的统计库、角色、配置、上传文件和静态文件。
 
@@ -103,7 +87,7 @@ Docker 构建时从 `uv.lock` 锁定的 pypinyin 词典生成查找表，按 `Ca
 
 脚本核对 `RESOURCE_STORAGE_HOST_PATH` 指向的实际目录、旧 web 挂载和目标服务的读写模式，包括 gateway 的只读挂载。以 root 运行时，探测进程切换到应用和 gateway 的 `resource-reader` 共用的 `UPLOAD_UID` 和 `UPLOAD_GID`，检查根目录可读、可写、可遍历，沿指定路径试读一个字节。样本须是非空普通文件，路径不能经过符号链接、隐藏目录或 `README.md`。预检不创建文件、不修改权限、不复制资料。
 
-仅空站可留空 `RESOURCE_TEST_PATH`。脚本确认根目录为空或仅有真实的 `.nwuicu-management/` 目录后，报告没有可试读的文件。已有资料的站点遇到目录为空、样本丢失或权限异常时停止发布，核对底层存储是否已正确挂载，不要新建空目录替代原挂载。
+空站或 R2 已接管且本地挂载为空时，留空 `RESOURCE_TEST_PATH`。R2 模式必须另外抽样已知的公开对象，用同源 HTTP 和配置的下载路线验证授权、Range 与内容摘要，不能用空目录探测替代传输验收。脚本确认根目录为空或仅有真实的 `.nwuicu-management/` 目录后，报告没有可试读的文件。以本地资料为准的站点遇到目录意外为空、样本丢失或权限异常时停止发布，核对底层存储是否已正确挂载，不要新建空目录替代原挂载。
 
 独立安排整个 `RESOURCE_STORAGE_HOST_PATH` 的定期备份，包含隐藏的 `.nwuicu-management/` 及其回收站，保留目录权限并定期演练恢复。迁移存储、批量移动、改写或删除前先停写，制作专项快照并记录对应的业务库备份时间点。资料索引可以重建。下方数据库定时器只备份数据库。
 

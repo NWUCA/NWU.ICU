@@ -339,7 +339,7 @@ function toggleArchiveFile(event: Event, entry: ResourceEntry) {
   // Restore the native checkbox when a size/count limit rejects the selection.
   ;(event.target as HTMLInputElement).checked = archives.state.selected.some(item => item.path === entry.path)
 }
-const canPreview = computed(() => /\.(pdf|png|jpe?g|gif|webp|avif|txt)$/i.test(contents.value?.name || ''))
+const canPreview = computed(() => /\.(pdf|png|jpe?g|gif|webp|txt)$/i.test(contents.value?.name || ''))
 const isImage = computed(() => isResourceImage(contents.value?.name || ''))
 function formatDate(date: string | null) {
   if (!date || Number.isNaN(Date.parse(date))) return '—'

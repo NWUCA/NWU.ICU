@@ -1,0 +1,60 @@
+# 历史库切换和验证
+
+## 适用范围
+
+从 `feat/single-host-recovery-r2` 的业务模型迁入。保留原始主键、外键、文件 UUID、存储摘要、投稿所有者、用户资料、审核记录、历史通知和时间戳。迁移只对已有业务表补列、约束和索引，加入新表并复制授权。新安装不会创建旧框架会话、权限表或 ZIP 任务表。已有库保留这些表供离线核查，无需旧应用参与服务。非常早期的快照若缺列或关键关系不符，事务失败，须从对应历史版本取得完整的业务导出。
+
+### 先备份并停止写入
+
+1. 按[生产手册](production-runbook.md)确认当前提交、容器、数据库名、卷、存储模式、站点域名与 Passkey RP ID。保留旧版运行配置、浏览器 Cookie 名和原签名密钥。禁止将密钥或私有清单写到 Git。
+2. 业务库与启用的统计库都要做 PostgreSQL 自定义格式备份，独立保存角色、授权、对象清单、SHA-256 和发布信息。核对 `pg_restore --list` 和可恢复性。备份媒体、资料、图片、页面预览，分别列出本地匿名卷和私有投稿桶内待审文件。仅恢复数据库无法找回缺失正文。
+3. 首次演练仅使用副本。正式切换另开维护窗口，阻止新写入，等待在途下载、审核和发布完成，按旧版手册停止旧调度器和 worker，核实没有其它写入者。停写后再做一份最终备份并重新校验。禁止在未测试的数据目录上更换 PostgreSQL 发行版。
+
+### 在隔离环境验证旧快照
+
+从 `backend/` 执行。`DUMP` 指可信的业务库自定义归档，`DUMP_SHA256` 从独立保存的清单取值。机器须有足够内存容纳恢复后的数据、索引和临时排序，默认临时卷容量为 2 GiB。旧归档具有可执行的 SQL，禁止使用来历不明的输入。
+
+```bash
+docker build --target runtime -t nwuicu-rust:local .
+RUST_IMAGE=nwuicu-rust:local bash scripts/rehearse.sh "$DUMP" "$DUMP_SHA256"
+```
+
+[演练脚本](../scripts/rehearse.sh)强制新项目、测试环境、内部网络、无映射端口、官方 PostgreSQL 17 和临时内存数据目录。脚本先在单独的空库依次运行站点配置预检、迁移计划、初始化、版本检查与完整检查。历史库另行恢复，随后按升级顺序复查。只在容器里恢复。停止隔离数据库后临时内存目录消失。不会启动业务 HTTP、定时器、邮件、对象同步或通知发送。
+
+- 先校验归档摘要。对 `pg_restore --list` 只过滤旧中文解析器扩展、对应扩展注释和 `public.chinese_zh` 搜索配置。原始归档不变。未知扩展或残余依赖会使恢复失败。不能用忽略错误或删表的方式继续。
+- 记录源表的列顺序、行数、按行 SHA-256 排序后的整表摘要，以及所有原序列的 `last_value` 和 `is_called`。每一行都参与，重复记录也参与。检查只覆盖 `public` 里的原表和列，新增列不参与。极大表按表聚合摘要需要额外工作空间，可将大表按主键等分后分段校验。
+- 依次执行 `migrate --plan`、`migrate`、`migrate --check`、再次 `migrate`。前后表摘要或原序列发生任何差异、授权缺失、必需列缺失即失败。另报告口令格式分布和授权映射数量，不输出用户内容。口令统计列为格式、数量、启用数量。空串仍拒绝登录，有可用主邮箱的账户可走邮件重置。另按顺序报告空口令启用账户中员工、超级管理员、主邮箱为空及同邮箱有更早启用账户的数量。后两类无法正常自助重设，须单独核实身份。遇到未知口令格式，先离线确认兼容或安排安全重置。
+- 通过原始数据检查后，在隔离副本上连续两次执行 `reindex`，分别对教师、课程和评价除 `pinyin`、`search_vector` 以外的列做原值核对。第二轮全表摘要须与第一轮重建结果一致。最后执行 `ANALYZE`。
+- 直接授权和组授权按应用名与代码展开为 `nwu_permissions`，覆盖举报、公告、投稿审核、资料管理与 Telegram 配置。保留员工和超级管理员标记。旧框架管理站点对象级权限不自动扩大为上述权限。逐个角色核对最小授权，重点检查同名代码、禁用账号和仅组授权的账号。超级管理员进入后台也需 Passkey 验证。
+- 原登录态、旧验证码、未发送的短期认证令牌和已签发的下载链接不会转换。用户需重新登录，重新申请激活、找回密码或绑定链接。已有凭据与计数继续保留。旧标签页的服务端 ZIP 任务不续跑，刷新后由浏览器重新选择。
+
+### 使用原库或新建标准 PostgreSQL 实例
+
+生产默认保留原数据库镜像、卷和数据库进程。使用已推送且校验过的固定镜像，在[发布预检](verify-release-compose.py)通过并有可恢复快照后，按[更新步骤](quick-update.md)通过一次性 web 容器执行计划、迁移和检查。应用管理命令在 `/nwuicu`，已有业务库不要执行 `init` 或 `serve`。
+
+需要迁离旧中文扩展时，使用另一套空的官方 PostgreSQL 17 实例和新数据库目录。先按备份清单恢复专用角色，核对数据库编码、排序规则、默认全文检索配置、时区和权限。在已核实为空的目标业务库上，以预先创建的业务所有者恢复。下列命令从隔离目标机执行，`PGSERVICE` 必须指向此次新建的维护目标，`WORK` 是权限 0700 的新目录。核对清单差异后才允许导入。统计库与业务库分开恢复，使用各自的角色和原始目录清单。
+
+```bash
+set -euo pipefail
+: "${PGSERVICE:?}" "${WORK:?}" "${DUMP:?}" "${DUMP_SHA256:?}"
+test "$(sha256sum <"$DUMP" | cut -d' ' -f1)" = "$DUMP_SHA256"
+psql -X -v ON_ERROR_STOP=1 -c 'SELECT current_database(),current_user,version()'
+test "$(psql -XAt -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema')")" = 0
+pg_restore --list "$DUMP" > "$WORK/source.list"
+sed -E '/ (EXTENSION - zhparser|COMMENT - EXTENSION zhparser|TEXT SEARCH CONFIGURATION public chinese_zh)( |$)/d' "$WORK/source.list" > "$WORK/restore.list"
+diff -u "$WORK/source.list" "$WORK/restore.list" || test "$?" = 1
+```
+
+```bash
+pg_restore --dbname="service=$PGSERVICE" --use-list="$WORK/restore.list" \
+  --single-transaction --exit-on-error --no-owner --no-acl "$DUMP"
+```
+
+目标所有者需可安装 `pg_trgm`，否则由数据库管理员提前提供。`--no-owner --no-acl` 只适用于已确认由专用角色接管的目标。另行恢复备份中经确认的授权，核对角色、RLS、序列、扩展、触发器和对象计数。比较源、目标与演练的原列摘要。新实例的选择和切换需要独立变更窗口，不在日常更新中重建或替换运行中的数据库。
+
+### 放行条件与回滚界限
+
+1. 核对原列摘要后，运行 `reindex` 重建可派生的拼音和全文向量，再做 `ANALYZE` 和 `index`。此后拼音和向量可能与旧版不同。核查中文、拼音、混输、多音字和首尾页。用样本核对评级、软删除、私密回复、消息、管理员权限、待审投稿和审批重试。
+2. 依照[恢复说明](recovery.md)校验媒体、资料、空目录、本地图片和 R2 引用，冻结状态下核对 `storage verify --verify-staging`。需要确认证据时 `storage verify --full --verify-staging` 会读取对象正文，计入 R2 请求。核对 `staging_missing`、`staging_unverified` 和失败队列。存在缺失或未解释差异时保持维护。
+3. 仅用新应用验证。检查登录、邮件、Passkey、公告、下载权限、Range、浏览器 ZIP、旧地址和前后端提交。核对数据库和域名没有指错。按[验收步骤](release-validation.md)依次切换 HTTP、资源 worker 和 cron，再观察至少 15 分钟。
+4. 导入失败时保留归档、目标卷和日志，定位原因后在另一空目标重演。原地迁移事务失败自动回滚。迁移后还没有新写入时可按原手册恢复旧实例、文件、配置和固定镜像。已发生写入后先停写并另存快照，核对两边增量、口令升级、提交与通知。优先向前修复。退回旧库前必须有经过验证的增量回放或明确的数据处置决策，不能只换镜像或直接覆盖库。

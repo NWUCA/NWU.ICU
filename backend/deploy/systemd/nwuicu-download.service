@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 EnvironmentFile=/etc/nwuicu/download.env
-ExecStart=/usr/local/bin/nwuicu-download
+ExecStart=/usr/local/bin/nwuicu-download download-node
 DynamicUser=true
 NoNewPrivileges=true
 PrivateTmp=true

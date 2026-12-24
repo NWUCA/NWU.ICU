@@ -1,6 +1,6 @@
 # 资料页 SEO 与 resour.nwu.icu 迁移
 
-主站使用 `/disk` 展示资料。Django 生成页面标题、canonical、面包屑和目录链接，gateway 将资料页、`/robots.txt` 和 `/sitemap.xml` 转交后端。浏览器和爬虫使用相同的权限规则。站点地图只收录可匿名访问的资料。
+主站使用 `/disk` 展示资料。Rust 服务生成页面标题、canonical、面包屑和目录链接，gateway 将资料页、`/robots.txt` 和 `/sitemap.xml` 转交后端。浏览器和爬虫使用相同的权限规则。站点地图只收录可匿名访问的资料。
 
 自建站点使用 `FRONTEND_URL` 或 `SITE_ORIGIN` 配置规范地址。下文的旧域名、学院别名和跳转目标用于兼容 NWU.ICU 的历史链接。没有这些链接的站点可跳过旧域名配置。
 
@@ -10,7 +10,7 @@
 
 1. 部署支持 HTML 和 sitemap 的后端，再部署对应前端 gateway。
 2. 前端构建在原有 hashed assets 外生成 `resource-entry.js` 和 `resource-entry.css`。它们引用同一份前端产物；gateway 对稳定入口使用 `no-cache`，hashed assets 保持长期缓存。
-3. gateway 将 `/disk`、`/robots.txt`、`/sitemap.xml` 代理给 Django，保留真实状态码。后端容器不需要复制前端文件或运行 Node。
+3. gateway 将 `/disk`、`/robots.txt`、`/sitemap.xml` 代理给 Rust 服务，保留真实状态码。后端容器不需要复制前端文件或运行 Node。
 4. `pnpm dev` 也代理资料文档到配置的后端；开发入口由 Vite 提供，因此本地检查应将 `VITE_BACKEND_API_URL` 指向本地后端。
 5. 新站验收通过后再切换旧域名。回退时前后端使用匹配版本，先恢复静态 gateway 路由，再回退后端。
 
@@ -46,14 +46,14 @@
 - 删除文件为 404；存储离线或索引缺失返回 503；私有文件不出现在匿名文档、bootstrap 或 sitemap 中。
 - sitemap 每页只包含规范资料页面 URL，XML 可解析；未修改资料不人为更新 lastmod。
 - 全站访问时间线、课程、登录、资料、设置与错误页，标题只有一个 ` - NWU.ICU` 后缀；跨页面切换不会保留旧资料的 canonical/noindex。
-- 在 `frontend/` 执行 `pnpm check`。后端按[测试说明](../../docs/testing.md)使用唯一隔离 Compose 项目，完整测试并检查 migrations 和 Django 配置。
+- 在 `frontend/` 执行 `pnpm check`。后端按[测试说明](../../docs/testing.md)使用唯一隔离 Compose 项目，完整测试并检查 migrations 和 Rust 服务配置。
 
 上线后提交新 sitemap，使用搜索平台 URL 检查确认渲染内容，记录新旧站合计搜索点击量、收录变化及重定向错误。搜索平台提交和线上 OpenResty 切换需要在实际部署阶段完成。
 
 ## 历史链接兼容实现
 
 - 学院别名集中在 `common/file/resource_legacy_aliases.json`，包含 11 个旧名称及“物理学学院”旧拼写。随版本发布，进程启动时读取一次；修改后重新发布，不依赖数据库或后台动态配置。
-- `resource_legacy.py` 仅匹配 `【3】学院课程` 下的完整学院目录段，保留其后文件路径。部分旧客户端会在同一地址中混用原始中文和百分号编码。Django 先从 WSGI 请求头还原 UTF-8，再对路径进行一次百分号解码，保留文件名中的字面 `%23`。
+- `src/files/document.rs` 仅匹配 `【3】学院课程` 下的完整学院目录段，保留其后文件路径。部分旧客户端会在同一地址中混用原始中文和百分号编码。Rust 服务对原始路径进行一次百分号解码，保留文件名中的字面 `%23`。
 - gateway 在旧域名的独立 server 中将 `$request_uri` 写入覆盖后的 `X-Legacy-URI`，内部代理到 `/api/resources/legacy-redirect/`。后端合并 `/local` 前缀处理、学院改名、尾斜杠规范化，只返回一次 301，目标固定为 `https://nwu.icu`。
 - `/d/[local/]…` 和 `/p/[local/]…` 直接 301 到稳定的 `/api/resources/file/legacy/?path=…`，预览增加 `inline=1`。该接口复用文件接口的 ACL、真实文件解析、Range、HEAD、安全预览类型与下载统计；每次读取调用新站相同的限额/验证码授权逻辑。不会把临时签名放进永久重定向。
 - 达到限额返回 429，需在新站资料页完成验证再下载；需要登录的文件仍需新站登录。旧站的 Cookie、签名不会作为授权依据。缺失文件返回 404，README 与隐藏文件不暴露，旧 `/api`、`/assets`、`/static` 返回 410。

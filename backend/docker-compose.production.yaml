@@ -1,7 +1,7 @@
 name: ${COMPOSE_PROJECT_NAME:-nwuicu}
 
 x-backend-service: &backend-service
-  build: &backend-build
+  build:
     context: .
     args:
       BACKEND_COMMIT: ${BACKEND_COMMIT:-unknown}
@@ -11,8 +11,7 @@ x-backend-service: &backend-service
   restart: unless-stopped
   env_file:
     - ${ENV_FILE:-.env.production}
-  environment: &backend-environment
-    DJANGO_SETTINGS_MODULE: settings.settings
+  environment:
     TZ: ${TZ:-Asia/Shanghai}
     DB_HOST: db
     DB_PORT: 5432
@@ -32,7 +31,7 @@ x-backend-service: &backend-service
 
 services:
   db:
-    image: abcfy2/zhparser:17
+    image: ${POSTGRES_IMAGE:-postgres:17}
     restart: unless-stopped
     environment:
       - POSTGRES_DB=${DB_NAME:?set DB_NAME}
@@ -50,29 +49,16 @@ services:
 
   web:
     <<: *backend-service
-    environment:
-      <<: *backend-environment
-      RESOURCE_ARCHIVE_X_ACCEL: "${RESOURCE_ARCHIVE_X_ACCEL:-true}"
-    command: >-
-      bash -c "python manage.py migrate &&
-      python manage.py create_super_user &&
-      python manage.py create_init_avatar &&
-      python manage.py createcachetable &&
-      python manage.py init_school &&
-      python manage.py update_semester &&
-      python manage.py collectstatic --noinput &&
-      gunicorn settings.wsgi:application --bind 0.0.0.0:8000
-      --workers $${GUNICORN_WORKERS:-3} --timeout $${GUNICORN_TIMEOUT:-300}
-      --access-logfile - --error-logfile -"
+    command: ["/nwuicu", "web"]
+    stop_grace_period: 330s
     volumes:
-      - archive-cache:/app/archive-cache
+      - ${STATIC_STORAGE_HOST_PATH:?set STATIC_STORAGE_HOST_PATH}:/app/staticfiles
       - guest-uploads:/app/guest-uploads
       - ${MEDIA_STORAGE_HOST_PATH:?set MEDIA_STORAGE_HOST_PATH}:/app/media
-      - ${STATIC_STORAGE_HOST_PATH:?set STATIC_STORAGE_HOST_PATH}:/app/staticfiles
       - ${RESOURCE_INDEX_HOST_PATH:?set RESOURCE_INDEX_HOST_PATH}:/app/data
       - ${RESOURCE_STORAGE_HOST_PATH:?set RESOURCE_STORAGE_HOST_PATH}:/resource-storage
     healthcheck:
-      test: ["CMD", "python", "scripts/healthcheck.py"]
+      test: ["CMD", "/nwuicu", "healthcheck"]
       interval: 15s
       timeout: 5s
       retries: 10
@@ -80,39 +66,11 @@ services:
 
   cron:
     <<: *backend-service
-    command: ["supercronic", "/app/deploy/nwuicu.crontab"]
+    command: ["/nwuicu", "cron"]
 
   resource-worker:
     <<: *backend-service
-    command: python scripts/run_resource_worker.py
-
-  archive-worker:
-    <<: *backend-service
-    command: python -m scripts.run_archive_worker
-    cpus: "${RESOURCE_ARCHIVE_CPU_LIMIT:-0.5}"
-    mem_limit: ${RESOURCE_ARCHIVE_MEMORY_LIMIT:-256m}
-    volumes:
-      - archive-cache:/app/archive-cache
-      - ${RESOURCE_STORAGE_HOST_PATH:?set RESOURCE_STORAGE_HOST_PATH}:/resource-storage:ro
-
-  zip-transfer:
-    build: *backend-build
-    command: ["/zip-transfer"]
-    stop_grace_period: 330s
-    restart: unless-stopped
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    pids_limit: 64
-    mem_limit: 64m
-    volumes:
-      - archive-cache:/app/archive-cache:ro
-    networks: [archive-transfer]
-    healthcheck:
-      test: ["CMD", "/zip-transfer", "-healthcheck"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
+    command: ["/nwuicu", "resource-worker"]
 
   gateway:
     stop_signal: SIGQUIT
@@ -139,7 +97,7 @@ services:
         UPLOAD_GID: ${UPLOAD_GID:-10001}
     restart: unless-stopped
     volumes:
-      - ${STATIC_STORAGE_HOST_PATH:?set STATIC_STORAGE_HOST_PATH}:/srv/django-static:ro
+      - ${STATIC_STORAGE_HOST_PATH:?set STATIC_STORAGE_HOST_PATH}:/srv/site-static:ro
       - ${RESOURCE_STORAGE_HOST_PATH:?set RESOURCE_STORAGE_HOST_PATH}:/srv/resources:ro
     depends_on:
       web:
@@ -150,15 +108,11 @@ services:
       timeout: 5s
       retries: 5
     networks:
-      archive-transfer:
       app-network:
 
 volumes:
   guest-uploads:
-  archive-cache:
   pgdata:
 
 networks:
-  archive-transfer:
-    internal: true
   app-network:

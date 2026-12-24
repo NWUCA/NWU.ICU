@@ -141,7 +141,7 @@ try {
     [IO.File]::WriteAllBytes($preview, [IO.File]::ReadAllBytes($source))
     Set-EnvValue -Path $preview -Name 'ENV_FILE' -Value '.env.windows'
     Set-EnvValue -Path $preview -Name 'DEBUG' -Value 'True'
-    Set-EnvValue -Path $preview -Name 'DISABLE_FILE_UPLOAD_CHMOD' -Value 'True'
+    Set-EnvDefault -Path $preview -Name 'BACKEND_PORT' -Value '18000'
     Set-EnvValue -Path $preview -Name 'SECURE_SSL_REDIRECT' -Value 'False'
     Set-EnvValue -Path $preview -Name 'TRUST_X_FORWARDED_PROTO' -Value 'False'
     Set-EnvValue -Path $preview -Name 'SECURE_HSTS_SECONDS' -Value '0'
@@ -185,7 +185,7 @@ finally {
     Pop-Location
 }
 
-Write-Host 'Backend is running at http://127.0.0.1:8000.'
+Write-Host 'Backend is running. Use docker compose --env-file .env.windows port web 8000 to check its local address.'
 
 if (-not $SkipFrontend) {
     Push-Location $frontendRoot

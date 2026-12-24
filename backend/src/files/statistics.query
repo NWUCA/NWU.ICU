@@ -1,0 +1,50 @@
+WITH matched AS MATERIALIZED (
+    SELECT id, path, created_at, ip_address, user_agent, user_id, username, authenticated
+    FROM common_resourcedownloadevent
+    WHERE created_at >= current_date - ($1::int-1) AND created_at < current_date + 1
+        AND ($2::text = '' OR ip_address = nullif($2,'')::inet)
+        AND ($3::bigint = 0 OR user_id=$3)
+        AND ($4::text = '' OR strpos(lower(user_agent),$4)>0)
+        AND ($5::text = '' OR strpos(lower(path),$5)>0)
+), totals AS (
+    SELECT count(*) AS total, count(*) FILTER(WHERE authenticated) AS authenticated,
+        count(*) FILTER(WHERE NOT authenticated) AS guest,
+        count(DISTINCT ip_address) AS unique_ips, count(DISTINCT user_id) AS unique_users,
+        count(DISTINCT nullif(user_agent,'')) AS unique_uas,
+        count(*) FILTER(WHERE ip_address IS NULL) AS unknown_ip,
+        count(*) FILTER(WHERE user_agent='') AS unknown_ua,
+        count(*) FILTER(WHERE authenticated AND user_id IS NULL) AS unknown_user
+    FROM matched
+), top_users AS (
+    SELECT user_id, max(id) AS latest, count(*) AS count FROM matched
+    WHERE user_id IS NOT NULL GROUP BY user_id ORDER BY count DESC, user_id LIMIT 50
+), counts AS (
+    SELECT created_at::date AS day, count(*) AS n FROM matched GROUP BY 1
+)
+SELECT to_jsonb(t) || jsonb_build_object(
+    'days',$1::int,
+    'daily',(SELECT jsonb_agg(x) FROM (
+        SELECT (current_date-i)::text AS date, coalesce(n,0) AS count
+        FROM generate_series($1::int-1,0,-1) i LEFT JOIN counts ON day=current_date-i ORDER BY 1
+    ) x),
+    'ips',coalesce((SELECT jsonb_agg(x) FROM (
+        SELECT host(ip_address) AS ip_address, count(*) AS count FROM matched
+        WHERE ip_address IS NOT NULL GROUP BY ip_address ORDER BY count DESC,ip_address LIMIT 50
+    ) x),'[]'),
+    'users',coalesce((SELECT jsonb_agg(x) FROM (
+        SELECT u.user_id,e.username,u.count FROM top_users u JOIN common_resourcedownloadevent e ON e.id=u.latest
+        ORDER BY u.count DESC,u.user_id
+    ) x),'[]'),
+    'uas',coalesce((SELECT jsonb_agg(x) FROM (
+        SELECT user_agent,count(*) AS count FROM matched WHERE user_agent<>''
+        GROUP BY user_agent ORDER BY count DESC,user_agent LIMIT 50
+    ) x),'[]'),
+    'files',coalesce((SELECT jsonb_agg(x) FROM (
+        SELECT path,count(*) AS count FROM matched GROUP BY path ORDER BY count DESC,path LIMIT 50
+    ) x),'[]'),
+    'events',jsonb_build_object('page',$6::bigint,'page_size',50,'count',t.total,
+        'results',coalesce((SELECT jsonb_agg(x) FROM (
+            SELECT id,path,created_at,host(ip_address) AS ip_address,user_id,username,user_agent,authenticated
+            FROM matched ORDER BY id DESC LIMIT 50 OFFSET ($6::bigint-1)*50
+        ) x),'[]'))
+) FROM totals t

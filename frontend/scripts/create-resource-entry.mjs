@@ -1,6 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises'
 
-// Django's resource document loads the exact same build as index.html, without
+// Rust's resource document loads the exact same build as index.html, without
 // copying frontend artifacts into backend images or starting a Node SSR server.
 const output = new URL('../dist/', import.meta.url)
 const html = await readFile(new URL('index.html', output), 'utf8')

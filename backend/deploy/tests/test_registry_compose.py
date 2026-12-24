@@ -18,7 +18,7 @@ GATEWAY_IMAGE = 'ghcr.io/nwuca/nwu.icu-gateway@sha256:' + 'b' * 64
 @unittest.skipUnless(shutil.which('docker'), 'Docker Compose CLI is required for config validation')
 class RegistryComposeTests(unittest.TestCase):
     def assert_single_gateway(self, config, port):
-        self.assertEqual(set(config['networks']), {'app-network', 'archive-transfer'})
+        self.assertEqual(set(config['networks']), {'app-network'})
         for name, service in config['services'].items():
             with self.subTest(service=name):
                 if name != 'gateway':
@@ -28,7 +28,7 @@ class RegistryComposeTests(unittest.TestCase):
                 self.assertEqual(binding['host_ip'], '127.0.0.1')
                 self.assertEqual(binding['published'], port)
                 self.assertEqual(binding['target'], 80)
-                self.assertEqual(set(service['networks']), {'app-network', 'archive-transfer'})
+                self.assertEqual(set(service['networks']), {'app-network'})
         self.assertIn('app-network', config['services']['web']['networks'])
 
     def test_database_requires_a_nonempty_password_and_preserves_its_value(self):
@@ -77,6 +77,7 @@ class RegistryComposeTests(unittest.TestCase):
             # Test container variables take precedence over Compose's --env-file.
             for line in env_file.read_text().splitlines():
                 env.pop(line.split('=', 1)[0], None)
+            env.pop('POSTGRES_IMAGE', None)
             command = [
                 'docker',
                 'compose',
@@ -113,12 +114,9 @@ class RegistryComposeTests(unittest.TestCase):
             dict(Type='bind', Destination=target, Source=f'/tmp/nwuicu-config/{folder}', RW=True)
             for target, folder in binds.items()
         ]
-        mounts.append(
-            dict(Type='volume', Destination='/app/archive-cache', Name='nwuicu_archive-cache', RW=True)
-        )
         preflight['verify_storage'](merged, {'Mounts': mounts})
         services = merged['services']
-        for name in ['web', 'cron', 'resource-worker', 'archive-worker', 'zip-transfer', 'gateway']:
+        for name in ['web', 'cron', 'resource-worker', 'gateway']:
             with self.subTest(service=name):
                 self.assertNotIn('build', services[name])
                 self.assertEqual(services[name]['pull_policy'], 'never')
@@ -129,28 +127,16 @@ class RegistryComposeTests(unittest.TestCase):
                 self.assertEqual(services[name]['volumes'], base['services'][name]['volumes'])
                 self.assertEqual(services[name]['networks'], base['services'][name]['networks'])
         self.assertEqual(services['db'], base['services']['db'])
-        transfer = services['zip-transfer']
+        self.assertEqual(services['db']['image'], 'postgres:17')
         self.assertEqual(services['gateway']['stop_signal'], 'SIGQUIT')
-        for name in ('gateway', 'zip-transfer'):
-            self.assertIn(services[name]['stop_grace_period'], ('330s', '5m30s'))
-        self.assertNotIn('archive-cleaner', services)
-        self.assertEqual(transfer['command'], ['/zip-transfer'])
-        self.assertFalse(transfer.get('ports'))
-        self.assertFalse(transfer.get('environment'))
-        self.assertEqual(set(transfer['networks']), {'archive-transfer'})
-        self.assertTrue(merged['networks']['archive-transfer']['internal'])
-        self.assertTrue(transfer['read_only'])
-        self.assertEqual(len(transfer['volumes']), 1)
-        self.assertTrue(transfer['volumes'][0]['read_only'])
+        self.assertIn(services['gateway']['stop_grace_period'], ('330s', '5m30s'))
+        self.assertFalse({'archive-cleaner','archive-worker','zip-transfer'}.intersection(services))
+        self.assertNotIn('archive-cache',merged['volumes'])
         self.assertEqual(merged['volumes']['pgdata'], {'name': 'nwuicu_pgdata', 'external': True})
-        self.assertEqual(merged['volumes']['archive-cache'], base['volumes']['archive-cache'])
         self.assert_single_gateway(base, '18080')
         self.assert_single_gateway(merged, '18080')
-        self.assertIn('exec gunicorn', services['web']['command'][2])
-        self.assertNotIn('migrate', services['web']['command'][2])
-        self.assertEqual(
-            services['archive-worker']['command'], ['python', '-m', 'scripts.run_archive_worker']
-        )
+        for name in ('web', 'cron', 'resource-worker'):
+            self.assertEqual(services[name]['command'], ['/nwuicu', name])
         self.assertEqual(services['web']['environment']['RESOURCE_DOWNLOAD_X_ACCEL'], 'true')
         resources = next(m for m in services['gateway']['volumes'] if m['target'] == '/srv/resources')
         self.assertTrue(resources['read_only'])
@@ -168,6 +154,7 @@ class RegistryComposeTests(unittest.TestCase):
             'UPLOAD_UID': '12001',
             'UPLOAD_GID': '12002',
             'POSTGRES_VOLUME_NAME': 'campus-existing-db',
+            'POSTGRES_IMAGE': 'abcfy2/zhparser:17',
             'BACKEND_PORT': '19000',
             'GATEWAY_PORT': '19080',
             'BACKEND_COMMIT': 'a' * 40,
@@ -188,7 +175,7 @@ class RegistryComposeTests(unittest.TestCase):
         self.assert_single_gateway(base, '19080')
         self.assertEqual(base['services']['web']['build']['args']['UPLOAD_UID'], '12001')
         self.assertEqual(base['services']['web']['build']['args']['UPLOAD_GID'], '12002')
-        for name in ('web', 'zip-transfer', 'gateway'):
+        for name in ('web', 'gateway'):
             with self.subTest(name=name):
                 build = base['services'][name]['build']
                 context = ROOT.parent / 'frontend' if name == 'gateway' else ROOT
@@ -201,13 +188,14 @@ class RegistryComposeTests(unittest.TestCase):
         self.assertEqual(gateway_args['FRONTEND_COMMIT'], 'a' * 40)
         self.assertEqual(gateway_args['FRONTEND_GITHUB_URL'], gateway_args['BACKEND_GITHUB_URL'])
         self.assertEqual(
-            base['services']['web']['healthcheck']['test'], ['CMD', 'python', 'scripts/healthcheck.py']
+            base['services']['web']['healthcheck']['test'], ['CMD', '/nwuicu', 'healthcheck']
         )
         merged = self.config(
             command + ['-f', str(ROOT / 'deploy/docker-compose.server.registry.example.yaml')], env
         )
         self.assertEqual(merged['volumes']['pgdata']['name'], 'campus-existing-db')
-        # A stale BACKEND_PORT in the server environment cannot publish Gunicorn.
+        self.assertEqual(merged['services']['db']['image'], 'abcfy2/zhparser:17')
+        # A stale BACKEND_PORT in the server environment cannot publish the API.
         self.assert_single_gateway(merged, '19080')
 
     def config(self, command, env):

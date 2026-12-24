@@ -23,13 +23,11 @@ DIGEST = hashlib.sha256(FRAGMENT.encode()).hexdigest()
 
 def queue_data():
     return {
-        'at': '2026-01-01T00:00:00',
+        'at': '2026-01-01T00:00:00Z',
         **{
             name: {'failed': 4, 'recent_failed': 0, 'due': 0, 'future': 5, 'active': 0, 'stale': 0}
             for name in ('publish', 'notify')
         },
-        'archive': {'failed': 1, '_failed': ['old-digest'], 'due': 0, 'active': 0, 'stale': 0},
-        'archive_notice': {'enabled': False, 'due': 1},
     }
 
 
@@ -82,14 +80,14 @@ class VerificationStateTests(unittest.TestCase):
     def test_workers_gate_is_private_and_pinned_until_all_and_observe(self):
         release.baseline(False)
         release.verify_phase('core', True)
-        with self.assertRaisesRegex(RuntimeError, 'both workers'):
+        with self.assertRaisesRegex(RuntimeError, 'the resource worker'):
             release.verify_phase('all', True)
         release.verify_phase('workers', False)
         self.http.assert_called_once_with(loopback_only=True)
-        self.current['archive-worker'] = ('different', 0, 'now')
+        self.current['resource-worker'] = ('different', 0, 'now')
         with self.assertRaisesRegex(RuntimeError, 'replaced'):
             release.verify_phase('all', True)
-        self.current['archive-worker'] = ('new-archive-worker', 0, 'now')
+        self.current['resource-worker'] = ('new-resource-worker', 0, 'now')
         release.verify_phase('all', True)
         with self.assertRaisesRegex(RuntimeError, 'public'):
             release.verify_phase('observe', False)
@@ -116,24 +114,15 @@ class VerificationStateTests(unittest.TestCase):
 class QueueGateTests(unittest.TestCase):
     @patch('builtins.print')
     @patch.object(checks, 'dc')
-    def test_archive_expiry_does_not_mask_a_new_failure_or_print_fingerprints(self, dc, output):
+    def test_idle_ignores_history_future_but_not_due_work(self, dc, output):
         data = queue_data()
         dc.return_value = json.dumps(data)
-        baseline = checks.queues(capture=True)
-        data['archive']['_failed'] = ['new-digest']
-        dc.return_value = json.dumps(data)
-        with self.assertRaisesRegex(RuntimeError, 'archive new failures'):
-            checks.queues(baseline)
-        self.assertNotIn('digest', str(output.call_args_list))
-
-    @patch('builtins.print')
-    @patch.object(checks, 'dc')
-    def test_idle_ignores_history_future_and_disabled_notices_but_not_due_work(self, dc, output):
-        data = queue_data()
-        dc.return_value = 'Django auto-import banner\n' + json.dumps(data)
         checks.queues(data, idle=True, one_off=True)
-        self.assertEqual(dc.call_args.args[:5], ('run', '--rm', '--no-deps', '-T', 'web'))
-        self.assertNotIn('auto-import', str(output.call_args))
+        dc.assert_called_once_with(
+            'run', '--rm', '--no-deps', '--pull', 'never', '-T', 'web', '/nwuicu',
+            'queue-probe', '--since', data['at'],
+        )
+        self.assertNotIn('old-digest', str(output.call_args))
         for field in ('due', 'active', 'stale', 'recent_failed', 'failed'):
             with self.subTest(field=field):
                 changed = queue_data()
@@ -148,13 +137,33 @@ class QueueGateTests(unittest.TestCase):
         data = queue_data()
         for name in checks.QUEUES:
             data[name]['due_since_observation'] = 0
-        data['archive']['due'] = 1
+        data['publish']['due'] = 1
         with self.assertRaisesRegex(RuntimeError, 'due queue grew'):
             checks.check_backlog(queue_data(), data)
-        data['archive']['due_since_observation'] = 1
+        data['publish']['due_since_observation'] = 1
         dc.return_value = json.dumps(data)
         with self.assertRaisesRegex(RuntimeError, 'still due'):
             checks.queues(queue_data(), observation=data['at'])
+        dc.assert_called_once_with(
+            'exec', '-T', 'web', '/nwuicu', 'queue-probe', '--since', data['at'],
+            '--observation', data['at'],
+        )
+
+    @patch.dict(os.environ, ROLLBACK_PROBE_IMAGE='new-app')
+    @patch('builtins.print')
+    @patch.object(checks, 'dc')
+    def test_rollback_probe_does_not_run_the_previous_executable(self, dc, output):
+        def run(*args):
+            self.assertEqual(args[0], '-f')
+            overlay = json.loads(Path(args[1]).read_text())
+            self.assertEqual(overlay, {'services': {'web': {'image': 'new-app'}}})
+            self.assertEqual(args[2:5], ('run', '--rm', '--no-deps'))
+            self.assertIn('/nwuicu', args)
+            return json.dumps(queue_data())
+
+        dc.side_effect = run
+        checks.queues(capture=True)
+        self.assertFalse(Path(dc.call_args.args[1]).exists())
 
 
 class BootstrapChecks(unittest.TestCase):

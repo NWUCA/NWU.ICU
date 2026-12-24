@@ -259,9 +259,8 @@ def dump_objects(stage, meta):
     save(stage / 'objects.json', objects)
     docker(
         os.environ['WEB_CONTAINER'],
-        'python',
-        'manage.py',
-        'storage_catalog',
+        '/nwuicu',
+        'storage',
         'check-objects',
         input=json.dumps(objects).encode(),
     )
@@ -323,20 +322,9 @@ def capture(stage):
         for role in ('db', 'web', 'gateway', 'umami', 'proxy')
     }
     require(images['db']['ref'], 'Database image requires a registry digest')
-    mode = (
-        docker(
-            env['WEB_CONTAINER'],
-            'python',
-            'manage.py',
-            'shell',
-            '--verbosity',
-            '0',
-            '-c',
-            "from django.conf import settings; print(getattr(settings, 'FILE_STORAGE_MODE', 'local'))",
-        )
-        .decode()
-        .strip()
-    )
+    web = json.loads(run('docker', 'inspect', env['WEB_CONTAINER']))[0]
+    active = dict(value.split('=', 1) for value in web['Config']['Env'] if '=' in value)
+    mode = active.get('FILE_STORAGE_MODE', 'local')
     require(mode in ('local', 'mirror', 'r2'), 'Unrecognized live storage mode')
     config = stage / 'config'
     config.mkdir()
@@ -347,7 +335,6 @@ def capture(stage):
         line.split('=', 1) for line in (config / 'release-images.env').read_text().splitlines()
     )
     require(commit == release['BACKEND_COMMIT'] == release['FRONTEND_COMMIT'], 'Release mismatch')
-    web = json.loads(run('docker', 'inspect', env['WEB_CONTAINER']))[0]
     verify_capture_source(web, env, mode)
     mounts = {mount['Destination']: mount['Source'] for mount in web['Mounts']}
     for target, variable in (
@@ -355,7 +342,6 @@ def capture(stage):
         ('/app/media', 'MEDIA_STORAGE_HOST_PATH'),
     ):
         require(mounts[target] == env[variable], 'Backup paths differ from live application')
-    active = dict(value.split('=', 1) for value in web['Config']['Env'] if '=' in value)
     require(
         active['DB_NAME'] == docker(env['DB_CONTAINER'], 'printenv', 'POSTGRES_DB').decode().strip(),
         'Backup database differs from live application',
@@ -672,7 +658,7 @@ def preflight(target, manifest):
         'RAM bytes',
         os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES'),
     )
-    print('Allow additional space for uncompressed PostgreSQL data, images and ZIP cache.')
+    print('Allow additional space for uncompressed PostgreSQL data, images and local staging.')
 
 
 def unpack(snapshot, stage, manifest):

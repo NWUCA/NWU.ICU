@@ -1,0 +1,163 @@
+use super::catalog::{NAME, SCHOOL, TEACHERS, TERM, TERMS};
+use super::*;
+
+fn pattern(text: &str) -> String {
+    let mut value = String::with_capacity(text.len() + 2);
+    value.push('%');
+    for c in text.chars() {
+        if matches!(c, '%' | '_' | '!') {
+            value.push('!')
+        }
+        value.push(c)
+    }
+    value.push('%');
+    value
+}
+fn paging(data: &Value, key: &str, default: i32, max: i32) -> Result<i64> {
+    match data.get(key) {
+        None => Ok(i64::from(default)),
+        Some(v) => int(v)
+            .filter(|n| (1..=max).contains(n))
+            .map(i64::from)
+            .ok_or_else(|| invalid(key)),
+    }
+}
+
+pub(super) async fn catalog(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    Input(data): Input,
+) -> Result {
+    auth::limit(&app, &a, "search").await?;
+    let keyword = text(&data, "keyword", 200)?;
+    let kind = text(&data, "type", 30)?;
+    let page = paging(&data, "current_page", 1, i32::MAX)?;
+    let size = paging(&data, "page_size", 10, 100)?;
+    if kind == "resource" {
+        return Ok(ok(files::search(&app, &a, keyword, page, size).await?));
+    }
+    let py = pinyin(keyword);
+    let (table, alias, column, filter, columns, joins) = match kind {
+        "teacher" => (
+            "teacher",
+            "t",
+            "name",
+            "",
+            format!("t.id,t.name,t.avatar_uuid,{SCHOOL} school"),
+            "LEFT JOIN course_assessment_school s ON s.id=t.school_id",
+        ),
+        "course" => (
+            "course",
+            "c",
+            "name",
+            "",
+            format!(
+                r#"c.id,c.name,c.classification,{TEACHERS} teacher,array_to_string({TERMS},' ') semester,
+            {SCHOOL} school,json_build_object('average_rating',coalesce(c.average_rating,0),'normalized_rating',coalesce(c.normalized_rating,0)) rating,
+            json_build_object('like',c.like_count,'dislike',c.dislike_count) AS "like",c.review_count,c.last_review_time::timestamp latest_review_time"#
+            ),
+            "JOIN course_assessment_school s ON s.id=c.school_id",
+        ),
+        "review" => (
+            "review",
+            "v",
+            "content",
+            "NOT v.is_deleted AND ",
+            format!(
+                r#"v.id,v.content,v.rating,v.modify_time::timestamp,{},
+            json_build_object('id',c.id,'name',{NAME}) course,{TERM} semester,json_build_object('like',v.like_count,'dislike',v.dislike_count) AS "like""#,
+                timeline::identity()
+            ),
+            "JOIN course_assessment_course c ON c.id=v.course_id JOIN course_assessment_semeseter t ON t.id=v.semester_id JOIN user_user u ON u.id=v.created_by_id",
+        ),
+        _ => return Err(err(400, "type", "operation_error", "操作错误")),
+    };
+    // Rank only ids. Exact count and clamped pagination share the same
+    // snapshot and index lookup; related tables are fetched for one page.
+    let stmt=format!("WITH hits AS MATERIALIZED (
+        SELECT id,similarity({column},$1)+similarity(pinyin,$2) AS score
+        FROM course_assessment_{table} v WHERE {filter}
+        (search_vector @@ (plainto_tsquery($1) || plainto_tsquery($2))
+         OR upper({column}) LIKE upper($3) ESCAPE '!' OR upper(pinyin) LIKE upper($4) ESCAPE '!')),
+        totals AS (SELECT count(*) n FROM hits),
+        page AS (SELECT id,score FROM hits ORDER BY score DESC,id LIMIT $5 OFFSET (SELECT least($6,(n-1)/$5)*$5 FROM totals))
+        SELECT n,(SELECT row_to_json(card) FROM LATERAL (SELECT {columns}) card)
+        FROM page JOIN course_assessment_{table} {alias} ON {alias}.id=page.id CROSS JOIN totals {joins}
+        ORDER BY page.score DESC,page.id");
+    let rows: Vec<(i64, Value)> = query_as(&stmt)
+        .bind(keyword)
+        .bind(&py)
+        .bind(pattern(keyword))
+        .bind(pattern(&py))
+        .bind(size)
+        .bind(page - 1)
+        .fetch_all(&app.db)
+        .await?;
+    let total = rows.first().map_or(0, |r| r.0);
+    let pages = ((total - 1) / size + 1).max(1);
+    let page = page.min(pages);
+    let highlighter = phonetic::Highlighter::new(keyword, &py);
+    let mut hits = Vec::with_capacity(rows.len());
+    for (_, mut row) in rows {
+        if kind == "review" {
+            row["created_by"] = timeline::review_author(&app, &mut row, None);
+            let plain = html::search_text(row["content"].as_str().unwrap_or_default());
+            row["content_highlight_ranges"] = json!(highlighter.ranges(&plain));
+        } else {
+            if kind == "course" {
+                catalog::label(&mut row)
+            }
+            row["name_highlight_ranges"] =
+                json!(highlighter.ranges(row["name"].as_str().unwrap_or_default()));
+        }
+        hits.push(row);
+    }
+    Ok(ok(
+        json!({"search_result":hits,"total_pages":pages,"current_page":page,"total_count":total,"has_next":page<pages,"has_previous":page>1}),
+    ))
+}
+
+/// Rebuild in keyset batches with row locks so concurrent edits cannot
+/// publish a stale phonetic key. Safe to resume after interruption.
+pub async fn reindex(pool: &PgPool) -> Result<()> {
+    for (table, field) in [
+        ("teacher", "name"),
+        ("course", "name"),
+        ("review", "content"),
+    ] {
+        let mut last = i32::MIN;
+        let batch = format!(
+            "SELECT id,{field} FROM course_assessment_{table} WHERE id>$1 ORDER BY id LIMIT 128 FOR UPDATE"
+        );
+        let update = format!(
+            "UPDATE course_assessment_{table} d SET pinyin=src.py,
+            search_vector=setweight(to_tsvector(d.{field}),'A')||setweight(to_tsvector(src.py),'B')
+            FROM unnest($1::int[],$2::text[]) AS src(id,py) WHERE d.id=src.id"
+        );
+        loop {
+            let mut tx = pool.begin().await?;
+            let rows: Vec<(i32, String)> = query_as(&batch).bind(last).fetch_all(&mut *tx).await?;
+            let Some((id, _)) = rows.last() else {
+                tx.commit().await?;
+                break;
+            };
+            last = *id;
+            let (ids, keys): (Vec<_>, Vec<_>) =
+                rows.into_iter().map(|(id, s)| (id, pinyin(&s))).unzip();
+            query(&update)
+                .bind(ids)
+                .bind(keys)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn escaped_like() {
+        assert_eq!(super::pattern("a_%!"), "%a!_!%!!%")
+    }
+}

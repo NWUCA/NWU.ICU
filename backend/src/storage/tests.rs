@@ -1,0 +1,256 @@
+use super::*;
+use sqlx::query;
+use std::fs;
+
+fn entry(name: &str, data: Option<&[u8]>) -> Entry {
+    Entry {
+        token: digest(name),
+        name: name.to_owned(),
+        parent: digest(parent(name)),
+        directory: data.is_none(),
+        size: data.map_or(0, |v| v.len() as i64),
+        modified_ns: 1_700_000_000_000_000_000,
+        digest: data.map(digest).unwrap_or_default(),
+        source: String::new(),
+        local_only: false,
+    }
+}
+
+async fn app() -> Result<App> {
+    let mut a = crate::testing::app().await?;
+    a.client = reqwest::ClientBuilder::new()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    Ok(a)
+}
+
+// Keep every mirror write inside a session-private schema, even if another
+// integration test has already created real rows in its own test database.
+#[tokio::test]
+async fn mirror_recovers_page_damage_without_reuploading() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let mut a = app().await?;
+    a.db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn,_| Box::pin(async move {
+            sqlx::Executor::execute(conn,
+                "SET search_path=pg_temp;
+                 CREATE TEMP TABLE common_storageentry (LIKE public.common_storageentry INCLUDING INDEXES);
+                 CREATE TEMP TABLE common_storagestate (LIKE public.common_storagestate INCLUDING INDEXES);
+                 CREATE TEMP TABLE common_storagepage (LIKE public.common_storagepage INCLUDING INDEXES);
+                 CREATE TEMP TABLE common_storagechange (LIKE public.common_storagechange INCLUDING INDEXES);
+                 CREATE TEMP TABLE common_r2dailyusage (LIKE public.common_r2dailyusage INCLUDING INDEXES);
+                 CREATE TEMP TABLE common_resourceuploadfile (LIKE public.common_resourceuploadfile);
+                 CREATE TEMP TABLE common_uploadedfile (LIKE public.common_uploadedfile);
+                 CREATE TEMP TABLE user_user (LIKE public.user_user);
+                 CREATE TEMP TABLE course_assessment_teacher (LIKE public.course_assessment_teacher);"
+            ).await?;
+            Ok(())
+        }))
+        .connect_with(a.db.connect_options().as_ref().clone()).await?;
+    let tmp = tempfile::tempdir()?;
+    fs::create_dir_all(tmp.path().join("resources/course"))?;
+    fs::create_dir(tmp.path().join("media"))?;
+    fs::write(tmp.path().join("media/old.avif"), b"original only")?;
+    fs::write(tmp.path().join("resources/course/README.md"), b"guide")?;
+    fs::write(tmp.path().join("resources/course/copy.txt"), b"guide")?;
+    r2::mock(tree::TEST_ROOT.scope(tmp.path().to_owned(), async {
+        let sync = ["sync".to_owned()];
+        reconcile(&a, &sync).await?;
+        let before = state(&a).await?;
+        let items = index(&a).await?;
+        assert_eq!(items.len(), 6);
+        assert!(items["media/old.avif"].local_only);
+        let usage = || {
+            sqlx::query_as::<_, (i64, i64)>("SELECT writes,reads FROM common_r2dailyusage")
+                .fetch_one(&a.db)
+        };
+        assert_eq!(usage().await?, (1, 2));
+        verify(&a, &items, &before, true).await?;
+        let verified = usage().await?;
+        reconcile(&a, &sync).await?;
+        assert_eq!(state(&a).await?.revision, before.revision);
+        query("DELETE FROM common_storagepage WHERE kind='readme'")
+            .execute(&a.db)
+            .await?;
+        assert!(verify(&a, &items, &before, true).await.is_err());
+        reconcile(&a, &sync).await?;
+        assert_eq!(usage().await?, verified);
+        let after = state(&a).await?;
+        assert_ne!(after.revision, before.revision);
+        verify(&a, &index(&a).await?, &after, true).await?;
+        query("UPDATE common_storagestate SET authority='r2'")
+            .execute(&a.db)
+            .await?;
+        assert!(check_authority(&a).await.is_err());
+        assert!(reconcile(&a, &sync).await.is_err());
+        fs::write(
+            tmp.path().join("resources/course/COPY.txt"),
+            b"case conflict",
+        )?;
+        assert!(Tree::inspect().is_err());
+        Ok(())
+    }))
+    .await?
+}
+
+#[test]
+fn private_transaction_files_are_never_publication_inputs() {
+    for p in [
+        ".nwu-publish-test",
+        ".writing-0123456789abcdef0123456789abcdef",
+        ".retired-00000000000000000000000000000000",
+    ] {
+        assert!(!valid(&format!("resources/group/{p}")));
+    }
+    assert!(valid("resources/group/.writing-notes"));
+    assert!(valid("resources/.nwuicu-management/entry.data"));
+}
+
+#[test]
+fn r2_snapshot_requires_every_local_image() {
+    let mut img = entry("media/uploads/images/one.jpg", Some(b"one"));
+    img.local_only = true;
+    let rows = Index::from([(img.name.clone(), img)]);
+    let mut snapshot = Manifest::new();
+    assert!(recovery::local_images(&rows, &snapshot).is_err());
+    snapshot.insert(
+        "media/uploads/images/one.jpg".to_owned(),
+        Some((3, digest(b"one"))),
+    );
+    assert!(recovery::local_images(&rows, &snapshot).is_ok());
+    snapshot.insert("resources/extra".to_owned(), Some((4, digest(b"test"))));
+    assert!(recovery::local_images(&rows, &snapshot).is_err());
+}
+
+#[tokio::test]
+async fn required_pages_must_be_intact() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let a = app().await?;
+    let mut tx = a.db.begin().await?;
+    query("CREATE TEMP TABLE common_storagepage (LIKE public.common_storagepage INCLUDING ALL) ON COMMIT DROP")
+        .execute(&mut *tx).await?;
+    let note = "resources/course/README.md";
+    let trash = "resources/.nwuicu-management/1.json";
+    let rows: Index = [note, trash, "resources/image.jpg", "media/readme.md"]
+        .into_iter()
+        .map(|name| (name.to_owned(), entry(name, Some(b"{}"))))
+        .collect();
+    let bad = invalid_pages(&mut tx, &rows).await?;
+    assert_eq!(bad, HashSet::from([digest(note), digest(trash)]));
+    for (name, kind) in [(note, "readme"), (trash, "trash")] {
+        query("INSERT INTO common_storagepage(entry_id,digest,kind,data) VALUES($1,$2,$3,$4)")
+            .bind(digest(name))
+            .bind(digest(b"{}"))
+            .bind(kind)
+            .bind(b"{}".as_slice())
+            .execute(&mut *tx)
+            .await?;
+    }
+    assert!(invalid_pages(&mut tx, &rows).await?.is_empty());
+    query("UPDATE common_storagepage SET data=$1 WHERE kind='readme'")
+        .bind(b"[]".as_slice())
+        .execute(&mut *tx)
+        .await?;
+    query("UPDATE common_storagepage SET kind='thumbnail' WHERE kind='trash'")
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(invalid_pages(&mut tx, &rows).await?, bad);
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn verify_private_staging_is_opt_in() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let a = app().await?;
+    r2::mock(async {
+        let mut tx = a.db.begin().await?;
+        query("CREATE TEMP TABLE common_resourceuploadrequest (id integer,status text) ON COMMIT DROP")
+            .execute(&mut *tx).await?;
+        query("CREATE TEMP TABLE common_resourceuploadfile (LIKE public.common_resourceuploadfile) ON COMMIT DROP")
+            .execute(&mut *tx).await?;
+        query("INSERT INTO common_resourceuploadrequest VALUES (1,'pending')").execute(&mut *tx).await?;
+        let key = format!("pending/v1/{}",Uuid::new_v4().simple());
+        let guest = format!("{}-4/{}",Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        query("INSERT INTO common_resourceuploadfile(id,upload_request_id,file,staging_key,original_name,relative_path,size,content_hash,published_path)
+            VALUES (1,1,'',$1,'a','a',4,$2,''),(2,1,'',$3,'b','b',4,$2,'')")
+            .bind(&key).bind(digest(b"test")).bind(&guest).execute(&mut *tx).await?;
+        let report = recovery::staging(&a,&mut tx,false).await?;
+        assert_eq!(report["staging_guest"],1);
+        assert_eq!(report["staging_private"],1);
+        assert_eq!(report["staging_unverified"],2);
+        assert!(recovery::staging(&a,&mut tx,true).await.is_err());
+        let file = tempfile::NamedTempFile::new()?;
+        fs::write(file.path(),b"test")?;
+        r2::put(&a,&key,4,file.path()).await?;
+        assert!(recovery::staging(&a,&mut tx,true).await.is_err());
+        query("DELETE FROM common_resourceuploadfile WHERE id=2").execute(&mut *tx).await?;
+        let verified = recovery::staging(&a,&mut tx,true).await?;
+        assert_eq!(verified["staging_verified"],1);
+        assert_eq!(verified["staging_unverified"],0);
+        query("UPDATE common_resourceuploadfile SET content_hash=$1").bind(digest(b"else")).execute(&mut *tx).await?;
+        assert!(recovery::staging(&a,&mut tx,true).await.is_err());
+        tx.rollback().await?;
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn repair_and_export_are_verified_and_private() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let a = app().await?;
+    r2::mock(async {
+        let src = tempfile::NamedTempFile::new_in(tree::path("resources")?)?;
+        let name = format!(
+            "resources/{}",
+            src.path()
+                .file_name()
+                .context("no source file name")?
+                .to_string_lossy()
+        );
+        for bytes in [b"good".as_slice(), b"longer"] {
+            let e = entry(&name, Some(bytes));
+            let key = format!("blobs/v1/{}", e.digest);
+            fs::write(src.path(), b"oops")?;
+            assert!(r2::put(&a, &key, 4, src.path()).await.is_err());
+            assert!(objects::repair(&a, &e).await.is_err());
+            fs::write(src.path(), bytes)?;
+            objects::repair(&a, &e).await?;
+            objects::repair(&a, &e).await?;
+            objects::read(&a, &e.digest, e.size, None).await?;
+            let tmp = tempfile::tempdir()?;
+            let target = tmp.path().join("export");
+            let items = Index::from([
+                ("resources".to_owned(), entry("resources", None)),
+                (name.clone(), e),
+            ]);
+            objects::export(&a, &items, &target).await?;
+            assert!(objects::export(&a, &items, &target).await.is_err());
+            let path = target.join(&name);
+            assert_eq!(fs::read(&path)?, bytes);
+            assert_eq!(
+                files::store::epoch_ns(path.metadata()?.modified()?),
+                items[&name].modified_ns
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for path in [target.clone(), target.join("resources"), path] {
+                    assert_eq!(path.metadata()?.permissions().mode() & 0o077, 0);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await?
+}

@@ -7,23 +7,24 @@ services:
       - "127.0.0.1:55432:5432"
 
   test:
-    build: .
+    build:
+      context: .
+      target: test
     restart: "no"
-    env_file:
-      - .env.test
+    env_file: [.env.test]
     environment:
-      DJANGO_SETTINGS_MODULE: settings.test
-      PINYIN_BACKEND: ${PINYIN_BACKEND:-rust}
+      NWU_INTEGRATION: "1"
       DB_HOST: db
       DB_PORT: 5432
-    command: pytest -q
-    volumes:
-      - .:/app
+      RESOURCE_STORAGE_ROOT: /tmp/resources
+      RESOURCE_DIRECTORY_CACHE_FILE: /tmp/resources-index.json
+      TELEGRAM_BOT_API_TOKEN: ""
+      TELEGRAM_CHAT_ID: ""
+      EMAIL_HOST: ""
     depends_on:
       db:
         condition: service_healthy
-    networks:
-      - app-network
+    networks: [app-network]
 
 volumes:
   test-pgdata:

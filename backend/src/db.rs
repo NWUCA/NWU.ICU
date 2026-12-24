@@ -1,0 +1,288 @@
+//! One transaction upgrades either a blank database or a restored business schema.
+//! Never execute the table creation script on an unrecognised nonempty database.
+use crate::{App, auth, community, env, number};
+use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
+use sqlx::{Executor, PgConnection};
+use uuid::Uuid;
+
+const BASE: &str = include_str!("../migrations/schema.ddl");
+const IMPORT: &str = include_str!("../migrations/import.ddl");
+const PERMISSIONS: &str = include_str!("../migrations/import_permissions.ddl");
+const STEPS: &[&str] = &[
+    include_str!("../migrations/schema_auth.ddl"),
+    include_str!("../migrations/schema_storage.ddl"),
+    include_str!("../migrations/schema_web.ddl"),
+    include_str!("../migrations/console_schema.ddl"),
+    include_str!("../migrations/schema_002.ddl"),
+];
+fn fingerprint() -> String {
+    let mut hash = Sha256::new();
+    for ddl in [BASE, IMPORT, PERMISSIONS]
+        .into_iter()
+        .chain(STEPS.iter().copied())
+    {
+        hash.update(ddl.replace("\r\n", "\n"));
+    }
+    hex::encode(hash.finalize())
+}
+
+async fn state(c: &mut PgConnection) -> Result<(bool, bool)> {
+    let (marked,existing,other):(bool,bool,bool)=sqlx::query_as(
+        "SELECT to_regclass('public.nwu_rust_schema') IS NOT NULL,
+        to_regclass('public.user_user') IS NOT NULL, EXISTS(SELECT FROM pg_tables WHERE schemaname='public')"
+    ).fetch_one(&mut *c).await?;
+    ensure!(
+        existing || !other,
+        "unrecognized database, refusing initialization"
+    );
+    if marked {
+        let rows: Vec<(i32, String)> =
+            sqlx::query_as("SELECT version,digest FROM nwu_rust_schema ORDER BY version")
+                .fetch_all(&mut *c)
+                .await?;
+        ensure!(
+            rows == [(1, fingerprint())],
+            "unsupported or altered migration history"
+        );
+    }
+    Ok((marked, existing))
+}
+/// Check all columns against the canonical schema in one catalog query. Additional
+/// columns and old authentication records remain available for offline reconciliation.
+async fn validate(c: &mut PgConnection) -> Result<()> {
+    let cols:std::collections::HashSet<String>=sqlx::query_scalar("SELECT table_name||'.'||column_name FROM information_schema.columns WHERE table_schema='public'").fetch_all(&mut *c).await?.into_iter().collect();
+    let mut missing = Vec::new();
+    for section in BASE.split("CREATE TABLE public.").skip(1) {
+        let (table, fields) = section.split_once(" (").context("malformed schema")?;
+        for line in fields.lines().skip(1).take_while(|s| s.starts_with("    ")) {
+            let Some(field) = line.split_whitespace().next() else {
+                continue;
+            };
+            if field == "CONSTRAINT" {
+                continue;
+            }
+            let expected = format!("{table}.{}", field.trim_matches('"'));
+            if !cols.contains(&expected) {
+                missing.push(expected);
+            }
+        }
+    }
+    // Fail startup before serving traffic if a post-import relation was
+    // removed or a restore omitted new columns or uniqueness guarantees.
+    for (table, fields) in [
+        ("user_user", "suspended"),
+        ("management_panel_adminpasskeycredential", "backup_eligible"),
+        ("common_resourceuploadsubmission", "guest_key"),
+        ("common_resourceuploadfile", "staging_key"),
+        (
+            "nwu_sessions",
+            "digest user_id expires_at elevated_until credential_id revision",
+        ),
+        ("nwu_actions", "user_id purpose digest email expires_at"),
+        ("nwu_captcha", "id answer expires_at"),
+        ("nwu_proofs", "digest actor scope expires_at"),
+        ("nwu_limit", "id hits expires_at"),
+        (
+            "nwu_login_state",
+            "id failures grants grant_until blocked_until level expires_at",
+        ),
+        ("nwu_permissions", "user_id permission"),
+        (
+            "nwu_ceremonies",
+            "session_digest kind session_data enrollment_id name expires_at",
+        ),
+        (
+            "nwu_console_audit",
+            "actor_id section object_id action created_at",
+        ),
+        (
+            "common_storageentry",
+            "token name parent directory size modified_ns digest source local_only",
+        ),
+        ("common_storagepage", "entry_id digest kind data"),
+        ("common_storagestate", "id authority mounts epoch revision"),
+        ("common_storagechange", "token name generation"),
+        (
+            "common_r2downloadwindow",
+            "minute client requests small_ranges",
+        ),
+        ("common_r2dailyusage", "day writes reads node_reads"),
+        ("common_r2usagealert", "key created_at"),
+        ("resource_capability", "token expires_at payload"),
+        ("resource_gate", "actor path_digest accepted_at"),
+        ("resource_index_revision", "id revision"),
+        ("pending_cleanup", "key created_at"),
+        ("nwu_schedule", "name slot"),
+    ] {
+        for field in fields.split_whitespace() {
+            let expected = format!("{table}.{field}");
+            if !cols.contains(&expected) {
+                missing.push(expected)
+            }
+        }
+    }
+    ensure!(
+        missing.is_empty(),
+        "incomplete source schema: {}",
+        missing.join(",")
+    );
+    let complete:bool=sqlx::query_scalar("SELECT to_regprocedure('public.nwu_admit(text,integer,integer)') IS NOT NULL
+        AND (SELECT count(*)=2 FROM pg_constraint WHERE conrelid='common_resourceuploadsubmission'::regclass
+        AND convalidated AND conname IN ('unique_guest_upload_submission','upload_submission_has_one_owner'))
+        AND (SELECT count(*)=3 FROM pg_index WHERE indisvalid AND indexrelid IN
+        (to_regclass('teacher_substrings'),to_regclass('course_substrings'),to_regclass('review_substrings')))")
+        .fetch_one(&mut *c).await?;
+    ensure!(
+        complete,
+        "incomplete indexes, functions or upload constraints"
+    );
+    Ok(())
+}
+pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
+    let mut tx = app.db.begin().await?;
+    match args {
+        [] => {
+            tx.execute("SELECT pg_advisory_xact_lock(854733160)")
+                .await?;
+        }
+        [v] if v == "--check" || v == "--plan" => {
+            tx.execute("SET TRANSACTION READ ONLY").await?;
+        }
+        _ => anyhow::bail!("migrate [--check|--plan]"),
+    }
+    let (applied, existing) = state(&mut tx).await?;
+    if applied {
+        validate(&mut tx).await?;
+        println!("[X] 001");
+        return Ok(());
+    }
+    if let Some(v) = args.first() {
+        ensure!(v == "--plan", "schema migration required");
+        println!(
+            "[ ] 001 {}",
+            if existing {
+                "adopt business tables"
+            } else {
+                "initialize database"
+            }
+        );
+        return Ok(());
+    }
+    if existing {
+        tx.execute(IMPORT).await?;
+    } else {
+        tx.execute(BASE).await?;
+    }
+    for sql in STEPS {
+        tx.execute(*sql).await?;
+    }
+    if existing
+        && sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.auth_permission') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?
+    {
+        tx.execute(PERMISSIONS).await?;
+    }
+    validate(&mut tx).await?;
+    tx.execute("CREATE TABLE nwu_rust_schema(version integer PRIMARY KEY,digest text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())").await?;
+    sqlx::query("INSERT INTO nwu_rust_schema(version,digest) VALUES(1,$1)")
+        .bind(fingerprint())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+pub async fn seed(app: &App) -> Result<()> {
+    let mut tx = app.db.begin().await?;
+    tx.execute("SELECT pg_advisory_xact_lock(854733160)")
+        .await?;
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM course_assessment_school)")
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        sqlx::query("INSERT INTO course_assessment_school(id,name) SELECT key::int,value FROM jsonb_each_text($1::jsonb)").bind(include_str!("../assets/schools.json")).execute(&mut *tx).await?;
+        tx.execute("SELECT setval(pg_get_serial_sequence('course_assessment_school','id'),max(id)) FROM course_assessment_school").await?;
+    }
+    let username = env("DEFAULT_SUPER_USER_USERNAME", "");
+    let password = env("DEFAULT_SUPER_USER_PASSWORD", "");
+    if !username.is_empty()
+        && !password.is_empty()
+        && !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM user_user WHERE is_superuser)")
+            .fetch_one(&mut *tx)
+            .await?
+    {
+        let hash = auth::hash_password(&password).await?;
+        sqlx::query("INSERT INTO user_user(id,password,is_superuser,username,first_name,last_name,email,is_staff,is_active,date_joined,nickname,avatar_uuid,college_email_verified,private_reply,private_review,uuid)
+        VALUES($1,$2,true,$3,'','',$4,true,true,now(),$3,$5,false,0,0,$6)").bind(i32::try_from(number("DEFAULT_SUPER_USER_ID",2147483000))?).bind(hash).bind(username).bind(env("DEFAULT_SUPER_USER_EMAIL","")).bind(app.default_avatar).bind(Uuid::new_v4()).execute(&mut *tx).await?;
+    }
+    let uploads = std::path::PathBuf::from(env("MEDIA_ROOT", "media")).join("uploads");
+    std::fs::create_dir_all(&uploads)?;
+    for (id, name, data) in [
+        (
+            app.default_avatar,
+            env("DEFAULT_USER_AVATAR_FILE_NAME", "default_avatar.jpg"),
+            include_bytes!("../assets/avatars/default_avatar.jpg").as_slice(),
+        ),
+        (
+            app.anonymous_avatar,
+            env("ANONYMOUS_USER_AVATAR_FILE_NAME", "annoymous_avatar.jpg"),
+            include_bytes!("../assets/avatars/annoymous_avatar.jpg").as_slice(),
+        ),
+    ] {
+        ensure!(
+            !name.contains(['/', '\\']) && !name.starts_with('.') && !name.is_empty(),
+            "invalid default avatar path"
+        );
+        let hash = hex::encode(Sha256::digest(data));
+        let file = format!("uploads/{name}");
+        let current: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT file,file_hash FROM common_uploadedfile WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some((old, digest)) = current
+            && (old != file || digest.as_deref() != Some(hash.as_str()))
+        {
+            continue;
+        }
+        let target = uploads.join(&name);
+        if target.try_exists()? {
+            ensure!(std::fs::read(&target)? == data, "avatar path in use");
+        } else {
+            use std::io::Write;
+            let mut f = tempfile::NamedTempFile::new_in(&uploads)?;
+            f.write_all(data)?;
+            f.persist_noclobber(&target)?;
+        }
+        sqlx::query("INSERT INTO common_uploadedfile(id,file,uploaded_at,file_hash,file_size,file_type,file_name,ref_count)
+        VALUES($1,$2,now(),$3,$4,'avatar',$5,0) ON CONFLICT DO NOTHING")
+            .bind(id).bind(&file).bind(&hash).bind(data.len() as i32).bind(name).execute(&mut *tx).await?;
+        if env("FILE_STORAGE_MODE", "local") == "r2" {
+            let key = format!("media/{file}");
+            sqlx::query("INSERT INTO common_storageentry(token,name,parent,directory,size,modified_ns,digest,source,local_only)
+              VALUES($1,$2,$3,false,$4,(extract(epoch FROM now())*1e9)::bigint,$5,'',true) ON CONFLICT DO NOTHING")
+            .bind(hex::encode(Sha256::digest(&key))).bind(key).bind(hex::encode(Sha256::digest("media/uploads"))).bind(data.len() as i64).bind(hash).execute(&mut *tx).await?;
+        }
+    }
+    tx.commit().await?;
+    community::ensure_semesters(&app.db, number("SEMESTER_START_YEAR", 2017) as i32).await?;
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn incomplete_restore_is_detected() -> anyhow::Result<()> {
+        if std::env::var_os("NWU_INTEGRATION").is_none() {
+            return Ok(());
+        }
+        let app = crate::testing::app().await?;
+        let mut tx = app.db.begin().await?;
+        sqlx::query("ALTER TABLE nwu_schedule RENAME COLUMN slot TO broken")
+            .execute(&mut *tx)
+            .await?;
+        assert!(super::validate(&mut tx).await.is_err());
+        tx.rollback().await?;
+        super::migrate(&app, &["--check".to_string()]).await
+    }
+}

@@ -1,8 +1,10 @@
 # 日常更新速查
 
-这里按顺序列出从检出到观察结束的命令。适用于已有六个应用服务、站点配置片段和 PostgreSQL 的单仓站点。宿主机 Nginx 或使用 host 网络的 OpenResty 转发到 gateway 的 `127.0.0.1:18080`，端口可配置。日常发布不改动外层代理，不重启数据库，不执行 `docker compose down`，不删除旧镜像、发布、备份和卷。
+这里按顺序列出从检出到观察结束的命令。适用于已有四个应用服务、站点配置片段和 PostgreSQL 的单仓站点。宿主机 Nginx 或使用 host 网络的 OpenResty 转发到 gateway 的 `127.0.0.1:18080`，端口可配置。日常发布不改动外层代理，不重启数据库，不执行 `docker compose down`，不删除旧镜像、发布、备份和卷。
 
 [首次安装](first-install.md)、[首次转入更新](first-install.md#首次转入常规更新)、旧分仓、独立 cleaner 交接、首次启用下载网关或有非兼容迁移的发布，使用[生产手册](production-runbook.md)。旧代码与新数据库、任务格式的兼容性未知，或有大批量改写、长时间锁表时，停止在线更新并安排维护。
+
+首次将既有业务库切到 Rust 时，按[维护窗口流程](production-runbook.md#7-更新前备份与维护)操作。先在隔离副本演练授权导入、登录与投稿认领，明确[口令升级后的回退边界](production-runbook.md#12-回滚边界)。
 
 ## 1. 创建发布目录
 
@@ -16,7 +18,7 @@
 | `DB_CONTAINER`、`SNAPSHOT_ROOT` | 已核对的数据库容器名或 ID，私有快照根目录的真实绝对路径，在新旧发布之外，组和其他用户不可写 |
 | `UMAMI_DATABASE` | 默认 `umami`，仅在确认未启用时显式设为空串 |
 | `PROXY_CONTAINER`、`DOWNLOAD_EDGE_LOG_FILE`、`DOWNLOAD_ACCESS_LOG_FILE` | 两个文件分别为宿主机上的外层下载 JSONL、主站 Nginx combined 访问日志绝对路径。任一留空则读取对应代理容器的标准输出，需指定容器名或 ID |
-| `RESOURCE_TEST_PATH` | 在私有终端指定从资料根开始、以 `/` 开头的已有公开非空文件路径。只有[确认没有资料的空站](README.md#资料目录预检与备份)可以留空 |
+| `RESOURCE_TEST_PATH` | 在私有终端指定从资料根开始、以 `/` 开头的已有公开非空文件路径。[空站和 R2 已接管且本地挂载为空的站点](README.md#资料目录预检与备份)留空 |
 
 ```bash
 set -euo pipefail
@@ -53,10 +55,13 @@ test ! -e ../docker-compose.server.yaml
 cp deploy/docker-compose.server.registry.example.yaml ../docker-compose.server.yaml
 ```
 
-对照 `$OLD/docker-compose.server.yaml`，在新覆盖文件中逐项保留必要的挂载、运行参数和健康检查。维持项目名、数据库卷、应用网络、资料路径和端口。确认 web 仅启动 Gunicorn，六个应用服务禁止构建和自动拉取。Compose 需支持 `!reset`（2.24.4 及以上）。
+对照 `$OLD/docker-compose.server.yaml` 在新覆盖文件中保留必要的挂载、运行参数和健康检查。维持项目名、数据库卷、应用网络、资料路径和端口。`web` 只运行 `/nwuicu web`，四个应用服务禁止构建和自动拉取。Compose 需支持 `!reset`（2.24.4 及以上）。
+
+沿用正在运行的数据库镜像和持久卷。原实例使用 `abcfy2/zhparser:17` 时在目标配置中显式设置 `POSTGRES_IMAGE=abcfy2/zhparser:17`。`postgres:17` 是新站默认值。升级应用不切换数据库镜像。
 
 ```bash
 source deploy/release-compose.sh
+test "$(docker inspect --type container --format '{{.Config.Image}}' "$DB_CONTAINER")" = "$POSTGRES_IMAGE"
 test "$BACKEND_IMAGE" = "$BACKEND_REF"
 test "$GATEWAY_IMAGE" = "$GATEWAY_REF"
 python3 deploy/verify-release-compose.py
@@ -80,11 +85,11 @@ df -h "$SNAPSHOT_ROOT" "$RELEASE"
 ## 3. 检查迁移与备份
 
 ```bash
-dc run --rm --no-deps web python manage.py showmigrations --plan
-dc run --rm --no-deps web python manage.py check --deploy --fail-level ERROR
+dc run --rm --no-deps --pull never -T web /nwuicu site-config >/dev/null
+dc run --rm --no-deps --pull never -T web /nwuicu migrate --plan
 ```
 
-逐项审查待执行迁移及回退条件。确认可在线更新、备份空间足够后再继续。即使只更新前端或配置也要执行本次备份。
+`site-config` 验证站点配置。`migrate --plan` 只读检查数据库和版本，已有库预期显示 `adopt business tables` 或 `[X] 001`。现网站点若显示 `initialize database`，立即停止，复核实际数据库与卷。确认迁移可在线执行、旧版本兼容且备份空间充足后继续。即使只更新前端或配置也要执行本次备份。
 
 ```bash
 release_begin backup
@@ -100,16 +105,17 @@ release_done backup
 
 ```bash
 release_begin migrate
-dc run --rm --no-deps web python manage.py migrate --noinput
+dc run --rm --no-deps --pull never -T web /nwuicu migrate
+dc run --rm --no-deps --pull never -T web /nwuicu migrate --check
+dc run --rm --no-deps --pull never -T web /nwuicu check
 release_done migrate
 release_begin static
-dc run --rm --no-deps web python manage.py collectstatic --noinput
 bash deploy/prepare-site-bootstrap
 source ../site-bootstrap.env
 release_done static
 ```
 
-站点配置变化时同样生成新摘要，同时更新 web 与 gateway。开始切换之前保存日志起点。`release_begin core` 自动记录 UTC 时间，`switch_core` 暂停新下载，等待在途响应完成，先更新 zip-transfer，再更新 web 和 gateway。旧网关无暂停能力时两次检查空闲，仍可能有新请求进入，无法接受该风险时走维护流程。
+站点配置变化时同样生成新摘要，同时更新 web 与 gateway。开始切换之前保存日志起点。`release_begin core` 自动记录 UTC 时间，`switch_core` 暂停新下载，等待在途响应完成，更新 web 和 gateway。旧网关无暂停能力时检查空闲，仍可能有新请求进入，无法接受该风险时走维护流程。
 
 ```bash
 python3 deploy/verify_release_logs.py start
@@ -120,18 +126,18 @@ python3 deploy/verify_release_logs.py check
 release_done core
 ```
 
-确认回环和公网的页面、同源 API、静态资源、站点配置与版本都正确。检查正在执行的发布、打包、通知和清理任务，待到期队列与活动任务排空后切换两个 worker。
+确认回环和公网的页面、同源 API、静态资源、站点配置与版本都正确。检查正在执行的发布、通知和清理任务，待到期队列与活动任务排空后切换投稿 worker。
 
 ```bash
 python3 deploy/verify_release.py queues --idle
 release_begin workers
-dc up -d --no-deps --no-build --pull never --wait resource-worker archive-worker
+dc up -d --no-deps --no-build --pull never --wait resource-worker
 python3 deploy/verify_release.py workers
 release_done workers
 dc top cron
 ```
 
-确认旧 cron 无正在执行的子任务。核对 `Asia/Shanghai` 时区下 00:00 补齐学期、03:15 清理已批准投稿临时文件、03:30 清理过期投稿的范围，确认可执行后单独切换。
+核对旧 cron 的活动任务和日志，等任务退出。确认 `Asia/Shanghai` 时区下 00:00 补齐学期、03:15 清理已批准投稿暂存文件、03:30 清理过期投稿的范围，并检查存储同步和用量告警设置。确认后单独切换 `/nwuicu cron`。
 
 ```bash
 release_begin cron
@@ -143,7 +149,7 @@ release_done cron
 
 ## 5. 验收
 
-浏览器检查登录、课程、资料页、管理入口和页脚版本。在授权样本上检查普通文件、预览和 ZIP，验证 `Range: bytes=0-1023` 返回 206、区间、长度和 SHA-256 与源文件一致。验证续传、权限拒绝与旧域名最终下载。自动检查只覆盖旧域名第一跳。缺少账号或样本应记录未测项，不能将无下载样本当作传输成功。
+浏览器检查登录、课程、资料页、管理入口和页脚版本。在授权样本上检查普通文件、预览和浏览器本地打包，验证 `Range: bytes=0-1023` 返回 206、区间、长度和 SHA-256 与源文件一致。验证续传、权限拒绝与旧域名最终下载。自动检查只覆盖旧域名第一跳。缺少账号或样本应记录未测项，不能将无下载样本当作传输成功。
 
 即时验收通过后，保持观察至少 15 分钟。发生异常时保留现场，先执行日志检查再决定如何恢复。
 
@@ -160,7 +166,7 @@ free -h
 df -h "$SNAPSHOT_ROOT" "$RELEASE"
 ```
 
-对照代理、统计服务与主机资源基线，在私有终端运行 `dc logs --since "$CUTOVER_STARTED_AT" resource-worker archive-worker cron zip-transfer`，复查后台错误和下载异常。日志文件轮转、读取失败、缺失时段或无法识别的状态须单独核查。确认后在仓库外记录结果。
+对照代理、统计服务与主机资源基线，在私有终端运行 `dc logs --since "$CUTOVER_STARTED_AT" resource-worker cron`，复查后台错误和下载异常。日志文件轮转、读取失败、缺失时段或无法识别的状态须单独核查。确认后在仓库外记录结果。
 
 ```bash
 release_done observe

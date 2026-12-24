@@ -4,7 +4,6 @@ export const AllowedMimeTypes = [
   'image/jpg',
   'image/gif',
   'image/webp',
-  'image/avif',
   'image/bmp',
   'image/tiff',
   'image/ico',

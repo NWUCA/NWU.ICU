@@ -112,9 +112,11 @@ def inspect_containers(db, *ids):
             'RestartCount': 2,
             'Image': 'old-gateway' if name == 'gateway' else 'old-app',
             'Config': {'Env': ['SECRET_KEY=not-saved', 'SITE_BOOTSTRAP_SHA256=' + digest],
+                       'Cmd': ['old-service', name],
                        'Labels': {'com.docker.compose.service': name,
                                   'com.docker.compose.project': 'campus'}},
-            'Mounts': [{'Destination': '/app/staticfiles', 'Source': str(root)}],
+            'Mounts': [{'Destination': '/srv/old-static' if name == 'gateway' else '/app/staticfiles',
+                        'Source': str(root), 'RW': name != 'gateway'}],
         })
     return result
 def docker(*args):
@@ -126,10 +128,12 @@ def docker(*args):
         )
         (self.scripts / 'verify-release-compose.py').write_text(
             """import os
-def verify_services(config, local_build):
+def verify_services(config, local_build, previous_commands):
+    assert len(previous_commands['web']) == 64
     assert os.environ['BACKEND_IMAGE'] == 'old-app'
     assert os.environ['FRONTEND_COMMIT'] == 'a' * 40
-def verify_storage(config, web):
+def verify_storage(config, web, previous_static):
+    assert previous_static == '/srv/old-static'
     assert web['Mounts'][0]['Source'] == os.environ['FIXTURE']
 def verify_live_database(config, db):
     assert db['Id'] == os.environ['DB_CONTAINER']
@@ -140,6 +144,7 @@ def verify_live_database(config, db):
 from pathlib import Path
 assert Path.cwd().parent.name == 'old'
 assert os.environ['GATEWAY_IMAGE'] == 'old-gateway'
+assert os.environ['ROLLBACK_PROBE_IMAGE'] == 'new-app'
 assert Path(os.environ['RELEASE_STATE_DIR']).name == 'rollback'
 assert os.environ['RESOURCE_TEST_PATH'] == '/资料/test file'
 with (Path(os.environ['FIXTURE']) / 'checks').open('a') as log:
@@ -253,9 +258,9 @@ release_begin core"""
         self.shell(RECOVER + 'rollback_workers --loopback-only; rollback_cron --loopback-only')
         self.shell(RECOVER + 'rollback_verify')
         actions = (self.root / 'operations').read_text().splitlines()
-        self.assertEqual(len(actions), 4)
+        self.assertEqual(len(actions), 3)
         for line, service in zip(
-            actions, ['zip-transfer', 'web gateway', 'resource-worker archive-worker', 'cron']
+            actions, ['web gateway', 'resource-worker', 'cron']
         ):
             self.assertTrue(line.endswith(service + ' old-app'), line)
             self.assertIn('--no-deps --no-build --pull never', line)
