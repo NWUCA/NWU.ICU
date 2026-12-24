@@ -18,6 +18,7 @@ export interface TransferGrant {
   url: string
   expires_in: number | null
   resume: string | null
+  range_bytes?: number
   route?: 'r2' | 'relay' | 'local'
   stats_token?: string
 }
@@ -25,6 +26,7 @@ export interface TransferGrant {
 export type TransferReason = 'slow' | 'stall' | 'connect_error' | 'interrupted'
 
 export type TransferTrigger = {
+  refresh?: true
   stats_token?: string
   reason?: TransferReason
   trigger_at?: number

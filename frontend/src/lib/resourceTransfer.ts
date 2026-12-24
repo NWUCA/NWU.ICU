@@ -11,6 +11,8 @@ const stallMs = 3000
 const sampleMs = 5000
 const handoffMs = 10_000
 const minimumBytes = 500_000 * sampleMs / 1000
+const mib = 1024 ** 2
+const parallelism = 3
 
 function checkGrant(file: DownloadFile, grant: TransferGrant) {
   if (file.path !== grant.path || file.name !== grant.name || file.size !== grant.size ||
@@ -19,34 +21,148 @@ function checkGrant(file: DownloadFile, grant: TransferGrant) {
   }
 }
 
-// Each iterator owns one HTTP response. Do not compare R2's ETag to the node's SHA-256.
-async function* readSource(grant: TransferGrant, offset: number, node: boolean, signal: AbortSignal) {
-  const response = await fetch(grant.url, {
+function request(url: string, signal: AbortSignal, range?: string) {
+  return fetch(url, {
     signal, redirect: 'error', referrerPolicy: 'no-referrer', credentials: 'same-origin',
-    headers: offset ? { Range: `bytes=${offset}-` } : {},
+    headers: range ? { Range: range } : {},
   })
+}
+
+function checkedBody(response: Response, expected: number) {
   const length = response.headers.get('Content-Length')
-  const range = `bytes ${offset}-${grant.size - 1}/${grant.size}`
-  if (response.status !== (offset ? 206 : 200) ||
-      (offset && response.headers.get('Content-Range') !== range) ||
-      (length !== null && Number(length) !== grant.size - offset) ||
-      (node && response.headers.get('ETag') !== `"${grant.version}"`)) {
-    throw new Error(response.status === 412 ? changed : incomplete)
-  }
-  if (!response.body) throw new Error(incomplete)
-  const reader = response.body.getReader()
+  if (!response.body || (length !== null && length !== String(expected))) throw new Error(incomplete)
+  return response.body
+}
+
+async function* readBody(body: ReadableStream<Uint8Array>, remaining: number, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const reader = body.getReader()
+  const cancel = () => { void reader.cancel().catch(() => {}) }
+  signal.addEventListener('abort', cancel, { once: true })
   try {
     while (true) {
       const { value, done } = await reader.read()
+      signal.throwIfAborted()
       if (done) break
       if (!value.length) continue
-      offset += value.length
-      if (offset > grant.size) throw new Error(incomplete)
+      remaining -= value.length
+      if (remaining < 0) throw new Error(incomplete)
       yield value
     }
-    if (offset !== grant.size) throw new Error(incomplete)
+    if (remaining) throw new Error(incomplete)
   } finally {
+    signal.removeEventListener('abort', cancel)
     reader.releaseLock()
+  }
+}
+
+// The node uses the file's SHA-256. R2 may use a multipart ETag instead.
+async function* readSource(grant: TransferGrant, offset: number, node: boolean, signal: AbortSignal) {
+  const response = await request(grant.url, signal, offset ? `bytes=${offset}-` : undefined)
+  const range = `bytes ${offset}-${grant.size - 1}/${grant.size}`
+  if (response.status !== (offset ? 206 : 200) ||
+      (offset && response.headers.get('Content-Range') !== range) ||
+      (node && response.headers.get('ETag') !== `"${grant.version}"`)) {
+    throw new Error(response.status === 412 ? changed : incomplete)
+  }
+  const length = grant.size - offset
+  yield* readBody(checkedBody(response, length), length, signal)
+}
+
+// Drain later responses concurrently, but bound each queue by one part.
+// The head can read its first chunk immediately, before the part is complete.
+function prefetch(body: ReadableStream<Uint8Array>, length: number, maxBytes: number, signal: AbortSignal) {
+  const input = readBody(body, length, signal)
+  return new ReadableStream<Uint8Array>({
+    async pull(queue) {
+      const part = await input.next()
+      if (part.done) queue.close()
+      else queue.enqueue(part.value)
+    },
+    async cancel() { await input.return(undefined) },
+  }, { highWaterMark: Math.min(length, maxBytes), size: chunk => chunk.length })
+}
+
+function rangeBytes(grant: TransferGrant) {
+  if (grant.size < 2 * mib || (grant.route ? grant.route !== 'r2' : !grant.resume)) return 0
+  if (grant.range_bytes === undefined) return grant.size >= 32 * mib ? 4 * mib : mib
+  return grant.range_bytes === mib || grant.range_bytes === 4 * mib ? grant.range_bytes : 0
+}
+
+async function* readRanges(
+  grant: TransferGrant, partSize: number, signal: AbortSignal, refresh?: () => Promise<TransferGrant>,
+) {
+  const deadline = (ttl: number | null) => performance.now() + ((ttl ?? Infinity) - 60) * 1000
+  let renewAt = deadline(grant.expires_in)
+  let url = grant.url
+  let renewal: Promise<void> | undefined
+  let etag: string | undefined
+  let cursor = 0
+
+  async function open(start: number, end: number, abort: AbortSignal) {
+    if (refresh && performance.now() >= renewAt) {
+      renewal ??= refresh().then(next => {
+        url = next.url
+        renewAt = deadline(next.expires_in)
+        renewal = undefined
+      })
+      await renewal
+    }
+    abort.throwIfAborted()
+    const response = await request(url, abort, `bytes=${start}-${end - 1}`)
+    abort.throwIfAborted()
+    if (!start && response.status === 200 && !response.headers.has('Content-Range')) {
+      return { body: checkedBody(response, grant.size), length: grant.size, tag: null }
+    }
+    const tag = response.headers.get('ETag')
+    if (response.status !== 206 ||
+        response.headers.get('Content-Range') !== `bytes ${start}-${end - 1}/${grant.size}` ||
+        !tag || !/^"[^"]+"$/.test(tag)) {
+      throw new Error(response.status === 412 ? changed : incomplete)
+    }
+    const length = end - start
+    const body = checkedBody(response, length)
+    return { body: start ? prefetch(body, length, partSize, abort) : body, length, tag }
+  }
+
+  function launch() {
+    const start = cursor
+    // With no refresh capability, start a single tail response before expiry.
+    cursor = !refresh && performance.now() >= renewAt ? grant.size : Math.min(grant.size, start + partSize)
+    const controller = new AbortController()
+    const result = open(start, cursor, controller.signal).catch((error: unknown) => {
+      controller.abort()
+      return { error }
+    })
+    return { controller, result }
+  }
+
+  // Keep completed speculative parts in the same window as in-flight requests.
+  // Always observe rejections immediately, including after a relay has won.
+  const window: ReturnType<typeof launch>[] = []
+  const stop = () => { for (const lane of window) lane.controller.abort() }
+  signal.addEventListener('abort', stop, { once: true })
+  try {
+    while (cursor < grant.size || window.length) {
+      signal.throwIfAborted()
+      while (cursor < grant.size && window.length < parallelism) window.push(launch())
+      const head = window[0]
+      const part = await head.result
+      signal.throwIfAborted()
+      if ('error' in part) throw part.error
+      if (part.tag === null) {
+        for (const lane of window.splice(1)) lane.controller.abort()
+        cursor = grant.size
+      } else {
+        etag ??= part.tag
+        if (etag !== part.tag) throw new Error(changed)
+      }
+      yield* readBody(part.body, part.length, head.controller.signal)
+      window.shift()
+    }
+  } finally {
+    signal.removeEventListener('abort', stop)
+    stop()
   }
 }
 
@@ -70,7 +186,15 @@ export async function* fileBytes(
   const node = new AbortController()
   function stop() { direct.abort(); node.abort() }
   signal.addEventListener('abort', stop, { once: true })
-  let source = readSource(grant, 0, false, direct.signal)
+  const proof = grant.resume
+  const refresh = proof ? async () => {
+    const next = await accelerate(proof, { refresh: true })
+    checkGrant(grant, next)
+    if (next.version !== grant.version || next.route !== 'r2') throw new Error(changed)
+    return next
+  } : undefined
+  const partSize = rangeBytes(grant)
+  let source = partSize ? readRanges(grant, partSize, direct.signal, refresh) : readSource(grant, 0, false, direct.signal)
   let offset = 0
   const started = performance.now()
   let lastByte = started

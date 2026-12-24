@@ -123,6 +123,26 @@ fn resume_claim(e: &Entry) -> String {
     format!("{}\n{}\n{}\n{}", gate_enabled(), e.hash, e.ns, e.path)
 }
 
+// The signed URL is valid for any Range of this immutable blob. Estimate
+// class B operations once at grant time, even when the URL is refreshed.
+fn direct_plan(size: i64) -> (i64, i64) {
+    const MIB: i64 = 1 << 20;
+    if size < 2 * MIB {
+        return (0, 1);
+    }
+    let part = if size >= 32 * MIB { 4 * MIB } else { MIB };
+    (part, 1 + (size - 1) / part)
+}
+
+async fn sign_direct(app: &App, actor: &Actor, e: &Entry, result: &mut Value) -> Result<()> {
+    limit(app, &client(app, actor)?, -1).await?;
+    let ttl = 300;
+    result["url"] = json!(r2::signed(&format!("blobs/v1/{}", e.hash), ttl)?.as_str());
+    result["expires_in"] = json!(ttl);
+    result["route"] = json!("r2");
+    Ok(())
+}
+
 pub async fn authorize(
     State(app): State<App>,
     Extension(a): Extension<Actor>,
@@ -149,6 +169,11 @@ pub async fn authorize(
         ));
     }
     let resume = data.get("resume");
+    let refresh = match &data["refresh"] {
+        Value::Null | Value::Bool(false) => false,
+        Value::Bool(true) if resume.is_some() => true,
+        _ => return Err(invalid("refresh")),
+    };
     let mut result = e.file();
     let version = open_transfer(&e).await?.version;
     result["version"] = json!(version);
@@ -159,6 +184,12 @@ pub async fn authorize(
         let target = accelerator();
         if let Some(t) = resume {
             verify(&app, &a, "resume", &claim, text(t)).map_err(|_| denied())?;
+            if refresh {
+                // The original proof already binds the actor, ACL gate and file
+                // version. Renew only the short GET URL, never the proof or job.
+                sign_direct(&app, &a, &e, &mut result).await?;
+                return Ok(ok(result));
+            }
             let same_origin = matches!(&target, Some(Accelerator::Local));
             let (url, ttl) = match target.ok_or_else(denied)? {
                 Accelerator::Local => {
@@ -180,9 +211,7 @@ pub async fn authorize(
             metrics::attempt(&app, &a, &e, &data, same_origin, &mut result).await;
         } else {
             gate(&app, &a, p).await?;
-            limit(&app, &client(&app, &a)?, -1).await?;
-            result["url"] = json!(r2::signed(&format!("blobs/v1/{}", e.hash), 300)?.as_str());
-            result["expires_in"] = json!(300);
+            sign_direct(&app, &a, &e, &mut result).await?;
             if target.is_some() {
                 result["resume"] = json!(sign(
                     &app,
@@ -192,8 +221,10 @@ pub async fn authorize(
                     Utc::now().timestamp() + number("DOWNLOAD_RESUME_TTL", 86400)
                 )?)
             }
+            let (part, requests) = direct_plan(e.size);
+            result["range_bytes"] = json!(part);
             record(&app, a.user, &a.ip, header_value(&h, "user-agent"), p).await;
-            r2::usage(&app, 0, 0, 1).await;
+            r2::usage(&app, 0, 0, requests).await;
         }
     } else {
         if resume.is_some() {
@@ -802,6 +833,17 @@ mod tests {
         assert!(!trial_match("", "/试卷.pdf"));
         assert!(!trial_match("/.", "/./试卷.pdf"));
     }
+    #[test]
+    fn range_plan_counts_tail_once() {
+        const MIB: i64 = 1 << 20;
+        assert_eq!(super::direct_plan(0), (0, 1));
+        assert_eq!(super::direct_plan(2 * MIB - 1), (0, 1));
+        assert_eq!(super::direct_plan(2 * MIB), (MIB, 2));
+        assert_eq!(super::direct_plan(2 * MIB + 1), (MIB, 3));
+        assert_eq!(super::direct_plan(32 * MIB), (4 * MIB, 8));
+        assert_eq!(super::direct_plan(553 * MIB), (4 * MIB, 139));
+    }
+
     #[test]
     fn range_validation() {
         assert_eq!(range("bytes=3-", 10), Some((3, 7)));

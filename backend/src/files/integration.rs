@@ -89,9 +89,21 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         let grant = post(&client, endpoint, json!({"path":path}), 200).await?;
         assert!(text(&grant["url"]).contains("X-Amz-Signature="));
         assert_eq!(grant["route"], "r2");
+        assert_eq!(grant["range_bytes"],0);
         let token = grant["stats_token"].as_str().context("missing stats token")?;
         assert!(!text(&grant["url"]).contains(token));
         let proof = grant["resume"].as_str().context("missing proof")?;
+        // Starting another signed Range after the first URL expires must
+        // not mint a new resume capability, download event or stats row.
+        let renewal=json!({"path":path,"resume":proof,"refresh":true});
+        post(&client, endpoint, json!({"path":path,"refresh":true}),400).await?;
+        post(&guest(), endpoint, renewal.clone(),403).await?;
+        let renewed=post(&client, endpoint, renewal.clone(),200).await?;
+        assert!(text(&renewed["url"]).contains("X-Amz-Signature="));
+        assert_eq!(renewed["version"],hash);
+        assert_eq!(renewed["route"],"r2");
+        assert_eq!(renewed["expires_in"],300);
+        assert!(renewed["stats_token"].is_null() && renewed["resume"].is_null());
         let resume = json!({
             "path":path, "resume":proof, "stats_token":token,
             "reason":"interrupted", "trigger_at":3, "trigger_ms":120
@@ -189,7 +201,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         )
         .fetch_one(&app.db)
         .await?;
-        assert_eq!(totals, (1, 3));
+        assert_eq!(totals, (1, 4));
         let summary = metrics::stats(&app, &["--network".into(), "127.0.0.0/8".into()]).await?;
         assert_eq!(summary["switched"], 1);
         assert_eq!(summary["server_bytes"], 13);
@@ -212,12 +224,14 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
             .await?;
         call(&client, read()?, 412).await?;
         post(&client, endpoint, resume.clone(), 403).await?;
+        post(&client, endpoint, renewal.clone(), 403).await?;
         sqlx::query("INSERT INTO common_resourceaccessrule(path,mode) VALUES($1,'login')")
             .bind(path)
             .execute(&app.db)
             .await?;
         call(&client, read()?, 401).await?;
         post(&client, endpoint, resume, 401).await?;
+        post(&client, endpoint, renewal, 401).await?;
         Ok(())
     })
     .await?

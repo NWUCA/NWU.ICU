@@ -18,6 +18,16 @@ function stalled() {
   fetchFile.mockResolvedValueOnce(new Response(stream))
   return writer
 }
+// These speed tests stream a full 200 response from a provider ignoring Range.
+function stalledFullObject() {
+  const writer = stalled()
+  for (let i = 0; i < 2; i++) {
+    fetchFile.mockImplementationOnce((_, { signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }))
+  }
+  return writer
+}
 function resumed(start = 2, tag = '"same"', status = 206, content = 'cdef') {
   return new Response(content, { status, headers: { ETag: tag, 'Content-Range': `bytes ${start}-5/6` } })
 }
@@ -91,7 +101,7 @@ describe('resource streaming', () => {
     expect(fetchFile.mock.calls[1][1].headers).toEqual({})
   })
   it('stays direct at 500 KB/s when the file takes longer than the sample window', async () => {
-    const writer = stalled()
+    const writer = stalledFullObject()
     const result = (async () => {
       let bytes = 0
       for await (const chunk of fileBytes({ ...direct, size: 2_500_001 }, accelerate, controller.signal)) {
@@ -110,7 +120,7 @@ describe('resource streaming', () => {
     expect(accelerate).not.toHaveBeenCalled()
   })
   it('resumes once when a fast first window is followed by continuous slow progress', async () => {
-    const writer = stalled()
+    const writer = stalledFullObject()
     const size = 2_500_006
     let handoff!: ReadableStreamDefaultController<Uint8Array>
     const stream = new ReadableStream<Uint8Array>({ start(c) { handoff = c } })
@@ -133,7 +143,7 @@ describe('resource streaming', () => {
     await vi.advanceTimersByTimeAsync(1999)
     expect(accelerate).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
-    expect(fetchFile.mock.calls[1][1].headers).toEqual({ Range: 'bytes=2500002-' })
+    expect(fetchFile.mock.calls[3][1].headers).toEqual({ Range: 'bytes=2500002-' })
     handoff.enqueue(encode('c'))
     await vi.advanceTimersByTimeAsync(6000)
     expect(fetchFile.mock.calls[0][1].signal.aborted).toBe(true)
@@ -141,7 +151,7 @@ describe('resource streaming', () => {
     handoff.close()
     expect(await tail).toBe('abcdef')
     expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof')
-    expect(fetchFile).toHaveBeenCalledTimes(2)
+    expect(fetchFile).toHaveBeenCalledTimes(4)
   })
   it.each([
     ['full response', () => resumed(2, '"same"', 200)],

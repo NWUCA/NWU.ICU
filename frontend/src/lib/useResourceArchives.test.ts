@@ -119,6 +119,13 @@ describe('mobile archive flow', () => {
     const worker = TestWorker.current
     await flush()
     expect(description()).toBe(directMessage)
+    mocks.post.mockResolvedValueOnce(ok({ route: 'r2', url: 'renewed' }))
+    worker.emit({ type: 'authorize', id: 1, index: 0, resume: 'proof', refresh: true })
+    await flush()
+    expect(mocks.post.mock.calls[0][0].query).toEqual({ path: '/a', resume: 'proof', refresh: true })
+    expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'grant', id: 1, data: { route: 'r2', url: 'renewed' } })
+    expect(description()).toBe(directMessage)
+    mocks.post.mockClear()
     const trigger = { stats_token: 'one-file', reason: 'slow', trigger_at: 6, trigger_ms: 5000 }
     mocks.post.mockResolvedValue(ok({ route: 'relay' }))
     worker.emit({ type: 'authorize', id: 2, index: 0, resume: 'proof', ...trigger })

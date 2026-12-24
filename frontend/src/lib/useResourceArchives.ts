@@ -165,11 +165,11 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
       }
       if (data.type === 'authorize') {
         if (signal.aborted) return
-        const { id, index, resume, stats_token, reason, trigger_at, trigger_ms } = data
+        const { id, index, resume, refresh, stats_token, reason, trigger_at, trigger_ms } = data
         try {
           const response = await api.post({
             url: '/api/resources/file/transfer/',
-            query: { path: task.files[index].path, resume, stats_token, reason, trigger_at, trigger_ms },
+            query: { path: task.files[index].path, resume, refresh, stats_token, reason, trigger_at, trigger_ms },
             options: { signal },
           })
           if (signal.aborted) return
