@@ -18,7 +18,7 @@ dev_state() (
 test_dc() (
     # Shell variables take precedence over --env-file during interpolation.
     unset POSTGRES_IMAGE DB_NAME DB_USER DB_PASSWORD DB_HOST DB_PORT COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES
-    ENV_FILE=.env.test docker compose --env-file .env.test -p "$project" \
+    NWU_TEST_IMAGE="$test_image" ENV_FILE=.env.test docker compose --env-file .env.test -p "$project" \
         -f docker-compose.yaml -f docker-compose.test.yaml "$@"
 )
 
@@ -49,6 +49,8 @@ fi
 read -r uuid </proc/sys/kernel/random/uuid
 readonly project="nwuicu-test-$uuid"
 printf '测试项目 %s\n' "$project"
+test_image=
+build_args=(--build)
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -56,8 +58,15 @@ if [[ ${1:-} == --deploy-checks ]]; then
     shift
     test_dc config --quiet
     docker build --target runtime .
+elif [[ ${1:-} == --test-image ]]; then
+    # Buildx has already run the checks stage and loaded this exact image.
+    test_image=${2:?--test-image requires a local image}
+    shift 2
+    test_dc config --quiet
+    docker image inspect "$test_image" >/dev/null
+    build_args=()
 fi
-test_dc run --build --rm -T test sh -ec '
+test_dc run "${build_args[@]}" --rm -T test sh -ec '
     for binary in /tests/nwuicu-*; do
         "$binary" --test-threads=1 "$@"
     done
