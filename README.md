@@ -6,13 +6,16 @@
 
 本仓库包含 [Vue 前端](frontend/) 和 [Rust 后端](backend/)。每次部署选定一个通过 CI 的提交，`FRONTEND_COMMIT` 和 `BACKEND_COMMIT` 都使用该提交的 40 位 SHA。服务器上的部署命令默认在 `backend/` 执行。
 
+[Rust 架构与命令](backend/README.md) · [开发](docs/development.md) · [功能与测试](docs/testing.md) · [性能复测](backend/bench/README.md) · [备份与恢复](backend/deploy/recovery.md)
+
 ## 服务器部署
 
 | 服务器状态 | 从哪里开始 |
 | --- | --- |
 | 空白 Debian 主机 | [首次安装](backend/deploy/first-install.md), 在服务器构建镜像并初始化数据库 |
 | 已完成首次安装, 准备第一次更新 | [准备回滚目录](backend/deploy/first-install.md#首次转入常规更新), 确认可以恢复当前版本 |
-| 已使用固定镜像发布的站点 | [日常更新](backend/deploy/quick-update.md), 按摘要拉取同一次发布的两个镜像 |
+| 旧站首次切换到 Rust | 先做[历史数据迁移演练](backend/deploy/rust-migration.md)，按[生产手册](backend/deploy/production-runbook.md)停写和核对回退条件 |
+| 已使用 Rust 固定镜像发布的站点 | [日常更新](backend/deploy/quick-update.md), 按摘要拉取同一次发布的两个镜像 |
 
 ### 首次安装
 

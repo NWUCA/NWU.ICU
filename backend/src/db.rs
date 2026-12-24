@@ -271,6 +271,57 @@ pub async fn seed(app: &App) -> Result<()> {
 }
 #[cfg(test)]
 mod tests {
+    use sqlx::Executor;
+
+    #[tokio::test]
+    async fn imports_only_authorized_direct_and_group_grants() -> anyhow::Result<()> {
+        if std::env::var_os("NWU_INTEGRATION").is_none() {
+            return Ok(());
+        }
+        let app = crate::testing::app().await?;
+        let mut tx = app.db.begin().await?;
+        // The legacy tables need not exist on new installs. Isolate even the
+        // destination so a fixture cannot grant a real account new rights.
+        tx.execute("
+            CREATE TEMP TABLE user_user_user_permissions(user_id bigint,permission_id int);
+            CREATE TEMP TABLE user_user_groups(user_id bigint,group_id int);
+            CREATE TEMP TABLE auth_group_permissions(group_id int,permission_id int);
+            CREATE TEMP TABLE auth_permission(id int,content_type_id int,codename text);
+            CREATE TEMP TABLE django_content_type(id int,app_label text);
+            CREATE TEMP TABLE nwu_permissions(LIKE public.nwu_permissions INCLUDING INDEXES);
+            SET LOCAL search_path=pg_temp;
+            INSERT INTO django_content_type VALUES(1,'guestbook'),(2,'common'),(3,'management_panel');
+            INSERT INTO auth_permission VALUES
+                (1,1,'moderate_reports'),(2,1,'publish_announcements'),
+                (3,2,'review_resource_uploads'),(4,2,'manage_resource_files'),
+                (5,3,'change_telegramnotificationsettings'),(6,1,'manage_resource_files'),
+                (7,2,'delete_uploadedfile');
+            INSERT INTO user_user_user_permissions VALUES(10,1),(10,2),(11,6),(11,7);
+            INSERT INTO user_user_groups VALUES(10,1),(10,2),(12,2);
+            INSERT INTO auth_group_permissions VALUES(1,1),(1,3),(1,4),(2,5),(2,6),(3,2);
+        ").await?;
+        for _ in 0..2 {
+            tx.execute(super::PERMISSIONS).await?;
+        }
+        let grants: Vec<(i64,String)> = sqlx::query_as(
+            "SELECT user_id,permission FROM nwu_permissions ORDER BY user_id,permission COLLATE \"C\""
+        ).fetch_all(&mut *tx).await?;
+        tx.rollback().await?;
+        let telegram = "management_panel.change_telegramnotificationsettings";
+        assert_eq!(
+            grants,
+            vec![
+                (10, "common.manage_resource_files".into()),
+                (10, "common.review_resource_uploads".into()),
+                (10, "guestbook.moderate_reports".into()),
+                (10, "guestbook.publish_announcements".into()),
+                (10, telegram.into()),
+                (12, telegram.into())
+            ]
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn incomplete_restore_is_detected() -> anyhow::Result<()> {
         if std::env::var_os("NWU_INTEGRATION").is_none() {

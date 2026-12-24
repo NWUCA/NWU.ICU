@@ -194,7 +194,7 @@ release_done backup
 
 确认 PostgreSQL 在应用网络中可通过 `db` 访问。不要重启、重建或额外启动数据库容器。
 
-核对第 7 节的备份清单及校验值。用 `/nwuicu site-config` 复查站点配置，`migrate --plan` 核对数据库和实际计划。仅在目标与备份前一致时，才用一次性容器执行迁移。迁移在事务内加锁并记录 `nwu_schema` 版本，完成后执行 `migrate --check` 和 `check`，核对版本、结构和存储权威端。
+核对第 7 节的备份清单及校验值。用 `/nwuicu site-config` 复查站点配置，`migrate --plan` 核对数据库和实际计划。仅在目标与备份前一致时，才用一次性容器执行迁移。迁移在事务内加锁并记录 `nwu_rust_schema` 版本，完成后执行 `migrate --check` 和 `check`，核对版本、结构和存储权威端。
 
 ```bash
 release_begin migrate
