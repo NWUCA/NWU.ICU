@@ -93,7 +93,16 @@ class Echo(http.server.BaseHTTPRequestHandler):
         self.send_header('Set-Cookie', 'test=x')
         self.send_header('X-NWU-Download-Trace', 'private')
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        declared = int(self.headers['Content-Length'])
+        received = len(self.rfile.read(declared))
+        self.headers['X-Bytes-Read'] = str(received)
+        self.do_GET()
 
 
 def free_port():
@@ -104,6 +113,30 @@ def free_port():
 
 @unittest.skipUnless(os.getenv('SINGLE_CADDY') and shutil.which('openssl'), 'set SINGLE_CADDY to the Caddy executable')
 class CaddyTests(Fixture):
+    def test_host_import_with_optional_node(self):
+        env = dict(os.environ, HOME=str(self.root), XDG_DATA_HOME=str(self.root), XDG_CONFIG_HOME=str(self.root),
+                   SITE_HOST=HOST, LEGACY_HOST='legacy.example.test', WEB_UPSTREAM='127.0.0.1:16000',
+                   NODE_UPSTREAM='127.0.0.1:16081', ADMIN_PORT='18443')
+        env.pop('NODE_HOST', None)
+        config = self.root / 'Caddyfile'
+        imports = f'import "{EDGE / "Caddyfile"}"\n'
+
+        def adapt():
+            config.write_text(imports)
+            data = subprocess.run([env['SINGLE_CADDY'], 'adapt', '--config', config], cwd=self.root, env=env,
+                                  check=True, capture_output=True, text=True)
+            servers = json.loads(data.stdout)['apps']['http']['servers'].values()
+            self.assertIn(['127.0.0.1:18443'], [s['listen'] for s in servers])
+            self.assertIn('127.0.0.1:16000', data.stdout)
+            return data.stdout
+
+        self.assertNotIn('127.0.0.1:16081', adapt())
+        env['NODE_HOST'] = 'node.example.test'
+        imports += f'import "{EDGE / "node.caddy"}"\n'
+        both = adapt()
+        self.assertIn('127.0.0.1:16081', both)
+        self.assertIn('node.example.test', both)
+
     def test_tls_routes(self):
         pack.pack(self.src, self.dist, REV)
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Echo)
@@ -138,14 +171,14 @@ class CaddyTests(Fixture):
         self.addCleanup(process.terminate)
         ctx = ssl.create_default_context(cafile=str(cert))
 
-        def visit(path, expected=200, host=HOST, port=tls, method='GET', headers=None):
+        def visit(path, expected=200, host=HOST, port=tls, method='GET', headers=None, payload=None):
             if port == plain:
                 con = http.client.HTTPConnection(host, port, timeout=3)
             else:
                 con = http.client.HTTPSConnection(host, port, timeout=3, context=ctx)
             con._create_connection = lambda *args: socket.create_connection(('127.0.0.1', port), timeout=3)
             try:
-                con.request(method, path, headers=headers or {})
+                con.request(method, path, body=payload, headers=headers or {})
                 try:
                     res = con.getresponse()
                 except http.client.RemoteDisconnected:
@@ -182,6 +215,12 @@ class CaddyTests(Fixture):
             visit(url, 404)
         self.assertEqual(visit('/resource-entry.js')[1]['Cache-Control'], 'no-cache')
         self.assertIn('immutable', visit('/assets/current.js')[1]['Cache-Control'])
+        self.assertEqual(visit('/assets/current.js', method='HEAD')[0], '')
+        self.assertEqual(visit('/api/user/csrf/', port=admin)[1]['Set-Cookie'], 'test=x')
+        payload = bytes(2 * 1024**2 + 1)
+        for path in ('/api/upload/', '/api/upload/request/2/', '/api/management/resources/upload/'):
+            data, _ = visit(path, method='POST', payload=payload)
+            self.assertEqual(int(json.loads(data)['x-bytes-read']), len(payload))
         self.assertEqual(json.loads(visit('/release.json')[0])['commit'], REV)
         self.assertEqual(visit('/upload', 308, port=plain)[1]['Location'], f'https://{HOST}/upload')
         bad = {'X-Legacy-URI': 'client', 'X-NWU-Download-Trace': 'client', 'X-Forwarded-For': '203.0.113.1',
@@ -208,7 +247,10 @@ class CaddyTests(Fixture):
             self.assertNotIn('Set-Cookie', headers)
         self.assertIn(f'\nSitemap: https://{HOST}/sitemap.xml\n', visit('/robots.txt', host=old)[0])
         visit('/sitemap.xml', 301, old)
+        visit('/disk', 405, old, method='POST')
+        self.assertEqual(visit('/disk', host=old, method='HEAD')[0], '')
         visit('/fetch', 204, node, method='OPTIONS')
+        self.assertEqual(visit('/fetch', host=node, method='HEAD')[0], '')
         visit('/', 404, node)
         visit('/fetch', 404, node, method='POST')
         content, headers = visit('/fetch?ticket=synthetic', host=node, headers={**bad, 'Range': 'bytes=2-'})
@@ -220,6 +262,9 @@ class CaddyTests(Fixture):
         for host, path in ((HOST, '/'), (HOST, '/api/user/csrf/'), (old, '/'), (node, '/fetch')):
             _, headers = visit(path, 503, host)
             self.assertEqual(headers['Retry-After'], '60')
+            self.assertIn('no-store', headers['Cache-Control'])
+        visit('/api/user/csrf/', 503, port=plain)
+        visit('/fetch', 503, node, method='OPTIONS')
         visit('/api/user/csrf/', port=admin)
         (self.root / 'maintenance').unlink()
         visit('/api/user/csrf/')

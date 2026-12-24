@@ -1,0 +1,15 @@
+[Unit]
+Description=Capture and verify an encrypted NWU.ICU recovery point
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=/etc/nwuicu/single-backup.env
+ExecStart=/usr/bin/python3 -B /srv/nwuicu/current/backend/deploy/single/site.py --root /srv/nwuicu backup --push --ephemeral
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+TimeoutStartSec=infinity

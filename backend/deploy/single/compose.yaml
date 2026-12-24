@@ -26,7 +26,7 @@ services:
     stop_grace_period: 90s
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 3s
       timeout: 4s
       retries: 20
@@ -56,6 +56,7 @@ services:
       MEDIA_ROOT: /app/media
       GUEST_UPLOAD_ROOT: /app/guest-uploads
       TMPDIR: /app/tmp
+      SPOOL_MIN_FREE_BYTES: "${SPOOL_MIN_FREE_BYTES:-1073741824}"
     ports: ["127.0.0.1:${SINGLE_WEB_PORT:-18000}:8000"]
     volumes:
       - "${SINGLE_DATA:?}/media:/app/media"
@@ -86,6 +87,7 @@ services:
     environment:
       NODE_LISTEN_ADDR: "0.0.0.0:18081"
       NODE_MAX_TRANSFERS: "${NODE_MAX_TRANSFERS:-16}"
+      NODE_MAX_MBPS: "${NODE_MAX_MBPS:-80}"
       NODE: hk
       NODE_TOKEN: "${DOWNLOAD_HK_TOKEN:-}"
       AUTH_HOST: "${SITE_HOST:?}"

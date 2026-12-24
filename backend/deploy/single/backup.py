@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -40,6 +41,34 @@ def private_dir(path):
 
 def _space(root, size):
     pg.require(shutil.disk_usage(root).free >= size + (64 << 20), "Insufficient recovery workspace")
+
+
+def _local_size(root):
+    total = 0
+    for item in pg.physical(root).rglob("*"):
+        pg.require(not item.is_symlink() and (item.is_dir() or item.is_file()), "Invalid storage entry")
+        if item.is_file():
+            total += item.stat().st_size
+    return total
+
+
+def _preflight(db, data, parent, mode):
+    # pg_database_size includes indexes. Actual dump size and filesystem
+    # allocation can differ, so also leave room for metadata and a failed run.
+    user, name = _connection(db)
+    estimate = int(pg.sql(db, user, "SELECT pg_database_size(current_database())", name))
+    estimate += _local_size(data / "guest-uploads")
+    if mode == "r2":
+        estimate += int(pg.sql(db, user,
+                               "SELECT coalesce(sum(size),0) FROM common_storageentry WHERE local_only", name))
+    else:
+        estimate += _local_size(data / "media") + _local_size(data / "resources")
+    if mode != "local":
+        pending = int(pg.sql(db, user, "SELECT coalesce(sum(size),0) FROM common_resourceuploadfile "
+                             "WHERE staging_key LIKE 'pending/v1/%'", name))
+        _space(pg.physical(data / "tmp"), pending)
+        estimate += pending
+    _space(parent, estimate)
 
 
 def _connection(db):
@@ -76,7 +105,8 @@ def _database(db, stage):
 
 
 def _owned(root, uid, gid):
-    for item in (root, *root.rglob("*")):
+    for item in chain((root,), root.rglob("*")):
+        pg.require(not item.is_symlink(), "Unexpected symlink in storage")
         os.chown(item, uid, gid, follow_symlinks=False)
         item.chmod(0o700 if item.is_dir() else 0o600)
 
@@ -93,7 +123,7 @@ def _private(data, stage, uid, gid, run_app, *, restore):
         command = "restore-staging" if restore else "save-staging"
         run_app(["storage", command, "--frozen", "--target", f"/app/tmp/{work.name}"], None)
         if not restore:
-            shutil.copytree(work, stage / "pending", symlinks=True)
+            shutil.move(work, stage / "pending")
 
 
 def _staging(rows, files):
@@ -169,7 +199,7 @@ def snapshot(db_container, data_root, env_file, release_dir, backup_dir, *, mode
     pg.require(mode in {"local", "mirror", "r2"} and (mode == "local" or run_app), "Missing storage verifier")
     for root in (data, release):
         pg.require(not root.is_relative_to(parent) and not parent.is_relative_to(root), "Overlapping paths")
-    _space(parent, 0)
+    _preflight(db_container, data, parent, mode)
     token = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(6)
     point = parent / token
     with tempfile.TemporaryDirectory(dir=parent, prefix=".capture-") as folder:
@@ -196,19 +226,18 @@ def verify(point):
     if meta["mode"] == "r2":
         pg.require(files["objects.json"][0] > 0, "Missing R2 inventory")
     info = json.loads((point / "config/release.json").read_text())
-    pg.require(info["commit"] == meta["commit"] and re.fullmatch(r"[a-f0-9]{40}", meta["commit"]), "Release mismatch")
+    frontend = json.loads((point / "config/frontend.json").read_text())
+    pg.require(info["commit"] == frontend["commit"] == meta["commit"]
+               and re.fullmatch(r"[a-f0-9]{40}", meta["commit"]), "Release mismatch")
+    for key, filename in (("config", "site.env"), ("compose", "compose.yaml"), ("frontend", "frontend.json")):
+        pg.require(info[key] == files["config/" + filename][1], "Changed release input")
     return meta
 
 
-def restore(db_container, data_root, point, *, uid=10001, gid=10001, run_app=None):
-    point, data = private_dir(point), pg.physical(data_root)
-    meta = verify(point)
-    db = meta["postgres"]
+def empty_database(db_container, major):
     user, name = _connection(db_container)
-    pg.require(meta["mode"] == "local" or run_app, "Storage verifier required")
-    pg.require((user, name) == (db["user"], db["business"]), "Wrong database or owner")
     version = int(pg.sql(db_container, user, "SHOW server_version_num")) // 10000
-    pg.require(version == db["major"], "PostgreSQL major mismatch")
+    pg.require(version == major, "PostgreSQL major mismatch")
     pristine = pg.sql(
         db_container, user,
         "SELECT NOT EXISTS (SELECT FROM pg_class WHERE relnamespace='public'::regnamespace)"
@@ -218,15 +247,30 @@ def restore(db_container, data_root, point, *, uid=10001, gid=10001, run_app=Non
         " AND NOT EXISTS (SELECT FROM pg_extension WHERE extname<>'plpgsql')", name,
     )
     pg.require(pristine == "t", "Restore requires a fresh empty database")
+    return user, name
+
+
+def copy_mounts(data, point, files, uid, gid):
+    pg.require(not data.is_relative_to(point) and not point.is_relative_to(data), "Overlapping data and source")
     for root in (*LOCAL, "tmp", "index"):
         dest = data / root
         dest.mkdir(mode=0o700, exist_ok=True)
         pg.require(not any(pg.physical(dest).iterdir()), "Restore requires empty physical mounts")
-    _space(data, sum(val[0] for val in meta["files"].values() if val))
+    _space(data, sum(val[0] for val in files.values() if val))
     for root in (*LOCAL, "tmp", "index"):
         if root in LOCAL:
             shutil.copytree(point / root, data / root, dirs_exist_ok=True)
         _owned(data / root, uid, gid)
+
+
+def restore(db_container, data_root, point, *, uid=10001, gid=10001, run_app=None):
+    point, data = private_dir(point), pg.physical(data_root)
+    meta = verify(point)
+    db = meta["postgres"]
+    pg.require(meta["mode"] == "local" or run_app, "Storage verifier required")
+    user, name = empty_database(db_container, db["major"])
+    pg.require((user, name) == (db["user"], db["business"]), "Wrong database or owner")
+    copy_mounts(data, point, meta["files"], uid, gid)
     with (point / "site.dump").open("rb") as source:
         pg.docker(db_container, "pg_restore", "--single-transaction", "--exit-on-error",
                   "-U", user, "-d", name, stdin=source)
@@ -244,7 +288,8 @@ def _restic(*args, **kwargs):
     repo = os.environ.get("RESTIC_REPOSITORY", "")
     secret = pg.physical(os.environ["RESTIC_PASSWORD_FILE"])
     pg.require(secret.is_file() and not secret.stat().st_mode & 0o077, "Expected a private restic password file")
-    pg.require(repo and not repo.startswith("-"), "Set RESTIC_REPOSITORY")
+    pg.require(repo.startswith(("/", "s3:", "sftp:", "rest:", "local:/")),
+               "Use an absolute local path or s3, sftp or rest repository")
     env = dict(os.environ, GOMAXPROCS="1", GOGC="20")
     return pg.run(os.environ.get("RESTIC_BIN", "restic"), "-o", "s3.connections=2", *args,
                   env=env, **kwargs)
@@ -261,6 +306,10 @@ def push(point, full=False):
     manifest = verify(point)
     key = pg.physical(os.environ["RESTIC_PASSWORD_FILE"])
     pg.require(not key.is_relative_to(point), "Keep recovery keys outside the backup")
+    repo = os.environ["RESTIC_REPOSITORY"].removeprefix("local:")
+    if repo.startswith("/"):
+        path = Path(repo).resolve()
+        pg.require(not path.is_relative_to(point) and not point.is_relative_to(path), "Overlapping restic repository")
     batch = "single-" + secrets.token_hex(12)
     output = _restic("backup", "--json", "--tag", batch, ".", cwd=point)
     snapshot = json.loads(output.splitlines()[-1])["snapshot_id"]

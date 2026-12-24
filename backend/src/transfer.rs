@@ -11,6 +11,40 @@ use axum::{
 use serde::Deserialize;
 use std::time::Duration;
 
+// Share one outbound budget across all proxied bodies. A short burst avoids
+// rounding every small read up to a separate timer tick. No lock spans an await.
+struct Pacer {
+    mbps: u64,
+    next: std::sync::Mutex<tokio::time::Instant>,
+}
+
+impl Pacer {
+    fn reserve(&self, now: tokio::time::Instant, bytes: usize) -> tokio::time::Instant {
+        let cost = Duration::from_nanos((bytes as u64 * 8000).div_ceil(self.mbps));
+        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        *next = (*next).max(now - Duration::from_millis(3)) + cost;
+        *next
+    }
+}
+
+async fn pace(bytes: usize) {
+    use tokio::time::{Instant, sleep_until};
+    static PACER: std::sync::LazyLock<Option<Pacer>> = std::sync::LazyLock::new(|| {
+        let mbps = crate::number("NODE_MAX_MBPS", 0).clamp(0, 10_000) as u64;
+        (mbps > 0).then(|| Pacer {
+            mbps,
+            next: std::sync::Mutex::new(Instant::now() - Duration::from_millis(3)),
+        })
+    });
+    if let Some(pacer) = PACER.as_ref() {
+        let now = Instant::now();
+        let ready = pacer.reserve(now, bytes);
+        if ready > now {
+            sleep_until(ready).await;
+        }
+    }
+}
+
 fn fail(code: u16) -> ApiError {
     ApiError::body(code, serde_json::json!({"detail":"Transfer unavailable"}))
 }
@@ -213,19 +247,27 @@ async fn fetch(
             .header("x-transfer-event", "started")
     });
     use futures_util::StreamExt;
-    let stream = res.bytes_stream().inspect(move |chunk| {
-        // Keep the slot until EOF or disconnect, not just until response headers.
-        let _guard = &permit;
-        if chunk.is_ok()
-            && let Some(req) = ack.take()
-        {
-            tokio::spawn(async move {
-                if !req.send().await.is_ok_and(|res| res.status() == 204) {
-                    tracing::warn!("transfer acknowledgement failed")
-                }
-            });
-        }
-    });
+    let stream = res
+        .bytes_stream()
+        .then(|chunk| async move {
+            if let Ok(data) = &chunk {
+                pace(data.len()).await;
+            }
+            chunk
+        })
+        .inspect(move |chunk| {
+            // Keep the slot until EOF or disconnect, not just until response headers.
+            let _guard = &permit;
+            if chunk.is_ok()
+                && let Some(req) = ack.take()
+            {
+                tokio::spawn(async move {
+                    if !req.send().await.is_ok_and(|res| res.status() == 204) {
+                        tracing::warn!("transfer acknowledgement failed")
+                    }
+                });
+            }
+        });
     out.body(Body::from_stream(stream)).map_err(|_| fail(502))
 }
 pub fn node_routes() -> anyhow::Result<Router> {
@@ -264,6 +306,20 @@ pub fn node_routes() -> anyhow::Result<Router> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proxy_budget_is_shared_and_idle_credit_is_bounded() {
+        use tokio::time::Instant;
+        let now = Instant::now();
+        let p = Pacer {
+            mbps: 80,
+            next: std::sync::Mutex::new(now),
+        };
+        assert_eq!(p.reserve(now, 10_000) - now, Duration::from_millis(1));
+        assert_eq!(p.reserve(now, 90_000) - now, Duration::from_millis(10));
+        let later = now + Duration::from_secs(1);
+        assert_eq!(p.reserve(later, 100_000) - later, Duration::from_millis(7));
+    }
+
     #[test]
     fn conditional_range() {
         let mut h = HeaderMap::new();

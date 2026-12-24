@@ -270,6 +270,21 @@ async fn reserve(app: &App, a: &Actor, h: &HeaderMap) -> Result<Option<(TempDir,
     tx.commit().await?;
     Ok(Some((dir, n)))
 }
+// Re-check during the transfer. Concurrent uploads and PostgreSQL may share
+// the same small volume. Keep this independent from per-user/guest quotas.
+fn spool_budget(free: u64, floor: u64, chunk: u64) -> Result<u64> {
+    let available = free.saturating_sub(floor);
+    if available < chunk {
+        return Err(ApiError::new(
+            507,
+            "files",
+            "upload_storage_full",
+            "服务器暂存空间不足，请稍后重试。",
+        ));
+    }
+    Ok(available.min(2 << 20).saturating_sub(chunk))
+}
+
 pub async fn receive(
     mut m: Multipart,
     field: &str,
@@ -282,6 +297,7 @@ pub async fn receive(
         guest,
         ..Default::default()
     };
+    let floor = number("SPOOL_MIN_FREE_BYTES", 0).max(0) as u64;
     let mut fields = 0;
     while let Some(mut part) = intake::read(m.next_field(), "body").await? {
         let key = part.name().ok_or_else(|| invalid("body"))?.to_owned();
@@ -337,6 +353,7 @@ pub async fn receive(
         let mut writer = tokio::io::BufWriter::with_capacity(512 << 10, File::from_std(fd));
         let mut hash = Sha256::new();
         let mut size = 0i64;
+        let mut budget = 0u64;
         while let Some(c) = intake::read(part.chunk(), field).await? {
             size += c.len() as i64;
             b.total += c.len() as i64;
@@ -354,6 +371,13 @@ pub async fn receive(
                     "guest_size_mismatch",
                     "匿名投稿文件超过声明大小。",
                 ));
+            }
+            if floor > 0 {
+                let bytes = c.len() as u64;
+                budget = match budget.checked_sub(bytes) {
+                    Some(rest) => rest,
+                    None => spool_budget(fs2::available_space(&path)?, floor, bytes)?,
+                };
             }
             hash.update(&c);
             writer.write_all(&c).await?;
@@ -1382,6 +1406,18 @@ mod tests {
             .insert("new_folder_name".to_owned(), vec!["数".to_owned()]);
         assert!(check_target(&mut b).is_err());
     }
+    #[test]
+    fn spool_guard_bounds_writes_and_rechecks_free_space() {
+        let floor = 1 << 30;
+        assert_eq!(
+            spool_budget(floor, floor, 1).unwrap_err().status.as_u16(),
+            507
+        );
+        assert!(spool_budget(0, floor, 1).is_err());
+        assert_eq!(spool_budget(floor + 3, floor, 3).ok(), Some(0));
+        assert_eq!(spool_budget(u64::MAX, floor, 4).ok(), Some((2 << 20) - 4));
+    }
+
     #[test]
     fn path_and_manifest() {
         assert_eq!(quoted("中😁\""), r#""\u4e2d\ud83d\ude01\"""#);

@@ -1,0 +1,116 @@
+import hashlib
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from deploy.single import adopt as a
+
+
+def catalog():
+    entries = [
+        "EXTENSION - zhparser ", "COMMENT - EXTENSION zhparser ",
+        "TEXT SEARCH CONFIGURATION public chinese_zh site",
+        "EXTENSION - zhparser_backup ", "COMMENT - EXTENSION zhparser_backup ",
+        "TEXT SEARCH CONFIGURATION other chinese_zh site", "EXTENSION - pg_trgm ",
+    ]
+    for table in sorted(a.BUSINESS):
+        entries += [f"TABLE public {table} site", f"TABLE DATA public {table} site"]
+    return ("; header\n" + "\n".join(f"{i}; 0 1 {line}" for i, line in enumerate(entries, 1))).encode()
+
+
+class CatalogTests(unittest.TestCase):
+    def test_skip_only_exact_legacy_search_objects(self):
+        ids = a._catalog(catalog()).splitlines()
+        self.assertEqual(ids, [f"{i};" for i in range(4, 16)])
+
+    def test_unknown_or_incomplete_database_fails_closed(self):
+        for blob in (b"", b"invalid", catalog().replace(b"TABLE DATA public user_user ", b"OTHER ")):
+            with self.assertRaises(ValueError):
+                a._catalog(blob)
+
+
+@unittest.skipUnless(os.name == "posix", "Linux permissions")
+class AdoptionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.data = root / "data"
+        self.data.mkdir()
+        self.src = root / "source"
+        self.src.mkdir(mode=0o700)
+        for sub in (*a.backup.LOCAL, "resources/目录"):
+            (self.src / sub).mkdir()
+        (self.src / "resources/目录/.hidden").write_text("before")
+        blob = b"PGDMP" + bytes(5000)
+        (self.src / "site.dump").write_bytes(blob)
+        self.dump = hashlib.sha256(blob).hexdigest()
+
+    def test_trusted_hash_mode_and_closed_file_set(self):
+        with self.assertRaises(ValueError):
+            a.manifest(self.src, "a" * 64)
+        digest = a.manifest(self.src, self.dump)
+        self.assertEqual(a.verify(self.src, digest)["mode"], "local")
+        with self.assertRaises(ValueError):
+            a.manifest(self.src, self.dump)
+        with self.assertRaises(ValueError):
+            a.verify(self.src, digest, mode="r2")
+        with self.assertRaises(ValueError):
+            a.verify(self.src, "a" * 64)
+        (self.src / "resources/目录/.hidden").write_text("after")
+        with self.assertRaises(ValueError):
+            a.verify(self.src, digest)
+
+    def test_archive_type_extra_files_and_symlinks_rejected(self):
+        extra = self.src / "secret.env"
+        extra.write_text("no")
+        with self.assertRaises(ValueError):
+            a.manifest(self.src, self.dump)
+        extra.unlink()
+        link = self.src / "media/x"
+        link.symlink_to(self.src / "site.dump")
+        with self.assertRaises(ValueError):
+            a.manifest(self.src, self.dump)
+        link.unlink()
+        (self.src / "site.dump").write_bytes(b"SQL")
+        with self.assertRaises(ValueError):
+            a.manifest(self.src, hashlib.sha256(b"SQL").hexdigest())
+
+    def test_tampering_precedes_any_database_command(self):
+        sha = a.manifest(self.src, self.dump)
+        (self.src / "site.dump").write_bytes(b"PGDMP" + bytes(5001))
+        with patch.object(a.pg, "docker") as docker, self.assertRaises(ValueError):
+            a.restore("db", self.data, self.src, sha, mode="local", run_app=Mock())
+        docker.assert_not_called()
+        self.assertFalse(any(self.data.iterdir()))
+
+    def _simulate(self, run, digests):
+        sha = a.manifest(self.src, self.dump)
+        with patch.object(a.backup, "empty_database", return_value=("test", "test")), \
+             patch.object(a, "_import"), patch.object(a, "_projection"), \
+             patch.object(a, "_digest", side_effect=digests), patch.object(a.pg, "sql"):
+            a.restore("db", self.data, self.src, sha, mode="local", run_app=run,
+                      uid=os.getuid(), gid=os.getgid())
+
+    def test_reject_empty_schema_or_modified_original_column(self):
+        run = Mock(return_value=b"[ ] 001 initialize database\n")
+        with self.assertRaisesRegex(ValueError, "Unsupported migration plan"):
+            self._simulate(run, [b"a"])
+        run.assert_called_once_with(["migrate", "--plan"], None)
+
+    def test_modified_original_column_blocks_storage_and_activation(self):
+        run = Mock(return_value=b"[ ] 001 adopt business tables\n")
+        with self.assertRaisesRegex(ValueError, "Original data"):
+            self._simulate(run, [b"a", b"b"])
+        self.assertFalse(any(c.args[0][0] in {"storage", "init", "serve"} for c in run.call_args_list))
+
+    def test_migration_without_seeding_and_explicit_storage_verification(self):
+        run = Mock(return_value=b"[ ] 001 adopt business tables\n")
+        self._simulate(run, [b"a", b"a"])
+        args = [c.args[0] for c in run.call_args_list]
+        self.assertEqual(args, [["migrate", "--plan"], ["migrate"], ["migrate", "--check"],
+                                ["reindex"], ["storage", "prepare", "--manifest-stdin", "--verify-staging"],
+                                ["check"]])
+        self.assertEqual((self.data / "resources/目录/.hidden").read_text(), "before")

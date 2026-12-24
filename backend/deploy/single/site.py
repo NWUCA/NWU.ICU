@@ -13,7 +13,10 @@ import sys
 import tempfile
 import urllib.request
 
-import backup
+if __package__:
+    from . import backup
+else:
+    import backup
 
 HERE = Path(__file__).resolve().parent
 SHA = re.compile("[0-9a-f]{40}")
@@ -80,7 +83,7 @@ def prepare(args, private):
     check(SHA.fullmatch(rev) and rev == args.commit, "checkout revision mismatch")
     check(not command(*git, "status", "--porcelain", "--untracked-files=no"),
           "dirty release checkout")
-    check(args.env.is_file() and not args.env.stat().st_mode & 0o077, "site env must be private")
+    check(args.env.is_file() and not args.env.is_symlink() and not args.env.stat().st_mode & 0o077, "site env must be private")
     check(b"CHANGE_ME" not in args.env.read_bytes(), "replace template placeholders")
     app = pinned_image(args.image, rev)
     pg = pinned_image(args.postgres)
@@ -115,6 +118,7 @@ def prepare(args, private):
 class Site:
     def __init__(self, args, revision):
         check(SHA.fullmatch(revision), "expected full commit SHA")
+        self.lab = args.lab
         self.rev = revision
         self.root = args.root
         self.release = args.root / "releases" / revision
@@ -154,7 +158,7 @@ class Site:
             port, = service["ports"]
             check(port["host_ip"] == "127.0.0.1", "non-loopback port")
         self.port = int(web["ports"][0]["published"])
-        cfg = web["environment"]
+        self.cfg = cfg = web["environment"]
         self.host = cfg["SITE_HOST"]
         check(re.fullmatch(r"[a-zA-Z0-9.-]+", self.host)
               and cfg["FRONTEND_URL"].rstrip("/") == "https://" + self.host
@@ -164,16 +168,35 @@ class Site:
         self.mode = cfg["FILE_STORAGE_MODE"]
         check(self.mode in ("local", "r2", "mirror"), "invalid FILE_STORAGE_MODE")
         self.apps = ["web"]
+        self.node_port = int(node["ports"][0]["published"])
+        if self.mode != "local":
+            check(all(cfg.get(k) for k in ("R2_ACCOUNT_ID", "R2_BUCKET", "R2_ACCESS_KEY_ID",
+                  "R2_SECRET_ACCESS_KEY", "R2_UPLOAD_BUCKET"))
+                  and bool(cfg.get("R2_UPLOAD_ACCESS_KEY_ID")) == bool(cfg.get("R2_UPLOAD_SECRET_ACCESS_KEY"))
+                  and cfg["R2_UPLOAD_BUCKET"] != cfg["R2_BUCKET"],
+                  "configure separate resource and private staging buckets")
         if self.mode == "r2" and cfg.get("DOWNLOAD_HK_HOST"):
-            check(len(cfg.get("DOWNLOAD_HK_TOKEN", "")) >= 32, "invalid download node token")
+            token = cfg.get("DOWNLOAD_HK_TOKEN", "")
+            check(re.fullmatch("[a-z0-9.-]+", cfg["DOWNLOAD_HK_HOST"])
+                  and self.host != cfg["DOWNLOAD_HK_HOST"] and self.port != self.node_port
+                  and len(token) >= 32 and token not in (cfg.get("DOWNLOAD_US_TOKEN"), cfg.get("DOWNLOAD_ORIGIN_TOKEN")),
+                  "invalid download node domain, port or token")
             self.apps.append("node")
         self.db = None
 
     def dc(self, *argv, stdin=None):
         return command(*self.cmd, *argv, cwd=self.backend, env=self.vars, input=stdin)
 
-    def run(self, args, stdin=None):
-        return self.dc("run", "--rm", "--no-deps", "-T", "web", "/nwuicu", *args, stdin=stdin)
+    def run(self, args, stdin=None, *, mode=None):
+        override = ["-e", f"FILE_STORAGE_MODE={mode}"] if mode else []
+        return self.dc("run", "--rm", "--no-deps", "-T", *override, "web", "/nwuicu", *args, stdin=stdin)
+
+    def saved_config(self, env):
+        # Resolve quoting and defaults using the same Compose interpreter.
+        cmd = [str(env) if v == str(self.env) else v for v in self.cmd]
+        values = dict(self.vars, SINGLE_ENV=str(env), ENV_FILE=str(env))
+        cfg = json.loads(command(*cmd, "config", "--format", "json", cwd=self.backend, env=values))
+        return cfg["services"]["web"]["environment"]
 
     def container(self, service):
         cid = self.dc("ps", "--all", "-q", service).decode().strip()
@@ -205,6 +228,7 @@ class Site:
                   for m in db["Mounts"]), "unexpected PostgreSQL volume")
         network = db["NetworkSettings"]["Networks"][self.project + "_app-network"]
         self.vars["SINGLE_PROXY"] = network["Gateway"]
+        self.cfg["DOWNLOAD_TRUSTED_PROXIES"] = network["Gateway"]
         self.db = db["Id"]
         for name in MOUNTS:
             path = self.data / name
@@ -212,17 +236,26 @@ class Site:
                   f"missing or mismatched bind directory {path}")
 
     def healthy(self):
+        upstream = f"127.0.0.1:{self.port}"
         for service in self.apps:
             obj = self.container(service)
             check(obj["Image"] == self.meta["image_id"] and obj["State"]["Running"]
                   and obj["State"]["Health"]["Status"] == "healthy", f"{service} image/health mismatch")
+            actual = dict(v.split("=", 1) for v in obj["Config"]["Env"] if "=" in v)
+            intended = self.spec[service]["environment"]
+            check(all(actual.get(k) == value for k, value in intended.items() if value is not None),
+                  f"{service} configuration drift")
             if service == "web":
+                if self.lab:
+                    # Internal Docker bridges do not publish ports on every Engine.
+                    address = obj["NetworkSettings"]["Networks"][self.project + "_app-network"]["IPAddress"]
+                    upstream = f"{address}:8000"
                 mounts = {v["Destination"]: v["Source"] for v in obj["Mounts"]}
                 check(all(mounts.get(dst) == str(self.data / src) for src, dst in MOUNTS.items()),
                       "unexpected web mount")
         client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         for url in ("/api/user/csrf/", "/api/site-config/"):
-            req = urllib.request.Request(f"http://127.0.0.1:{self.port}{url}",
+            req = urllib.request.Request(f"http://{upstream}{url}",
                                          headers={"Host": self.host, "X-Forwarded-Proto": "https"})
             with client.open(req, timeout=6) as response:
                 check(response.status == 200 and response.geturl() == req.full_url, "local route failed")
@@ -238,6 +271,7 @@ class Site:
     def start(self):
         self.dc("up", "--no-build", "--no-deps", "-d", "--wait", "--wait-timeout", "100", *self.apps)
         self.healthy()
+
 
 def current(root):
     link = root / "current"
@@ -255,33 +289,152 @@ def switch(site):
     link.replace(site.root / "current")
 
 
-def freeze(site):
+def consistent(old, new, keys):
+    for key in keys:
+        check(old.get(key, "") == new.get(key, ""), f"separate migration required for {key}")
+
+
+IDENTITY = ("SITE_HOST", "SECRET_KEY", "THROTTLE_BROWSER_COOKIE_NAME", "WEBAUTHN_RP_ID")
+BUCKETS = ("R2_ACCOUNT_ID", "R2_BUCKET", "R2_UPLOAD_BUCKET")
+
+
+def compatible(active, target, promote):
+    check(active.db == target.db, "unexpected database")
+    consistent(active.cfg, target.cfg, IDENTITY)
+    check(active.port == target.port, "upstream port change requires Caddy maintenance")
+    if promote:
+        check(active.mode == "local" and target.mode == "r2",
+              "promotion requires local source and R2 target")
+        return
+    check(active.mode == target.mode and active.apps == target.apps,
+          "storage or service change requires separate migration")
+    if active.mode != "local":
+        consistent(active.cfg, target.cfg, BUCKETS)
+    if "node" in active.apps:
+        check(active.node_port == target.node_port, "node port change requires Caddy maintenance")
+        consistent(active.cfg, target.cfg, ("DOWNLOAD_HK_HOST",))
+
+
+def freeze(site, target=None):
     gate = site.root / "maintenance"
     with gate.open("x") as file:
-        file.write(site.rev + "\n")
+        json.dump({"current": site.rev if target is not site else None,
+                   "candidate": target.rev if target else None}, file)
         os.fchmod(file.fileno(), 0o644)
+        file.flush()
         os.fsync(file.fileno())
     return gate
 
 
-def initialize(site, point):
-    if point:
-        saved = backup.verify(point)
+def promote_storage(site):
+    # Only with all writers stopped and a verified local source. Never approve
+    # unexpected removals automatically. The last operation changes authority.
+    check(site.mode == "r2", "promotion requires FILE_STORAGE_MODE=r2")
+    baseline = site.run(["storage", "scan"], mode="local")
+    check(baseline.strip(), "empty source inventory")
+    site.run(["storage", "sync", "--frozen"], mode="mirror")
+    site.run(["storage", "promote", "--frozen", "--baseline", "-"], baseline, mode="mirror")
+    site.run(["index"])
+
+
+def activate(site):
+    site.run(["check"])
+    if site.mode != "local":
+        site.run(["storage", "verify", "--verify-staging"])
+    try:
+        site.start()
+        switch(site)
+    except BaseException:
+        # A partially healthy release must not keep running its scheduler.
+        site.dc("stop", *site.apps)
+        raise
+
+
+def initialize(site, args):
+    if args.action == "restore":
+        saved = backup.verify(args.point)
         check((saved["commit"], saved["mode"]) == (site.rev, site.mode),
               "restore original revision and storage mode before upgrading")
-        source = json.loads((point / "config/release.json").read_text())
+        source = json.loads((args.point / "config/release.json").read_text())
         for key in ("image_id", "postgres_id", "frontend"):
             check(source[key] == site.meta[key], "restore artifacts differ from snapshot")
+        consistent(site.saved_config(args.point / "config/site.env"), site.cfg, IDENTITY)
+    elif args.action == "adopt":
+        if __package__:
+            from . import adopt
+        else:
+            import adopt
+        adopt.verify(args.source, args.manifest_sha256, mode=site.mode)
     else:
-        check(site.mode == "local", "initialize local first, then configure mirror and R2 authority")
+        check((site.mode, args.promote) in (("local", False), ("r2", True)),
+              "install requires local or an explicit --promote to R2")
     site.connect(fresh=True)
-    if point:
-        backup.restore(site.db, site.data, point, run_app=site.run)
+    if args.action == "restore":
+        backup.restore(site.db, site.data, args.point, run_app=site.run)
+    elif args.action == "adopt":
+        adopt.restore(site.db, site.data, args.source, args.manifest_sha256, mode=site.mode, run_app=site.run)
     else:
-        site.run(["init"])
-    site.run(["check"])
-    site.start()
-    switch(site)
+        site.run(["init"], mode="local")
+        if args.promote:
+            promote_storage(site)
+    # Nothing can start before the import and verification have completed.
+    gate = freeze(site, site)
+    activate(site)
+    gate.unlink()
+
+
+def resume(args, rev, gate):
+    candidate = args.commit or rev
+    if gate.exists():
+        record = json.loads(gate.read_text())
+        check(candidate and candidate in (record["current"], record["candidate"]),
+              "resume must select the recorded active or candidate commit")
+        check(rev in (record["current"], record["candidate"]), "unexpected current link")
+    else:
+        check(candidate and candidate == rev, "no pending release")
+    site = Site(args, candidate)
+    site.connect()
+    if gate.exists():
+        # Includes an optional node from an interrupted promotion.
+        site.dc("stop", "node", "web")
+    activate(site)
+    gate.unlink(missing_ok=True)
+    print("ready", site.rev)
+
+
+def change(active, target, args, points):
+    gate = freeze(active, target)
+    active.stop()
+    try:
+        point = backup.snapshot(active.db, active.data, active.env, active.release, points,
+                                mode=active.mode, run_app=active.run)
+        print("snapshot", point, flush=True)
+    finally:
+        if target is None or sys.exc_info()[0] is not None:
+            active.start()
+            gate.unlink()
+    if target:
+        try:
+            if args.action == "promote":
+                promote_storage(target)
+            elif getattr(args, "migrate", False):
+                target.run(["migrate"])
+            activate(target)
+        except Exception:
+            if args.action != "promote" and not getattr(args, "migrate", False):
+                # No schema or storage transition. Keep all live writes.
+                activate(active)
+                gate.unlink()
+                print("previous release restored", active.rev, file=sys.stderr)
+            raise
+        gate.unlink()
+        print("ready", target.rev)
+    elif args.push:
+        snapshot = backup.push(point, full=args.full)
+        print("verified remote snapshot", snapshot)
+        if args.ephemeral:
+            check(point.parent == points and not point.is_symlink(), "unsafe temporary point")
+            shutil.rmtree(point)
 
 
 def operate(args):
@@ -296,25 +449,19 @@ def operate(args):
         if args.action == "prepare":
             return prepare(args, private)
         rev = current(root)
-        if args.action in ("install", "restore"):
+        gate = root / "maintenance"
+        if args.action == "resume":
+            return resume(args, rev, gate)
+        check(not gate.exists(), "maintenance active, inspect the previous operation before resume")
+        if args.action in ("install", "restore", "adopt"):
             check(not rev, "refusing to replace a running site")
             new = Site(args, args.commit)
-            initialize(new, getattr(args, "point", None))
+            initialize(new, args)
             print("ready", new.rev)
             return
         check(rev, "no active release")
         active = Site(args, rev)
         active.connect()
-        gate = root / "maintenance"
-        if args.action == "resume":
-            # After a host reboot or an interrupted switch, only run the known
-            # release against a schema and storage authority it understands.
-            active.run(["check"])
-            active.start()
-            gate.unlink(missing_ok=True)
-            print("ready", active.rev)
-            return
-        check(not gate.exists(), "maintenance active, inspect the previous operation before resume")
         active.healthy()
         if args.action == "status":
             print("healthy", active.project, active.rev, ",".join(active.apps), active.mode)
@@ -325,56 +472,22 @@ def operate(args):
             check(args.argv[0] in {"check", "queue-probe", "storage", "check-resource-access",
                                    "index", "reindex", "passkey", "create-admin", "recalculate",
                                    "crawl-course-list", "update-semester"}, "unsupported command")
-            check(args.argv[0] != "storage" or args.argv[1:2] in (["verify"], ["usage"], ["status"]),
+            check(args.argv[0] != "storage" or args.argv[1:2] in (["verify"], ["usage"]),
                   "offline storage changes require a separate maintenance window")
             print(active.dc("exec", "-T", "web", "/nwuicu", *args.argv).decode().strip())
             return
 
         points = directory(args.points or private / "points", True)
         target = None
-        if args.action in ("upgrade", "rollback"):
+        if args.action in ("upgrade", "rollback", "promote"):
             check(args.commit != rev, "already running this revision")
             target = Site(args, args.commit)
             target.connect()
-            check(active.db == target.db and active.mode == target.mode,
-                  "database or storage change requires separate migration")
+            compatible(active, target, args.action == "promote")
             target.run(["migrate", "--plan"])
-            if not args.migrate:
-                target.run(["check"])
-        gate = freeze(active)
-        active.stop()
-        try:
-            point = backup.snapshot(active.db, active.data, active.env, active.release, points,
-                                    mode=active.mode, run_app=active.run)
-            print("snapshot", point, flush=True)
-        finally:
-            if target is None or sys.exc_info()[0] is not None:
-                active.start()
-                gate.unlink()
-        if target:
-            try:
-                if args.migrate:
-                    target.run(["migrate"])
-                target.run(["check"])
-                target.start()
-                switch(target)
-            except Exception:
-                # Never reverse DDL or restore a stale dump over live data.
-                if not args.migrate:
-                    target.dc("stop", *target.apps)
-                    active.run(["check"])
-                    active.start()
-                    gate.unlink()
-                    print("previous release restored", active.rev, file=sys.stderr)
-                raise
-            gate.unlink()
-            print("ready", target.rev)
-        elif args.push:
-            snapshot = backup.push(point, full=args.full)
-            print("verified remote snapshot", snapshot)
-            if args.ephemeral:
-                check(point.parent == points and not point.is_symlink(), "unsafe temporary point")
-                shutil.rmtree(point)
+            if not getattr(args, "migrate", False):
+                target.run(["check"], mode=active.mode)
+        change(active, target, args, points)
 
 
 def main():
@@ -391,16 +504,21 @@ def main():
     source = prep.add_mutually_exclusive_group(required=True)
     source.add_argument("--gateway")
     source.add_argument("--dist", type=Path)
-    for name in ("install", "upgrade", "rollback", "restore"):
+    for name in ("install", "upgrade", "rollback", "restore", "adopt", "promote"):
         sub = cmds.add_parser(name)
         sub.add_argument("commit")
+        if name == "install":
+            sub.add_argument("--promote", action="store_true")
+        if name == "adopt":
+            sub.add_argument("source", type=Path)
+            sub.add_argument("manifest_sha256")
         if name == "restore":
             sub.add_argument("point", type=Path)
         if name == "upgrade":
             sub.add_argument("--migrate", action="store_true")
     cmds.add_parser("run").add_argument("argv", nargs=argparse.REMAINDER)
     cmds.add_parser("status")
-    cmds.add_parser("resume")
+    cmds.add_parser("resume").add_argument("--commit")
     snap = cmds.add_parser("backup")
     snap.add_argument("--push", action="store_true")
     snap.add_argument("--full", action="store_true")
@@ -408,8 +526,6 @@ def main():
     args = parser.parse_args()
     if args.action == "backup" and (args.full or args.ephemeral) and not args.push:
         parser.error("--full and --ephemeral require --push")
-    if args.action == "rollback":
-        args.migrate = False
     os.umask(0o077)
     operate(args)
 

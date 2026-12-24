@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up the NWU.ICU single-host site every six hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

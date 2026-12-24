@@ -54,12 +54,12 @@ pub(super) async fn private_staging(
             if restore {
                 // Never replace a different or damaged live object. The final
                 // storage prepare --verify-staging also reads back every PUT.
-                let mut source = tokio::fs::File::open(&path).await?;
+                let meta = path.symlink_metadata()?;
                 ensure!(
-                    path.symlink_metadata()?.is_file()
-                        && source.metadata().await?.len() == row.size as u64,
+                    meta.is_file() && meta.len() == row.size as u64,
                     "wrong staging file size or type"
                 );
+                let mut source = tokio::fs::File::open(&path).await?;
                 let mut hash = Sha256::new();
                 let mut buf = vec![0; 128 << 10];
                 loop {

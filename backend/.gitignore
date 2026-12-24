@@ -54,6 +54,7 @@ docker-compose.server.yml
 !README.md
 !deploy/
 !deploy/*.md
+!deploy/single/*.md
 *.local.md
 /deployment-records/
 /server-backups/
