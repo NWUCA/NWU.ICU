@@ -104,13 +104,21 @@ class AdoptionTests(unittest.TestCase):
         run = Mock(return_value=b"[ ] 001 adopt business tables\n")
         with self.assertRaisesRegex(ValueError, "Original data"):
             self._simulate(run, [b"a", b"b"])
-        self.assertFalse(any(c.args[0][0] in {"storage", "init", "serve"} for c in run.call_args_list))
+        self.assertFalse(any(c.args[0][0] in {"recount-reviews", "storage", "init", "serve"} for c in run.call_args_list))
+
+    def test_missing_count_receipt_blocks_storage_and_activation(self):
+        run = Mock(side_effect=[b"[ ] 001 adopt business tables", b"", b"", b"", b""])
+        with self.assertRaisesRegex(ValueError, "review count receipt"):
+            self._simulate(run, [b"a", b"a"])
+        run.assert_called_with(["recount-reviews"], None)
 
     def test_migration_without_seeding_and_explicit_storage_verification(self):
-        run = Mock(return_value=b"[ ] 001 adopt business tables\n")
+        run = Mock(side_effect=[b"[ ] 001 adopt business tables", b"", b"", b"",
+                                b"course_review_counts_updated=4\n", b"", b""])
         self._simulate(run, [b"a", b"a"])
         args = [c.args[0] for c in run.call_args_list]
         self.assertEqual(args, [["migrate", "--plan"], ["migrate"], ["migrate", "--check"],
-                                ["reindex"], ["storage", "prepare", "--manifest-stdin", "--verify-staging"],
+                                ["reindex"], ["recount-reviews"],
+                                ["storage", "prepare", "--manifest-stdin", "--verify-staging"],
                                 ["check"]])
         self.assertEqual((self.data / "resources/目录/.hidden").read_text(), "before")

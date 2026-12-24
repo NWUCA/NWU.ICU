@@ -489,7 +489,7 @@ def operate(args):
         if args.action == "run":
             check(args.argv, "expected Rust management command")
             check(args.argv[0] in {"check", "queue-probe", "storage", "check-resource-access",
-                                   "index", "reindex", "passkey", "create-admin", "recalculate",
+                                   "index", "reindex", "passkey", "create-admin", "recalculate", "recount-reviews",
                                    "crawl-course-list", "update-semester"}, "unsupported command")
             check(args.argv[0] != "storage" or args.argv[1:2] in (["verify"], ["usage"]),
                   "offline storage changes require a separate maintenance window")

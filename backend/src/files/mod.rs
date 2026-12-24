@@ -274,9 +274,14 @@ impl Rules {
         } else {
             Access::Login
         };
+        Ok(Self::from_rows(level, rows))
+    }
+    fn from_rows(level: Access, rows: Vec<(String, String)>) -> Self {
         let mut permissions = HashMap::new();
         for (p, m) in rows {
-            let (path, mode) = match (check_path(&p, false).is_ok(), m.as_str()) {
+            // Legacy ACLs may name a README.md directory. Public file access
+            // still rejects that component independently of these rules.
+            let (path, mode) = match (check_path(&p, true).is_ok(), m.as_str()) {
                 (true, "admin") => (fold(&p), Access::Admin),
                 (true, "login") => (fold(&p), Access::Login),
                 _ => ("/".to_owned(), Access::Admin),
@@ -284,7 +289,7 @@ impl Rules {
             let slot = permissions.entry(path).or_insert(Access::Public);
             *slot = (*slot).max(mode);
         }
-        Ok(Self { level, permissions })
+        Self { level, permissions }
     }
     fn mode(&self, p: &str) -> Access {
         if self.permissions.is_empty() {
@@ -322,6 +327,22 @@ pub async fn check_access(app: &App, a: &Actor, path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_readme_acl_is_scoped_and_invalid_rules_fail_closed() {
+        let acl = |path: &str, mode: &str| {
+            Rules::from_rows(Access::Public, vec![(path.into(), mode.into())])
+        };
+        let rules = acl("/旧课/README.md", "login");
+        assert!(rules.require("/旧课/公开.pdf").is_ok());
+        assert!(rules.mode("/旧课/readme.md/子目录") == Access::Login);
+        for (path, mode) in [
+            ("/.hidden/README.md", "login"),
+            ("/README.md/../其他", "admin"),
+            ("/README.md", "unknown"),
+        ] {
+            assert!(acl(path, mode).mode("/") == Access::Admin);
+        }
+    }
     #[test]
     fn logical_paths_and_inherited_permissions() {
         for p in [

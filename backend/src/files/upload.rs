@@ -97,19 +97,62 @@ async fn used_bytes(c: &mut PgConnection, user: i32) -> Result<i64> {
     Ok(sqlx::query_scalar("SELECT (coalesce((SELECT sum(file_size) FROM common_uploadedfile WHERE created_by_id=$1),0)
       +coalesce((SELECT sum(total_size) FROM common_resourceuploadrequest WHERE uploaded_by_id=$1 AND files_deleted_at IS NULL AND status<>'approved'),0))::bigint").bind(user).fetch_one(c).await?)
 }
-pub async fn check_quota(c: &mut PgConnection, user: i32, delta: i64) -> Result<()> {
-    if user > 0
-        && delta > 0
-        && used_bytes(c, user).await? + delta > number("USER_UPLOAD_QUOTA_BYTES", 1 << 30)
-    {
-        return Err(ApiError::new(
+pub(super) struct QuotaExceeded {
+    user: i32,
+    used: i64,
+    delta: i64,
+    limit: i64,
+}
+impl QuotaExceeded {
+    fn notice(&self, endpoint: &'static str) -> String {
+        let Self {
+            user,
+            used,
+            delta,
+            limit,
+        } = self;
+        format!(
+            "用户 ID {user} 触发上传额度限制\n入口 {endpoint}\n已用 {used} 字节，尝试新增 {delta} 字节，额度 {limit} 字节"
+        )
+    }
+    // Only report a final rejection, after releasing the quota connection:
+    // notify uses the same pool to persist an operator outbox entry.
+    pub(super) async fn reject(self, app: &App, endpoint: &'static str) -> ApiError {
+        tracing::warn!(
+            user_id = self.user,
+            endpoint,
+            used = self.used,
+            attempted = self.delta,
+            limit = self.limit,
+            "upload_quota_exceeded"
+        );
+        crate::notify(app, "upload_quota_exceeded", &self.notice(endpoint)).await;
+        ApiError::new(
             413,
             "quota",
             "upload_quota_exceeded",
             "上传内容将超过个人上传额度",
-        ));
+        )
     }
-    Ok(())
+}
+pub(super) async fn quota_exceeded(
+    c: &mut PgConnection,
+    user: i32,
+    delta: i64,
+) -> Result<Option<QuotaExceeded>> {
+    if user <= 0 || delta <= 0 {
+        return Ok(None);
+    }
+    let used = used_bytes(c, user).await?;
+    let limit = number("USER_UPLOAD_QUOTA_BYTES", 1 << 30);
+    Ok(
+        (delta > limit.saturating_sub(used)).then_some(QuotaExceeded {
+            user,
+            used,
+            delta,
+            limit,
+        }),
+    )
 }
 pub async fn config(State(app): State<App>, Extension(a): Extension<Actor>) -> Result {
     let anon = a.user == 0;
@@ -946,6 +989,11 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
     }
     // Reject stale or unauthorized edits and over-quota submissions before
     // spending a PUT. The transaction repeats these checks after owner lock.
+    let endpoint = if editing.is_some() {
+        "PUT /api/upload/request/{id}/"
+    } else {
+        "POST /api/upload/request/"
+    };
     if let Some(user) = owner {
         let mut c = app.db.acquire().await?;
         let mut delta = b.total;
@@ -955,7 +1003,7 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
             delta += change;
             validate(&rules, &black, &target, &all)?;
         }
-        if let Err(error) = check_quota(&mut c, user, delta).await {
+        if let Some(excess) = quota_exceeded(&mut c, user, delta).await? {
             // The first submission may have committed after our optimistic
             // lookup and consumed exactly the last bytes of the quota.
             if !hash.is_empty()
@@ -967,7 +1015,8 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
                 drop(c);
                 return one(app, Some(a), id).await;
             }
-            return Err(error);
+            drop(c);
+            return Err(excess.reject(app, endpoint).await);
         }
     }
     let result = async {
@@ -997,7 +1046,10 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
             delta += change;
             validate(&rules, &black, &target, &paths)?;
         }
-        check_quota(&mut tx, a.user, delta).await?;
+        if let Some(excess) = quota_exceeded(&mut tx, a.user, delta).await? {
+            tx.rollback().await?;
+            return Err(excess.reject(app, endpoint).await);
+        }
         let id = if let Some(id) = editing {
             sqlx::query("UPDATE common_resourceuploadrequest SET target_path=$2,creates_new_folder=$3,total_size=$4,status='pending',reviewed_at=NULL,reviewed_by_id=NULL,rejection_reason='',publish_error='',revision=revision+1,updated_at=now() WHERE id=$1")
                 .bind(id).bind(&target).bind(new).bind(b.total).execute(&mut *tx).await?;
@@ -1304,6 +1356,19 @@ pub async fn erase(app: &App, c: &mut PgConnection, key: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quota_notice_contains_only_account_id_route_and_byte_counts() {
+        let excess = QuotaExceeded {
+            user: 42,
+            used: 90,
+            delta: 11,
+            limit: 100,
+        };
+        assert_eq!(
+            excess.notice("PUT /api/upload/request/{id}/"),
+            "用户 ID 42 触发上传额度限制\n入口 PUT /api/upload/request/{id}/\n已用 90 字节，尝试新增 11 字节，额度 100 字节"
+        );
+    }
     #[tokio::test]
     async fn failed_member_staging_reclaims_only_unreferenced_objects() -> anyhow::Result<()> {
         if std::env::var_os("NWU_INTEGRATION").is_none() {

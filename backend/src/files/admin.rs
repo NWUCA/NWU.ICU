@@ -95,7 +95,7 @@ pub async fn access(
 ) -> Result {
     auth::require_admin(&app, &a, MANAGE).await?;
     let p = param(&q, "path", "/");
-    check_path(p, false)?;
+    check_path(p, true)?;
     if !stat(&app.db, p).await?.dir {
         return Err(missing());
     }
@@ -116,7 +116,7 @@ pub async fn access_change(
 ) -> Result {
     auth::require_admin(&app, &a, MANAGE).await?;
     let p = text(&data["path"]);
-    check_path(p, false)?;
+    check_path(p, true)?;
     if p.chars().count() > 2048 || !stat(&app.db, p).await?.dir {
         return Err(invalid("path"));
     }

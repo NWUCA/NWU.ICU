@@ -1,14 +1,18 @@
 //! Read-only dictionary. All offsets are into embedded, validated build inputs.
 const SINGLE: &[u8] = include_bytes!("readings/single.bin");
 const TREE: &[u8] = include_bytes!("readings/tree.bin");
+const SYLLABLES: &[u8] = include_bytes!("readings/syllables.bin");
 const FOLD: &[u8] = include_bytes!("readings/fold.bin");
 const POOL: &[u8] = include_bytes!("readings/pool.bin");
 
+fn short(bytes: &[u8], pos: usize) -> usize {
+    usize::from(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]))
+}
 fn word(bytes: &[u8], pos: usize) -> usize {
     u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize
 }
 fn reading(off: usize) -> &'static str {
-    let len = usize::from(u16::from_le_bytes([POOL[off], POOL[off + 1]]));
+    let len = short(POOL, off);
     std::str::from_utf8(&POOL[off + 2..off + 2 + len]).unwrap_or_default()
 }
 fn lookup<const N: usize>(data: &[u8], c: char) -> Option<&[u8; N]> {
@@ -43,45 +47,13 @@ fn fold(text: &str) -> String {
     out
 }
 
-// Phrases are stored without syllable separators. Match the known syllables
-// from both ends. Treat unresolved adjacent ambiguous characters as one span.
-fn boundaries(mut chars: &[char], mut phrase: &str, mut off: usize, ends: &mut Vec<usize>) {
-    let base = ends.len();
-    ends.resize(base + chars.len(), off + phrase.len());
-    let mut dst = &mut ends[base..];
-    while chars.len() > 1 {
-        let last = chars.len() - 1;
-        let front = single(chars[0]);
-        let back = single(chars[last]);
-        if front > 1
-            && let Some(rest) = phrase.strip_prefix(reading(front))
-        {
-            off += phrase.len() - rest.len();
-            dst[0] = off;
-            dst = &mut dst[1..];
-            chars = &chars[1..];
-            phrase = rest;
-        } else if back > 1
-            && let Some(rest) = phrase.strip_suffix(reading(back))
-        {
-            dst[last] = off + phrase.len();
-            dst = &mut dst[..last];
-            chars = &chars[..last];
-            phrase = rest;
-        } else {
-            break;
-        }
-    }
-    dst.fill(off + phrase.len());
-}
-
 fn han(mut run: &[char], out: &mut String, mut ends: Option<&mut Vec<usize>>) {
     while !run.is_empty() {
         let mut node = &TREE[..16];
         let mut used = 0;
         for &c in run {
             let first = word(node, 4) * 16;
-            let len = word(node, 8) * 16;
+            let len = short(node, 8) * 16;
             let Some(child) = lookup::<16>(&TREE[first..first + len], c) else {
                 break;
             };
@@ -92,7 +64,14 @@ fn han(mut run: &[char], out: &mut String, mut ends: Option<&mut Vec<usize>>) {
         if offset != 0 {
             let phrase = reading(offset);
             if let Some(ends) = ends.as_deref_mut() {
-                boundaries(&run[..used], phrase, out.len(), ends)
+                // Use the phrase's own syllables even when adjacent characters
+                // both differ from their isolated readings (参差 = cen + ci).
+                let start = short(node, 10);
+                let mut end = out.len();
+                for &len in &SYLLABLES[start..start + used] {
+                    end += usize::from(len);
+                    ends.push(end);
+                }
             }
             out.push_str(phrase);
             run = &run[used..];
@@ -138,6 +117,53 @@ pub fn pinyin(text: &str) -> String {
     transliterate(text, None)
 }
 
+/// Non-ASCII characters in a mixed filename query are literal anchors.
+/// Read syllables from the full filename, so 重qing can match 重庆 even
+/// though the standalone reading of 重 would produce zhong.
+pub(crate) fn mixed_match(text: &str, query: &str) -> bool {
+    let Some(first) = query.find(|c: char| !c.is_ascii()) else {
+        return false;
+    };
+    let (prefix, rest) = query.split_at(first);
+    let Some(anchor) = rest.chars().next() else {
+        return false;
+    };
+    if !text.contains(anchor) {
+        return false;
+    }
+    let mut ends = Vec::new();
+    let py = transliterate(text, Some(&mut ends));
+    let chars: Vec<_> = text.chars().collect();
+    let start = |i: usize| if i == 0 { 0 } else { ends[i - 1] };
+    chars.iter().enumerate().any(|(mut i, &c)| {
+        if c != anchor || !py[..start(i)].ends_with(prefix) {
+            return false;
+        }
+        let mut q = rest;
+        while let Some(literal) = q.chars().next() {
+            if chars.get(i) != Some(&literal) {
+                return false;
+            }
+            q = &q[literal.len_utf8()..];
+            let offset = ends[i];
+            let len = q.find(|c: char| !c.is_ascii()).unwrap_or(q.len());
+            let (latin, remaining) = q.split_at(len);
+            if !py[offset..].starts_with(latin) {
+                return false;
+            }
+            if remaining.is_empty() {
+                return true;
+            }
+            let Ok(last) = ends.binary_search(&(offset + len)) else {
+                return false;
+            };
+            i = last + 1;
+            q = remaining;
+        }
+        true
+    })
+}
+
 // UI consumes Unicode scalar offsets, never UTF-8 byte positions.
 fn hits(s: &str, needle: &str, ends: &[usize], out: &mut Vec<(usize, usize)>) {
     if needle.is_empty() {
@@ -146,9 +172,7 @@ fn hits(s: &str, needle: &str, ends: &[usize], out: &mut Vec<(usize, usize)>) {
     for (start, part) in s.match_indices(needle) {
         let lo = ends.partition_point(|&e| e <= start);
         let hi = ends.partition_point(|&e| e < start + part.len());
-        if let Some(end) = ends.get(hi) {
-            out.push((lo, ends.partition_point(|e| e <= end)));
-        }
+        out.push((lo, hi + 1));
     }
 }
 pub fn highlight_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
@@ -216,12 +240,35 @@ mod tests {
         }
     }
     #[test]
+    fn phrase_syllable_boundaries() {
+        assert_eq!(pinyin("一了百了参差"), "yiliaobailiaocenci");
+        for (text, q, want) in [
+            ("一了百了", "bai", vec![(2, 3)]),
+            ("一了百了", "liao", vec![(1, 2), (3, 4)]),
+            ("参差", "cen", vec![(0, 1)]),
+            ("参差", "ci", vec![(1, 2)]),
+            ("📚参差不齐", "cibu", vec![(2, 4)]),
+            ("亲家", "qing", vec![(0, 1)]),
+        ] {
+            assert_eq!(highlight_ranges(text, q), want, "{text} / {q}")
+        }
+    }
+    #[test]
     fn dictionary_bounds() {
-        for record in TREE.chunks_exact(16) {
-            assert!((word(record, 4) + word(record, 8)) * 16 <= TREE.len());
+        let mut depths = vec![0; TREE.len() / 16];
+        for (index, record) in TREE.chunks_exact(16).enumerate() {
+            let first = word(record, 4);
+            let depth = depths[index];
+            depths[first..first + short(record, 8)].fill(depth + 1);
             let offset = word(record, 12);
             if offset > 0 {
-                assert!(!reading(offset).is_empty())
+                let start = short(record, 10);
+                let lengths = &SYLLABLES[start..start + depth];
+                assert!(!lengths.is_empty() && !lengths.contains(&0));
+                assert_eq!(
+                    lengths.iter().map(|&len| usize::from(len)).sum::<usize>(),
+                    reading(offset).len()
+                );
             }
         }
         for record in SINGLE

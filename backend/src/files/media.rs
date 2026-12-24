@@ -215,7 +215,10 @@ pub async fn upload(
     let mut tx = app.db.begin().await?;
     lock_file_lifecycle(&mut tx).await?;
     upload::lock_user(&mut tx, a.user).await?;
-    upload::check_quota(&mut tx, a.user, f.size.max(initial)).await?;
+    if let Some(excess) = upload::quota_exceeded(&mut tx, a.user, f.size.max(initial)).await? {
+        tx.rollback().await?;
+        return Err(excess.reject(&app, "POST /api/upload/").await);
+    }
     let candidates=sqlx::query_as::<_,(String,String)>("SELECT DISTINCT file,file_type FROM common_uploadedfile WHERE file_hash=$1 AND file_size=$2")
         .bind(&f.hash).bind(f.size as i32).fetch_all(&mut *tx).await?;
     let mut reuse = false;

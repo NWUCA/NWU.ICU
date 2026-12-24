@@ -31,6 +31,11 @@ fn natural(s: &str) -> String {
 fn spelling(s: &str) -> String {
     crate::community::pinyin(s).to_lowercase()
 }
+fn search_keys(name: &str) -> (String, String) {
+    let literal = fold(name);
+    let py = spelling(&literal);
+    (literal, py)
+}
 fn order(entries: &mut [Entry]) {
     entries.sort_by_cached_key(|e| {
         let n = name(&e.path);
@@ -142,10 +147,7 @@ pub async fn snapshot(app: &App, force: bool) -> Result<Arc<Index>> {
     let mut entries = store::all(&app.db).await?;
     let idx = store::blocking(move || {
         order(&mut entries);
-        let keys = entries
-            .iter()
-            .map(|e| (fold(name(&e.path)), spelling(name(&e.path))))
-            .collect();
+        let keys = entries.iter().map(|e| search_keys(name(&e.path))).collect();
         Ok(Arc::new(Index {
             entries,
             keys,
@@ -157,16 +159,24 @@ pub async fn snapshot(app: &App, force: bool) -> Result<Arc<Index>> {
     *cached = Some(idx.clone());
     Ok(idx)
 }
+fn filename_matches(name: &str, spelling: &str, q: &str) -> bool {
+    if name.contains(q) {
+        return true;
+    }
+    if q.is_ascii() {
+        return spelling.contains(q);
+    }
+    q.bytes().any(|b| b.is_ascii_alphabetic()) && crate::community::mixed_match(name, q)
+}
 fn matches<'i>(idx: &'i Index, rules: &Rules, keyword: &str, typ: &str) -> Vec<&'i Entry> {
     let q = fold(keyword);
-    let alt = spelling(keyword);
     idx.entries
         .iter()
         .zip(&idx.keys)
         .filter_map(|(e, (n, py))| {
             (e.path != "/"
                 && (typ == "all" || (typ == "directory") == e.dir)
-                && (n.contains(&q) || py.contains(&alt))
+                && filename_matches(n, py, &q)
                 && rules.level >= rules.mode(&e.path))
             .then_some(e)
         })
@@ -259,6 +269,26 @@ pub async fn results(app: &App, a: &Actor, q: &Params) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn literal_chinese_and_mixed_file_queries() {
+        let find = |name: &str, q: &str| {
+            let (literal, py) = search_keys(name);
+            filename_matches(&literal, &py, &fold(q))
+        };
+        assert!(find("Straße数学.pdf", "StraßeShuXue"));
+        assert!(find("Straße数学.pdf", "STRASSEshuxue"));
+        assert!(find("实验.pdf", "实验"));
+        assert!(!find("食盐.pdf", "实验"));
+        assert!(!find("机械原理", "计"));
+        assert!(find("高等数学.pdf", "ShuXue"));
+        assert!(find("高等数学.pdf", "数Xue"));
+        assert!(!find("输血.pdf", "数xue"));
+        assert!(find("重庆银行", "重qing银hang"));
+        assert!(find("重庆银行", "chong庆银行"));
+        assert!(find("音乐节", "yin乐"));
+        assert!(!find("银行", "yin行长"));
+        assert!(!find("音悦节", "yin乐"));
+    }
     #[test]
     fn pinyin_and_natural_order() {
         assert!(natural("a9") < natural("a10"));

@@ -120,8 +120,51 @@ async fn idempotent_submission_publication_and_management() -> anyhow::Result<()
     .fetch_one(&app.db)
     .await?;
     assert!(fingerprint.starts_with("v2:"));
-    call(&admin, req("abcdefgh")?, 201).await?;
+    // Exhaust the remaining quota using metadata only. Replays must still
+    // return the original submission before quota rejection or reporting.
+    let remaining = get(&admin, "/api/upload/config/").await?["quota"]["remaining"]
+        .as_i64()
+        .context("remaining quota")?;
+    let filler: i32 = sqlx::query_scalar(
+        "INSERT INTO common_resourceuploadrequest(uploaded_by_id,target_path,status,total_size,
+         created_at,updated_at,rejection_reason,publish_error,creates_new_folder,revision)
+         VALUES($1,'/quota','pending',$2,now(),now(),'','',false,1) RETURNING id",
+    )
+    .bind(a.user)
+    .bind(remaining)
+    .fetch_one(&app.db)
+    .await?;
+    let replay = call(&admin, req("abcdefgh")?, 201).await?;
+    assert_eq!(replay["upload_request"]["id"], upload["id"]);
     call(&admin, req("abcdefghx")?, 409).await?;
+    let edit = format!("/api/upload/request/{request_id}/");
+    let body = form(&folder, "new.pdf", Uuid::new_v4(), "x");
+    let revision = "--test-boundary\r\nContent-Disposition: form-data; name=\"expected_revision\"\r\n\r\n1\r\n";
+    for (uri, method, payload) in [
+        ("/api/upload/request/", Method::POST, body.clone()),
+        (&edit, Method::PUT, format!("{revision}{body}")),
+        (
+            "/api/upload/",
+            Method::POST,
+            body.replace("name=\"files\"", "name=\"file\""),
+        ),
+    ] {
+        let req = request(uri)
+            .method(method)
+            .header(
+                "content-type",
+                "multipart/form-data; boundary=test-boundary",
+            )
+            .body(Body::from(payload))?;
+        let res = admin.clone().oneshot(req).await?;
+        assert_eq!(res.status(), 413);
+        let data: Value = serde_json::from_slice(&to_bytes(res.into_body(), 4096).await?)?;
+        assert_eq!(data["errors"][0]["err_code"], "upload_quota_exceeded");
+    }
+    sqlx::query("DELETE FROM common_resourceuploadrequest WHERE id=$1")
+        .bind(filler)
+        .execute(&app.db)
+        .await?;
     let review = format!("/api/management/uploads/{}/", upload["id"]);
     get(
         &admin,
@@ -221,6 +264,22 @@ async fn idempotent_submission_publication_and_management() -> anyhow::Result<()
     let data = json!({"path":folder,"version":"","content":"<script>alert(1)</script>"});
     post(&admin, &readme, data.clone(), 200).await?;
     post(&admin, &readme, data, 409).await?;
+    let access = format!("{base}access/");
+    let legacy = join(&folder, "legacy/README.md");
+    std::fs::create_dir_all(storage_root().join(&legacy[1..]))?;
+    post(&admin, &access, json!({"path":legacy,"mode":"login"}), 200).await?;
+    let acl = get(&admin, &format!("{access}?path={}", encoded(&legacy))).await?;
+    assert_eq!(acl["effective"], "login");
+    get(
+        &guest,
+        &format!("/api/resources/browse/?path={}", encoded(&folder)),
+    )
+    .await?;
+    post(&admin, &access, json!({"path":legacy,"mode":"public"}), 200).await?;
+    let note = join(&folder, "readme.md");
+    post(&admin, &access, json!({"path":note,"mode":"login"}), 400).await?;
+    let download = format!("/api/resources/file/?path={}", encoded(&note));
+    call(&guest, request(&download).body(Body::empty())?, 404).await?;
     let seo = guest
         .clone()
         .oneshot(request(&disk_url(&folder)).body(Body::empty())?)
@@ -228,13 +287,7 @@ async fn idempotent_submission_publication_and_management() -> anyhow::Result<()
     assert_eq!(seo.status(), 200);
     let html = String::from_utf8(to_bytes(seo.into_body(), 1 << 20).await?.to_vec())?;
     assert!(html.contains("resource-bootstrap") && !html.contains("<script>alert(1)</script>"));
-    post(
-        &admin,
-        &format!("{base}access/"),
-        json!({"path":folder,"mode":"admin"}),
-        200,
-    )
-    .await?;
+    post(&admin, &access, json!({"path":folder,"mode":"admin"}), 200).await?;
     assert_eq!(
         guest
             .clone()

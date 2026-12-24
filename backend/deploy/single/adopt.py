@@ -156,6 +156,10 @@ def restore(db_container, data_root, source, manifest_sha256, *, mode, run_app, 
     run_app(["reindex"], None)
     pg.require(before == _digest(db_container, user, name, projection), "Original data or sequence mismatch")
     print("original columns and sequences matched", flush=True)
+    receipt = run_app(["recount-reviews"], None).strip()
+    pg.require(re.fullmatch(rb"course_review_counts_updated=[0-9]+", receipt),
+               "Missing or invalid review count receipt")
+    print(receipt.decode("ascii"), flush=True)
     pg.sql(db_container, user, "ANALYZE", name)
     if "pending" in files:
         backup._private(data, source, uid, gid, run_app, restore=True)

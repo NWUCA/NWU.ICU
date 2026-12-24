@@ -52,6 +52,31 @@ recalculated AS (
 )
 UPDATE course_assessment_course c SET average_rating=r.mean,normalized_rating=r.normalized
 FROM recalculated r WHERE c.id=r.id AND (c.average_rating,c.normalized_rating) IS DISTINCT FROM (r.mean,r.normalized)";
+// Legacy rows can retain a stale counter after a review is removed. Repair
+// just this derived field after verifying the original columns on adoption.
+async fn recount(conn: &mut PgConnection) -> Result<u64> {
+    query(LOCK_SCORES).execute(&mut *conn).await?;
+    let changed = query(
+        "WITH totals AS (
+            SELECT course_id, count(*)::integer AS n
+            FROM course_assessment_review WHERE NOT is_deleted GROUP BY course_id
+        ), expected AS (
+            SELECT c.id, coalesce(t.n,0) AS n FROM course_assessment_course c
+            LEFT JOIN totals t ON t.course_id=c.id
+        )
+        UPDATE course_assessment_course c SET review_count=e.n
+        FROM expected e WHERE c.id=e.id AND c.review_count IS DISTINCT FROM e.n",
+    )
+    .execute(conn)
+    .await?;
+    Ok(changed.rows_affected())
+}
+pub async fn recalculate_counts(pool: &PgPool) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    let changed = recount(&mut tx).await?;
+    tx.commit().await?;
+    Ok(changed)
+}
 pub async fn recalculate(pool: &PgPool) -> Result<()> {
     let mut tx = pool.begin().await?;
     recalculate_in(&mut tx).await?;
@@ -59,7 +84,7 @@ pub async fn recalculate(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 pub async fn recalculate_in(conn: &mut PgConnection) -> Result<()> {
-    query(LOCK_SCORES).execute(&mut *conn).await?;
+    recount(conn).await?;
     query(SCORES).execute(conn).await?;
     Ok(())
 }

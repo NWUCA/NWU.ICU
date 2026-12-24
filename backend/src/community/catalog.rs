@@ -107,7 +107,8 @@ pub(super) async fn teacher(State(app): State<App>, Path(id): Path<i32>) -> Resu
     .ok_or_else(|| err(404, "teacher", "teacher_not_exist", "教师不存在"))?;
     let rows:Vec<Value>=query_scalar(&as_json(&format!("SELECT json_build_object('id',c.id,'code',c.course_code,'name',{NAME},
         'semester',array_to_string({TERMS},',')) course,coalesce(c.average_rating,0) rating_avg,
-        coalesce(c.normalized_rating,0) normalized_rating_avg,c.review_count
+        coalesce(c.normalized_rating,0) normalized_rating_avg,
+        (SELECT count(*) FROM course_assessment_review v WHERE v.course_id=c.id AND NOT v.is_deleted) review_count
         FROM course_assessment_course_teachers ct JOIN course_assessment_course c ON c.id=ct.course_id
         WHERE ct.teacher_id=$1 ORDER BY c.school_id,c.id"))).bind(id).fetch_all(&app.db).await?;
     Ok(ok(json!({"teacher_info":info,"course_list":rows})))

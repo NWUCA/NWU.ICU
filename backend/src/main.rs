@@ -74,7 +74,15 @@ async fn main() -> Result<()> {
         "index" => files::reindex(&app).await?,
         "reindex" => community::reindex(&app.db).await?,
         "crawl-course-list" => nwuicu::import::run(&app, flags).await?,
-        "recalculate" => community::recalculate(&app.db).await?,
+        "recalculate" => {
+            ensure!(flags.is_empty(), "unexpected recalculate options");
+            community::recalculate(&app.db).await?;
+        }
+        "recount-reviews" => {
+            ensure!(flags.is_empty(), "unexpected recount-reviews options");
+            let changed = community::recalculate_counts(&app.db).await?;
+            println!("course_review_counts_updated={changed}");
+        }
         "update-semester" => {
             community::ensure_semesters(&app.db, number("SEMESTER_START_YEAR", 2017) as i32).await?
         }

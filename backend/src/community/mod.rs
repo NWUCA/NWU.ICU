@@ -26,8 +26,11 @@ pub use board::delete_entry;
 pub use catalog::{category, ensure_semesters};
 pub use interaction::remove_reply_in;
 pub use management::resolve_report;
+pub(crate) use phonetic::mixed_match;
 pub use phonetic::{highlight_ranges, pinyin};
-pub use reviews::{edit_review_in, recalculate, recalculate_in, remove_review_in};
+pub use reviews::{
+    edit_review_in, recalculate, recalculate_counts, recalculate_in, remove_review_in,
+};
 pub use search::reindex;
 
 pub fn routes() -> Router<App> {

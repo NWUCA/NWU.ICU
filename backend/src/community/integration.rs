@@ -104,6 +104,20 @@ async fn course_search_history_and_tombstones() -> Result<()> {
         .bind(int(&course).context("missing course id")?).bind(term).fetch_one(&app.db).await?;
     let mut form = json!({"course":course,"semester":term,"rating":5,"anonymous":true,"difficulty":4,"grade":3,"homework":1,"reward":5,"content":format!("<p>📚音乐节{tag}</p>")});
     let review = me.post("assessment/review/", form.clone(), 200).await?["review_id"].clone();
+    let course_id = int(&course).context("missing course id")?;
+    query("UPDATE course_assessment_course SET review_count=7 WHERE id=$1")
+        .bind(course_id)
+        .execute(&app.db)
+        .await?;
+    let profile = me.get(&format!("assessment/teacher/{teacher}/")).await?;
+    assert_eq!(profile["course_list"][0]["review_count"], 1);
+    assert!(recalculate_counts(&app.db).await? >= 1);
+    assert_eq!(recalculate_counts(&app.db).await?, 0);
+    let cached = || {
+        query_scalar::<_, i32>("SELECT review_count FROM course_assessment_course WHERE id=$1")
+            .bind(course_id)
+    };
+    assert_eq!(cached().fetch_one(&app.db).await?, 1);
     let details = format!("assessment/course/{course}/");
     me.call(
         "GET",
@@ -241,7 +255,12 @@ async fn course_search_history_and_tombstones() -> Result<()> {
         .fetch_one(&app.db)
         .await?
     );
+    query("UPDATE course_assessment_course SET review_count=1 WHERE id=$1")
+        .bind(course_id)
+        .execute(&app.db)
+        .await?;
     recalculate(&app.db).await?;
+    assert_eq!(cached().fetch_one(&app.db).await?, 0);
     reindex(&app.db).await?;
     Ok(())
 }
