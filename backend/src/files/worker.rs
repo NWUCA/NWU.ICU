@@ -288,7 +288,10 @@ async fn withdraw_interrupted(
 ) -> Result<bool> {
     let mut complete = true;
     for item in items {
-        if !item.published_path.is_empty() || !upload::valid_upload(target, &item.relative_path) {
+        // A failed legacy job may retain published_path even after undoing
+        // its files. Only a receipt for *this* revision and destination can
+        // authorize withdrawing a link. Never follow the old path here.
+        if !upload::valid_upload(target, &item.relative_path) {
             continue;
         }
         let path = join(target, &item.relative_path);

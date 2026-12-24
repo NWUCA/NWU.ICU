@@ -19,11 +19,19 @@ SELECT count(*) FROM common_resourceuploadrequest WHERE status = 'publishing';
 SELECT count(*) FROM common_resourcepublishjob WHERE status IN ('pending', 'processing', 'retry');
 ```
 
+另用以下查询找出可能保留旧发布路径的失败投稿。逐件比对旧目标、暂存和发布日志，勿仅凭该字段重置审批结果。
+
+```sql
+SELECT DISTINCT r.id FROM common_resourceuploadrequest r
+JOIN common_resourceuploadfile f ON f.upload_request_id = r.id
+WHERE r.status = 'publish_failed' AND f.published_path <> '';
+```
+
 若旧进程在写入正文后中断，先在原版本核对发布记录、暂存、目标和摘要，完成或撤销在途任务后重新取快照。扫描发现旧版 `.<文件名>.nwuicu-<编号或 upload>.part` 或 Rust 的 `.nwu-publish-*` 时须停止接管。不要按文件名直接清理，也不要把同名同内容视为已发布。
 
 Rust 在写入第一件文件前检查整批路径，逐层比较大小写和 Unicode 归一化后的名称。冲突时保留暂存，审核员可根据提示调整目标再试。本地发布用同目录硬链接识别本次任务，备份和恢复须保留硬链接关系。若中断后暂存也损坏，检查日志中的 `preserved private publication copy` 和私有 `MEDIA_ROOT/resource_uploads/recovered-*`。副本可能只是残片，先与原清单核对大小和 SHA-256，再决定恢复或清理。R2 上因网络中断而没有目录引用的对象按存储核验流程保留，不可直接删除共享正文。
 
-设置 `FRONTEND_URL` 为用户访问的前台地址。通知链接优先用它，缺失时用 `SITE_ORIGIN`。用 `/nwuicu check` 预检限流配置，兼容 `10/hr` 和 `5/min`。显式空值会停用对应限流项，需要默认值时应移除该变量。富文本超限静态图片由浏览器尝试缩小，动画或无法解码的格式需手动处理或改传附件。服务端保持 1600 万像素和 96 MiB 解码预算。
+设置 `FRONTEND_URL` 为用户访问的前台地址。社区 Telegram 通知链接优先用它，缺失时用 `SITE_ORIGIN`。投稿通知和账号邮件仍应显式配置 `FRONTEND_URL`。用 `/nwuicu check` 预检限流配置，兼容 `10/hr` 和 `5/min`。显式空值会停用对应限流项，需要默认值时应移除该变量。富文本超限静态图片由浏览器尝试缩小，动画或无法解码的格式需手动处理或改传附件。服务端保持 1600 万像素和 96 MiB 解码预算。
 
 ### 在隔离环境验证旧快照
 

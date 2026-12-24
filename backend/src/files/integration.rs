@@ -1282,6 +1282,7 @@ async fn interrupted_batch_rolls_back_before_retarget_or_reject() -> anyhow::Res
         "replaced",
         "missing-source",
         "partial",
+        "legacy-retarget",
     ] {
         let folder = format!("/batch-{}", random());
         let body=form(&folder,"first.txt",Uuid::new_v4(),"first").replace(
@@ -1289,10 +1290,22 @@ async fn interrupted_batch_rolls_back_before_retarget_or_reject() -> anyhow::Res
             "--test-boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"second.txt\"\r\n\r\nsecond\r\n--test-boundary--",
         );
         let id = submit_for_review(&reviewer, &reviewer, &folder, body).await?;
+        if situation == "legacy-retarget" {
+            sqlx::query(
+                "UPDATE common_resourceuploadfile SET published_path='/previous/first.txt',
+                 published_at=now() WHERE upload_request_id=$1 AND relative_path='first.txt'",
+            )
+            .bind(id)
+            .execute(&app.db)
+            .await?;
+        }
         let files = sqlx::query_as::<_, Source>(upload::SOURCES)
             .bind(id)
             .fetch_all(&app.db)
             .await?;
+        if situation == "legacy-retarget" {
+            assert_eq!(files[0].published_path, "/previous/first.txt");
+        }
         let dir = storage_root().join(&folder[1..]);
         std::fs::create_dir(&dir)?;
         let first = dir.join("first.txt");
