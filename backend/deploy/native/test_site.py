@@ -104,6 +104,7 @@ class Lifecycle(unittest.TestCase):
         self.old, self.new = (app.base / "releases" / (char * 40) for char in "ab")
         for release in (self.old, self.new):
             release.mkdir(parents=True)
+            (release / "native.json").write_text(release.name)
         app.check_db = Mock()
         app.run = Mock(return_value=b"[X] 001")
         app.healthy = Mock()
@@ -142,7 +143,7 @@ class Lifecycle(unittest.TestCase):
     def operate(self, command="upgrade", **kwargs):
         options = dict(command=command, commit=self.new.name, point=self.app.root / "point",
                        migrate=False, rehearsal=False, from_static=False, from_compose=False,
-                       ephemeral=False)
+                       push=False, ephemeral=False, offline=False)
         self.app.operate(SimpleNamespace(**dict(options, **kwargs)))
 
     def state(self, current, active):
@@ -159,6 +160,7 @@ class Lifecycle(unittest.TestCase):
         self.snapshot.side_effect = lambda *a, **kw: self.state(self.old, False)
         self.operate()
         self.snapshot.assert_called_once()
+        self.assertFalse(self.snapshot.call_args.kwargs["online"])
         self.state(self.new, True)
         self.assertEqual(self.actions, ["stop", "start"])
 
@@ -170,7 +172,83 @@ class Lifecycle(unittest.TestCase):
         self.state(self.old, True)
         self.assertEqual(self.actions, ["stop", "start"])
 
-    def test_offsite_failure_does_not_stop_recovered_service(self):
+    def online_capture(self, *args, online, before_publish, **kwargs):
+        self.assertTrue(online)
+        self.state(self.old, True)
+        point = self.snapshot.return_value
+        (point / "release").mkdir(parents=True)
+        (point / "release/native.json").write_text(self.old.name)
+        before_publish(point)
+        return point
+
+    def test_online_backup_revalidates_live_site_before_publish(self):
+        self.live()
+        self.snapshot.side_effect = self.online_capture
+        with patch.object(site.backup, "_environment", return_value=self.app.cfg):
+            self.operate("backup")
+        self.snapshot.assert_called_once()
+        self.assertEqual(self.app.healthy.call_count, 2)
+        self.assertEqual(self.app.check_db.call_count, 2)
+        self.assertEqual(self.actions, [])
+        self.state(self.old, True)
+
+    def test_gated_or_restoring_site_cannot_be_backed_up(self):
+        self.live()
+        for marker in (self.app.gate, self.app.pause, self.app.restoring):
+            marker.touch()
+            with self.subTest(marker=marker.name), self.assertRaisesRegex(ValueError, "maintenance"):
+                self.operate("backup")
+            self.assertTrue(marker.is_file())
+            marker.unlink()
+        self.snapshot.assert_not_called()
+        self.assertEqual(self.actions, [])
+        self.state(self.old, True)
+
+    def test_restarted_service_or_database_aborts_publication(self):
+        self.live()
+        for name, probe in (("web", self.app.healthy), ("db", self.app.check_db)):
+            probe.side_effect = [101, 102]
+            self.snapshot.return_value = self.app.root / f"point-{name}"
+            self.snapshot.side_effect = self.online_capture
+            with patch.object(site.backup, "_environment", return_value=self.app.cfg), \
+                    patch.object(site.backup, "push") as push, \
+                    self.assertRaisesRegex(ValueError, "restarted during backup"):
+                self.operate("backup", push=True)
+            probe.side_effect = None
+            push.assert_not_called()
+            self.assertEqual(self.actions, [])
+            self.state(self.old, True)
+
+    def test_online_config_drift_aborts_publish_without_logging_secrets(self):
+        self.live()
+        self.snapshot.side_effect = self.online_capture
+        changed = dict(self.app.cfg, SECRET_KEY="never-log-this")
+        with patch.object(site.backup, "_environment", side_effect=[self.app.cfg, changed]), \
+                patch.object(site.backup, "push") as push, \
+                self.assertRaisesRegex(ValueError, "configuration changed") as error:
+            self.operate("backup", push=True)
+        self.assertNotIn(changed["SECRET_KEY"], str(error.exception))
+        push.assert_not_called()
+        self.assertEqual(self.actions, [])
+        self.state(self.old, True)
+
+    def test_online_release_drift_aborts_publish_without_switching_back(self):
+        self.live()
+
+        def changed(*args, **kwargs):
+            self.app.current.unlink()
+            self.app.current.symlink_to(self.new.relative_to(self.app.root))
+            kwargs["before_publish"](self.snapshot.return_value)
+
+        self.snapshot.side_effect = changed
+        with patch.object(site.backup, "push") as push, \
+                self.assertRaisesRegex(ValueError, "release changed"):
+            self.operate("backup", push=True)
+        push.assert_not_called()
+        self.assertEqual(self.actions, [])
+        self.state(self.new, True)
+
+    def test_offsite_failure_does_not_stop_live_service(self):
         self.live()
         self.snapshot.return_value.mkdir()
         with patch.object(site.backup, "push", side_effect=RuntimeError("offline")), \
@@ -178,6 +256,8 @@ class Lifecycle(unittest.TestCase):
             self.operate("backup", push=True, ephemeral=True)
         self.assertTrue(self.snapshot.return_value.is_dir())
         self.snapshot.assert_called_once()
+        self.assertTrue(self.snapshot.call_args.kwargs["online"])
+        self.assertEqual(self.actions, [])
         self.state(self.old, True)
 
     def test_only_verified_temporary_point_is_discarded(self):
@@ -192,14 +272,36 @@ class Lifecycle(unittest.TestCase):
         push.assert_called_once_with(current)
         self.assertTrue(earlier.is_dir())
         self.assertFalse(current.exists())
+        self.assertEqual(self.actions, [])
         self.state(self.old, True)
 
-    def test_r2_unavailable_during_capture_does_not_block_recovery(self):
+    def test_online_capture_failure_never_falls_back_to_stop(self):
+        self.live()
+        self.snapshot.side_effect = RuntimeError("R2 unavailable")
+        with patch.object(site.backup, "push") as push, \
+                self.assertRaisesRegex(RuntimeError, "R2 unavailable"):
+            self.operate("backup", push=True)
+        push.assert_not_called()
+        self.snapshot.assert_called_once()
+        self.assertTrue(self.snapshot.call_args.kwargs["online"])
+        self.app.run.assert_not_called()
+        self.assertEqual(self.actions, [])
+        self.state(self.old, True)
+
+    def test_explicit_offline_backup_preserves_frozen_snapshot_semantics(self):
+        self.live()
+        self.snapshot.side_effect = lambda *a, **kw: self.state(self.old, False)
+        self.operate("backup", offline=True)
+        self.assertFalse(self.snapshot.call_args.kwargs["online"])
+        self.assertEqual(self.actions, ["stop", "start"])
+        self.state(self.old, True)
+
+    def test_r2_unavailable_during_offline_capture_does_not_block_recovery(self):
         self.live()
         self.snapshot.side_effect = RuntimeError("R2 unavailable")
         self.app.verify_app = Mock(side_effect=RuntimeError("R2 unavailable"))
         with self.assertRaisesRegex(RuntimeError, "R2 unavailable"):
-            self.operate("backup")
+            self.operate("backup", offline=True)
         self.app.verify_app.assert_not_called()
         self.app.run.assert_called_once_with(self.old, ["check"])
         self.state(self.old, True)
@@ -270,7 +372,7 @@ class Lifecycle(unittest.TestCase):
         self.live()
         self.shutdown = "timeout"
         with self.assertRaises(ValueError):
-            self.operate("backup")
+            self.operate("backup", offline=True)
         self.snapshot.assert_not_called()
         self.state(self.old, False)
 

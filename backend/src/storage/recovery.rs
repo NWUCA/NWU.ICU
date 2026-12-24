@@ -1,7 +1,48 @@
-//! Recovery runs while writes are frozen. Pending submissions are private and
-//! live outside the public resource inventory, so checking them is explicit.
+//! Recovery requires frozen writes. Online export reads private submissions
+//! from the same PostgreSQL snapshot as the database dump.
 use super::*;
-use sqlx::PgConnection;
+use sqlx::{Connection, Executor, PgConnection};
+
+pub(super) struct Snapshot<'a>(&'a str);
+
+impl<'a> Snapshot<'a> {
+    pub(super) fn parse(id: &'a str) -> Result<Self> {
+        // SET TRANSACTION SNAPSHOT requires a string literal, not a parameter.
+        // Match only the PostgreSQL 17 pg_export_snapshot() representation.
+        ensure!(
+            regex::Regex::new(r"\A[0-9A-F]{8}-[0-9A-F]{8}-[1-9][0-9]{0,9}\z")?.is_match(id),
+            "invalid PostgreSQL snapshot ID"
+        );
+        Ok(Self(id))
+    }
+
+    pub(super) async fn save(
+        self,
+        a: &App,
+        conn: &mut PgConnection,
+        target: &Path,
+        mode: &str,
+    ) -> Result<()> {
+        let mut tx = conn.begin().await?;
+        // Import before any query. A large private download may exceed the
+        // application's one-minute idle transaction limit between batches.
+        let setup = format!(
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+             SET TRANSACTION SNAPSHOT '{}';
+             SET LOCAL idle_in_transaction_session_timeout = '30min'",
+            self.0
+        );
+        (&mut *tx).execute(setup.as_str()).await?;
+        let authority: Option<String> =
+            sqlx::query_scalar("SELECT authority FROM common_storagestate WHERE id=1")
+                .fetch_optional(&mut *tx)
+                .await?;
+        require_authority(mode, authority.as_deref())?;
+        private_staging(a, &mut tx, target, false).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
 
 // Publication removes the private object. Preserve the bytes, not just the
 // key, so earlier database snapshots can still recover a pending submission.

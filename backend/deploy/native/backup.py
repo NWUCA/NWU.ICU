@@ -1,6 +1,8 @@
-"""Native PG17 recovery points. The caller holds the site lock and stops writers."""
+"""Native PG17 recovery points. The caller holds the site lock throughout."""
 
 import argparse
+from contextlib import contextmanager
+from copy import copy
 import hashlib
 import json
 import os
@@ -8,12 +10,15 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import online_pg
 import recovery as common
 from recovery import inventory, physical, require
 from single import backup as shared
@@ -59,30 +64,47 @@ class Database:
                         PGCONNECT_TIMEOUT="5", LC_ALL="C.UTF-8")
         self.mode = cfg["FILE_STORAGE_MODE"]
         require(self.mode in MODES, "Unexpected storage mode")
+        self.token = None
 
-    def run(self, program, *args, **kwargs):
+    @contextmanager
+    def auth(self):
         # Do not inherit PGOPTIONS, service files, or print data-bearing diagnostics.
         with tempfile.NamedTemporaryFile(dir="/run", mode="w") as auth:
             auth.write(self._passline)
             auth.flush()
-            return common.run(BIN / program, *args, env=dict(self.env, PGPASSFILE=auth.name),
-                              stderr=subprocess.DEVNULL, **kwargs)
+            yield dict(self.env, PGPASSFILE=auth.name)
+
+    @contextmanager
+    def consistent(self):
+        with self.auth() as env, online_pg.exported(env) as token:
+            view = copy(self)
+            view.token = token
+            yield view
+
+    def run(self, program, *args, **kwargs):
+        with self.auth() as env:
+            return common.run(BIN / program, *args, env=env, stderr=subprocess.DEVNULL, **kwargs)
 
     def sql(self, query):
+        if self.token:
+            script = online_pg.sql_at(self.token, query).encode()
+            return self.run("psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-f", "-", input=script).decode().strip()
         return self.run("psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-c", query).decode().strip()
 
-    def preflight(self, *, empty):
-        ok = self.sql("""
+    def preflight(self, *, empty, online=False):
+        require(not (empty and online), "Empty database checks always require quiescence")
+        idle = "" if online else """AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE datid=d.oid
+                                      AND pid<>pg_backend_pid() AND backend_type='client backend')"""
+        ok = self.sql(f"""
             SELECT current_setting('server_version_num')::int / 10000 = 17
               AND d.datdba = r.oid AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole)
-              AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE datid=d.oid
-                              AND pid<>pg_backend_pid() AND backend_type='client backend')
+              {idle}
               AND NOT EXISTS (SELECT FROM pg_namespace WHERE nspname NOT LIKE 'pg_%'
                               AND nspname NOT IN ('public','information_schema'))
               AND NOT EXISTS (SELECT FROM pg_extension WHERE extname NOT IN ('plpgsql','pg_trgm'))
             FROM pg_database d JOIN pg_roles r ON r.rolname=current_user
             WHERE d.datname=current_database()""")
-        require(ok == "t", "Expected quiescent PG17 database with a dedicated unprivileged owner")
+        require(ok == "t", "Check PG17, dedicated unprivileged owner, extensions and connection requirements")
         if empty:
             require(self.sql("""
                 SELECT NOT EXISTS (SELECT FROM pg_class WHERE relnamespace='public'::regnamespace)
@@ -113,9 +135,13 @@ class Database:
 
     def dump(self, stage):
         archive = stage / "site.dump"
+        options = [f"--snapshot={self.token}", "--compress=zstd:1"] if self.token else []
         with archive.open("xb") as f:
             self.run("pg_dump", "-w", "-Fc", "-d", self.name, "--no-privileges",
-                     "--lock-wait-timeout=10s", stdout=f)
+                     "--lock-wait-timeout=10s", *options, stdout=f)
+
+    def verify_dump(self, stage):
+        archive = stage / "site.dump"
         with (stage / "site.list").open("xb") as f:
             self.run("pg_restore", "--list", archive, stdout=f)
         self.run("pg_restore", "--exit-on-error", "-f", "/dev/null", archive)
@@ -150,16 +176,55 @@ class Database:
                 require(objects.setdefault(digest, size) == size, "Conflicting digest sizes")
         return objects, local
 
-    def staging(self, files):
+    def storage_version(self):
+        # Storage revisions change on publication or catalog edits. A
+        # pending mirror must finish reconciling before it can be captured.
+        version = self.sql("""
+            SELECT json_build_array(
+                (SELECT json_build_array(authority,epoch,revision) FROM common_storagestate WHERE id=1),
+                (SELECT revision FROM resource_index_revision WHERE id),
+                EXISTS(SELECT FROM common_storagechange))""")
+        state, _, changes = json.loads(version)
+        if self.mode != "local":
+            authority = "r2" if self.mode == "r2" else "local"
+            require(state and state[0] == authority and not changes, "Storage catalog is not ready")
+        else:
+            require(not state or state[0] == "local", "Expected local storage")
+        return version
+
+    def staged_rows(self):
         rows = {}
         for table, columns in (("common_resourceuploadrequest", "id,status"),
                                ("common_resourceuploadfile", "upload_request_id,file,staging_key,size,content_hash")):
             items = self.sql(f"SELECT row_to_json(t) FROM (SELECT {columns} FROM {table}) t")
             rows[table] = [json.loads(line) for line in items.split("\n")] if items else []
-        shared._staging(rows, files)
+        return rows
+
+    def staging(self, files):
+        shared._staging(self.staged_rows(), files)
+
+    def media_references(self):
+        if self.mode == "r2":
+            # Remote media lives in the catalog, not in the backup directory.
+            require(self.sql("""
+                SELECT NOT EXISTS (
+                  SELECT FROM (
+                    SELECT file,file_size AS size,file_hash AS hash FROM common_uploadedfile
+                    UNION ALL SELECT file,size,content_hash FROM common_resourceuploadfile
+                  ) f LEFT JOIN common_storageentry e ON e.name='media/'||f.file
+                  WHERE f.file<>'' AND (e.name IS NULL OR e.directory OR e.size<>f.size
+                                        OR e.digest<>nullif(f.hash,'')))""") == "t",
+                    "Missing or changed media reference in snapshot")
+            return None
+        else:
+            entries = self.sql("""
+                SELECT row_to_json(t) FROM (
+                  SELECT file,file_size,file_hash FROM common_uploadedfile WHERE file<>''
+                ) t""")
+            return [json.loads(line) for line in entries.split("\n")] if entries else []
 
 
-def _pending(data, stage, run_app, uid, gid, *, restore):
+def _pending(data, stage, run_app, uid, gid, *, restore, token=None):
     # Rust accepts a single physical child below its TMPDIR.
     with tempfile.TemporaryDirectory(dir=physical(data / "tmp"), prefix="staging-") as tmp:
         work = Path(tmp)
@@ -167,7 +232,9 @@ def _pending(data, stage, run_app, uid, gid, *, restore):
             shutil.copytree(stage / "pending", work, dirs_exist_ok=True)
         shared._owned(work, uid, gid)
         op = "restore-staging" if restore else "save-staging"
-        run_app(["storage", op, "--frozen", "--target", str(work)], None)
+        require(not (token and restore), "Cannot restore into a read-only snapshot")
+        scope = ["--snapshot", token] if token else ["--frozen"]
+        run_app(["storage", op, *scope, "--target", str(work)], None)
         if not restore:
             shutil.copytree(work, stage / "pending", symlinks=True)
 
@@ -192,6 +259,132 @@ def _files(db, data, stage):
         require(inventory(source) == inventory(stage / name), "Storage changed during backup")
 
 
+def _copy_live(data, stage, name, size):
+    # The service owns the source tree. Resolve each component relative to a
+    # pinned directory, never following a symlink during concurrent renames.
+    parts = name.split("/")
+    require(parts[0] in shared.LOCAL and not {"", ".", ".."}.intersection(parts)
+            and "\\" not in name and size >= 0, "Invalid snapshot path")
+    target = stage / name
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+    parent = os.open(data, directory)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, directory, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+    finally:
+        os.close(parent)
+    with os.fdopen(fd, "rb") as src:
+        initial = os.fstat(fd)
+        require(stat.S_ISREG(initial.st_mode) and initial.st_size == size, "Source size or type changed")
+        with target.open("xb") as out:
+            shutil.copyfileobj(src, out, length=256 << 10)
+            require(out.tell() == size and os.fstat(fd).st_ctime_ns == initial.st_ctime_ns,
+                    "Source changed during copy")
+        os.utime(target, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+
+
+def _tree(data):
+    # Local and mirror storage include empty directories and files without
+    # database references. Check identity and ctime on both sides of export.
+    def failed(exc):
+        raise exc
+
+    result = {}
+    for root in ("media", "resources"):
+        for path, dirs, files, fd in os.fwalk(physical(data / root), onerror=failed):
+            for leaf in [".", *dirs, *files]:
+                st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+                folder = stat.S_ISDIR(st.st_mode)
+                require(folder or stat.S_ISREG(st.st_mode), "Unexpected local storage entry")
+                name = (Path(path) / leaf).relative_to(data).as_posix()
+                result[name] = (None if folder else st.st_size, st.st_dev, st.st_ino, st.st_ctime_ns)
+    return result
+
+
+def _live_space(data, stage, rows, dump_size, floor):
+    # Large uploads may have committed since the initial preflight. Reserve
+    # space from this snapshot and leave the site's upload headroom intact.
+    private = guest = 0
+    for item in rows["common_resourceuploadfile"]:
+        key = item["staging_key"]
+        if key:
+            require(item["size"] >= 0, "Invalid staging size")
+            if key.startswith("pending/v1/"):
+                private += item["size"]
+            else:
+                guest += item["size"]
+    scratch = physical(data / "tmp")
+    if stage.stat().st_dev == scratch.stat().st_dev:
+        shared._space(stage, floor + guest + private + max(private, dump_size))
+    else:
+        shared._space(stage, guest + private + dump_size)
+        if private:
+            shared._space(scratch, floor + private)
+
+
+def _online(db, data, stage, run_app, uid, gid, floor):
+    version = db.storage_version()
+    tree = None if db.mode == "r2" else _tree(data)
+    # A Rust verification scan uses live connections. Bracket it with the
+    # catalog generation to prove it validated the version selected below.
+    run_app(["storage", "verify"], None)
+    if tree is not None:
+        for name, (size, _, _, _) in tree.items():
+            if size is None:
+                (stage / name).mkdir(parents=True, exist_ok=True)
+            else:
+                _copy_live(data, stage, name, size)
+    with db.consistent() as view:
+        require(view.storage_version() == version, "Storage changed before database snapshot")
+        if tree is not None:
+            # Detect in-flight local publication even before its SQL commit.
+            require(view.sql("SELECT pg_try_advisory_xact_lock_shared(854733162)") == "t"
+                    and _tree(data) == tree and db.storage_version() == version,
+                    "Local publication or file change during backup")
+        else:
+            objects, local = view.catalog()
+            common.save(stage / "objects.json", objects)
+            for name in ("media", "resources"):
+                (stage / name).mkdir()
+            for name, (size, _) in local.items():
+                _copy_live(data, stage, name, size)
+        rows = view.staged_rows()
+        _live_space(data, stage, rows, int(view.sql("SELECT pg_database_size(current_database())")), floor)
+        private = False
+        (stage / "guest-uploads").mkdir()
+        for item in rows["common_resourceuploadfile"]:
+            key = item["staging_key"]
+            if not key:
+                continue
+            if key.startswith("pending/v1/"):
+                private = True
+                continue
+            require(re.fullmatch(r"[0-9a-f]{32}-[0-9]{1,10}/[0-9a-f]{32}", key), "Bad guest path")
+            _copy_live(data, stage, "guest-uploads/" + key, item["size"])
+        if private:
+            require(db.mode != "local", "Unexpected private staging")
+            _pending(data, stage, run_app, uid, gid, restore=False, token=view.token)
+        else:
+            (stage / "pending").mkdir()
+        summary = view.summary()
+        media = view.media_references()
+        view.dump(stage)
+    # Release the exporter's xmin before decoding the archive or hashing files.
+    db.verify_dump(stage)
+    files = inventory(stage)
+    shared._staging(rows, files)
+    if tree is None:
+        require({k: v for k, v in files.items() if k.startswith("media/") and v} == local,
+                "Local image digest mismatch")
+    else:
+        common.check_media(dict(rows, common_uploadedfile=media), files)
+    return summary, files
+
+
 def _check_paths(data, cfg, point):
     require(not data.is_relative_to(point) and not point.is_relative_to(data),
             "Storage and backups overlap")
@@ -200,7 +393,8 @@ def _check_paths(data, cfg, point):
         require(str(data / path) == cfg[key], "Inconsistent application storage root")
 
 
-def snapshot(data, env_file, release_dir, backup_dir, *, run_app, uid, gid):
+def snapshot(data, env_file, release_dir, backup_dir, *, run_app, uid, gid, online=False,
+             before_publish=None):
     data, env, release = map(physical, (data, env_file, release_dir))
     parent = _private(backup_dir)
     cfg = _environment(env)
@@ -208,12 +402,19 @@ def snapshot(data, env_file, release_dir, backup_dir, *, run_app, uid, gid):
     require(not release.is_relative_to(parent) and not parent.is_relative_to(release),
             "Backup and release overlap")
     db = Database(cfg)
-    locale = db.preflight(empty=False)
+    locale = db.preflight(empty=False, online=online)
+    floor = max(0, *(int(cfg.get(key) or 1073741824) for key in (
+        "SPOOL_MIN_FREE_BYTES", "GUEST_UPLOAD_MIN_FREE_BYTES", "MEDIA_MIN_FREE_BYTES"
+    ))) if online else 0
     pending = int(db.sql("SELECT coalesce(sum(size),0) FROM common_resourceuploadfile "
                          "WHERE staging_key LIKE 'pending/v1/%'"))
-    estimate = int(db.sql("SELECT pg_database_size(current_database())")) + pending
+    dump_size = int(db.sql("SELECT pg_database_size(current_database())"))
+    estimate = dump_size + pending
     release_size = shared._local_size(release)
-    estimate += release_size + shared._local_size(data / "guest-uploads")
+    guest_size = (int(db.sql("SELECT coalesce(sum(size),0) FROM common_resourceuploadfile "
+                             "WHERE staging_key<>'' AND staging_key NOT LIKE 'pending/v1/%'"))
+                  if online else shared._local_size(data / "guest-uploads"))
+    estimate += release_size + guest_size
     if db.mode == "r2":
         estimate += int(db.sql("SELECT coalesce(sum(size),0) FROM common_storageentry WHERE local_only"))
     else:
@@ -222,10 +423,11 @@ def snapshot(data, env_file, release_dir, backup_dir, *, run_app, uid, gid):
         scratch = physical(data / "tmp")
         if scratch.stat().st_dev == parent.stat().st_dev:
             # The pending copy overlaps the temporary download, before pg_dump.
-            estimate = max(estimate, release_size + 2 * pending)
+            estimate = (estimate + max(0, pending - dump_size) if online
+                        else max(estimate, release_size + 2 * pending))
         else:
             shared._space(scratch, pending)
-    shared._space(parent, estimate)
+    shared._space(parent, estimate + floor if parent.stat().st_dev == data.stat().st_dev else estimate)
     now = datetime.now(timezone.utc)
     point = parent / (now.strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(6))
     with tempfile.TemporaryDirectory(dir=parent, prefix=".capture-") as tmp:
@@ -233,18 +435,22 @@ def snapshot(data, env_file, release_dir, backup_dir, *, run_app, uid, gid):
         (stage / "config").mkdir(mode=0o700)
         shutil.copy2(env, stage / "config/site.env")
         shutil.copytree(release, stage / "release", symlinks=True)
-        run_app(["storage", "verify"], None)
-        if db.mode in ("r2", "mirror"):
-            _pending(data, stage, run_app, uid, gid, restore=False)
+        if online:
+            summary, files = _online(db, data, stage, run_app, uid, gid, floor)
         else:
-            (stage / "pending").mkdir()
-        summary = db.summary()
-        db.dump(stage)
-        _files(db, data, stage)
-        files = inventory(stage)
-        db.staging(files)
-        require(db.summary() == summary and env.read_bytes() == (stage / "config/site.env").read_bytes(),
-                "Source changed during capture")
+            run_app(["storage", "verify"], None)
+            if db.mode in ("r2", "mirror"):
+                _pending(data, stage, run_app, uid, gid, restore=False)
+            else:
+                (stage / "pending").mkdir()
+            summary = db.summary()
+            db.dump(stage)
+            db.verify_dump(stage)
+            _files(db, data, stage)
+            files = inventory(stage)
+            db.staging(files)
+            require(db.summary() == summary, "Source changed during capture")
+        require(env.read_bytes() == (stage / "config/site.env").read_bytes(), "Configuration changed")
         common.save(stage / MANIFEST, {
             "format": FORMAT, "commit": release.name, "mode": db.mode, "created": now.isoformat(),
             "postgres": dict(summary, major=17, locale=locale, user=db.user, business=db.name),
@@ -253,6 +459,8 @@ def snapshot(data, env_file, release_dir, backup_dir, *, run_app, uid, gid):
         digest = hashlib.sha256((stage / MANIFEST).read_bytes()).hexdigest()
         (stage / "SHA256SUMS").write_text(f"{digest}  {MANIFEST}\n")
         verify(stage)
+        if before_publish:
+            before_publish(stage)
         stage.rename(point)
     return point
 

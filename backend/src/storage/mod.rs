@@ -75,10 +75,12 @@ pub async fn check_authority(a: &App) -> Result<()> {
         sqlx::query_scalar("SELECT authority FROM common_storagestate WHERE id=1")
             .fetch_optional(&a.db)
             .await?;
-    let mode = env("FILE_STORAGE_MODE", "local");
+    require_authority(&env("FILE_STORAGE_MODE", "local"), authority.as_deref())
+}
+fn require_authority(mode: &str, authority: Option<&str>) -> Result<()> {
     ensure!(
         matches!(
-            (mode.as_str(), authority.as_deref()),
+            (mode, authority),
             ("local" | "mirror", None | Some("local")) | ("r2", Some("r2"))
         ),
         "FILE_STORAGE_MODE conflicts with database storage authority"
@@ -419,16 +421,36 @@ async fn reconcile(a: &App, args: &[String]) -> Result<()> {
     tx.commit().await?;
     Ok(())
 }
-pub async fn run(a: &App, args: &[String]) -> Result<()> {
-    let command = args.first().context("storage command required")?.as_str();
-    let mode = env("FILE_STORAGE_MODE", "local");
-    let full = args.iter().any(|v| v == "--full");
+fn snapshot_option<'a>(
+    command: &str,
+    args: &'a [String],
+) -> Result<Option<recovery::Snapshot<'a>>> {
+    let frozen = args.iter().any(|v| v == "--frozen");
+    let mut flags = args
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| *v == "--snapshot" || v.starts_with("--snapshot="));
+    if let Some((i, flag)) = flags.next() {
+        ensure!(
+            command == "save-staging" && !frozen && flag == "--snapshot" && flags.next().is_none(),
+            "use one --snapshot ID only with save-staging, without --frozen"
+        );
+        let id = args.get(i + 1).context("missing PostgreSQL snapshot ID")?;
+        return Ok(Some(recovery::Snapshot::parse(id)?));
+    }
     if matches!(
         command,
         "adopt-local" | "export" | "promote" | "repair" | "save-staging" | "restore-staging"
     ) {
-        ensure!(args.iter().any(|v| v == "--frozen"), "freeze writes first")
+        ensure!(frozen, "freeze writes first")
     }
+    Ok(None)
+}
+pub async fn run(a: &App, args: &[String]) -> Result<()> {
+    let command = args.first().context("storage command required")?.as_str();
+    let mode = env("FILE_STORAGE_MODE", "local");
+    let full = args.iter().any(|v| v == "--full");
+    let snapshot = snapshot_option(command, args)?;
     match command {
         "scan" => return Tree::inspect()?.scan(),
         "usage" => return objects::usage(a, args).await,
@@ -462,6 +484,9 @@ pub async fn run(a: &App, args: &[String]) -> Result<()> {
     if matches!(command, "save-staging" | "restore-staging") {
         let target =
             Path::new(option(args, "--target").context("missing private staging directory")?);
+        if let Some(snapshot) = snapshot {
+            return snapshot.save(a, &mut lock, target, &mode).await;
+        }
         return recovery::private_staging(a, &mut lock, target, command == "restore-staging").await;
     }
     if matches!(command, "drain" | "sync") {

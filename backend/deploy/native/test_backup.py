@@ -57,12 +57,13 @@ class Recovery(unittest.TestCase):
         self.addCleanup(ctx.stop)
         return ctx.start()
 
-    def create(self, *, pending=False, private_bytes=20):
+    def create(self, *, pending=False, private_bytes=20, online=False, mode="r2", change=None,
+               check=None):
         self.mock(backup, "_private", side_effect=backup.physical)
         self.mock(backup, "_environment", return_value=self.cfg)
         self.mock(backup.shared, "_owned", return_value=None)
         self.db = self.mock(backup, "Database").return_value
-        self.db.mode = "r2"
+        self.db.mode = self.cfg["FILE_STORAGE_MODE"] = mode
         self.db.name, self.db.user = "foo", "owner"
         self.db.sql.side_effect = lambda sql: str(private_bytes) if "staging_key" in sql else "20"
         self.db.preflight.return_value = ["UTF8", "C"]
@@ -75,6 +76,28 @@ class Recovery(unittest.TestCase):
 
         self.db.dump.side_effect = write
         key = "a" * 32
+        if online:
+            view = self.view = self.db.consistent.return_value.__enter__.return_value
+            view.token = "00000001-000000A1-1"
+            view.storage_version.return_value = self.db.storage_version.return_value = "catalog-1"
+            view.summary.return_value = self.db.summary.return_value
+            view.dump.side_effect = write
+            view.catalog.return_value = self.db.catalog.return_value
+            view.sql.side_effect = lambda query: "20" if "database_size" in query else "t"
+            view.media_references.return_value = []
+            self.guest = "b" * 32 + "-4/" + "c" * 32
+            guest = self.data / "guest-uploads" / self.guest
+            guest.parent.mkdir()
+            guest.write_bytes(b"anon")
+            (guest.parent / ".receiving").write_bytes(b"")
+            sources = [dict(file="", staging_key=self.guest, size=4, content_hash=digest(b"anon"))]
+            if pending:
+                sources.append(dict(file="", staging_key="pending/v1/" + key, size=7,
+                                    content_hash=digest(b"private")))
+            view.staged_rows.return_value = dict(common_resourceuploadrequest=[],
+                                                common_resourceuploadfile=sources)
+            if change:
+                change(view)
 
         def call(args, stdin):
             if args[1] == "save-staging" and pending:
@@ -83,11 +106,134 @@ class Recovery(unittest.TestCase):
                 self.assertEqual((Path(args[-1]) / key).read_bytes(), b"private")
 
         self.app.side_effect = call
-        point = backup.snapshot(self.data, self.env, self.release, self.points, **self.options)
-        self.assertEqual([c.args[0][1] for c in self.app.call_args_list], ["verify", "save-staging"])
+        point = backup.snapshot(self.data, self.env, self.release, self.points, **self.options,
+                                online=online, before_publish=check)
+        calls = self.app.call_args_list
+        expected = ["verify"] if online and not pending else ["verify", "save-staging"]
+        self.assertEqual([c.args[0][1] for c in calls], expected)
+        if online and pending:
+            self.assertEqual(calls[-1].args[0][2:4], ["--snapshot", self.view.token])
+            self.assertNotIn("--frozen", calls[-1].args[0])
         self.app.reset_mock()
         self.roots(self.target)
         return point
+
+    def test_online_data_and_metadata_share_snapshot_and_exclude_incoming(self):
+        def validate(stage):
+            self.assertTrue(stage.name.startswith(".capture-"))
+            self.assertTrue((stage / "manifest.json").is_file())
+            self.db.consistent.return_value.__exit__.assert_called_once()
+
+        point = self.create(online=True, pending=True, check=validate)
+        self.db.preflight.assert_called_once_with(empty=False, online=True)
+        self.db.summary.assert_not_called()
+        self.db.dump.assert_not_called()
+        self.view.dump.assert_called_once()
+        self.view.summary.assert_called_once()
+        self.view.staged_rows.assert_called_once()
+        files = backup.verify(point)["files"]
+        self.assertEqual(files["guest-uploads/" + self.guest], [4, digest(b"anon")])
+        self.assertFalse(any("receiving" in k or "somebody" in k for k in files))
+        self.assertTrue(any(k.startswith("pending/") for k in files))
+
+    def test_online_catalog_race_discards_unpublished_point(self):
+        def change(view):
+            view.storage_version.return_value = "catalog-2"
+
+        with self.assertRaisesRegex(ValueError, "Storage changed"):
+            self.create(online=True, change=change)
+        self.assertFalse(any(self.points.iterdir()))
+        self.view.dump.assert_not_called()
+
+    def test_online_disappearing_guest_file_does_not_publish(self):
+        def change(view):
+            (self.data / "guest-uploads" / self.guest).unlink()
+
+        with self.assertRaises(FileNotFoundError):
+            self.create(online=True, change=change)
+        self.assertFalse(any(self.points.iterdir()))
+
+    def test_online_detects_same_size_media_replacement(self):
+        def change(view):
+            (self.data / "media/a.jpg").write_bytes(b"alter!")
+
+        with self.assertRaisesRegex(ValueError, "image digest"):
+            self.create(online=True, change=change)
+        self.assertFalse(any(self.points.iterdir()))
+
+    def test_online_rejects_links_in_parent(self):
+        def change(view):
+            (self.data / "media").rename(self.data / "real")
+            (self.data / "media").symlink_to(self.data / "real")
+
+        with self.assertRaises(OSError):
+            self.create(online=True, change=change)
+        self.assertFalse(any(self.points.iterdir()))
+
+    def test_online_local_preserves_unindexed_and_empty_folders(self):
+        (self.data / "resources/.hidden").mkdir()
+        point = self.create(online=True, mode="local")
+        files = backup.verify(point)["files"]
+        self.assertIsNone(files["resources/.hidden"])
+        self.assertIn("resources/unused", files)
+        self.assertNotIn("objects.json", files)
+
+    def test_online_local_refuses_inflight_publisher(self):
+        def change(view):
+            view.sql.side_effect = None
+            view.sql.return_value = "f"
+
+        with self.assertRaisesRegex(ValueError, "publication"):
+            self.create(online=True, mode="mirror", change=change)
+        self.assertFalse(any(self.points.iterdir()))
+
+    def test_online_local_refuses_publication_receipt_created_after_verification(self):
+        # Rust rejects existing unfinished files. A crash after its scan can
+        # leave a new receipt linked to the published file but no active lock.
+        def change(view):
+            receipt = self.data / "resources" / (".nwu-publish-" + "a" * 64)
+
+            def acquire():
+                receipt.hardlink_to(self.data / "resources/unused")
+                return view
+
+            self.db.consistent.return_value.__enter__.side_effect = acquire
+
+        with self.assertRaisesRegex(ValueError, "publication"):
+            self.create(online=True, mode="local", change=change)
+        self.view.dump.assert_not_called()
+        self.assertFalse(any(self.points.iterdir()))
+
+    def test_online_callback_failure_leaves_no_point(self):
+        def reject(stage):
+            raise RuntimeError("restarted")
+
+        with self.assertRaisesRegex(RuntimeError, "restarted"):
+            self.create(online=True, check=reject)
+        self.assertFalse(any(self.points.iterdir()))
+
+    def test_online_rechecks_space_for_new_pending_uploads(self):
+        entries = [{"staging_key": "pending/v1/" + "a" * 32, "size": 400},
+                   {"staging_key": "guest", "size": 140}]
+        with patch.object(backup.shared, "_space") as space:
+            backup._live_space(self.data, self.points, {"common_resourceuploadfile": entries}, 200, 1000)
+        space.assert_called_once_with(self.points, 1940)
+
+    def test_snapshot_token_passed_to_dump_and_checks(self):
+        db = backup.Database(self.cfg)
+        db.run = MagicMock(return_value=b"1\n")
+        token = "00000001-000000AB-1"
+        with patch.object(backup.online_pg, "exported") as export, patch.object(db, "auth"):
+            export.return_value.__enter__.return_value = token
+            with db.consistent() as view:
+                self.assertEqual(view.sql("SELECT 1"), "1")
+                view.dump(self.points)
+        sql, dump = db.run.call_args_list[:2]
+        self.assertIn(token.encode(), sql.kwargs["input"])
+        self.assertIn("--snapshot=" + token, dump.args)
+        self.assertIsNone(db.token)
+        with self.assertRaisesRegex(ValueError, "quiescence"):
+            db.preflight(empty=True, online=True)
 
     def load(self, point, rehearsal=False):
         return backup.restore(self.target, self.env, point, rehearsal=rehearsal, **self.options)

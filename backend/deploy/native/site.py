@@ -165,6 +165,7 @@ class Site:
         info = (expected / "postmaster.pid").read_text().splitlines()
         need(info[0] == str(pid) and info[3] == self.cfg["DB_PORT"], "wrong cluster port")
         need(property_of(self.unit, "LoadState") == "loaded", "install application unit first")
+        return pid
 
     def resolve(self, rev):
         need(re.fullmatch("[0-9a-f]{40}", rev), "use a full git SHA")
@@ -206,6 +207,11 @@ class Site:
                  "unexpected application response")
         need(property_of(self.unit, "MainPID") == str(pid) and owns_listener(pid, self.port),
              "service restarted during probe")
+        return pid
+
+    def require_ungated(self):
+        need(not any(os.path.lexists(p) for p in (self.gate, self.pause, self.restoring)),
+             "existing maintenance or incomplete recovery, inspect the previous operation")
 
     def stopped(self):
         return property_of(self.unit, "ActiveState") in ("inactive", "failed")
@@ -262,11 +268,32 @@ class Site:
         return dict(run_app=lambda args, stdin: self.run(target, args, stdin),
                     uid=self.owner.pw_uid, gid=self.owner.pw_gid)
 
-    def capture(self, old):
+    def capture(self, old, *, before_publish=None):
         self.points.mkdir(mode=0o700, parents=True, exist_ok=True)
-        point = backup.snapshot(self.data, self.env, old, self.points, **self.callbacks(old))
+        point = backup.snapshot(self.data, self.env, old, self.points, online=before_publish is not None,
+                                before_publish=before_publish, **self.callbacks(old))
         print("Recovery point", point, flush=True)
         return point
+
+    def capture_online(self, old, pg_pid):
+        app_pid = self.healthy(old)
+        record = (old / "native.json").read_bytes()
+
+        def validate(stage):
+            # Reject the temporary point before the atomic rename. Never
+            # attempt to restart or change a live service on backup failure.
+            self.require_ungated()
+            need(self.active_release() == old
+                 and (old / "native.json").read_bytes() == record
+                 and (stage / "release/native.json").read_bytes() == record,
+                 "release changed during backup")
+            need(backup._environment(self.env) == self.cfg
+                 and backup._environment(stage / "config/site.env") == self.cfg,
+                 "configuration changed during backup")
+            need(self.check_db() == pg_pid and self.healthy(old) == app_pid,
+                 "service restarted during backup")
+
+        return self.capture(old, before_publish=validate)
 
     def change(self, args, old):
         target = old
@@ -299,7 +326,11 @@ class Site:
                     command("systemctl", "reset-failed", self.unit)
                     self.start(old)
                 raise
-        if getattr(args, "push", False):
+        return point
+
+    def run_backup(self, args, old, pg_pid):
+        point = self.change(args, old) if args.offline else self.capture_online(old, pg_pid)
+        if args.push:
             print("Off-site snapshot", backup.push(point), flush=True)
             if args.ephemeral:
                 need(point.parent == self.points and not point.is_symlink()
@@ -308,12 +339,11 @@ class Site:
                 shutil.rmtree(point)
 
     def operate(self, args):
-        self.check_db()
+        pg_pid = self.check_db()
         action = args.command
         if action in ("restore", "init", "activate"):
             need(self.stopped(), "stop the native application first")
-            need(not any(os.path.lexists(p) for p in (self.gate, self.pause, self.restoring)),
-                 "existing maintenance or incomplete recovery, inspect the previous operation")
+            self.require_ungated()
             if action == "activate" and args.from_static:
                 need(os.readlink(self.current) == "releases/" + args.commit,
                      "expected matching previous static release")
@@ -375,14 +405,16 @@ class Site:
                 self.pause.touch(exist_ok=False)
             self.start(target)
             return
+        self.require_ungated()
         old = self.active_release()
         if action == "status":
             self.healthy(old)
-            need(not self.gate.exists() and not self.pause.exists(), "site is gated")
             print("Healthy", self.name, old.name)
         elif action == "pause":
             self.healthy(old)
             self.freeze()
+        elif action == "backup":
+            self.run_backup(args, old, pg_pid)
         else:
             self.change(args, old)
 
@@ -404,6 +436,8 @@ def main():
             cmd.add_argument("--from-static", action="store_true")
     sub.add_parser("resume").add_argument("commit", nargs="?")
     snapshot = sub.add_parser("backup")
+    snapshot.add_argument("--offline", action="store_true",
+                          help="explicitly stop and restart this application for a frozen backup")
     snapshot.add_argument("--push", action="store_true")
     snapshot.add_argument("--ephemeral", action="store_true",
                           help="remove only this temporary local point after verified push")

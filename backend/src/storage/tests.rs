@@ -196,6 +196,113 @@ async fn required_pages_must_be_intact() -> Result<()> {
 }
 
 #[tokio::test]
+async fn export_private_submission_at_original_snapshot() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let a = app().await?;
+    r2::mock(async {
+        let mut reader = a.db.acquire().await?;
+        reader.close_on_drop();
+        query("CREATE TEMP TABLE common_storagestate (id integer,authority text)")
+            .execute(&mut *reader)
+            .await?;
+        query("INSERT INTO common_storagestate VALUES (1,'r2')")
+            .execute(&mut *reader)
+            .await?;
+        query("CREATE TEMP TABLE common_resourceuploadfile (LIKE public.common_resourceuploadfile)")
+            .execute(&mut *reader)
+            .await?;
+        let name = Uuid::new_v4().simple().to_string();
+        let key = format!("pending/v1/{name}");
+        query("INSERT INTO common_resourceuploadfile(id,upload_request_id,file,staging_key,original_name,relative_path,size,content_hash,published_path)
+               VALUES (1,1,'',$1,'a','a',4,$2,'')")
+            .bind(&key)
+            .bind(digest(b"test"))
+            .execute(&mut *reader)
+            .await?;
+        let file = tempfile::NamedTempFile::new()?;
+        fs::write(file.path(), b"test")?;
+        r2::put(&a, &key, 4, file.path()).await?;
+
+        let mut exporter = a.db.begin().await?;
+        query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *exporter)
+            .await?;
+        let token: String = sqlx::query_scalar("SELECT pg_export_snapshot()")
+            .fetch_one(&mut *exporter)
+            .await?;
+        // Commit a change after export. A live scan would miss this source.
+        query("DELETE FROM common_resourceuploadfile")
+            .execute(&mut *reader)
+            .await?;
+        let stage = tempfile::tempdir()?;
+        recovery::Snapshot::parse(&token)?
+            .save(&a, &mut reader, stage.path(), "r2")
+            .await?;
+        assert_eq!(fs::read(stage.path().join(name))?, b"test");
+
+        // A frozen database view cannot keep a private object alive.
+        // Both a missing object and an expired snapshot must abort the export.
+        r2::delete_pending(&a, &key).await?;
+        let retry = tempfile::tempdir()?;
+        let save = || recovery::Snapshot::parse(&token);
+        assert!(save()?.save(&a, &mut reader, retry.path(), "r2").await.is_err());
+        exporter.rollback().await?;
+        assert!(save()?.save(&a, &mut reader, retry.path(), "r2").await.is_err());
+        assert!(retry.path().read_dir()?.next().is_none());
+        Ok(())
+    })
+    .await?
+}
+
+#[test]
+fn snapshot_only_permits_a_single_online_export() {
+    let id = "00000003-0000001B-1";
+    let accepts = |cmd: &str, flags: &[&str]| {
+        let args = flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        snapshot_option(cmd, &args).is_ok()
+    };
+    assert!(accepts("save-staging", &["--snapshot", id]));
+    for cmd in [
+        "save-staging",
+        "restore-staging",
+        "promote",
+        "repair",
+        "adopt-local",
+        "export",
+    ] {
+        assert!(accepts(cmd, &["--frozen"]));
+        assert!(!accepts(cmd, &[]));
+        assert!(!accepts(cmd, &["--snapshot", id, "--frozen"]));
+        if cmd != "save-staging" {
+            assert!(!accepts(cmd, &["--snapshot", id]));
+        }
+    }
+    assert!(!accepts("verify", &["--snapshot", id]));
+    assert!(!accepts("save-staging", &["--snapshot"]));
+    assert!(!accepts(
+        "save-staging",
+        &["--snapshot", id, "--snapshot", id]
+    ));
+    assert!(!accepts(
+        "save-staging",
+        &["--frozen", "--snapshot=invalid"]
+    ));
+    for bad in [
+        "",
+        "00000003-0000001b-1",
+        "00000003-0000001B-0",
+        "00000003-0000001B-0001",
+        "00000003-0000001B-11111111111",
+        "00000003-0000001B-1\n",
+        "00000003-0000001B-1'; SELECT 1; --",
+    ] {
+        assert!(!accepts("save-staging", &["--snapshot", bad]));
+    }
+}
+
+#[tokio::test]
 async fn verify_private_staging_is_opt_in() -> Result<()> {
     if std::env::var_os("NWU_INTEGRATION").is_none() {
         return Ok(());
