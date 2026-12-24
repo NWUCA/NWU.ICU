@@ -481,6 +481,20 @@ let highlightTimer: ReturnType<typeof setTimeout> | undefined
 const requestIdsByTarget = new Map<string, string>()
 watch(selectedFiles, () => requestIdsByTarget.clear(), { flush: 'sync' })
 
+// The server normally grants 120 seconds. Count the upload itself against this shorter window.
+const GUEST_PROOF_RETRY_MS = 30_000
+type GuestRetryProof = { requestId: string; proof: string; expiresAt: number }
+let guestRetryProof: GuestRetryProof | undefined
+let guestRetryTimer: ReturnType<typeof setTimeout> | undefined
+let guestProofGeneration = 0
+const clearGuestRetryProof = () => {
+  guestProofGeneration++
+  guestRetryProof = undefined
+  clearTimeout(guestRetryTimer)
+  guestRetryTimer = undefined
+}
+watch([anonymous, selectedFiles, currentPath, createNewFolder, newFolderName], clearGuestRetryProof, { flush: 'sync' })
+
 const acceptExtensions = computed(() => [...allowedExtensions.value].join(','))
 const totalSize = computed(() => selectedFiles.value.reduce((sum, item) => sum + item.file.size, 0))
 const guestLimit = computed(() => {
@@ -963,11 +977,20 @@ const createUploadRequestId = () => {
 const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
   try {
     const headers: Record<string, string> = {}
+    const retry = guestRetryProof
+    clearGuestRetryProof()
+    const generation = guestProofGeneration
+    let fresh: GuestRetryProof | undefined
     if (anonymous.value) {
-      uploadStage.value = 'verifying'
-      const proof = await requestCaptchaProof('guest_upload')
-      if (!proof) return
-      headers['X-Captcha-Proof'] = proof
+      if (retry?.requestId === requestId && retry.expiresAt > Date.now()) {
+        headers['X-Captcha-Proof'] = retry.proof
+      } else {
+        uploadStage.value = 'verifying'
+        const proof = await requestCaptchaProof('guest_upload')
+        if (!proof || generation !== guestProofGeneration) return
+        fresh = { requestId, proof, expiresAt: Date.now() + GUEST_PROOF_RETRY_MS }
+        headers['X-Captcha-Proof'] = proof
+      }
       headers['X-Upload-Bytes'] = String(totalSize.value)
       uploadStage.value = 'uploading'
     }
@@ -983,6 +1006,16 @@ const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
       },
     })
     if (response.status >= 400 && response.status < 500) {
+      // Only this admission rejection precedes proof consumption. Never replay automatically.
+      if (fresh && generation === guestProofGeneration && response.status === 429
+        && response.errors?.length === 1 && response.errors[0]?.field === 'files'
+        && response.errors[0].err_code === 'throttled') {
+        const remaining = fresh.expiresAt - Date.now()
+        if (remaining > 0) {
+          guestRetryProof = fresh
+          guestRetryTimer = setTimeout(clearGuestRetryProof, remaining)
+        }
+      }
       if (response.errors?.some(error => error.err_code === 'upload_session_changed')) {
         await loadUploadConfig()
         submitError.value = '登录状态已变化，请确认上传额度后重新提交。'
@@ -1188,6 +1221,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  clearGuestRetryProof()
   window.removeEventListener('focus', refreshOnReturn)
   document.removeEventListener('visibilitychange', refreshOnReturn)
   if (uploadHistoryRefreshTimer) clearInterval(uploadHistoryRefreshTimer)

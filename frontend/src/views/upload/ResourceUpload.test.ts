@@ -146,6 +146,19 @@ const pendingResponse = () => {
   return { promise, resolve }
 }
 
+const uploadBusy = {
+  status: 429,
+  errors: [{ field: 'files', err_code: 'throttled', err_msg: '当前上传繁忙，请稍后重试' }],
+}
+
+const prepareGuestRetry = async () => {
+  mockApi([], undefined, true)
+  vi.mocked(requestCaptchaProof).mockResolvedValueOnce('first').mockResolvedValueOnce('second')
+  vi.mocked(api.post).mockResolvedValue(uploadBusy as any)
+  await mount()
+  return selectCourseFile()
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   container = document.createElement('div')
@@ -156,6 +169,7 @@ beforeEach(() => {
 afterEach(() => {
   app?.unmount()
   container.remove()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -197,6 +211,75 @@ describe('resource upload simplified flow', () => {
     })
     expect(container.textContent).toContain('注册或登录')
     expect(container.textContent).toContain('资料.pdf')
+  })
+
+  it('reuses an unspent proof for only one manual retry of the same guest submission', async () => {
+    await prepareGuestRetry()
+    const key = await submitAndReadKey()
+    expect(container.textContent).toContain('当前上传繁忙，请稍后重试')
+    expect(api.post).toHaveBeenCalledTimes(1)
+    expect(await submitAndReadKey()).toBe(key)
+    expect(requestCaptchaProof).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.post).mock.lastCall![0].options?.headers).toMatchObject({
+      'X-Captcha-Proof': 'first', 'X-Upload-Bytes': '7',
+    })
+    expect(await submitAndReadKey()).toBe(key)
+    expect(requestCaptchaProof).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(api.post).mock.lastCall![0].options?.headers).toMatchObject({ 'X-Captcha-Proof': 'second' })
+    expect(api.post).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([
+    { status: 429 },
+    { status: 429, errors: [{ field: 'captcha', err_code: 'throttled' }] },
+    { status: 429, errors: [{ field: 'files', err_code: 'other' }] },
+    { status: 409, errors: uploadBusy.errors },
+    { status: 502, errors: uploadBusy.errors },
+  ])('requires a new guest proof after an ambiguous or unrelated error %j', async (response) => {
+    await prepareGuestRetry()
+    vi.mocked(api.post).mockResolvedValueOnce(response as any)
+    const key = await submitAndReadKey()
+    expect(await submitAndReadKey()).toBe(key)
+    expect(requestCaptchaProof).toHaveBeenCalledTimes(2)
+  })
+
+  it('counts transfer time against the retry window and never sends a timed retry', async () => {
+    vi.useFakeTimers()
+    await prepareGuestRetry()
+    const pending = pendingResponse()
+    vi.mocked(api.post).mockReturnValueOnce(pending.promise)
+    const key = await submitAndReadKey()
+    vi.advanceTimersByTime(25_000)
+    pending.resolve(uploadBusy)
+    await flush()
+    vi.advanceTimersByTime(6_000)
+    expect(api.post).toHaveBeenCalledTimes(1)
+    expect(await submitAndReadKey()).toBe(key)
+    expect(requestCaptchaProof).toHaveBeenCalledTimes(2)
+  })
+
+  it('discards a retry proof when files change', async () => {
+    const input = await prepareGuestRetry()
+    const key = await submitAndReadKey()
+    setInputFiles(input, [file('补充.pdf')])
+    await flush()
+    expect(await submitAndReadKey()).not.toBe(key)
+    expect(requestCaptchaProof).toHaveBeenCalledTimes(2)
+  })
+
+  it('discards the proof on login and sends no guest headers as a member', async () => {
+    await prepareGuestRetry()
+    const key = await submitAndReadKey()
+    mockApi()
+    window.dispatchEvent(new Event('focus'))
+    await flush()
+    expect(await submitAndReadKey()).not.toBe(key)
+    expect(vi.mocked(api.post).mock.lastCall![0].options?.headers).toEqual({})
+    mockApi([], undefined, true)
+    window.dispatchEvent(new Event('focus'))
+    await flush()
+    await submitAndReadKey()
+    expect(requestCaptchaProof).toHaveBeenCalledTimes(2)
   })
 
   it('shows guest history without promising mail delivery or editing', async () => {
