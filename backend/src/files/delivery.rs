@@ -153,11 +153,13 @@ pub async fn authorize(
     let version = open_transfer(&e).await?.version;
     result["version"] = json!(version);
     result["resume"] = Value::Null;
-    if remote() && flag("R2_BROWSER_DIRECT_ENABLED", true) {
+    let direct = remote() && flag("R2_BROWSER_DIRECT_ENABLED", true);
+    if direct {
         let claim = resume_claim(&e);
         let target = accelerator();
         if let Some(t) = resume {
             verify(&app, &a, "resume", &claim, text(t)).map_err(|_| denied())?;
+            let same_origin = matches!(&target, Some(Accelerator::Local));
             let (url, ttl) = match target.ok_or_else(denied)? {
                 Accelerator::Local => {
                     // Keep the long-lived resume proof out of URLs. The short-lived
@@ -175,6 +177,7 @@ pub async fn authorize(
             };
             result["url"] = json!(url);
             result["expires_in"] = json!(ttl);
+            metrics::attempt(&app, &a, &e, &data, same_origin, &mut result).await;
         } else {
             gate(&app, &a, p).await?;
             limit(&app, &client(&app, &a)?, -1).await?;
@@ -200,6 +203,9 @@ pub async fn authorize(
         let (url, ttl) = local_url(&app, &a, p, false)?;
         result["url"] = json!(format!("{url}&v={version}"));
         result["expires_in"] = json!(ttl);
+    }
+    if resume.is_none() {
+        metrics::begin(&app, &a, &e, direct, &mut result).await;
     }
     Ok(ok(result))
 }
@@ -557,11 +563,8 @@ pub async fn serve(
     } else if remote() || trial.is_some() {
         limit(&app, &client(&app, &a)?, if ranged { len } else { -1 }).await?;
         let hash = trial.as_deref().unwrap_or(&e.hash);
-        Body::from_stream(
-            r2::get(&app, &format!("blobs/v1/{hash}"), size, start, len, ranged)
-                .await?
-                .bytes_stream(),
-        )
+        let response = r2::get(&app, &format!("blobs/v1/{hash}"), size, start, len, ranged).await?;
+        metrics::body(&app, &a, &e, &q, (start, len), response)
     } else {
         let mut f = source.local.ok_or_else(unavailable)?;
         if start > 0 {
@@ -652,7 +655,7 @@ enum TicketKind {
     Resume,
     Public { track: bool, inline: bool },
 }
-fn denied() -> ApiError {
+pub(super) fn denied() -> ApiError {
     ApiError::body(403, json!({"detail":"无权执行该操作。"}))
 }
 async fn ticket(

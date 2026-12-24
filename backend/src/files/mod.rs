@@ -5,6 +5,7 @@ pub(crate) mod delivery;
 mod document;
 mod intake;
 mod media;
+pub mod metrics;
 mod notice;
 pub mod r2;
 pub(crate) mod store;
@@ -60,6 +61,10 @@ pub fn routes() -> Router<App> {
         .route("/api/resources/file/legacy/", get(delivery::serve))
         .route("/api/resources/file/authorize/", post(delivery::authorize))
         .route("/api/resources/file/transfer/", post(delivery::authorize))
+        .route(
+            "/api/resources/file/report/",
+            post(metrics::report).layer(DefaultBodyLimit::max(2048)),
+        )
         .route(
             "/api/resources/delivery/",
             post(delivery::redeem).layer(DefaultBodyLimit::max(128)),

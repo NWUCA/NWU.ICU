@@ -38,6 +38,7 @@ async function request<T extends APIBase>({
   query,
   options,
   onUploadProgress,
+  background = false,
   captchaRetry = true,
 }: {
   method: MethodMap
@@ -46,6 +47,7 @@ async function request<T extends APIBase>({
   options?: RequestInit
   // Callback function to track upload progress
   onUploadProgress?: (progressEvent: { loaded: number; total?: number }) => void
+  background?: boolean
   captchaRetry?: boolean
 }): Promise<{
   status: number
@@ -172,7 +174,7 @@ async function request<T extends APIBase>({
     const captchaScope = response.status === 429
       ? (result.contents as { captcha_scope?: string } | undefined)?.captcha_scope
       : undefined
-    if (captchaRetry && captchaScope) {
+    if (!background && captchaRetry && captchaScope) {
       const proof = await requestCaptchaProof(captchaScope)
       if (proof) {
         return request<T>({
@@ -197,7 +199,7 @@ async function request<T extends APIBase>({
       retryAfter: parseRetryAfter(response.headers?.get('Retry-After') ?? null),
     }
   } catch (error) {
-    console.error('Request failed:', error)
+    if (!background) console.error('Request failed:', error)
     throw error
   }
 }
@@ -251,6 +253,7 @@ export const api = {
     query,
     options,
     onUploadProgress,
+    background,
   }: {
     url: Path
     params?: 'params' extends keyof RequestEndpoints[MethodMap.POST][Path]
@@ -261,6 +264,8 @@ export const api = {
       : never
     options?: RequestInit
     onUploadProgress?: (progressEvent: { loaded: number; total?: number }) => void
+    /** Best-effort requests never prompt for CAPTCHA, retry or log failures. */
+    background?: boolean
   }) => {
     return request<RequestEndpoints[MethodMap.POST][Path]>({
       method: MethodMap.POST,
@@ -268,6 +273,7 @@ export const api = {
       query,
       options,
       onUploadProgress,
+      background,
     })
   },
   put: <Path extends keyof RequestEndpoints[MethodMap.PUT]>({

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref, type App } from 'vue'
 import { useResourceArchives, type ArchiveController } from './useResourceArchives'
 import type { ResourceEntry } from './resourceBrowser'
+import type { TransferReport } from '@/types/api/resourceAccess'
 import ResourceArchivePanel from '@/components/disk/ResourceArchivePanel.vue'
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), warning: vi.fn() }))
@@ -39,6 +40,10 @@ function mount(withPanel = false) {
   app.mount(host)
 }
 
+const description = () => document.querySelector('[role="dialog"] header p')?.textContent
+const directMessage = '请保持页面打开，关闭窗口将取消任务。'
+const relayMessage = '请保持页面打开，关闭窗口将取消任务~'
+
 describe('mobile archive flow', () => {
   it('signs each file only when requested and never polls an archive queue', async () => {
     mount(true)
@@ -72,6 +77,104 @@ describe('mobile archive flow', () => {
     await vi.advanceTimersByTimeAsync(60_000)
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:file')
     expect(mocks.get).toHaveBeenCalledOnce()
+  })
+  it('shows the IP notice only for a successful stats grant in the current job', async () => {
+    mount(true)
+    const note = () => document.querySelector('[role="dialog"] [role="note"]')?.textContent
+    const notice = '下载时记录 IP 和网速，用于运营商线路分析。'
+    await control.startSelection()
+    control.selectPage()
+    control.submit()
+    const worker = TestWorker.current
+    await flush()
+    expect(note()).toBeUndefined()
+    mocks.post.mockResolvedValueOnce(ok({ stats_token: 'private-token' }))
+    worker.emit({ type: 'authorize', id: 1, index: 0 })
+    await flush()
+    expect(note()).toBe(notice)
+    expect(description()).toBe(directMessage)
+    expect(document.body.textContent).not.toContain('private-token')
+    mocks.post.mockResolvedValueOnce(ok({ route: 'local' }))
+    worker.emit({ type: 'authorize', id: 2, index: 1 })
+    await flush()
+    expect(note()).toBe(notice)
+    worker.emit({ type: 'failed', error: '下载中断' })
+    control.retry()
+    await flush()
+    expect(note()).toBeUndefined()
+    mocks.post.mockResolvedValueOnce(ok({ stats_token: 'stale-token' }))
+    TestWorker.current.emit({ type: 'authorize', id: 1, index: 0 })
+    control.state.panel = false
+    control.submit(file('b'))
+    mocks.post.mockResolvedValueOnce(ok({ route: 'local' }))
+    TestWorker.current.emit({ type: 'authorize', id: 1, index: 0 })
+    await flush()
+    expect(note()).toBeUndefined()
+  })
+  it('changes the marker only on relay bytes and keeps it across ZIP entries until retry', async () => {
+    mount(true)
+    await control.startSelection()
+    control.selectPage()
+    control.submit()
+    const worker = TestWorker.current
+    await flush()
+    expect(description()).toBe(directMessage)
+    const trigger = { stats_token: 'one-file', reason: 'slow', trigger_at: 6, trigger_ms: 5000 }
+    mocks.post.mockResolvedValue(ok({ route: 'relay' }))
+    worker.emit({ type: 'authorize', id: 2, index: 0, resume: 'proof', ...trigger })
+    await flush()
+    expect(mocks.post.mock.calls[0][0].query).toEqual({ path: '/a', resume: 'proof', ...trigger })
+    expect(description()).toBe(directMessage)
+    worker.emit({ type: 'relayed' })
+    await flush()
+    expect(description()).toBe(relayMessage)
+    worker.emit({ type: 'progress', data: { index: 1, received: 0, totalReceived: 10 } })
+    await flush()
+    expect(description()).toBe(relayMessage)
+    worker.emit({ type: 'failed', error: '下载中断' })
+    await flush()
+    expect(description()).toBe('资料包.zip')
+    control.retry()
+    worker.emit({ type: 'relayed' })
+    await flush()
+    expect(description()).toBe(directMessage)
+  })
+  it('sends a late cancellation report without affecting the next file or waiting for statistics', async () => {
+    mount(true)
+    control.submit(file('a'))
+    const worker = TestWorker.current
+    worker.emit({ type: 'relayed' })
+    await flush()
+    expect(description()).toBe(relayMessage)
+    control.state.panel = false
+    control.submit(file('b'))
+    const report: TransferReport = {
+      stats_token: 'one-file', status: 'cancelled', reason: 'slow', direct_bytes: 6, relay_bytes: 1,
+      direct_ms: 5000, relay_ms: 100, range_start: 6, resume_at: 6,
+    }
+    mocks.post.mockRejectedValueOnce(new Error('offline'))
+    worker.emit({ type: 'report', data: report })
+    worker.emit({ type: 'relayed' })
+    worker.emit({ type: 'cancelled' })
+    await flush()
+    expect(mocks.post).toHaveBeenCalledExactlyOnceWith({
+      url: '/api/resources/file/report/', query: report, background: true,
+      options: { keepalive: true, referrerPolicy: 'origin', redirect: 'error' },
+    })
+    expect(description()).toBe(directMessage)
+    expect(control.state.error).toBe('')
+    expect(mocks.warning).not.toHaveBeenCalled()
+    mocks.post.mockReturnValueOnce(new Promise(() => {}))
+    TestWorker.current.emit({ type: 'report', data: {
+      ...report, stats_token: 'next-file', status: 'complete', reason: null, direct_bytes: 10,
+      relay_bytes: 0, relay_ms: 0, range_start: null, resume_at: null,
+    } })
+    expect(mocks.post).toHaveBeenCalledTimes(2)
+    expect(TestWorker.current.terminate).not.toHaveBeenCalled()
+    TestWorker.current.emit({ type: 'ready', blob: new Blob(['bytes']) })
+    await flush()
+    expect(control.state.ready).toBe(true)
+    expect(description()).toBe('b')
   })
   it('cancels the unused takeover request when the direct file completes', async () => {
     mount()

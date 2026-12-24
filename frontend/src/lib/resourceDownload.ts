@@ -1,6 +1,6 @@
 import { makeZip } from 'client-zip'
-import type { TransferGrant } from '@/types/api/resourceAccess'
-import { checkGrant, fileBytes, type Authorize, type DownloadFile } from './resourceTransfer'
+import type { TransferGrant, TransferTrigger } from '@/types/api/resourceAccess'
+import { fileBytes, type Authorize, type DownloadFile, type TransferEvent } from './resourceTransfer'
 
 export type DownloadJob = { files: DownloadFile[]; zip: boolean }
 export type Progress = { index: number; received: number; totalReceived: number }
@@ -9,7 +9,8 @@ export type WorkerRequest =
   | { type: 'cancel' }
   | { type: 'grant'; id: number; data?: TransferGrant; error?: string }
 export type WorkerReply =
-  | { type: 'authorize'; id: number; index: number; resume?: string }
+  | ({ type: 'authorize'; id: number; index: number; resume?: string } & TransferTrigger)
+  | TransferEvent
   | { type: 'progress'; data: Progress }
   | { type: 'ready'; blob: Blob; temporary?: string }
   | { type: 'failed'; error: string }
@@ -19,6 +20,7 @@ export const temporaryDirectory = 'resource-downloads'
 
 export async function* downloadBytes(
   job: DownloadJob, authorize: Authorize, progress: (value: Progress) => void, signal: AbortSignal,
+  notify?: (event: TransferEvent) => void,
 ) {
   let totalReceived = 0
   async function* contents(index: number) {
@@ -28,8 +30,9 @@ export async function* downloadBytes(
     let lastUpdate = -Infinity
     progress({ index, received, totalReceived })
     const grant = await authorize(index)
-    checkGrant(file, grant)
-    for await (const chunk of fileBytes(grant, proof => authorize(index, proof), signal)) {
+    const resume = (proof: string, trigger?: TransferTrigger) =>
+      trigger ? authorize(index, proof, trigger) : authorize(index, proof)
+    for await (const chunk of fileBytes(grant, resume, signal, notify, file)) {
       yield chunk
       received += chunk.length
       totalReceived += chunk.length

@@ -80,6 +80,7 @@
 /api/resources/file/ GET
 /api/resources/file/authorize/ POST
 /api/resources/file/legacy/ GET
+/api/resources/file/report/ POST
 /api/resources/file/transfer/ POST
 /api/resources/legacy-redirect/ GET
 /api/resources/search/ GET

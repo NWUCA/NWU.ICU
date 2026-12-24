@@ -1,0 +1,403 @@
+//! One row per file transfer. Client observations and the bytes
+//! actually streamed by this process have independent writers.
+use super::*;
+use futures_util::TryStreamExt;
+use std::time::Instant;
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+
+const MAX_MS: i64 = 86_400_000;
+const PENDING: u32 = 32;
+static SLOTS: Semaphore = Semaphore::const_new(PENDING as usize);
+
+pub(super) fn enabled() -> bool {
+    flag("DOWNLOAD_STATS_ENABLED", false)
+}
+
+fn client_ip(actor: &Actor) -> Option<String> {
+    actor
+        .ip
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical().to_string())
+}
+
+fn key(path: &str) -> Vec<u8> {
+    Sha256::digest(store::key(path)).to_vec()
+}
+
+// Sign separate capabilities for submitting the terminal report and
+// associating a same-origin response. Never put the report token in a URL.
+fn proof(app: &App, actor: &Actor, id: Uuid, purpose: &str) -> Result<String> {
+    let tag = delivery::mac(app, purpose, &format!("{id}\n{}", actor.id()))?;
+    Ok(format!("{id}.{tag}"))
+}
+fn verify(app: &App, actor: &Actor, token: &str, purpose: &str) -> Option<Uuid> {
+    let id = Uuid::parse_str(token.split_once('.')?.0).ok()?;
+    let signed = proof(app, actor, id, purpose).ok()?;
+    bool::from(signed.as_bytes().ct_eq(token.as_bytes())).then_some(id)
+}
+
+// Never make a successful grant contingent on telemetry availability.
+async fn recorded(
+    query: impl Future<Output = std::result::Result<sqlx::postgres::PgQueryResult, sqlx::Error>>,
+) -> bool {
+    match tokio::time::timeout(Duration::from_millis(250), query).await {
+        Ok(Ok(row)) => row.rows_affected() == 1,
+        _ => {
+            tracing::warn!("download metric write skipped");
+            false
+        }
+    }
+}
+
+pub(super) async fn begin(app: &App, actor: &Actor, e: &Entry, direct: bool, result: &mut Value) {
+    result["route"] = json!(if direct {
+        "r2"
+    } else if remote() {
+        "relay"
+    } else {
+        "local"
+    });
+    if !enabled() || !remote() {
+        return;
+    }
+    let id = Uuid::new_v4();
+    let insert = sqlx::query(
+        "INSERT INTO nwu_download_metrics(id, resource_key, size, initial, client_ip)
+         VALUES($1, $2, $3, $4, $5::text::inet)",
+    )
+    .bind(id)
+    .bind(key(&e.path))
+    .bind(e.size)
+    .bind(if direct { "r2" } else { "relay" })
+    .bind(client_ip(actor));
+    if !recorded(insert.execute(&app.db)).await {
+        return;
+    }
+    if let Ok(token) = proof(app, actor, id, "download-report") {
+        result["stats_token"] = json!(token);
+    }
+    if !direct {
+        attach(app, actor, id, e, result);
+    }
+}
+
+fn attach(app: &App, actor: &Actor, id: Uuid, e: &Entry, result: &mut Value) {
+    if let (Ok(tag), Value::String(url)) = (
+        proof(app, actor, id, &format!("download-stream:{}", e.path)),
+        &mut result["url"],
+    ) {
+        url.push_str("&meter=");
+        url.push_str(&tag);
+    }
+}
+
+fn reason(s: &str) -> bool {
+    matches!(s, "slow" | "stall" | "connect_error" | "interrupted")
+}
+
+pub(super) async fn attempt(
+    app: &App,
+    actor: &Actor,
+    e: &Entry,
+    data: &Value,
+    same_origin: bool,
+    result: &mut Value,
+) {
+    result["route"] = json!("relay");
+    if !enabled() {
+        return;
+    }
+    let Some(id) = data["stats_token"]
+        .as_str()
+        .and_then(|s| verify(app, actor, s, "download-report"))
+    else {
+        return;
+    };
+    let (Some(why), Some(at), Some(ms)) = (
+        data["reason"].as_str(),
+        data["trigger_at"].as_i64(),
+        data["trigger_ms"].as_i64(),
+    ) else {
+        return;
+    };
+    if !reason(why) || !(0..=e.size).contains(&at) || !(0..=MAX_MS).contains(&ms) {
+        return;
+    }
+    let update = sqlx::query(
+        "UPDATE nwu_download_metrics SET reason=$2,trigger_at=$3,trigger_ms=$4
+        WHERE id=$1 AND resource_key=$5 AND size=$6 AND initial='r2' AND reason IS NULL AND status IS NULL
+        AND started_at > now()-interval '1 day'")
+        .bind(id).bind(why).bind(at).bind(ms).bind(key(&e.path)).bind(e.size);
+    if recorded(update.execute(&app.db)).await && same_origin {
+        attach(app, actor, id, e, result);
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    stats_token: String,
+    status: String,
+    reason: Option<String>,
+    direct_bytes: i64,
+    relay_bytes: i64,
+    direct_ms: i64,
+    relay_ms: i64,
+    range_start: Option<i64>,
+    resume_at: Option<i64>,
+}
+impl Report {
+    fn valid(&self) -> bool {
+        let bounded = |v: i64| (0..=MAX_MS).contains(&v);
+        matches!(self.status.as_str(), "complete" | "failed" | "cancelled")
+            && self.reason.as_deref().is_none_or(reason)
+            && self.direct_bytes >= 0
+            && self.relay_bytes >= 0
+            && self.direct_bytes.checked_add(self.relay_bytes).is_some()
+            && bounded(self.direct_ms)
+            && bounded(self.relay_ms)
+            && (self.direct_bytes == 0 || self.direct_ms > 0)
+            && (self.relay_bytes == 0 || self.relay_ms > 0)
+            && self
+                .range_start
+                .is_none_or(|v| (0..=self.direct_bytes).contains(&v))
+            && self.resume_at == (self.relay_bytes > 0).then_some(self.direct_bytes)
+            && (self.range_start.is_none() || self.reason.is_some())
+    }
+}
+
+pub(super) async fn report(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    data: bytes::Bytes,
+) -> Result {
+    if !enabled() {
+        return Ok(ok(json!({"accepted":false})));
+    }
+    let r: Report = serde_json::from_slice(&data).map_err(|_| invalid("report"))?;
+    let id = verify(&app, &a, &r.stats_token, "download-report").ok_or_else(delivery::denied)?;
+    if !r.valid() {
+        return Err(invalid("report"));
+    }
+    let total = r.direct_bytes + r.relay_bytes;
+    // An untrusted client cannot set server counters, create rows or overwrite
+    // a previous report. A failed request for a handoff may have no grant.
+    let accepted = recorded(
+        sqlx::query(
+            "UPDATE nwu_download_metrics SET status=$2,reason=coalesce(reason,$3),
+        direct_bytes=$4,direct_ms=$5,relay_bytes=$6,relay_ms=$7,range_start=$8,resume_at=$9
+        WHERE id=$1 AND status IS NULL AND started_at > now()-interval '1 day'
+        AND ($10 <= size AND ($2 <> 'complete' OR $10=size))
+        AND (reason IS NULL OR reason=$3)
+        AND ((initial='r2' AND ($6=0 OR (reason IS NOT NULL AND $8 IS NOT NULL)))
+          OR (initial='relay' AND $4=0 AND $3 IS NULL))",
+        )
+        .bind(id)
+        .bind(r.status)
+        .bind(r.reason)
+        .bind(r.direct_bytes)
+        .bind(r.direct_ms)
+        .bind(r.relay_bytes)
+        .bind(r.relay_ms)
+        .bind(r.range_start)
+        .bind(r.resume_at)
+        .bind(total)
+        .execute(&app.db),
+    )
+    .await;
+    Ok(ok(json!({"accepted":accepted})))
+}
+
+// Count chunks once as the HTTP body is consumed. Dropping the stream on
+// disconnect records the partial total, not Content-Length or the object size.
+struct Meter {
+    db: PgPool,
+    ip: Option<String>,
+    id: Uuid,
+    file: Vec<u8>,
+    size: i64,
+    kind: &'static str,
+    start: i64,
+    expected: i64,
+    sent: i64,
+    since: Instant,
+}
+impl Drop for Meter {
+    fn drop(&mut self) {
+        let (Ok(permit), Ok(runtime)) =
+            (SLOTS.try_acquire(), tokio::runtime::Handle::try_current())
+        else {
+            tracing::warn!("download meter saturated");
+            return;
+        };
+        let elapsed = i64::try_from(self.since.elapsed().as_millis())
+            .unwrap_or(i64::MAX)
+            .max(1);
+        let query = sqlx::query(
+            "INSERT INTO nwu_download_metrics AS m
+            (id,resource_key,size,initial,server_start,server_bytes,server_requests,server_incomplete,server_ms,client_ip)
+            VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,$9::text::inet)
+            ON CONFLICT(id) DO UPDATE SET server_start=coalesce(m.server_start,excluded.server_start),
+              server_bytes=m.server_bytes+excluded.server_bytes,server_requests=m.server_requests+1,
+              server_incomplete=m.server_incomplete+excluded.server_incomplete,server_ms=m.server_ms+excluded.server_ms
+            WHERE m.resource_key=excluded.resource_key AND m.size=excluded.size")
+            .bind(self.id).bind(std::mem::take(&mut self.file)).bind(self.size).bind(self.kind)
+            .bind(self.start).bind(self.sent).bind(i32::from(self.expected!=self.sent)).bind(elapsed).bind(self.ip.take());
+        let db = self.db.clone();
+        runtime.spawn(async move {
+            let _permit = permit;
+            recorded(query.execute(&db)).await;
+        });
+    }
+}
+
+pub(super) fn body(
+    app: &App,
+    actor: &Actor,
+    e: &Entry,
+    q: &Params,
+    span: (i64, i64),
+    response: reqwest::Response,
+) -> Body {
+    let stream = response.bytes_stream();
+    if !enabled() {
+        return Body::from_stream(stream);
+    }
+    let id = q
+        .get("meter")
+        .and_then(|tag| verify(app, actor, tag, &format!("download-stream:{}", e.path)))
+        .unwrap_or_else(Uuid::new_v4);
+    let kind = if q.contains_key("handoff") {
+        "handoff"
+    } else if q.get("inline").is_some_and(|s| s == "1") {
+        "preview"
+    } else {
+        "native"
+    };
+    let mut meter = Meter {
+        db: app.db.clone(),
+        ip: client_ip(actor),
+        id,
+        file: key(&e.path),
+        size: e.size,
+        kind,
+        start: span.0,
+        expected: span.1,
+        sent: 0,
+        since: Instant::now(),
+    };
+    Body::from_stream(stream.inspect_ok(move |bytes| meter.add(bytes.len())))
+}
+
+impl Meter {
+    fn add(&mut self, n: usize) {
+        self.sent += n as i64;
+    }
+}
+
+pub async fn drain() {
+    drop(SLOTS.acquire_many(PENDING).await);
+}
+
+/// Keep operational detail short-lived. Limit each transaction so a backlog
+/// cannot tie up a connection or generate a large burst of WAL at startup.
+pub async fn prune(db: PgPool) {
+    // Keep expiring existing data even when collection has been turned off.
+    if !enabled()
+        && matches!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT to_regclass('public.nwu_download_metrics') IS NOT NULL"
+            )
+            .fetch_one(&db)
+            .await,
+            Ok(false)
+        )
+    {
+        return;
+    }
+    loop {
+        let changed = sqlx::query(
+            "DELETE FROM nwu_download_metrics WHERE id IN (
+            SELECT id FROM nwu_download_metrics WHERE started_at < now()-interval '7 days'
+            ORDER BY started_at LIMIT 4096)",
+        )
+        .execute(&db)
+        .await;
+        let delay = match changed {
+            Ok(rows) if rows.rows_affected() == 4096 => 5,
+            Ok(_) => 900,
+            Err(_) => {
+                tracing::warn!("download metrics cleanup failed");
+                900
+            }
+        };
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+    }
+}
+
+// The CLI remains local to the application container. No public endpoint
+// exposes the measurements or client addresses.
+pub async fn stats(app: &App, args: &[String]) -> anyhow::Result<Value> {
+    anyhow::ensure!(enabled(), "download stats disabled");
+    let mut hours: i32 = 24;
+    let mut limit: i64 = 20;
+    let mut file = None;
+    let mut cidr = None;
+    let mut show_ip = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--with-ip" {
+            show_ip = true;
+            continue;
+        }
+        let Some(value) = args.next() else {
+            anyhow::bail!("missing value for {arg}")
+        };
+        match arg.as_str() {
+            "--hours" => hours = value.parse()?,
+            "--limit" => limit = value.parse()?,
+            "--path" => file = Some(key(value)),
+            "--network" => cidr = Some(value.parse::<ipnet::IpNet>()?.to_string()),
+            _ => anyhow::bail!(
+                "download-stats [--hours 1..168] [--limit 0..100] [--path PATH] [--network CIDR] [--with-ip]"
+            ),
+        }
+    }
+    anyhow::ensure!(
+        (1..=168).contains(&hours) && (0..=100).contains(&limit),
+        "invalid stats window or limit"
+    );
+    let result:Value=sqlx::query_scalar(r#"
+        WITH recent AS NOT MATERIALIZED (
+            SELECT * FROM nwu_download_metrics
+            WHERE started_at >= now()-make_interval(hours=>$1)
+            AND ($2::bytea IS NULL OR resource_key=$2)
+            AND ($3::text IS NULL OR client_ip <<= $3::text::inet)
+        ), detail AS (
+            SELECT started_at, left(encode(resource_key,'hex'),12) file_key, size, initial,
+                CASE WHEN $5 THEN host(client_ip) END AS client_ip,
+                reason, status, trigger_at, trigger_ms, range_start, resume_at,
+                direct_bytes,direct_ms,round(1000.0*direct_bytes/nullif(direct_ms,0)) AS direct_bytes_per_sec,
+                relay_bytes,relay_ms,round(1000.0*relay_bytes/nullif(relay_ms,0)) AS relay_bytes_per_sec,
+                server_start,server_bytes,server_ms,server_requests,server_incomplete
+            FROM recent ORDER BY started_at DESC LIMIT $4
+        )
+        SELECT jsonb_build_object(
+            'hours',$1,'grants',count(*) FILTER (WHERE initial IN ('r2','relay')),
+            'reports',count(status),'r2_completed',count(*) FILTER (WHERE initial='r2' AND status='complete' AND relay_bytes=0),
+            'attempted',count(reason),'switched',count(*) FILTER (WHERE initial='r2' AND relay_bytes>0),
+            'relay_completed',count(*) FILTER (WHERE relay_bytes>0 AND status='complete'),
+            'reasons',(SELECT coalesce(jsonb_object_agg(reason,n),'{}') FROM
+                (SELECT reason,count(*) n FROM recent WHERE reason IS NOT NULL GROUP BY reason) g),
+            'ips_present',count(client_ip),'server_requests',coalesce(sum(server_requests),0),
+            'server_incomplete',coalesce(sum(server_incomplete),0),
+            'server_bytes',coalesce(sum(server_bytes),0),
+            'preview_bytes',coalesce(sum(server_bytes) FILTER (WHERE initial='preview'),0),
+            'direct_bytes',coalesce(sum(direct_bytes),0),'client_relay_bytes',coalesce(sum(relay_bytes),0),
+            'recent',(SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY started_at DESC),'[]') FROM detail d))
+        FROM recent"#)
+        .bind(hours).bind(file).bind(cidr).bind(limit).bind(show_ip).fetch_one(&app.db).await?;
+    Ok(result)
+}

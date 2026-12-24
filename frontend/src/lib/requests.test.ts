@@ -182,6 +182,26 @@ describe('API request query serialization', () => {
 })
 
 describe('CAPTCHA step-up retry', () => {
+  it('never prompts, retries or logs for best-effort transfer reports', async () => {
+    document.cookie = 'csrftoken=test-token; path=/'
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const challenge = vi.fn().mockResolvedValue('signed-proof')
+    registerCaptchaChallengeHandler(challenge)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({
+        status: 429,
+        text: async () => JSON.stringify({ contents: { captcha_scope: 'file_download' } }),
+      })
+      .mockRejectedValueOnce(new Error('offline'))
+    vi.stubGlobal('fetch', fetchMock)
+    const report = () => api.post({ url: '/api/resources/file/report/', background: true })
+    await expect(report()).resolves.toMatchObject({ status: 429 })
+    await expect(report()).rejects.toThrow('offline')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(challenge).not.toHaveBeenCalled()
+    expect(log).not.toHaveBeenCalled()
+  })
+
   it('opens the challenge and retries the rejected request exactly once with proof', async () => {
     document.cookie = 'csrftoken=test-token; path=/'
     const fetchMock = vi.fn()

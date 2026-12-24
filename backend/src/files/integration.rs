@@ -27,6 +27,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
             ])
             .env("FILE_STORAGE_MODE", "r2")
             .env("R2_BROWSER_DIRECT_ENABLED", "true")
+            .env("DOWNLOAD_STATS_ENABLED", "true")
             .env("DOWNLOAD_ACCELERATOR", "local")
             .env("DOWNLOAD_HK_HOST", "node.invalid")
             .env("DOWNLOAD_HK_TOKEN", random())
@@ -54,6 +55,9 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
     )
     .execute(&app.db)
     .await?;
+    sqlx::raw_sql(include_str!("../../migrations/download_metrics.ddl"))
+        .execute(&app.db)
+        .await?;
     let path = "/续传.pdf";
     let key = store::key(path);
     let hash = digest("abcdefgh");
@@ -84,13 +88,21 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         let endpoint = "/api/resources/file/transfer/";
         let grant = post(&client, endpoint, json!({"path":path}), 200).await?;
         assert!(text(&grant["url"]).contains("X-Amz-Signature="));
+        assert_eq!(grant["route"], "r2");
+        let token = grant["stats_token"].as_str().context("missing stats token")?;
+        assert!(!text(&grant["url"]).contains(token));
         let proof = grant["resume"].as_str().context("missing proof")?;
-        let resume = json!({"path":path,"resume":proof});
+        let resume = json!({
+            "path":path, "resume":proof, "stats_token":token,
+            "reason":"interrupted", "trigger_at":3, "trigger_ms":120
+        });
         post(&guest(), endpoint, resume.clone(), 403).await?;
         let next = post(&client, endpoint, resume.clone(), 200).await?;
         let url = next["url"].as_str().context("missing handoff URL")?;
         assert!(url.starts_with("/api/resources/file/?"));
-        assert!(!url.contains(proof));
+        assert!(url.contains("&handoff=") && url.contains("&meter="));
+        assert!(!url.contains(proof) && !url.contains(token));
+        assert_eq!(next["route"], "relay");
         assert_eq!(next["expires_in"], 90);
         assert_eq!(next["version"], hash);
         assert!(next["resume"].is_null());
@@ -98,7 +110,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         call(&guest(), read()?, 403).await?;
         call(
             &client,
-            request(&format!("{url}x")).body(Body::empty())?,
+            request(&url.replace("&handoff=", "&handoff=x")).body(Body::empty())?,
             403,
         )
         .await?;
@@ -110,6 +122,38 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         assert_eq!(part.headers()["content-range"], "bytes 3-7/8");
         assert_eq!(part.headers()["etag"], format!("\"{hash}\""));
         assert_eq!(to_bytes(part.into_body(), 8).await?, "defgh");
+        metrics::drain().await;
+        let partial: (i64, Option<i64>) =
+            sqlx::query_as("SELECT server_bytes,relay_bytes FROM pg_temp.nwu_download_metrics")
+                .fetch_one(&app.db)
+                .await?;
+        assert_eq!(partial, (5, None));
+
+        let report_api = "/api/resources/file/report/";
+        let report = json!({
+            "stats_token":token, "status":"complete", "reason":"interrupted",
+            "direct_bytes":3, "relay_bytes":5, "direct_ms":120, "relay_ms":10,
+            "range_start":3, "resume_at":3
+        });
+        let oversized=request(report_api).method(Method::POST).header("content-type","application/json")
+            .body(Body::from(format!("{report}{}", " ".repeat(2048))))?;
+        assert_eq!(client.clone().oneshot(oversized).await?.status(),413);
+        post(&guest(), report_api, report.clone(), 403).await?;
+        for (field, value, status) in [
+            ("stats_token", json!(format!("{token}x")), 403),
+            ("server_bytes", json!(0), 400),
+            ("client_ip", json!("192.0.2.1"), 400),
+            ("resume_at", json!(4), 400),
+        ] {
+            let mut forged = report.clone();
+            forged[field] = value;
+            post(&client, report_api, forged, status).await?;
+        }
+        for accepted in [true, false] {
+            let result = post(&client, report_api, report.clone(), 200).await?;
+            assert_eq!(result["accepted"], accepted);
+        }
+
         // Change user-agent so the five-minute deduplication cannot mask a double count.
         let full = request(url)
             .header("user-agent", "retry")
@@ -117,6 +161,28 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         let res = client.clone().oneshot(full).await?;
         assert_eq!(res.status(), 200);
         assert_eq!(to_bytes(res.into_body(), 8).await?, "abcdefgh");
+        // Retrying after a terminal report adds real traffic, not adopted bytes.
+        metrics::drain().await;
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(m) FROM (
+                SELECT host(client_ip) AS client_ip, initial, status, reason, trigger_at, trigger_ms,
+                       range_start, resume_at, direct_bytes, relay_bytes, direct_ms, relay_ms,
+                       server_start, server_bytes, server_requests, server_incomplete, server_ms>0 AS timed
+                FROM pg_temp.nwu_download_metrics
+             ) m",
+        )
+        .fetch_all(&app.db)
+        .await?;
+        assert_eq!(
+            rows,
+            [json!({
+                "client_ip":"127.0.0.1", "initial":"r2", "status":"complete", "reason":"interrupted",
+                "trigger_at":3, "trigger_ms":120, "range_start":3, "resume_at":3,
+                "direct_bytes":3, "relay_bytes":5, "direct_ms":120, "relay_ms":10,
+                "server_start":3, "server_bytes":13, "server_requests":2, "server_incomplete":0,
+                "timed":true
+            })]
+        );
         let totals: (i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM common_resourcedownloadevent),
                     (SELECT sum(requests) FROM common_r2downloadwindow)",
@@ -124,6 +190,22 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         .fetch_one(&app.db)
         .await?;
         assert_eq!(totals, (1, 3));
+        let summary = metrics::stats(&app, &["--network".into(), "127.0.0.0/8".into()]).await?;
+        assert_eq!(summary["switched"], 1);
+        assert_eq!(summary["server_bytes"], 13);
+        assert_eq!(summary["client_relay_bytes"], 5);
+        assert_eq!(summary["recent"][0]["direct_bytes_per_sec"], 25);
+        assert_eq!(summary["recent"][0]["relay_bytes_per_sec"], 500);
+        assert!(summary["recent"][0]["client_ip"].is_null());
+        let private = metrics::stats(&app,&["--with-ip".into(),"--path".into(),path.into()]).await?;
+        assert_eq!(private["recent"][0]["client_ip"], "127.0.0.1");
+        // Cancelling without polling the body must not charge Content-Length.
+        drop(client.clone().oneshot(read()?).await?);
+        metrics::drain().await;
+        let incomplete=metrics::stats(&app,&["--limit".into(),"0".into()]).await?;
+        assert_eq!(incomplete["server_incomplete"],1);
+        assert_eq!(incomplete["server_requests"],3);
+        assert_eq!(incomplete["server_bytes"],13);
         sqlx::query("UPDATE common_storageentry SET digest=$1")
             .bind(digest("replaced"))
             .execute(&app.db)

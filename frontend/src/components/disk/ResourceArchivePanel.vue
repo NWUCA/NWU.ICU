@@ -22,7 +22,8 @@
         <header class="flex shrink-0 items-start justify-between gap-4 px-5 pt-5 sm:px-6 sm:pt-6">
           <div>
             <h2 :id="titleId" class="text-lg font-semibold tracking-tight">{{ state.zip ? '打包下载' : '下载文件' }}</h2>
-            <p :id="descriptionId" class="mt-1.5 text-sm leading-6 text-zinc-500">{{ state.busy ? '请保持页面打开，关闭窗口将取消任务。' : state.filename }}</p>
+            <p :id="descriptionId" class="mt-1.5 text-sm leading-6 text-zinc-500">{{ state.busy ? busyDescription : state.filename }}</p>
+            <p v-if="state.showIpNotice" role="note" class="mt-1 text-xs leading-4 text-zinc-500">下载时记录 IP 和网速，用于运营商线路分析。</p>
           </div>
           <button type="button" :aria-label="state.zip ? '关闭打包窗口' : '关闭下载窗口'" class="-mr-1 -mt-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="control.state.panel = false"><X class="h-4 w-4" aria-hidden="true" /></button>
         </header>
@@ -76,6 +77,9 @@ import { formatResourceSize } from '@/lib/resourceBrowser'
 
 const props = defineProps<{ control: ArchiveController }>()
 const state = computed(() => props.control.state)
+const busyDescription = computed(() => state.value.relayed
+  ? '请保持页面打开，关闭窗口将取消任务~'
+  : '请保持页面打开，关闭窗口将取消任务。')
 const file = computed(() => state.value.files[state.value.progress.index])
 const panel = ref<HTMLElement>()
 const id = useId()

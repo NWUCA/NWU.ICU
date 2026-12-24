@@ -23,7 +23,7 @@ import type {
 } from './resourceUpload'
 import { MethodMap } from './base'
 import type * as ResourceTools from './resourceTools'
-import type { APIResourceFileAuthorize, APIResourceTransfer } from './resourceAccess'
+import type { APIResourceFileAuthorize, APIResourceFileReport, APIResourceTransfer } from './resourceAccess'
 import type * as Archives from './resourceArchives'
 import type {
   APIManagementResourceFiles,
@@ -134,6 +134,7 @@ export type RequestEndpoints = {
   }
   [MethodMap.POST]: {
     '/api/resources/file/transfer/': APIResourceTransfer
+    '/api/resources/file/report/': APIResourceFileReport
     '/api/resources/file/authorize/': APIResourceFileAuthorize
     '/api/management/resources/operations/': ResourceTools.APIOperations
     '/api/management/resources/readme/': ResourceTools.APISaveReadme

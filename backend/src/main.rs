@@ -70,6 +70,10 @@ async fn main() -> Result<()> {
             validate_site()?;
         }
         "queue-probe" => ops::queues(&app, flags).await?,
+        "download-stats" => println!(
+            "{}",
+            serde_json::to_string_pretty(&files::metrics::stats(&app, flags).await?)?
+        ),
         "storage" => storage::run(&app, flags).await?,
         "index" => files::reindex(&app).await?,
         "reindex" => community::reindex(&app.db).await?,
@@ -119,6 +123,7 @@ async fn main() -> Result<()> {
             if command == "serve" && env("FILE_STORAGE_MODE", "local") != "r2" {
                 files::reindex(&app).await?;
             }
+            let cleanup = tokio::spawn(files::metrics::prune(app.db.clone()));
             let http = router(app.clone());
             serve(
                 &env("LISTEN_ADDR", "0.0.0.0:8000"),
@@ -126,6 +131,8 @@ async fn main() -> Result<()> {
                 (command == "serve").then_some(app.clone()),
             )
             .await?;
+            cleanup.abort();
+            files::metrics::drain().await;
         }
         _ => anyhow::bail!("unknown command, see backend/README.md"),
     }

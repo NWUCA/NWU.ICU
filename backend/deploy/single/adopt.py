@@ -150,7 +150,7 @@ def restore(db_container, data_root, source, manifest_sha256, *, mode, run_app, 
     projection = _projection(db_container, user, name)
     before = _digest(db_container, user, name, projection)
     plan = run_app(["migrate", "--plan"], None).strip()
-    pg.require(plan in (b"[ ] 001 adopt business tables", b"[X] 001"), "Unsupported migration plan")
+    pg.require(plan in (b"[ ] 001 adopt business tables", b"[X] 001", b"[X] 001\n[ ] download metrics"), "Unsupported migration plan")
     run_app(["migrate"], None)
     run_app(["migrate", "--check"], None)
     run_app(["reindex"], None)

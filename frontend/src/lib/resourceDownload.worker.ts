@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 /// <reference lib="webworker.asynciterable" />
 import { downloadBytes, temporaryDirectory, type DownloadJob, type Progress, type WorkerReply, type WorkerRequest } from './resourceDownload'
-import type { TransferGrant } from '@/types/api/resourceAccess'
+import type { TransferGrant, TransferTrigger } from '@/types/api/resourceAccess'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const send = (message: WorkerReply) => worker.postMessage(message)
@@ -12,12 +12,12 @@ let requestId = 0
 const grants = new Map<number, { resolve: (g: TransferGrant) => void; reject: (e: Error) => void }>()
 
 // Keep cookies, CSRF and any interactive verification in the page.
-function authorize(index: number, resume?: string) {
+function authorize(index: number, resume?: string, trigger?: TransferTrigger) {
   signal.throwIfAborted()
   return new Promise<TransferGrant>((resolve, reject) => {
     const id = ++requestId
     grants.set(id, { resolve, reject })
-    send({ type: 'authorize', id, index, resume })
+    send({ type: 'authorize', id, index, resume, ...trigger })
   })
 }
 
@@ -58,7 +58,7 @@ async function run(job: DownloadJob) {
     const chunks: Uint8Array<ArrayBuffer>[] = []
     const progress = (data: Progress) => send({ type: 'progress', data })
     let written = 0
-    for await (const chunk of downloadBytes(job, authorize, progress, signal)) {
+    for await (const chunk of downloadBytes(job, authorize, progress, signal, send)) {
       signal.throwIfAborted()
       if (!temp) {
         chunks.push(chunk.slice())

@@ -29,7 +29,7 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
   const selectionMessages = useShadcnToast()
   const state = reactive({
     selecting: false, panel: false, selected: [] as ResourceEntry[], config: null as ArchiveConfig | null,
-    error: '', busy: false, ready: false, saved: false, zip: true, filename: '',
+    error: '', busy: false, relayed: false, showIpNotice: false, ready: false, saved: false, zip: true, filename: '',
     files: [] as DownloadJob['files'], progress: { index: 0, received: 0, totalReceived: 0 },
   })
   let job: DownloadJob
@@ -124,7 +124,8 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
     const { signal } = controller
     Object.assign(state, {
       zip: task.zip, files: task.files, filename: task.zip ? '资料包.zip' : task.files[0].name,
-      error: '', panel: true, busy: true, saved: false, progress: { index: 0, received: 0, totalReceived: 0 },
+      error: '', panel: true, busy: true, relayed: false, showIpNotice: false, saved: false,
+      progress: { index: 0, received: 0, totalReceived: 0 },
     })
     if (typeof ReadableStream === 'undefined' || typeof Response === 'undefined' ||
         !('body' in Response.prototype) || !signal.throwIfAborted) {
@@ -150,15 +151,30 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
       if (!signal.aborted) void nativeDownload(signal)
     }
     worker.onmessage = async ({ data }: MessageEvent<WorkerReply>) => {
+      if (data.type === 'report') {
+        // Reports may arrive after cancellation. Keep them independent of the job's signal.
+        void api.post({
+          url: '/api/resources/file/report/', query: data.data, background: true,
+          options: { keepalive: true, referrerPolicy: 'origin', redirect: 'error' },
+        }).catch(() => {})
+        return
+      }
+      if (data.type === 'relayed') {
+        if (!signal.aborted) state.relayed = true
+        return
+      }
       if (data.type === 'authorize') {
         if (signal.aborted) return
-        const { id, index, resume } = data
+        const { id, index, resume, stats_token, reason, trigger_at, trigger_ms } = data
         try {
           const response = await api.post({
-            url: '/api/resources/file/transfer/', query: { path: task.files[index].path, resume },
+            url: '/api/resources/file/transfer/',
+            query: { path: task.files[index].path, resume, stats_token, reason, trigger_at, trigger_ms },
             options: { signal },
           })
-          if (!signal.aborted) send(response.status === 200
+          if (signal.aborted) return
+          if (response.status === 200 && response.content?.stats_token) state.showIpNotice = true
+          send(response.status === 200
             ? { type: 'grant', id, data: response.content }
             : { type: 'grant', id, error: response.errors?.[0]?.err_msg || '无法读取资料，请刷新后重试。' })
         } catch {

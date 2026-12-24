@@ -139,6 +139,28 @@ async fn validate(c: &mut PgConnection) -> Result<()> {
     );
     Ok(())
 }
+// Optional additive table, independent of the v1 business data fingerprint.
+// Previous releases can start against this database during rollback.
+async fn download_metrics(c: &mut PgConnection, args: &[String]) -> Result<()> {
+    if !crate::flag("DOWNLOAD_STATS_ENABLED", false) {
+        return Ok(());
+    }
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.nwu_download_metrics') IS NOT NULL")
+            .fetch_one(&mut *c)
+            .await?;
+    if !exists {
+        if args == ["--plan"] {
+            println!("[ ] download metrics");
+            return Ok(());
+        }
+        ensure!(args.is_empty(), "download metrics migration required");
+        c.execute(include_str!("../migrations/download_metrics.ddl"))
+            .await?;
+    }
+    c.execute("SELECT id,started_at,client_ip,resource_key,size,initial,reason,trigger_at,trigger_ms,range_start,resume_at,direct_bytes,direct_ms,relay_bytes,relay_ms,status,server_start,server_bytes,server_requests,server_incomplete,server_ms FROM public.nwu_download_metrics LIMIT 0").await?;
+    Ok(())
+}
 pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
     let mut tx = app.db.begin().await?;
     match args {
@@ -155,6 +177,8 @@ pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
     if applied {
         validate(&mut tx).await?;
         println!("[X] 001");
+        download_metrics(&mut tx, args).await?;
+        tx.commit().await?;
         return Ok(());
     }
     if let Some(v) = args.first() {
@@ -185,6 +209,7 @@ pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
         tx.execute(PERMISSIONS).await?;
     }
     validate(&mut tx).await?;
+    download_metrics(&mut tx, args).await?;
     tx.execute("CREATE TABLE nwu_rust_schema(version integer PRIMARY KEY,digest text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())").await?;
     sqlx::query("INSERT INTO nwu_rust_schema(version,digest) VALUES(1,$1)")
         .bind(fingerprint())

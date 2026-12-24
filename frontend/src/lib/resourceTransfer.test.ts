@@ -7,6 +7,7 @@ const direct = {
   url: 'https://source.invalid/a', resume: 'proof', expires_in: 300,
 }
 const node = { ...direct, url: 'https://node.invalid/a', resume: null }
+const tracked = { ...direct, stats_token: 'ticket' }
 const fetchFile = vi.fn()
 const accelerate = vi.fn()
 let controller: AbortController
@@ -37,14 +38,17 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 describe('resource streaming', () => {
   it('starts directly without a probe and ignores the provider ETag', async () => {
     fetchFile.mockResolvedValueOnce(new Response('abcdef', { headers: { ETag: 'multipart' } }))
-    expect(await read()).toBe('abcdef')
+    const notify = vi.fn()
+    expect(await read(fileBytes(direct, accelerate, controller.signal, notify))).toBe('abcdef')
+    expect(notify).not.toHaveBeenCalled()
     expect(fetchFile).toHaveBeenCalledOnce()
     expect(accelerate).not.toHaveBeenCalled()
   })
   it('switches once at the first five second sample even with continuous progress', async () => {
     const writer = stalled()
     fetchFile.mockResolvedValueOnce(resumed())
-    const result = read()
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
     await vi.advanceTimersByTimeAsync(2000)
     writer.enqueue(encode('a'))
     await vi.advanceTimersByTimeAsync(2000)
@@ -53,7 +57,16 @@ describe('resource streaming', () => {
     expect(accelerate).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
     expect(await result).toBe('abcdef')
-    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof')
+    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', {
+      stats_token: 'ticket', reason: 'slow', trigger_ms: 5000, trigger_at: 2,
+    })
+    expect(notify.mock.calls).toEqual([
+      [{ type: 'relayed' }],
+      [{ type: 'report', data: {
+        stats_token: 'ticket', reason: 'slow', status: 'complete', direct_bytes: 2, relay_bytes: 4,
+        direct_ms: 5000, relay_ms: 1, range_start: 2, resume_at: 2,
+      } }],
+    ])
     expect(fetchFile.mock.calls[1][1].headers).toEqual({ Range: 'bytes=2-' })
     expect(fetchFile.mock.calls[0][1].signal.aborted).toBe(true)
   })
@@ -67,8 +80,14 @@ describe('resource streaming', () => {
   it('retries immediately from zero when the direct connection fails', async () => {
     fetchFile.mockRejectedValueOnce(new TypeError('Failed to fetch'))
       .mockResolvedValueOnce(resumed(0, '"same"', 200, 'abcdef'))
-    expect(await read()).toBe('abcdef')
-    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof')
+    const notify = vi.fn()
+    expect(await read(fileBytes(tracked, accelerate, controller.signal, notify))).toBe('abcdef')
+    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', {
+      stats_token: 'ticket', reason: 'connect_error', trigger_ms: 1, trigger_at: 0,
+    })
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: expect.objectContaining({
+      reason: 'connect_error', direct_bytes: 0, relay_bytes: 6, range_start: 0, resume_at: 0,
+    }) })
     expect(fetchFile.mock.calls[1][1].headers).toEqual({})
   })
   it('stays direct at 500 KB/s when the file takes longer than the sample window', async () => {
@@ -136,13 +155,18 @@ describe('resource streaming', () => {
     const writer = stalled()
     fetchFile.mockResolvedValueOnce(response())
     writer.enqueue(encode('ab'))
-    const result = read()
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
     await vi.advanceTimersByTimeAsync(3100)
     expect(fetchFile.mock.calls[0][1].signal.aborted).toBe(false)
     writer.enqueue(encode('cdef'))
     writer.close()
     expect(await result).toBe('abcdef')
     expect(accelerate).toHaveBeenCalledOnce()
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'report', data: {
+      stats_token: 'ticket', reason: 'stall', status: 'complete', direct_bytes: 6, relay_bytes: 0,
+      direct_ms: 3100, relay_ms: 0, range_start: 2, resume_at: null,
+    } })
   })
   it('waits for the first valid accelerated bytes before cancelling the original request', async () => {
     const writer = stalled()
@@ -170,7 +194,8 @@ describe('resource streaming', () => {
     }
     writer.enqueue(encode('ab'))
     const done = vi.fn()
-    const result = read().then(done)
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify)).then(done)
     await vi.advanceTimersByTimeAsync(3100)
     expect(accelerate).toHaveBeenCalledOnce()
     writer.enqueue(encode('cdef'))
@@ -178,6 +203,10 @@ describe('resource streaming', () => {
     await vi.advanceTimersByTimeAsync(1)
     expect(done).toHaveBeenCalledWith('abcdef')
     await result
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'report', data: expect.objectContaining({
+      status: 'complete', reason: 'stall', direct_bytes: 6, relay_bytes: 0, relay_ms: 0,
+      range_start: phase === 'authorization' ? null : 2, resume_at: null,
+    }) })
     if (phase === 'authorization') {
       authorize(node)
       await vi.advanceTimersByTimeAsync(1)
@@ -194,7 +223,8 @@ describe('resource streaming', () => {
       status: 206, headers: { ETag: '"same"', 'Content-Range': 'bytes 2-5/6' },
     }))
     writer.enqueue(encode('ab'))
-    const source = fileBytes(direct, accelerate, controller.signal)
+    const notify = vi.fn()
+    const source = fileBytes(tracked, accelerate, controller.signal, notify)
     expect((await source.next()).value).toEqual(encode('ab'))
     const continued = source.next()
     await vi.advanceTimersByTimeAsync(3100)
@@ -203,13 +233,40 @@ describe('resource streaming', () => {
     const result = read(source)
     handoff.enqueue(encode('c'))
     await vi.advanceTimersByTimeAsync(10)
+    expect(notify).not.toHaveBeenCalled()
     expect(fetchFile.mock.calls[0][1].signal.aborted).toBe(false)
     handoff.enqueue(encode('de'))
+    await vi.advanceTimersByTimeAsync(50)
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'relayed' })
     handoff.enqueue(encode('f'))
     handoff.close()
     expect(await result).toBe('ef')
     expect(fetchFile.mock.calls[1][1].headers).toEqual({ Range: 'bytes=2-' })
-    expect(accelerate).toHaveBeenCalledOnce()
+    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', {
+      stats_token: 'ticket', reason: 'stall', trigger_ms: 3000, trigger_at: 2,
+    })
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: {
+      stats_token: 'ticket', reason: 'stall', status: 'complete', direct_bytes: 4, relay_bytes: 2,
+      direct_ms: 3110, relay_ms: 160, range_start: 2, resume_at: 4,
+    } })
+  })
+  it('does not start a relay past the final direct byte while EOF is pending', async () => {
+    const writer = stalled()
+    let authorize!: (value: typeof node) => void
+    accelerate.mockReturnValueOnce(new Promise(resolve => { authorize = resolve }))
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
+    await vi.advanceTimersByTimeAsync(3100)
+    writer.enqueue(encode('abcdef'))
+    await vi.advanceTimersByTimeAsync(10)
+    authorize(node)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(fetchFile).toHaveBeenCalledOnce()
+    writer.close()
+    expect(await result).toBe('abcdef')
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'report', data: expect.objectContaining({
+      status: 'complete', reason: 'stall', direct_bytes: 6, relay_bytes: 0, range_start: null, resume_at: null,
+    }) })
   })
   it('keeps a single handoff deadline even as the original makes progress', async () => {
     const writer = stalled()
@@ -229,14 +286,20 @@ describe('resource streaming', () => {
     const writer = stalled()
     writer.enqueue(encode('ab'))
     fetchFile.mockResolvedValueOnce(resumed())
-    const result = read()
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
     await vi.advanceTimersByTimeAsync(10)
     if (reason === 'reset') writer.error(new Error('connection reset'))
     else writer.close()
     await vi.advanceTimersByTimeAsync(1)
     expect(await result).toBe('abcdef')
     expect(fetchFile.mock.calls[1][1].headers).toEqual({ Range: 'bytes=2-' })
-    expect(accelerate).toHaveBeenCalledOnce()
+    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', {
+      stats_token: 'ticket', reason: 'interrupted', trigger_ms: 10, trigger_at: 2,
+    })
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: expect.objectContaining({
+      reason: 'interrupted', direct_bytes: 2, relay_bytes: 4, range_start: 2, resume_at: 2,
+    }) })
   })
   it('rejects a changed grant before connecting to the node', async () => {
     accelerate.mockResolvedValueOnce({ ...node, version: 'other' })
@@ -252,22 +315,92 @@ describe('resource streaming', () => {
     fetchFile.mockResolvedValueOnce(new Response('abc'))
     await expect(read(fileBytes(node, accelerate, controller.signal))).rejects.toThrow('传输中断')
     const job = { zip: false, files: [{ ...direct, size: 7 }] }
-    await expect(read(downloadBytes(job, async () => direct, vi.fn(), controller.signal))).rejects.toThrow('更新')
+    const notify = vi.fn()
+    await expect(read(downloadBytes(job, async () => tracked, vi.fn(), controller.signal, notify))).rejects.toThrow('更新')
     expect(fetchFile).toHaveBeenCalledOnce()
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'report', data: expect.objectContaining({
+      status: 'failed', reason: null, direct_bytes: 0, relay_bytes: 0,
+    }) })
+  })
+  it('signals an initial relay only on its first byte and measures a partial failure', async () => {
+    const writer = stalled()
+    const notify = vi.fn()
+    const result = read(fileBytes({ ...tracked, route: 'relay', resume: null }, accelerate, controller.signal, notify))
+    await vi.advanceTimersByTimeAsync(10)
+    expect(notify).not.toHaveBeenCalled()
+    writer.enqueue(encode('ab'))
+    await vi.advanceTimersByTimeAsync(50)
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'relayed' })
+    writer.close()
+    await expect(result).rejects.toThrow('传输中断')
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: {
+      stats_token: 'ticket', status: 'failed', reason: null, direct_bytes: 0, relay_bytes: 2,
+      direct_ms: 0, relay_ms: 60, range_start: null, resume_at: 0,
+    } })
+  })
+  it('distinguishes the trigger position from the later Range request and keeps the original token', async () => {
+    const writer = stalled()
+    writer.enqueue(encode('ab'))
+    let resolve!: (value: typeof node & { stats_token: string }) => void
+    accelerate.mockReturnValueOnce(new Promise(done => { resolve = done }))
+    fetchFile.mockResolvedValueOnce(resumed(4, '"same"', 206, 'ef'))
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
+    await vi.advanceTimersByTimeAsync(3100)
+    writer.enqueue(encode('cd'))
+    await vi.advanceTimersByTimeAsync(50)
+    resolve({ ...node, stats_token: 'replacement' })
+    expect(await result).toBe('abcdef')
+    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', {
+      stats_token: 'ticket', reason: 'stall', trigger_at: 2, trigger_ms: 3000,
+    })
+    expect(fetchFile.mock.calls[1][1].headers).toEqual({ Range: 'bytes=4-' })
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: {
+      stats_token: 'ticket', status: 'complete', reason: 'stall', direct_bytes: 4, relay_bytes: 2,
+      direct_ms: 3150, relay_ms: 1, range_start: 4, resume_at: 4,
+    } })
   })
   it('cancels an in-flight read without calling the accelerator', async () => {
     fetchFile.mockImplementationOnce((_, { signal }) => new Promise((_, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason))
     }))
-    const result = read()
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
     controller.abort()
     await expect(result).rejects.toMatchObject({ name: 'AbortError' })
     expect(accelerate).not.toHaveBeenCalled()
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'report', data: expect.objectContaining({
+      status: 'cancelled', reason: null, direct_bytes: 0, relay_bytes: 0, range_start: null, resume_at: null,
+    }) })
   })
   it('never hands unsafe paths to the ZIP writer', async () => {
     const job = { zip: true, files: [{ ...direct, path: '/目录/../a' }] }
     await expect(read(downloadBytes(job, async () => direct, vi.fn(), controller.signal))).rejects.toThrow('路径')
     expect(fetchFile).not.toHaveBeenCalled()
+  })
+  it('reports ZIP members separately and excludes signed URLs, names, proofs and response errors', async () => {
+    const first = { ...direct, name: '讲义', path: '/目录/讲义', size: 3, stats_token: 'first' }
+    const authorize = vi.fn(async (index: number, proof?: string) => !index ? first : proof ? node : tracked)
+    fetchFile.mockResolvedValueOnce(new Response('xyz'))
+      .mockRejectedValueOnce(new TypeError('net::ERR_FAILED at https://secret.invalid/?key=123'))
+      .mockResolvedValueOnce(resumed(0, '"same"', 200, 'abcdef'))
+    const notify = vi.fn()
+    const job = { zip: true, files: [first, direct] }
+    await read(downloadBytes(job, authorize, vi.fn(), controller.signal, notify))
+    expect(authorize.mock.calls).toEqual([[0], [1], [1, 'proof', {
+      stats_token: 'ticket', reason: 'connect_error', trigger_at: 0, trigger_ms: 1,
+    }]])
+    expect(notify.mock.calls).toEqual([
+      [{ type: 'report', data: {
+        stats_token: 'first', status: 'complete', reason: null, direct_bytes: 3, relay_bytes: 0,
+        direct_ms: 1, relay_ms: 0, range_start: null, resume_at: null,
+      } }],
+      [{ type: 'relayed' }],
+      [{ type: 'report', data: {
+        stats_token: 'ticket', status: 'complete', reason: 'connect_error', direct_bytes: 0, relay_bytes: 6,
+        direct_ms: 0, relay_ms: 1, range_start: 0, resume_at: 0,
+      } }],
+    ])
   })
   it('resumes the second ZIP entry at its own offset and preserves the stored bytes and paths', async () => {
     const first = { ...direct, name: '讲义', path: '/目录/讲义', size: 3 }
