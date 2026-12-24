@@ -15,6 +15,39 @@ python -B scripts/test_start_windows.py -v
 
 代码风格检查使用根目录的 [.pre-commit-config.yaml](../.pre-commit-config.yaml)。使用本地 pre-commit 时也选用 Python 3.11，避免旧版 flake8 在更高版本的 Python 下无法启动。
 
+## 单机精简部署演练
+
+详见[单机发布手册](../backend/deploy/single/README.md)。在独立 Linux 主机上使用本地 rootful Docker、Compose 2.24.4+、Python 3.11+、Git、OpenSSL、Caddy 与 restic。确保 CPU 0 可用。主机工具测试需从 `backend/` 运行，真实入口测试只在隔离网络中启动。
+
+```bash
+export SINGLE_CADDY=$(command -v caddy)
+unshare -n bash -ec 'ip link set lo up && python3 -B -m unittest discover -s deploy/tests -v'
+```
+
+准备两份不同提交的干净 Git 检出、对应预构建 runtime 镜像、带相同前后端 SHA 的原始前端 dist，以及固定 PostgreSQL 17 镜像。镜像已存在于本机，传给脚本的是完整 ID 或仓库摘要。禁止给脚本提供生产凭据、生产目录、生产项目名或真实外部服务。以下命令使用合成文件、随机测试密码及本地加密仓库，**不使用生产数据**。
+
+```bash
+python3 -B scripts/rehearse-single.py \
+  --source "$OLD_CHECKOUT" "$OLD_IMAGE" "$OLD_DIST" \
+  --target "$NEW_CHECKOUT" "$NEW_IMAGE" "$NEW_DIST" \
+  --postgres "$POSTGRES"
+```
+
+脚本使用两组新建的 `nwuicu-test-UUID` 项目、`.env.test`、两份标准测试 Compose 配置和单机隔离覆盖，禁止容器访问外部网络。执行首装、拒绝二次初始化、拒绝受损的前端制品、升级、回滚、再升级、维护中断续作、加密备份、全仓校验、取回、新卷恢复、拒绝非空目标及损坏检测。核对原库容器 ID、隐藏文件字节、版本及队列。省略 `--target` 可单独演练首装和备份恢复。退出时仅停止该脚本创建的项目服务，复核默认开发栈。保留卷和脚本开头输出的私有目录，包含合成凭据和演练明文点。按隔离项目保存记录，不把私有日志写入 Git。
+
+### 复核资源上限
+
+使用单独测试机或网络命名空间。将 db、web、node、测试 Caddy 绑到同一逻辑核。四个叶 cgroup v2 分别设置 210、236、40、48 MiB 上限，禁止额外 Swap。用独立盘或文件系统配额约束数据库、前端、资料和上传可用空间，单独记录机器上未计入的系统与维护服务。仅在测试网络中对模拟站点进出方向分别整形。禁止改动宿主生产或共享网络。用 `docker inspect` 取得隔离项目的 Linux 宿主 PID，在负载期间采集。
+
+```bash
+python3 scripts/single_probe.py --db "$DB_PID" --web "$WEB_PID" \
+  --node "$NODE_PID" --caddy "$CADDY_PID" --cpu 0 --seconds 60
+```
+
+按[性能测试](../backend/bench/README.md)固定数据、路径权重和请求数，客户端与模拟桶置于站点预算之外。预热和正式样本分开。检查吞吐、尾延迟、错误码、普通浏览对象请求数、PSS、扣除 inactive_file 的工作集、cgroup 总计费内存、CPU、OOM 和重启。各服务独立峰值可能不同时发生。模拟条件和时长必须跟随结果保存。
+
+在无外部路由的网络内使用独立 CA 及测试桶模拟服务。至少测试直连失败后的同偏移 Range 接管、对象服务全故障与恢复、节点满载与超额 429、慢速匿名及账号投稿、低盘和传输中耗尽空间、审核发布、正文 SHA-256、私有待审对象被清理后从旧快照恢复。通过后再单独验证[历史归档接管](../backend/deploy/single/adopt.md)。模拟桶无法验证真实服务商鉴权、跨境时延与计费。
+
 ## 前端
 
 在 `frontend/` 运行 `pnpm check`。首次使用或锁文件变更后先运行 `pnpm install --frozen-lockfile`。检查包括类型检查、ESLint、开发代理配置测试、Vitest 和生产构建。

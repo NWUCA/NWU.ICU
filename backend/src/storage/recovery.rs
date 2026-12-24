@@ -159,6 +159,20 @@ pub(super) fn local_images(items: &Index, snapshot: &Manifest) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn rebind_mirror(a: &App, tree: Tree, snapshot: &Manifest) -> Result<()> {
+    let s = state(a).await?;
+    ensure!(s.authority == "local", "authority mismatch");
+    let items = index(a).await?;
+    ensure!(
+        items.len() == snapshot.len()
+            && items
+                .iter()
+                .all(|(name, entry)| snapshot.get(name) == Some(&entry.signature())),
+        "mirror catalog differs from snapshot"
+    );
+    bind_tree(a, tree, &s, false).await
+}
+
 pub(super) async fn prepare(a: &App, args: &[String], mode: &str) -> Result<()> {
     let manifest = if args.iter().any(|v| v == "--manifest-stdin") {
         let mut data: Value = serde_json::from_reader(std::io::stdin().lock())?;
@@ -184,7 +198,7 @@ pub(super) async fn prepare(a: &App, args: &[String], mode: &str) -> Result<()> 
         let tree = Tree::inspect()?;
         tree.compare(m)?;
         references(a, m).await?;
-        Some(tree)
+        Some((tree, m))
     };
     files::reindex(a).await?;
     let counts:Value=sqlx::query_scalar("SELECT jsonb_build_object(
@@ -192,7 +206,10 @@ pub(super) async fn prepare(a: &App, args: &[String], mode: &str) -> Result<()> 
         'notices_waiting',(SELECT count(*) FROM common_resourcenotificationoutbox WHERE status IN ('pending','retry','processing')))").fetch_one(&a.db).await?;
     println!("{counts}");
     // Only rebind the catalog after all recovery checks have passed.
-    if let Some(tree) = tree {
+    if let Some((tree, snapshot)) = tree {
+        if mode == "mirror" {
+            return rebind_mirror(a, tree, snapshot).await;
+        }
         for d in tree.files.values() {
             d.check()?;
         }

@@ -2,6 +2,8 @@
 
 ## 部署方式
 
+- 单核小内存服务器优先选择[单机发布手册](single/README.md)。安装和更新使用固定 Rust 镜像与前端目录，复用宿主 Caddy。单独提供[存量导入](single/adopt.md)、[入口配置](single/edge.md)和[备份恢复](single/backup.md)。以下内容用于已有 gateway 部署。
+
 - 主机迁移、双库与文件恢复、私有对象存储切换、NAS 拉取及可选下载节点见[单机恢复与资料存储](recovery.md)。新部署默认继续使用本地文件。
 
 - 首次安装按[安装与配置指南](first-install.md)准备域名、证书、Docker、数据库卷和持久目录。每个发布检出一个固定提交，`backend/` 与 `frontend/` 共用同一版本。除非另有说明，部署命令从 `backend/` 执行。

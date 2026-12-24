@@ -10,6 +10,8 @@
 
 ## 生产部署
 
+- 先核实站点类型。宿主 Caddy 与单个 Rust 进程的站点按[单机发布手册](backend/deploy/single/README.md)和[单机备份手册](backend/deploy/single/backup.md)操作。单机使用预构建固定镜像和静态前端，按站点根目录隔离项目。禁止混用已有站点的挂载、入口与恢复点。下列拆分进程步骤适用于使用 gateway 的站点。
+
 - 首次安装见 [README](README.md#服务器部署)。更新前阅读[生产发布手册](backend/deploy/production-runbook.md)和[日常更新速查](backend/deploy/quick-update.md)。
 - 每次在独立发布目录检出已推送且通过测试的固定提交。按[镜像发布说明](backend/deploy/registry-images.md)核对配套摘要。构建 gateway 时将 `FRONTEND_COMMIT` 和 `BACKEND_COMMIT` 都设为该提交的完整 SHA。
 - 使用服务器的私有 `ENV_FILE`、生产 Compose 文件与对应覆盖文件。核对项目名、已有数据库卷和挂载。默认只发布 gateway 的回环端口，主站与同源 `/api/` 共用入口。

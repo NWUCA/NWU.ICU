@@ -14,11 +14,11 @@
 | [storage](src/storage/)、[transfer](src/transfer.rs) | 本地目录、镜像同步、R2 对象目录、内容校验、灾备清单、统计与可选下载节点。读写进程检查数据库权威端，配置与已切换的权威端冲突时停止启动。 |
 | [ops](src/ops.rs) | 按上海时区调度，记录最后成功的时间段，下一轮补做未完成的周期。会话锁保证同一时间只有一个调度器执行。 |
 
-开发用 `serve` 共用连接池，生产按发布顺序将 `web`、`resource-worker`、`cron` 拆成三个独立进程，复用同一镜像。投稿发布和通知使用数据库队列，过期或丢失的处理锁可以恢复。文件按摘要核对，通知写入发件箱，外部系统接收后本地提交前崩溃仍可能重复投递。使用 `queue-probe` 观察等待、重试和失败数量。生产内存紧张时优先在构建机产出镜像，按[发布说明](deploy/registry-images.md)验证固定摘要。
+开发和[小内存单机](deploy/single/README.md)用 `serve` 共用连接池。独立 gateway 部署按发布顺序将 `web`、`resource-worker`、`cron` 拆成三个独立进程，复用同一镜像。投稿发布和通知使用数据库队列，过期或丢失的处理锁可以恢复。文件按摘要核对，通知写入发件箱，外部系统接收后本地提交前崩溃仍可能重复投递。使用 `queue-probe` 观察等待、重试和失败数量。生产内存紧张时优先在构建机产出镜像，按[发布说明](deploy/registry-images.md)验证固定摘要。
 
 ## 开发、命令和测试
 
-按[开发说明](../docs/development.md)核对原有卷、媒体和配置。新安装从 `.env.sample` 开始，更换密钥及测试邮箱参数，确保挂载可写。开发 Compose 仅 `web` 和 `db` 两个服务，`AUTO_INIT=true` 会自动迁移和初始化，切勿指向未经演练的历史库。生产使用[首装流程](deploy/first-install.md)，`web` 本身不执行迁移。
+按[开发说明](../docs/development.md)核对原有卷、媒体和配置。新安装从 `.env.sample` 开始，更换密钥及测试邮箱参数，确保挂载可写。开发 Compose 仅 `web` 和 `db` 两个服务，`AUTO_INIT=true` 会自动迁移和初始化，切勿指向未经演练的历史库。精简站点使用[单机安装](deploy/single/README.md)，独立 gateway 部署使用[首装流程](deploy/first-install.md)，`web` 本身不执行迁移。
 
 从 `backend/` 运行下列检查。工具链由 Dockerfile 固定到 Rust Stable 1.91.1。容器内测试使用临时文件和隔离数据库，不读取真实邮箱、对象桶或通知令牌。
 

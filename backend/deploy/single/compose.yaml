@@ -51,7 +51,6 @@ services:
       TRUST_X_FORWARDED_PROTO: "true"
       DOWNLOAD_TRUSTED_PROXIES: "${SINGLE_PROXY:-}"
       RESOURCE_DOWNLOAD_X_ACCEL: "false"
-      RESOURCE_DIRECTORY_CACHE_FILE: /app/data/resource_directories.json
       RESOURCE_STORAGE_ROOT: /resource-storage
       MEDIA_ROOT: /app/media
       GUEST_UPLOAD_ROOT: /app/guest-uploads
@@ -62,7 +61,6 @@ services:
       - "${SINGLE_DATA:?}/media:/app/media"
       - "${SINGLE_DATA:?}/resources:/resource-storage"
       - "${SINGLE_DATA:?}/guest-uploads:/app/guest-uploads"
-      - "${SINGLE_DATA:?}/index:/app/data"
       - "${SINGLE_DATA:?}/tmp:/app/tmp"
     depends_on:
       db: {condition: service_healthy}
@@ -86,7 +84,7 @@ services:
     ports: ["127.0.0.1:${SINGLE_NODE_PORT:-18081}:18081"]
     environment:
       NODE_LISTEN_ADDR: "0.0.0.0:18081"
-      NODE_MAX_TRANSFERS: "${NODE_MAX_TRANSFERS:-16}"
+      NODE_MAX_TRANSFERS: "${NODE_MAX_TRANSFERS:-4}"
       NODE_MAX_MBPS: "${NODE_MAX_MBPS:-80}"
       NODE: hk
       NODE_TOKEN: "${DOWNLOAD_HK_TOKEN:-}"

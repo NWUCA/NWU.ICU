@@ -123,6 +123,17 @@ EMAIL_HOST=
         snaprev = v1
         if args.target:
             v2 = first.stage(args.target, args.postgres)
+            # Alter only the copy in this newly created lab. The healthy
+            # release must remain online when preflight detects corruption.
+            entry = first.root/"releases"/v2/"dist/index.html"
+            original = entry.read_bytes()
+            try:
+                entry.write_bytes(original + b"changed")
+                first.cli("upgrade", v2, refuse=True)
+                if first.verify(v1) != db:
+                    raise ValueError("invalid frontend disrupted the serving release")
+            finally:
+                entry.write_bytes(original)
             for verb, rev in (("upgrade", v2), ("rollback", v1), ("upgrade", v2)):
                 first.cli(verb, rev)
                 if first.verify(rev) != db or item.read_bytes() != payload:

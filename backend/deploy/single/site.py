@@ -21,7 +21,7 @@ else:
 HERE = Path(__file__).resolve().parent
 SHA = re.compile("[0-9a-f]{40}")
 PIN = re.compile(r"(?:[a-z0-9][a-z0-9.:/_-]*@)?sha256:[0-9a-f]{64}")
-MOUNTS = {"media": "/app/media", "resources": "/resource-storage", "index": "/app/data",
+MOUNTS = {"media": "/app/media", "resources": "/resource-storage",
           "guest-uploads": "/app/guest-uploads", "tmp": "/app/tmp"}
 
 
@@ -84,7 +84,8 @@ def prepare(args, private):
     check(not command(*git, "status", "--porcelain", "--untracked-files=no"),
           "dirty release checkout")
     check(args.env.is_file() and not args.env.is_symlink() and not args.env.stat().st_mode & 0o077, "site env must be private")
-    check(b"CHANGE_ME" not in args.env.read_bytes(), "replace template placeholders")
+    check(not any(b"CHANGE_ME" in line for line in args.env.read_bytes().splitlines()
+                  if not line.lstrip().startswith(b"#")), "replace template placeholders")
     app = pinned_image(args.image, rev)
     pg = pinned_image(args.postgres)
     target = args.root / "releases" / rev
@@ -167,6 +168,8 @@ class Site:
               and len(cfg["SECRET_KEY"]) >= 32, "disable debug/test modes and set a strong secret")
         self.mode = cfg["FILE_STORAGE_MODE"]
         check(self.mode in ("local", "r2", "mirror"), "invalid FILE_STORAGE_MODE")
+        check(int(cfg.get("SPOOL_MIN_FREE_BYTES", 1073741824)) > 0,
+              "keep a positive minimum free space for uploads")
         self.apps = ["web"]
         self.node_port = int(node["ports"][0]["published"])
         if self.mode != "local":
@@ -181,6 +184,10 @@ class Site:
                   and self.host != cfg["DOWNLOAD_HK_HOST"] and self.port != self.node_port
                   and len(token) >= 32 and token not in (cfg.get("DOWNLOAD_US_TOKEN"), cfg.get("DOWNLOAD_ORIGIN_TOKEN")),
                   "invalid download node domain, port or token")
+            options = node["environment"]
+            check(1 <= int(options.get("NODE_MAX_TRANSFERS", 4)) <= 4,
+                  "40 MiB download node supports 1 to 4 active transfers")
+            check(1 <= int(options.get("NODE_MAX_MBPS", 80)) <= 10000, "invalid proxy rate")
             self.apps.append("node")
         self.db = None
 
@@ -484,7 +491,7 @@ def operate(args):
             target = Site(args, args.commit)
             target.connect()
             compatible(active, target, args.action == "promote")
-            target.run(["migrate", "--plan"])
+            print(target.run(["migrate", "--plan"]).decode().strip(), flush=True)
             if not getattr(args, "migrate", False):
                 target.run(["check"], mode=active.mode)
         change(active, target, args, points)

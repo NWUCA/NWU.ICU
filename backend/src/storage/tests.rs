@@ -82,6 +82,36 @@ async fn mirror_recovers_page_damage_without_reuploading() -> Result<()> {
         let after = state(&a).await?;
         assert_ne!(after.revision, before.revision);
         verify(&a, &index(&a).await?, &after, true).await?;
+        // Recover a different physical directory. Wrong bytes must not
+        // receive fresh stamps even if they match the incoming file list.
+        let previous = tmp.path().join("old");
+        let resources = tmp.path().join("resources");
+        fs::rename(&resources, &previous)?;
+        fs::create_dir_all(resources.join("course"))?;
+        fs::copy(
+            previous.join("course/README.md"),
+            resources.join("course/README.md"),
+        )?;
+        let copy = resources.join("course/copy.txt");
+        fs::write(&copy, b"wrong")?;
+        let bad = Tree::inspect()?;
+        let bad_manifest = bad.manifest()?;
+        assert!(
+            recovery::rebind_mirror(&a, bad, &bad_manifest)
+                .await
+                .is_err()
+        );
+        assert_eq!(state(&a).await?.revision, after.revision);
+        fs::write(&copy, b"guide")?;
+        let restored = Tree::inspect()?;
+        let manifest = restored.manifest()?;
+        assert_ne!(restored.mounts, after.mounts);
+        let unchanged = usage().await?;
+        recovery::rebind_mirror(&a, restored, &manifest).await?;
+        assert_eq!(usage().await?, unchanged);
+        let rebound = state(&a).await?;
+        assert_ne!(rebound.revision, after.revision);
+        verify(&a, &index(&a).await?, &rebound, true).await?;
         query("UPDATE common_storagestate SET authority='r2'")
             .execute(&a.db)
             .await?;

@@ -154,7 +154,7 @@ async fn fetch(
         return Err(fail(400));
     }
     static SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
-        tokio::sync::Semaphore::new(crate::number("NODE_MAX_TRANSFERS", 16).clamp(1, 128) as usize)
+        tokio::sync::Semaphore::new(crate::number("NODE_MAX_TRANSFERS", 4).clamp(1, 128) as usize)
     });
     let permit = SLOTS.try_acquire().map_err(|_| fail(429).retry_after(5))?;
     let mut req = n.authorize(&method, &t);

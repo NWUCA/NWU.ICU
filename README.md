@@ -10,6 +10,10 @@
 
 ## 服务器部署
 
+**小内存单机推荐使用[精简发布流程](backend/deploy/single/README.md)**。复用宿主 Caddy，Rust 进程共用一个连接池，使用官方 PostgreSQL 17，按需开启备用下载节点。参阅[存量迁入](backend/deploy/single/adopt.md)、[加密备份和空机恢复](backend/deploy/single/backup.md)、[本地隔离演练](docs/testing.md#单机精简部署演练)。只在构建机生成制品。
+
+以下表格和步骤供使用独立 gateway 的站点选择。
+
 | 服务器状态 | 从哪里开始 |
 | --- | --- |
 | 空白 Debian 主机 | [首次安装](backend/deploy/first-install.md), 在服务器构建镜像并初始化数据库 |

@@ -252,12 +252,12 @@ def empty_database(db_container, major):
 
 def copy_mounts(data, point, files, uid, gid):
     pg.require(not data.is_relative_to(point) and not point.is_relative_to(data), "Overlapping data and source")
-    for root in (*LOCAL, "tmp", "index"):
+    for root in (*LOCAL, "tmp"):
         dest = data / root
         dest.mkdir(mode=0o700, exist_ok=True)
         pg.require(not any(pg.physical(dest).iterdir()), "Restore requires empty physical mounts")
     _space(data, sum(val[0] for val in files.values() if val))
-    for root in (*LOCAL, "tmp", "index"):
+    for root in (*LOCAL, "tmp"):
         if root in LOCAL:
             shutil.copytree(point / root, data / root, dirs_exist_ok=True)
         _owned(data / root, uid, gid)

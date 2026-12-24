@@ -529,8 +529,14 @@ pub async fn run(a: &App, args: &[String]) -> Result<()> {
     }
     let t = Tree::inspect()?;
     t.compare(&manifest)?;
+    bind_tree(a, t, &s, command == "promote").await
+}
+
+// A restored mirror and an R2 export both have new inode and ctime stamps.
+// Never commit new stamps separately from the authority and mount identities.
+async fn bind_tree(a: &App, t: Tree, s: &State, promote: bool) -> Result<()> {
     let mut tx = a.db.begin().await?;
-    if command == "adopt-local" {
+    if !promote {
         let mut rows = t.files.iter();
         loop {
             let (tokens, stamps): (Vec<_>, Vec<_>) = rows
@@ -560,7 +566,7 @@ pub async fn run(a: &App, args: &[String]) -> Result<()> {
     }
     let n=sqlx::query("UPDATE common_storagestate SET authority=$1,mounts=$2,epoch=gen_random_uuid(),revision=gen_random_uuid()
          WHERE id=1 AND epoch=$3 AND revision=$4 AND authority=$5 AND NOT EXISTS(SELECT FROM common_storagechange)")
-      .bind(if command=="promote"{"r2"}else{"local"}).bind(t.mounts).bind(s.epoch).bind(s.revision).bind(s.authority).execute(&mut *tx).await?;
+      .bind(if promote{"r2"}else{"local"}).bind(t.mounts).bind(s.epoch).bind(s.revision).bind(&s.authority).execute(&mut *tx).await?;
     ensure!(n.rows_affected() == 1, "catalog changed during cutover");
     tx.commit().await?;
     Ok(())
