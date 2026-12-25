@@ -107,7 +107,7 @@ class AdoptionTests(unittest.TestCase):
         self.assertFalse(any(c.args[0][0] in {"recount-reviews", "storage", "init", "serve"} for c in run.call_args_list))
 
     def test_existing_rust_catalogue_accepts_additive_migrations(self):
-        run = Mock(return_value=b"[X] 001\n[ ] download metrics\n[ ] review search\n[ ] submission receipts")
+        run = Mock(return_value=b"[X] 001\n[ ] download metrics\n[ ] review search\n[ ] submission receipts\n[ ] course classification")
         with self.assertRaisesRegex(ValueError, "Original data"):
             self._simulate(run, [b"a", b"b"])
         self.assertIn(["reindex"], [c.args[0] for c in run.call_args_list])

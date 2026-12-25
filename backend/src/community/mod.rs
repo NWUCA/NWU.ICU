@@ -24,8 +24,8 @@ mod search;
 mod submission;
 mod timeline;
 pub use board::delete_entry;
-pub(crate) use catalog::ensure_semesters_in;
 pub use catalog::{category, ensure_semesters};
+pub(crate) use catalog::{check_course_identity, course_name, ensure_semesters_in, lock_school};
 pub use interaction::remove_reply_in;
 pub use management::resolve_report;
 pub(crate) use phonetic::mixed_match;
@@ -53,6 +53,11 @@ pub fn routes() -> Router<App> {
         .route("/api/assessment/teacher/{id}/", get(catalog::teacher))
         .route("/api/assessment/courselist/", get(catalog::courses))
         .route("/api/assessment/course/", post(catalog::create))
+        .route("/api/assessment/course/matches/", get(catalog::matches))
+        .route(
+            "/api/assessment/course/{id}/classification-request/",
+            post(catalog::request_classification),
+        )
         .route("/api/assessment/course/{id}/", get(timeline::course))
         .route(
             "/api/assessment/course/like/",
@@ -82,6 +87,7 @@ pub fn routes() -> Router<App> {
         .route("/api/assessment/reply/like/", post(interaction::vote))
         .route("/api/assessment/reply/{id}/", get(timeline::replies))
         .route("/api/message/", post(messages::send))
+        .route("/api/guestbook/{id}/anonymous-replies/", post(board::reply))
         .route("/api/message/unread/", get(messages::unread))
         .route("/api/message/user/", get(messages::conversations))
         .route("/api/message/user/{id}", get(messages::chat))
@@ -279,7 +285,7 @@ async fn fetch_blogs(db: &PgPool, q: &Params, id: Option<i32>) -> Result {
 
 async fn notify_ops(
     app: &App,
-    user: i32,
+    user: Option<i32>,
     event: &str,
     title: &str,
     detail: &str,
@@ -289,13 +295,18 @@ async fn notify_ops(
     if env("TELEGRAM_CHAT_ID", "").is_empty() || env("TELEGRAM_BOT_API_TOKEN", "").is_empty() {
         return;
     }
-    let Ok((name, nick)) =
-        query_as::<_, (String, String)>("SELECT username,nickname FROM user_user WHERE id=$1")
-            .bind(user)
-            .fetch_one(&app.db)
-            .await
-    else {
-        return;
+    let sender = if let Some(id) = user {
+        let Ok((name, nick)) =
+            query_as::<_, (String, String)>("SELECT username,nickname FROM user_user WHERE id=$1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+        else {
+            return;
+        };
+        format!("用户: {nick} (@{name}, ID {id})\n")
+    } else {
+        String::new()
     };
     let frontend = env("FRONTEND_URL", "");
     let site = env("SITE_ORIGIN", "");
@@ -304,9 +315,7 @@ async fn notify_ops(
     crate::notify(
         app,
         event,
-        &format!(
-            "{title}\n用户: {nick} (@{name}, ID {user})\n{detail}\n内容: {summary}\n链接: {origin}{path}"
-        ),
+        &format!("{title}\n{sender}{detail}\n内容: {summary}\n链接: {origin}{path}"),
     )
     .await;
 }

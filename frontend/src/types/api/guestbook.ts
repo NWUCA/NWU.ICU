@@ -18,6 +18,7 @@ export type GuestbookEntry = {
   title?: string
   content: string
   anonymous: boolean
+  can_reply_anonymously?: boolean
   is_deleted: boolean
   created_at: string
   updated_at: string
@@ -71,12 +72,17 @@ export type APIGuestbookReplies = {
   query: z.infer<typeof pageQuery>
   response: PaginatedEntries
 }
+export type APICreateAnonymousGuestbookReply = Omit<APICreateGuestbookReply, 'endpoint'> & {
+  endpoint: '/api/guestbook/:id/anonymous-replies/'
+}
+
 export type APICreateGuestbookReply = {
   endpoint: '/api/guestbook/:id/replies/'
   method: MethodMap.POST
   params: { id: number }
-  query: z.infer<typeof replyQuery>
+  query: z.infer<typeof contentQuery>
   response: { entry: GuestbookEntry }
+  errors: ErrorFactory<'login' | 'content' | 'anonymous' | 'entry' | 'submission_id'>[]
 }
 export type APISetGuestbookLike = {
   endpoint: '/api/guestbook/:id/like/'
@@ -107,7 +113,10 @@ export type APICreateAnnouncement = Omit<APICreateGuestbook, 'endpoint' | 'query
 export type APIAnnouncementDetail = Omit<APIGuestbookDetail, 'endpoint'> & { endpoint: '/api/announcements/:id/' }
 export type APIDeleteAnnouncement = Omit<APIDeleteGuestbook, 'endpoint'> & { endpoint: '/api/announcements/:id/' }
 export type APIAnnouncementReplies = Omit<APIGuestbookReplies, 'endpoint'> & { endpoint: '/api/announcements/:id/replies/' }
-export type APICreateAnnouncementReply = Omit<APICreateGuestbookReply, 'endpoint'> & { endpoint: '/api/announcements/:id/replies/' }
+export type APICreateAnnouncementReply = Omit<APICreateGuestbookReply, 'endpoint' | 'query'> & {
+  endpoint: '/api/announcements/:id/replies/'
+  query: z.infer<typeof replyQuery>
+}
 export type APISetAnnouncementLike = Omit<APISetGuestbookLike, 'endpoint'> & { endpoint: '/api/announcements/:id/like/' }
 export type APIReportAnnouncement = Omit<APIReportGuestbook, 'endpoint'> & { endpoint: '/api/announcements/:id/reports/' }
 export type APIAnnouncementContext = Omit<APIGuestbookContext, 'endpoint'> & { endpoint: '/api/announcements/:id/context/' }

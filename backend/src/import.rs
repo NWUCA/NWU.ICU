@@ -155,7 +155,7 @@ impl Catalog {
         for item in items {
             self.rows += 1;
             let school = item.kkxy.trim();
-            let name = item.kcmc.trim();
+            let name = community::course_name(&item.kcmc);
             let code = item.kch.trim();
             let mut teachers = Vec::new();
             for raw in item
@@ -196,13 +196,13 @@ impl Catalog {
             .into_iter()
             .find(|k| community::category(k).is_some_and(|label| item.kcxz.contains(label)))
             .unwrap_or("");
-            let key = (school.to_owned(), name.to_owned(), teachers);
+            let key = (school.to_owned(), name.clone(), teachers);
             let course = match self.courses.entry(key) {
                 std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
                 std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Offering {
                     code: code.to_owned(),
                     kind,
-                    py: transcription(name)?,
+                    py: transcription(&name)?,
                     terms: BTreeSet::new(),
                 }),
             };
@@ -360,7 +360,7 @@ async fn insert(db: &mut PgConnection, data: &Catalog) -> Result<i64> {
         ALTER TABLE registrar_rows ADD CHECK (cardinality(tids)=cardinality(teachers) AND sid IS NOT NULL);
         CREATE UNIQUE INDEX ON registrar_rows(sid,name,tids);
         UPDATE registrar_rows r SET cid=(
-            SELECT c.id FROM course_assessment_course c WHERE c.name=r.name AND c.school_id=r.sid
+            SELECT c.id FROM course_assessment_course c WHERE public.nwu_course_name(c.name)=r.name AND c.school_id=r.sid
             AND r.tids=ARRAY(SELECT teacher_id FROM course_assessment_course_teachers WHERE course_id=c.id ORDER BY teacher_id)
         );
         UPDATE registrar_rows SET cid=nextval(pg_get_serial_sequence('course_assessment_course','id')),fresh=true WHERE cid IS NULL;
@@ -605,7 +605,8 @@ mod tests {
 
     #[test]
     fn deduplicate_by_teacher_set_without_partial_pages() -> Result<()> {
-        let list = items("示例课");
+        let mut list = items("示例课（上）");
+        list[1]["kcmc"] = json!("示例课(上)");
         let mut page = json!({"items":list,"totalPage":"2"});
         assert!(Catalog::offline(page.to_string().as_bytes(), "2024-春").is_err());
         page["totalPage"] = json!("1");

@@ -9,8 +9,56 @@ use axum::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod anonymous;
 mod messaging;
 mod review_changes;
+
+#[tokio::test]
+async fn simultaneous_offerings_cannot_duplicate_the_same_teaching_team() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let me = Client::new(&app, false).await?;
+    let peer = Client::new(&app, false).await?;
+    let school = me.get("assessment/school/").await?["schools"][0]["id"].clone();
+    let tag = &Uuid::new_v4().simple().to_string()[..8];
+    let teacher = me
+        .post(
+            "assessment/teacher/",
+            json!({"name":format!("教师{tag}"),"school":school}),
+            200,
+        )
+        .await?["teacher_id"]
+        .clone();
+    let name = format!("并发课程{tag}");
+    let request = |kind: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/assessment/course/")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"name":name,"school":school,
+            "teacher_id":teacher,"classification":kind})
+                .to_string(),
+            ))
+    };
+    let (first, second) = tokio::join!(
+        me.router.clone().oneshot(request("optional")?),
+        peer.router.clone().oneshot(request("required")?),
+    );
+    let mut codes = [first?.status().as_u16(), second?.status().as_u16()];
+    codes.sort_unstable();
+    assert_eq!(codes, [200, 400]);
+    assert_eq!(
+        query_scalar::<_, i64>("SELECT count(*) FROM course_assessment_course WHERE name=$1")
+            .bind(name)
+            .fetch_one(&app.db)
+            .await?,
+        1
+    );
+    Ok(())
+}
 
 struct Client {
     user: i32,

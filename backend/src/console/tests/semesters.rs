@@ -4,13 +4,6 @@ use super::*;
 const COURSE: &str = "course_assessment/course";
 const REVIEW: &str = "/api/assessment/review/";
 
-impl Client {
-    async fn api(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-        let text = self.request(method, path, body, 200).await?;
-        Ok(serde_json::from_str::<Value>(&text)?["contents"].take())
-    }
-}
-
 #[tokio::test]
 async fn live_terms_follow_reviews_without_becoming_fixed_offerings() -> Result<()> {
     if std::env::var_os("NWU_INTEGRATION").is_none() {

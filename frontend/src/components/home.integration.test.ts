@@ -165,6 +165,7 @@ describe('homepage previews', () => {
 
     expect(api.get).toHaveBeenCalledWith({
       url: '/api/guestbook/',
+      options: { credentials: 'omit' },
       query: { page: 1, pageSize: 3 },
     })
     expect(container.textContent).toContain('图书馆自习区近期是否调整？')
@@ -200,6 +201,7 @@ describe('homepage previews', () => {
 
     expect(api.get).toHaveBeenCalledWith({
       url: '/api/announcements/',
+      options: { credentials: 'omit' },
       query: { page: 1, pageSize: 1 },
     })
     expect(container.textContent).toContain('校园网维护通知')

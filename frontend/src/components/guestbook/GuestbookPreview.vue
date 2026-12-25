@@ -99,7 +99,7 @@ const load = async () => {
   failed.value = false
 
   try {
-    const response = await api.get({ url: '/api/guestbook/', query: { page: 1, pageSize: 3 } })
+    const response = await api.get({ url: '/api/guestbook/', query: { page: 1, pageSize: 3 }, options: { credentials: 'omit' } })
     if (response.status !== 200) throw new Error('获取留言失败')
     entries.value = response.content.results.slice(0, 3)
   } catch {

@@ -234,14 +234,10 @@ pub(super) async fn course(
     }
     result["request_user_review_id"] = result["request_user_review"]["id"].clone();
     let name = result["name"].as_str().unwrap_or_default();
-    let expr = if name.contains(['(', ')']) {
-        NAME
-    } else {
-        "c.name"
-    };
     let others: Vec<Value> = query_scalar(&as_json(&format!(
-        "SELECT c.id course_id,{TEACHERS} teacher_name,coalesce(c.normalized_rating,0) rating
-        FROM course_assessment_course c WHERE {expr}=$1 AND c.id<>$2 ORDER BY c.school_id,c.id"
+        "SELECT c.id course_id,{TEACHERS} teacher_name,coalesce(c.normalized_rating,0) rating,{SCHOOL} school
+        FROM course_assessment_course c JOIN course_assessment_school s ON s.id=c.school_id
+        WHERE {NAME}=$1 AND c.id<>$2 ORDER BY c.school_id,c.id"
     )))
     .bind(name)
     .bind(course)

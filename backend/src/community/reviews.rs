@@ -151,7 +151,7 @@ pub(super) async fn save(
         let anon = if review.anonymous { "是" } else { "否" };
         notify_ops(
             &app,
-            user,
+            (!review.anonymous).then_some(user),
             "course_review",
             &format!("新课程评价 #{id}"),
             &format!(

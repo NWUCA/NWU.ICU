@@ -62,7 +62,7 @@ const load = async () => {
   failed.value = false
 
   try {
-    const response = await api.get({ url: '/api/announcements/', query: { page: 1, pageSize: 1 } })
+    const response = await api.get({ url: '/api/announcements/', query: { page: 1, pageSize: 1 }, options: { credentials: 'omit' } })
     if (response.status !== 200) throw new Error('获取公告失败')
     announcement.value = response.content.results[0] ?? null
   } catch {

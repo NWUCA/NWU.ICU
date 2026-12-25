@@ -18,8 +18,21 @@ describe('bounded requests', () => {
     vi.stubGlobal('fetch', fetchMock)
     await api.get({ url: '/api/assessment/course/:id/', params: { id: 42 }, query: {} })
     await api.get({ url: '/api/user/profile/:id/', params: { id: 7 } })
+    await api.get({ url: '/api/guestbook/:id/', params: { id: 12 } })
+    await api.get({ url: '/api/announcements/:id/', params: { id: 18 } })
     await api.get({ url: '/api/user/profile/' })
-    expect(fetchMock.mock.calls.map(call => call[1].headers['X-Expected-User'])).toEqual(['7', '7', undefined])
+    expect(fetchMock.mock.calls.map(call => call[1].headers['X-Expected-User'])).toEqual(['7', '7', '7', '7', undefined])
+  })
+
+  it('loads public home previews without waiting for account discovery', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ status: 200, text: async () => '{}' })
+    vi.stubGlobal('fetch', fetchMock)
+    for (const url of ['/api/guestbook/', '/api/announcements/'] as const) {
+      await api.get({ url, query: { page: 1, pageSize: 1 }, options: { credentials: 'omit' } })
+      const init = fetchMock.mock.lastCall![1]
+      expect(init.credentials).toBe('omit')
+      expect(init.headers['X-Expected-User']).toBeUndefined()
+    }
   })
 
   it('binds writes to the confirmed profile independently of the current cookie', async () => {

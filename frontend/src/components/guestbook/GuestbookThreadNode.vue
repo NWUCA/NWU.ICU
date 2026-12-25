@@ -11,7 +11,12 @@
         <GuestbookEntryCard :entry="entry" :highlighted="focusId === entry.id" :like-pending="pending.has(entry.id)" :board="board" :link-title="linkTitle"
           @like="emit('like', $event)" @reply="emit('reply', $event)" @delete="emit('delete', $event)"
           @report="(item, reason) => emit('report', item, reason)" />
-        <GuestbookReplyComposer v-if="replyTargetId === entry.id && replyUserId" :user-id="replyUserId" :parent="entry" :board="board"
+        <p v-if="replyTargetId === entry.id && replyUserId && missingReplySupport" role="alert" class="text-sm text-zinc-600">
+          当前服务暂不支持匿名回复，请刷新后再试。
+          <button type="button" class="underline" @click="emit('cancelReply')">取消</button>
+        </p>
+        <GuestbookReplyComposer v-else-if="replyTargetId === entry.id && replyUserId" :user-id="replyUserId" :parent="entry" :board="board"
+          :key="`${replyUserId}-${canReplyAnonymously}`" :can-reply-anonymously="canReplyAnonymously"
           @close="emit('cancelReply')" @created="emit('replyCreated', $event)" />
         <div v-if="entry.children_count || state.ids.length" class="space-y-3">
           <GuestbookThreadNode v-for="id in state.ids" :key="id" :entry-id="id" :thread="thread" :level="level + 1" :focus-id="focusId" :pending="pending"
@@ -31,7 +36,7 @@
         aria-label="展开这条回复" :aria-expanded="false" @click="toggleCollapsed">
         <CirclePlus class="h-5 w-5" aria-hidden="true" />
       </button>
-      <RouterLink v-if="entry.author.id" :to="`/user/${entry.author.id}`" class="truncate rounded-sm font-semibold text-zinc-950 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">
+      <RouterLink v-if="!entry.anonymous && entry.author.id" :to="`/user/${entry.author.id}`" class="truncate rounded-sm font-semibold text-zinc-950 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">
         {{ entry.author.nickname }}
       </RouterLink>
       <span v-else class="truncate font-semibold text-zinc-700">{{ entry.author.nickname }}</span>
@@ -72,6 +77,10 @@ const emit = defineEmits<{
 const message = useShadcnToast()
 const entry = computed(() => props.thread.entries[props.entryId])
 const isRoot = computed(() => entry.value?.parent_id === null)
+const root = computed(() => props.thread.entries[entry.value.root_id ?? entry.value.id])
+const anonymousOwner = computed(() => props.board === 'guestbook' && root.value?.anonymous && root.value.is_me && !root.value.is_deleted)
+const canReplyAnonymously = computed(() => anonymousOwner.value && root.value.can_reply_anonymously === true)
+const missingReplySupport = computed(() => anonymousOwner.value && root.value.can_reply_anonymously == null)
 const state = computed(() => props.thread.branch(props.entryId))
 const load = async () => {
   try { await props.thread.load(props.entryId) } catch { message.error('获取回复失败，请重试') }

@@ -226,6 +226,28 @@ async fn submission_receipts(c: &mut PgConnection, args: &[String]) -> Result<()
     Ok(())
 }
 
+async fn course_classification(c: &mut PgConnection, args: &[String]) -> Result<()> {
+    let (table, index): (bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('public.nwu_course_classification_requests') IS NOT NULL,
+         EXISTS(SELECT FROM pg_index WHERE indexrelid=to_regclass('public.nwu_course_names')
+             AND indrelid='public.course_assessment_course'::regclass AND indisvalid)",
+    )
+    .fetch_one(&mut *c)
+    .await?;
+    ensure!(table == index, "incomplete course classification schema");
+    if !table {
+        if args == ["--plan"] {
+            println!("[ ] course classification");
+            return Ok(());
+        }
+        ensure!(args.is_empty(), "course classification migration required");
+        c.execute(include_str!("../migrations/course_classification.ddl"))
+            .await?;
+    }
+    c.execute("SELECT id,course_id,original,proposed,requested_by_id,created_at FROM public.nwu_course_classification_requests LIMIT 0").await?;
+    Ok(())
+}
+
 // Optional additive table, independent of the v1 business data fingerprint.
 // Previous releases can start against this database during rollback.
 async fn download_metrics(c: &mut PgConnection, args: &[String]) -> Result<()> {
@@ -267,6 +289,7 @@ pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
         download_metrics(&mut tx, args).await?;
         review_search(&mut tx, args, false).await?;
         submission_receipts(&mut tx, args).await?;
+        course_classification(&mut tx, args).await?;
         tx.commit().await?;
         return Ok(());
     }
@@ -307,6 +330,7 @@ async fn install(tx: &mut PgConnection, existing: bool) -> Result<()> {
     download_metrics(tx, &[]).await?;
     review_search(tx, &[], existing).await?;
     submission_receipts(tx, &[]).await?;
+    course_classification(tx, &[]).await?;
     tx.execute("CREATE TABLE nwu_rust_schema(version integer PRIMARY KEY,digest text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())").await?;
     sqlx::query("INSERT INTO nwu_rust_schema(version,digest) VALUES(1,$1)")
         .bind(fingerprint())

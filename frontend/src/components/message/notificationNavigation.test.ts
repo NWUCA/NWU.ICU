@@ -49,12 +49,27 @@ for (const [name, component] of [['likes', Likes], ['replies', Replies]] as cons
       const router = createRouter({ history: createMemoryHistory(), routes: [
         { path: `/message/${name}`, component },
         { path: '/user/:id', component: { render: () => null } },
+        { path: '/guestbook/:id', component: { render: () => null } },
         { path: '/review/course/:id', component: { render: () => h('p', 'course detail') } },
       ] })
       await router.push(`/message/${name}`)
       app = createApp(RouterView).use(router)
       app.mount(container); await flush()
       return router
+    }
+
+    if (name === 'replies') {
+      it('shows the anonymous owner without a profile link while preserving the discussion link', async () => {
+        mocks.get.mockResolvedValueOnce({ status: 200, content: { page: 1, max_page: 1, count: 1, results: [{
+          id: 81, source: 'guestbook', datetime: '', reply: { id: 10, content: '另外补充' },
+          created_by: { id: null, nickname: '匿名楼主', avatar: 'default' },
+          guestbook: { root_id: 1, entry_id: 10, target_id: 9 },
+        }] } })
+        await mount()
+        expect(container.textContent).toContain('匿名楼主')
+        expect(container.querySelector('a[href^="/user/"]')).toBeNull()
+        expect(container.querySelector('a[href="/guestbook/1?focus=10"]')).not.toBeNull()
+      })
     }
 
     if (name === 'likes') {

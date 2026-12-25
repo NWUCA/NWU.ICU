@@ -6,10 +6,13 @@
 
 ### 评价搜索升级
 
-已有 Rust 库的 `migrate --plan` 若在 `[X] 001` 后显示 `[ ] review search` 或 `[ ] submission receipts`，请按对应发布手册在停写窗口备份并迁移。原生和单机工具执行升级时都要显式加 `--migrate`。所有变更在同一事务内完成。
+已有 Rust 库的 `migrate --plan` 若在 `[X] 001` 后显示 `[ ] review search`、`[ ] submission receipts` 或 `[ ] course classification`，请按对应发布手册在停写窗口备份并迁移。原生和单机工具执行升级时都要显式加 `--migrate`。所有变更在同一事务内完成。
 
+- `course classification` 创建课程名规范化函数、非唯一索引和分类更正申请表 `nwu_course_classification_requests`。保留同名课程、教师绑定、学院编号和原分类。备份包含申请表。迁移前后在同一快照上比对学院 ID 与名称、课程 ID 与所属学院、教师关系和评价归属。检查同名课程按完整授课组合分别展示，分类申请可由超级管理员在 `/admin/course_assessment/classification/` 核对。
 - `review search` 从原 HTML 分批提取显示文字，更新拼音和全文向量。首次升级到支持段落边界的版本时，已有 `visible_text` 的库也会新增 `search_layout_at` 并全量回填。保留原 HTML、匿名选择、评价时间和已有子串索引。迁移会锁表，先在副本测量耗时、WAL 和临时空间。完成后运行 `migrate --check`，验证跨加粗标签的词可搜索并高亮，跨段落的两个词不会拼成一个命中。
 - `submission receipts` 新建 `nwu_submission_receipts`。私信和评价回复的幂等回执与原消息在同一事务写入，包含提交标识、目标、摘要和响应编号等元数据，不保存第二份正文。随业务库一起备份和恢复。旧版本不使用回执，回滚期间避免对已成功的提交重复发送。
+
+升级后用两个账号核对匿名楼主跟帖、他人看到的回复和站内通知。回滚到不支持匿名回复的版本时，保留新增表和索引，暂停分类审核并限制留言写入，防止旧页面公开署名。再次升级后先复核待处理申请与当前授课组合，再恢复审核。
 
 从 Django 首次接管时，迁移先只填充新增列，待原列核验完成后按下文运行 `reindex`。新版前后端应一并切换，旧页面更新或删除评价时需重新载入，提交时须带原 `review_id` 和 `version`。冲突返回 409，用户可以复制未提交的草稿后重载。
 

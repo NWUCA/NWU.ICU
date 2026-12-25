@@ -53,10 +53,42 @@
         </button>
         <p v-if="errorMessage.teacherId" :id="`${formId}-teacher-error`" role="alert" class="text-sm text-red-600">{{ errorMessage.teacherId }}</p>
       </div>
+      <p v-if="checkingMatches" role="status" class="text-sm text-zinc-500">正在核对本学院的同名课程…</p>
+      <p v-else-if="matchesUnavailable" role="status" class="text-sm text-zinc-600">
+        暂时无法查看同名课程，提交时会再次核对。
+        <button type="button" class="underline underline-offset-2" :disabled="busy" @click="refreshMatches++">重试</button>
+      </p>
+      <section v-else-if="matches.length" aria-label="本学院的同名课程" class="rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-sm">
+        <p role="status" class="font-medium text-zinc-900">
+          {{ duplicate ? '所选教师已开设这门课，请直接查看已有课程。' : '本学院已有同名课程，授课教师不同可以继续添加。' }}
+        </p>
+        <ul class="mt-2 max-h-52 divide-y divide-zinc-200 overflow-y-auto">
+          <li v-for="course in orderedMatches" :key="course.id" class="py-2">
+            <button type="button" class="block w-full break-words text-left font-medium underline underline-offset-2 hover:text-zinc-600"
+              :disabled="busy" @click="viewCourse(course.id)">
+              {{ course.name }} · {{ course.teachers.map(teacher => teacher.name).join('、') || '教师待补充' }}
+            </button>
+            <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-600">
+              <span>{{ classificationLabel(course.classification) }}</span>
+              <template v-if="sameTeachers(course)">
+                <span class="font-medium">教师一致</span>
+                <template v-if="courseClassification && courseClassification !== course.classification">
+                  <span v-if="requested.get(course.id) === courseClassification" role="status">分类更正申请已提交，等待审核。</span>
+                  <button v-else type="button" class="min-h-8 font-medium text-zinc-900 underline underline-offset-2" :disabled="busy" @click="requestCorrection(course)">
+                    {{ requestingId === course.id ? '申请中…' : `申请改为${classificationLabel(courseClassification)}` }}
+                  </button>
+                </template>
+              </template>
+            </div>
+          </li>
+        </ul>
+      </section>
+      <p v-if="correctionError" class="text-sm text-red-600" role="alert">{{ correctionError }}</p>
     </form>
     <template #footer>
       <button type="button" :class="secondaryButton" :disabled="busy" @click="closeModal">取消</button>
-      <button type="submit" :form="formId" :class="primaryButton" :disabled="busy || loading || Boolean(schoolLoadError)">
+      <button v-if="duplicate" type="button" :class="primaryButton" :disabled="busy" @click="viewCourse(duplicate.id)">查看已有课程</button>
+      <button v-else type="submit" :form="formId" :class="primaryButton" :disabled="busy || loading || Boolean(schoolLoadError)">
         <LoaderCircle v-if="loadingSubmit || checkingLogin" class="h-4 w-4 animate-spin" aria-hidden="true" />{{ loadingSubmit ? '添加中…' : checkingLogin ? '验证登录中…' : '添加课程' }}
       </button>
     </template>
@@ -75,7 +107,7 @@ import ShadcnFormDialog from '@/components/common/ShadcnFormDialog.vue'
 import { api } from '@/lib/requests'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { isLoginRequiredResponse, useCreationLogin } from '@/lib/useCreationLogin'
-import { APICourseListQuery, APICourseNewQuery } from '@/types/api/courseReview/course'
+import { APICourseListQuery, APICourseNewQuery, type CourseMatch } from '@/types/api/courseReview/course'
 import type { TeacherSearchResult } from '@/types/api/search/search'
 import TeacherSelector from './_component/TeacherSelector.vue'
 
@@ -101,7 +133,8 @@ const secondaryButton = 'inline-flex h-10 items-center justify-center rounded-md
 const errorMessage = ref<{ courseName?: string; courseSchool?: string; courseClassification?: string; teacherId?: string; other?: string }>({})
 const loading = ref(false)
 const loadingSubmit = ref(false)
-const busy = computed(() => loadingSubmit.value || checkingLogin.value)
+const requestingId = ref<number>()
+const busy = computed(() => loadingSubmit.value || checkingLogin.value || requestingId.value !== undefined)
 const schoolLoadError = ref('')
 const showTeacherSelectorModal = ref(false)
 const schools = ref<{ id: number; name: string }[]>([])
@@ -113,6 +146,84 @@ let active = true
 let sessionVersion = 0
 let schoolRequestVersion = 0
 const isCurrentSession = (version: number) => active && props.modelValue && version === sessionVersion
+const matches = ref<CourseMatch[]>([])
+const checkingMatches = ref(false)
+const matchesUnavailable = ref(false)
+const refreshMatches = ref(0)
+const requested = ref(new Map<number, CourseClassification>())
+const correctionError = ref('')
+const classificationLabel = (value: string) => courseTypeOptions.find(item => item.value === value)?.label ?? (value || '未分类')
+const selectedIds = computed(() => new Set(selectedTeachers.value.map(teacher => teacher.id)))
+const sameTeachers = (course: CourseMatch) => selectedIds.value.size > 0
+  && course.teachers.length === selectedIds.value.size && course.teachers.every(teacher => selectedIds.value.has(teacher.id))
+const orderedMatches = computed(() => [...matches.value].sort((a, b) => Number(sameTeachers(b)) - Number(sameTeachers(a))))
+const duplicate = computed(() => orderedMatches.value.find(course => sameTeachers(course) && course.classification === courseClassification.value)
+  ?? orderedMatches.value.find(sameTeachers))
+
+// A lookup is advisory. The server rechecks the entire combination on creation.
+watch([() => props.modelValue, courseSchool, () => courseName.value.trim(), refreshMatches], ([open, school, name, refresh], previous, onCleanup) => {
+  matches.value = []
+  checkingMatches.value = false
+  matchesUnavailable.value = false
+  if (!open || !school || !name || Array.from(name).length > 30) return
+  checkingMatches.value = true
+  const controller = new AbortController()
+  const { signal } = controller
+  const timer = setTimeout(async () => {
+    try {
+      const response = await api.get({ url: '/api/assessment/course/matches/', query: { school, name }, options: { signal } })
+      if (signal.aborted) return
+      if (response.status === 200) matches.value = response.content.results
+      else matchesUnavailable.value = true
+    } catch {
+      if (!signal.aborted) matchesUnavailable.value = true
+    } finally {
+      if (!signal.aborted) checkingMatches.value = false
+    }
+  }, previous?.[3] !== undefined && refresh !== previous[3] ? 0 : 250)
+  onCleanup(() => { clearTimeout(timer); controller.abort() })
+}, { immediate: true })
+watch([courseName, courseSchool, courseClassification, selectedTeachers], () => {
+  correctionError.value = ''
+  errorMessage.value.other = ''
+})
+
+const viewCourse = (id: number) => {
+  emit('update:modelValue', false)
+  void router.push({ name: 'courseReviewItem', params: { id } })
+}
+const requestCorrection = async (course: CourseMatch) => {
+  const classification = courseClassification.value
+  const school = courseSchool.value
+  if (!school || !classification || busy.value || !sameTeachers(course) || classification === course.classification) return
+  const version = sessionVersion
+  requestingId.value = course.id
+  correctionError.value = ''
+  try {
+    const response = await api.post({
+      url: '/api/assessment/course/:id/classification-request/',
+      params: { id: course.id },
+      query: {
+        classification, expected_classification: course.classification,
+        school, name: course.name, teacher_ids: course.teachers.map(teacher => teacher.id),
+      },
+    })
+    if (!isCurrentSession(version)) return
+    if (response.status === 200) {
+      requested.value.set(course.id, classification)
+    } else {
+      if (response.status === 409) {
+        requested.value.delete(course.id)
+        refreshMatches.value++
+      }
+      correctionError.value = response.errors?.[0]?.err_msg || '分类更正申请提交失败，请稍后重试。'
+    }
+  } catch {
+    if (isCurrentSession(version)) correctionError.value = '分类更正申请提交失败，请检查网络后重试。'
+  } finally {
+    if (isCurrentSession(version)) requestingId.value = undefined
+  }
+}
 const closeModal = () => {
   if (busy.value || showTeacherSelectorModal.value) return
   emit('update:modelValue', false)
@@ -143,7 +254,14 @@ const loadSchoolId = async () => {
 watch(() => props.modelValue, show => {
   sessionVersion += 1
   if (show) { errorMessage.value = {}; loadSchoolId() }
-  else { schoolRequestVersion += 1; showTeacherSelectorModal.value = false; loadingSubmit.value = false }
+  else {
+    schoolRequestVersion += 1
+    showTeacherSelectorModal.value = false
+    loadingSubmit.value = false
+    requestingId.value = undefined
+    requested.value.clear()
+    correctionError.value = ''
+  }
 }, { immediate: true })
 watch(courseName, () => { errorMessage.value.courseName = '' })
 watch(courseSchool, () => { errorMessage.value.courseSchool = '' })
@@ -155,15 +273,16 @@ const removeTeacher = (teacherId: number) => {
 }
 
 const submitCourse = async () => {
-  if (!props.modelValue || busy.value || loading.value || schoolLoadError.value || showTeacherSelectorModal.value) return
+  if (!props.modelValue || busy.value || loading.value || schoolLoadError.value || showTeacherSelectorModal.value || duplicate.value) return
   const version = sessionVersion
   if (!(await requireLogin('添加课程'))) {
     if (isCurrentSession(version)) errorMessage.value.other = '请先登录后再添加课程'
     return
   }
-  if (!isCurrentSession(version)) return
+  if (!isCurrentSession(version) || duplicate.value) return
   errorMessage.value = {}
   if (!courseName.value.trim()) errorMessage.value.courseName = '课程名称不能为空'
+  else if (Array.from(courseName.value.trim()).length > 30) errorMessage.value.courseName = '课程名称最多 30 个字'
   if (!courseSchool.value) errorMessage.value.courseSchool = '请选择所属学院'
   if (!courseClassification.value) errorMessage.value.courseClassification = '请选择课程分类'
   if (!selectedTeachers.value.length) errorMessage.value.teacherId = '请至少选择一位授课教师'
@@ -176,11 +295,13 @@ const submitCourse = async () => {
     if (!isCurrentSession(version)) return
     if (response.status === 200) {
       message.success('添加课程成功')
-      emit('update:modelValue', false)
-      router.push({ name: 'courseReviewItem', params: { id: response.data.contents.course_id } })
+      viewCourse(response.data.contents.course_id)
     } else if (isLoginRequiredResponse(response)) {
       errorMessage.value.other = '请先登录后再添加课程'
       notifyLoginRequired('添加课程')
+    } else if (response.errors?.some(error => error.err_code === 'course_has_exist')) {
+      refreshMatches.value++
+      message.error('已有相同授课教师的课程，正在重新核对。')
     } else {
       const fields = { course: 'courseName', school: 'courseSchool', classification: 'courseClassification', teacher: 'teacherId', teacher_ids: 'teacherId' } as const
       for (const error of response.errors ?? []) {

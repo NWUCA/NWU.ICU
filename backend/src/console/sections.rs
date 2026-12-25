@@ -35,6 +35,7 @@ macro_rules! section {
 pub(super) const USERS: &str = "user_user";
 pub(super) const POSTS: &str = "guestbook_guestbookentry";
 pub(super) const REPORTS: &str = "guestbook_guestbookreport";
+pub(super) const CLASSIFICATION: &str = "nwu_course_classification_requests";
 pub(super) const UPLOADS: &str = "common_resourceuploadrequest";
 
 pub(super) static SECTIONS:&[Section]=&[
@@ -56,6 +57,17 @@ pub(super) static SECTIONS:&[Section]=&[
         "v.name,v.classification,v.course_code,v.school_id,v.review_count,
          (SELECT string_agg(teacher_id::text,', ' ORDER BY teacher_id) FROM course_assessment_course_teachers WHERE course_id=v.id) AS teachers,
          (SELECT string_agg(semeseter_id::text,', ' ORDER BY semeseter_id) FROM course_assessment_course_semester WHERE course_id=v.id) AS terms"),
+    section!("course_assessment/classification","课程分类纠错","教务","nwu_course_classification_requests",false,
+        "(SELECT name FROM course_assessment_course WHERE id=v.course_id),
+         concat('课程 #',v.course_id,' · ',(SELECT string_agg(t.name,'、' ORDER BY t.id)
+           FROM course_assessment_course_teachers ct JOIN course_assessment_teacher t ON t.id=ct.teacher_id
+           WHERE ct.course_id=v.course_id)),to_char(v.created_at,'YYYY-MM-DD HH24:MI')",
+        "v.course_id,v.original,v.proposed,v.created_at,v.requested_by_id,
+         (SELECT name FROM course_assessment_course WHERE id=v.course_id) AS course,
+         (SELECT s.name FROM course_assessment_course c JOIN course_assessment_school s ON s.id=c.school_id
+             WHERE c.id=v.course_id) AS school,
+         (SELECT string_agg(t.name,'、' ORDER BY t.id) FROM course_assessment_course_teachers ct
+            JOIN course_assessment_teacher t ON t.id=ct.teacher_id WHERE ct.course_id=v.course_id) AS teachers"),
     section!("course_assessment/teacher","教师","教务","course_assessment_teacher",true,
         "v.name,(SELECT name FROM course_assessment_school WHERE id=v.school_id),v.pinyin",
         "v.name,v.school_id,v.avatar_uuid"),
@@ -210,15 +222,21 @@ impl Section {
         id: i64,
         lock: bool,
     ) -> Result<Value> {
-        if id == 0 && self.create {
-            return Ok(json!({}));
-        }
-        if lock && self.table == "course_assessment_course" {
+        if lock && matches!(self.table, "course_assessment_course" | CLASSIFICATION) {
             // Take the normal write lock before reading the form version. A
             // registrar import takes SHARE ROW EXCLUSIVE on this same table.
             query("LOCK TABLE course_assessment_course IN ROW EXCLUSIVE MODE")
                 .execute(&mut *db)
                 .await?;
+            if self.table == CLASSIFICATION {
+                // Follow the course -> proposal lock order used by submissions.
+                query("SELECT id FROM course_assessment_course WHERE id=(
+                        SELECT course_id FROM nwu_course_classification_requests WHERE id=$1) FOR UPDATE")
+                    .bind(id).execute(&mut *db).await?;
+            }
+        }
+        if id == 0 && self.create {
+            return Ok(json!({}));
         }
         let guard = if lock { "FOR UPDATE OF v" } else { "" };
         let sql = format!(
@@ -235,6 +253,17 @@ impl Section {
                 .bind(access.root)
         }
         let mut record: Value = stmt.fetch_one(db).await?;
+        if self.table == CLASSIFICATION {
+            for key in ["original", "proposed"] {
+                let code = field(&record, key);
+                let label = if code.is_empty() {
+                    "未分类"
+                } else {
+                    community::category(code).unwrap_or(code)
+                };
+                record[format!("{key}_label")] = json!(label);
+            }
+        }
         if self.table == "course_assessment_course" {
             // A review elsewhere can change every normalized score. Compare
             // only the form fields, including the ordered relation IDs.

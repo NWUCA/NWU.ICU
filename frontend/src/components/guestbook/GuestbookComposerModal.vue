@@ -16,9 +16,11 @@
         <GuestbookEditor v-model="content" :disabled="busy" appearance="shadcn" :placeholder="isReply ? '写下你的回复…' : `写下你的${itemLabel}…`" />
         <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm text-zinc-500">
           <label v-if="!isReply && board === 'guestbook'" class="flex cursor-pointer items-center gap-2 text-zinc-700"><input v-model="anonymous" :disabled="busy" type="checkbox" class="h-4 w-4 rounded border border-zinc-300 accent-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed" />匿名发布</label>
+          <span v-else-if="isReply && board === 'guestbook'">匿名楼主默认匿名回复，其他回复将显示昵称和头像。</span>
           <span v-else>{{ isReply ? '回复' : itemLabel }}将显示你的昵称和头像</span>
           <span :class="{ 'text-red-600': textLength > 500 }">{{ textLength }} / 500</span>
         </div>
+        <p v-if="anonymous && !isReply" class="mt-2 text-xs leading-5 text-zinc-600">你将以「匿名楼主」发布，在本帖中默认匿名回复。管理员仍可核查账号。</p>
         <p class="mt-2 text-xs leading-5" :class="saveState === 'failed' ? 'text-red-600' : 'text-zinc-500'" role="status">
           {{ saveState === 'failed' ? '草稿保存失败，请复制内容后再离开。' : saveState === 'saved' ? '草稿已自动保存在当前浏览器。' : saveState === 'pending' ? '正在保存草稿…' : '草稿会自动保存在当前浏览器。' }}
         </p>

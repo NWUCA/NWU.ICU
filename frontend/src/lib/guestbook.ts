@@ -92,7 +92,7 @@ export const guestbookPlainText = (value: string) => {
   return documentNode.body.textContent?.trim() || ''
 }
 
-export type GuestbookDraft = { title?: string; content: string; anonymous: boolean; updatedAt: string; submissionId?: string }
+export type GuestbookDraft = { title?: string; content: string; anonymous: boolean; updatedAt: string; submissionId?: string; publicReply?: true }
 
 export const guestbookTextLength = (value: string) => Array.from(guestbookPlainText(value)).length
 
@@ -120,6 +120,7 @@ export const loadGuestbookDraft = (userId: number | string, targetId: number | n
       submissionId: 'submissionId' in value && typeof value.submissionId === 'string'
         && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.submissionId)
         ? value.submissionId : undefined,
+      ...('publicReply' in value && value.publicReply === true && { publicReply: true as const }),
     }
   } catch {
     return null

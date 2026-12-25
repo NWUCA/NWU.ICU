@@ -142,6 +142,13 @@
           <p class="hint">请在教师和学期列表中查找 ID，多个 ID 用逗号分隔。固定学期包括教务导入和历史记录。课程页还会自动显示有效评价所属的学期。</p>
         {% endif %}
         {{ save() }}
+      {% elif s.key == 'course_assessment/classification' %}
+        {{ info('course_id','课程 ID') }}{{ info('course','课程名称') }}
+        {{ info('school','学院') }}{{ info('teachers','授课教师') }}
+        {{ info('original_label','申请时分类') }}{{ info('proposed_label','建议分类') }}
+        {{ info('requested_by_id','首次申请人 ID') }}{{ info('created_at','申请时间') }}
+        <p class="hint">通过后仅更新这门课程的分类，并结束该课程的其他待审申请。驳回只处理当前建议。</p>
+        <div class="actions">{{ action('approve','通过并更新分类','确认修改课程分类？') }}{{ action('dismiss','驳回申请','确认驳回这项分类建议？',true) }}</div>
       {% elif s.key == 'course_assessment/review' %}
         {{ info('course','课程') }}{{ info('author','作者') }}{{ info('modify_time','更新时间') }}
         {% if item.is_deleted %}{{ info('content','已移除的评价') }}

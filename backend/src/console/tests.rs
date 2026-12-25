@@ -6,6 +6,7 @@ use axum::{
 };
 use tower::ServiceExt;
 
+mod offerings;
 mod semesters;
 
 #[test]
@@ -108,6 +109,10 @@ impl Client {
             .as_i64()
             .context("missing id")?
             .try_into()?)
+    }
+    async fn api(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+        let text = self.request(method, path, body, 200).await?;
+        Ok(serde_json::from_str::<Value>(&text)?["contents"].take())
     }
     async fn edit(&self, section: &str, id: i32, mut data: Value, expected: u16) -> Result<Value> {
         let path = format!("{section}/{id}/change/");

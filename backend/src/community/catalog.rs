@@ -1,7 +1,10 @@
 use super::*;
 use chrono::{Datelike, Utc};
 
-pub(super) const NAME: &str = "translate(c.name,'（）','()')";
+pub(super) const NAME: &str = "public.nwu_course_name(c.name)";
+pub(crate) fn course_name(name: &str) -> String {
+    name.trim().replace('（', "(").replace('）', ")")
+}
 pub(super) const SCHOOL: &str = "regexp_replace(s.name,'^[0-9]+','')";
 pub(super) const TERM: &str = r"regexp_replace(coalesce(t.name,''),'^\s+|\s+$','','g')";
 // Keep registrar, manual and unattributed historical offerings intact. Derive
@@ -170,6 +173,121 @@ fn teachers_input(data: &Value) -> Result<Vec<i32>> {
     ids.dedup();
     Ok(ids)
 }
+pub(super) async fn matches(State(app): State<App>, Query(q): Query<Params>) -> Result {
+    let school = q
+        .get("school")
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|id| *id > 0)
+        .ok_or_else(|| invalid("school"))?;
+    let name = course_name(q.get("name").ok_or_else(|| invalid("name"))?);
+    if name.is_empty() || name.contains('\0') || name.chars().count() > 30 {
+        return Err(invalid("name"));
+    }
+    let rows: Vec<Value> = query_scalar(&as_json(&format!(
+        "SELECT c.id,{NAME} AS name,c.classification,
+         (SELECT coalesce(json_agg(json_build_object('id',t.id,'name',t.name) ORDER BY t.id),'[]'::json)
+          FROM course_assessment_course_teachers ct JOIN course_assessment_teacher t ON t.id=ct.teacher_id
+          WHERE ct.course_id=c.id) AS teachers
+         FROM course_assessment_course c WHERE c.school_id=$1 AND {NAME}=$2 ORDER BY c.id"
+    ))).bind(school).bind(name).fetch_all(&app.db).await?;
+    Ok(ok(json!({"results": rows})))
+}
+
+pub(super) async fn request_classification(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    Path(id): Path<i32>,
+    Input(data): Input,
+) -> Result {
+    let user = a.login()?;
+    auth::limit(&app, &a, "catalog_write").await?;
+    let proposed = data["classification"]
+        .as_str()
+        .filter(|k| category(k).is_some())
+        .ok_or_else(|| invalid("classification"))?;
+    let school = int(&data["school"]).ok_or_else(|| invalid("school"))?;
+    let name = text(&data, "name", 30)?;
+    let teachers = teachers_input(&data)?;
+    let mut tx = app.db.begin().await?;
+    let (current,current_school,current_name): (String,i32,String) =
+        query_as(&format!("SELECT c.classification,c.school_id,{NAME} FROM course_assessment_course c WHERE c.id=$1 FOR UPDATE"))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| err(404, "course", "course_not_exist", "课程不存在"))?;
+    // Re-read the team after obtaining the course lock. A concurrent admin
+    // can change only the join table without changing the classification.
+    let team: Vec<i32> = query_scalar("SELECT teacher_id FROM course_assessment_course_teachers WHERE course_id=$1 ORDER BY teacher_id")
+        .bind(id).fetch_all(&mut *tx).await?;
+    if data["expected_classification"].as_str() != Some(&current)
+        || current_school != school
+        || current_name != course_name(name)
+        || teachers != team
+    {
+        return Err(err(
+            409,
+            "classification",
+            "classification_changed",
+            "课程信息已更新，请核对后再申请。",
+        ));
+    }
+    if proposed == current {
+        return Err(err(
+            400,
+            "classification",
+            "unchanged",
+            "课程已属于该分类。",
+        ));
+    }
+    query("INSERT INTO nwu_course_classification_requests(course_id,original,proposed,requested_by_id)
+           VALUES($1,$2,$3,$4) ON CONFLICT(course_id,proposed) DO NOTHING")
+        .bind(id).bind(current).bind(proposed).bind(user).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(success(json!({}), "分类纠错申请已提交，等待管理员核对。"))
+}
+
+// Serialize the duplicate check and the relation writes for this school.
+// The table write lock also excludes an overlapping registrar import.
+pub(crate) async fn lock_school(db: &mut PgConnection, school: i32) -> Result<()> {
+    query("SELECT id FROM course_assessment_school WHERE id=$1 FOR UPDATE")
+        .bind(school)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| err(400, "school", "school_not_exist", "学院不存在"))?;
+    Ok(())
+}
+
+// Call with the school row locked and sorted, deduplicated teacher IDs.
+pub(crate) async fn check_course_identity(
+    db: &mut PgConnection,
+    school: i32,
+    name: &str,
+    teachers: &[i32],
+    except: i32,
+) -> Result<()> {
+    let exists: bool = query_scalar(&format!(
+        "SELECT EXISTS(SELECT FROM course_assessment_course c
+          WHERE c.school_id=$1 AND {NAME}=$2 AND c.id<>$3
+          AND ARRAY(SELECT teacher_id FROM course_assessment_course_teachers
+                    WHERE course_id=c.id ORDER BY teacher_id)=$4::int[])"
+    ))
+    .bind(school)
+    .bind(course_name(name))
+    .bind(except)
+    .bind(teachers)
+    .fetch_one(db)
+    .await?;
+    if exists {
+        return Err(err(
+            400,
+            "course",
+            "course_has_exist",
+            "该学院已有相同授课教师组合的同名课程，请查看已有课程。",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn create(
     State(app): State<App>,
     Extension(a): Extension<Actor>,
@@ -187,12 +305,14 @@ pub(super) async fn create(
     let unknown = || err(400, "school", "school_not_exist", "学院不存在");
     let school = int(&data["school"]).ok_or_else(unknown)?;
     let mut tx = app.db.begin().await?;
-    // A school-scoped lock keeps a duplicate check and its insert together.
-    query("SELECT id FROM course_assessment_school WHERE id=$1 FOR UPDATE")
-        .bind(school)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(unknown)?;
+    query(if teacher {
+        "LOCK TABLE course_assessment_teacher IN ROW EXCLUSIVE MODE"
+    } else {
+        "LOCK TABLE course_assessment_course IN ROW EXCLUSIVE MODE"
+    })
+    .execute(&mut *tx)
+    .await?;
+    lock_school(&mut tx, school).await?;
     let response = if teacher {
         let id:Option<i32>=query_scalar(&format!("INSERT INTO course_assessment_teacher(name,pinyin,search_vector,school_id,created_by_id,created_time)
             SELECT $1,$2,{VECTOR},$3,$4,now() WHERE NOT EXISTS(SELECT FROM course_assessment_teacher WHERE name=$1 AND school_id=$3) RETURNING id"))
@@ -221,11 +341,11 @@ pub(super) async fn create(
         if found != ids {
             return Err(err(400, "teacher", "teacher_not_exist", "教师不存在"));
         }
+        check_course_identity(&mut tx, school, name, &ids, 0).await?;
         let course:i32=query_scalar(&format!("INSERT INTO course_assessment_course(name,pinyin,search_vector,school_id,created_by_id,created_time,
             classification,course_code,average_rating,normalized_rating,like_count,dislike_count,review_count)
-            SELECT $1,$2,{VECTOR},$3,$4,now(),$5,'',0,0,0,0,0 WHERE NOT EXISTS(SELECT FROM course_assessment_course
-            WHERE name=$1 AND school_id=$3 AND classification=$5) RETURNING id"))
-            .bind(name).bind(py).bind(school).bind(user).bind(kind).fetch_optional(&mut *tx).await?.ok_or_else(||err(400,"course","course_has_exist","课程已经存在"))?;
+            VALUES($1,$2,{VECTOR},$3,$4,now(),$5,'',0,0,0,0,0) RETURNING id"))
+            .bind(name).bind(py).bind(school).bind(user).bind(kind).fetch_one(&mut *tx).await?;
         query("INSERT INTO course_assessment_course_teachers(course_id,teacher_id) SELECT $1,unnest($2::int[])").bind(course).bind(ids).execute(&mut *tx).await?;
         success(json!({"course_id":course}), "新建课程成功")
     };

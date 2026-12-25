@@ -9,6 +9,8 @@
 /api/announcements/1/replies/ GET POST
 /api/announcements/1/reports/ POST
 /api/assessment/course/ POST
+/api/assessment/course/matches/ GET
+/api/assessment/course/1/classification-request/ POST
 /api/assessment/course/1/ GET
 /api/assessment/course/like/ POST
 /api/assessment/courselist/ GET
@@ -37,6 +39,7 @@
 /api/guestbook/1/context/ GET
 /api/guestbook/1/like/ PUT
 /api/guestbook/1/replies/ GET POST
+/api/guestbook/1/anonymous-replies/ POST
 /api/guestbook/1/reports/ POST
 /api/management/about/ GET PUT
 /api/management/announcements/ GET POST

@@ -37,7 +37,8 @@
               <div class="min-w-0 flex-1">
                 <div class="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
                   <p class="min-w-0 truncate text-sm text-zinc-500">
-                    <RouterLink :to="`/user/${reply.created_by.id}`" class="font-semibold text-zinc-900 hover:text-zinc-950 focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2">{{ reply.created_by.nickname }}</RouterLink>
+                    <RouterLink v-if="reply.created_by.id && reply.created_by.id > 0" :to="`/user/${reply.created_by.id}`" class="font-semibold text-zinc-900 hover:text-zinc-950 focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2">{{ reply.created_by.nickname }}</RouterLink>
+                    <span v-else class="font-semibold text-zinc-700">{{ reply.created_by.nickname }}</span>
                     回复了你
                   </p>
                   <Time class="shrink-0" :time="new Date(reply.datetime)" />

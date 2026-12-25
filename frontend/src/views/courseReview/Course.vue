@@ -20,6 +20,10 @@
         <div class="mt-3 flex flex-wrap items-center gap-2 text-sm">
           <span class="rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-zinc-700">{{ courseData.category }}</span>
           <span class="text-zinc-500">{{ courseData.school }}</span>
+          <button v-if="courseData.other_dup_name_course.length" type="button" class="rounded font-medium underline underline-offset-4 hover:text-zinc-700"
+            aria-controls="same-name-courses" @click="showAlternatives">
+            查看同名课程（{{ courseData.other_dup_name_course.length }}）
+          </button>
         </div>
       </header>
 
@@ -98,6 +102,12 @@ const reviewQuery = computed<APICourseInfo['query']>(() => {
     ...(rating && rating <= 5 ? { rating } : {}),
   }
 })
+function showAlternatives() {
+  const section = document.getElementById('same-name-courses')
+  section?.focus({ preventScroll: true })
+  section?.scrollIntoView({ block: 'start' })
+}
+
 let requestGeneration = 0
 
 const loadData = async () => {

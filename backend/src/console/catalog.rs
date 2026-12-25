@@ -26,6 +26,53 @@ fn ids(data: &Value, key: &str, optional: bool) -> Result<Vec<i32>> {
     Ok(result)
 }
 
+async fn resolve_classification(
+    db: &mut PgConnection,
+    id: i32,
+    action: &str,
+    old: &Value,
+) -> Result<i32> {
+    // Use the stored proposal, never a category supplied by the reviewer.
+    match action {
+        "approve" => {
+            let course = integer(old, "course_id")?;
+            let proposed = field(old, "proposed");
+            if community::category(proposed).is_none() {
+                return Err(ApiError::invalid("classification"));
+            }
+            let updated = query(
+                "UPDATE course_assessment_course SET classification=$1
+                    WHERE id=$2 AND classification=$3",
+            )
+            .bind(proposed)
+            .bind(course)
+            .bind(old["original"].as_str().unwrap_or_default())
+            .execute(&mut *db)
+            .await?;
+            if updated.rows_affected() == 0 {
+                return Err(conflict("课程分类已更新，请刷新后核对。"));
+            }
+            clear_classifications(db, course).await?;
+        }
+        "dismiss" => {
+            query("DELETE FROM nwu_course_classification_requests WHERE id=$1")
+                .bind(id)
+                .execute(db)
+                .await?;
+        }
+        _ => return Err(ApiError::invalid("action")),
+    }
+    Ok(id)
+}
+
+async fn clear_classifications(db: &mut PgConnection, course: i32) -> Result<()> {
+    query("DELETE FROM nwu_course_classification_requests WHERE course_id=$1")
+        .bind(course)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn save(
     db: &mut PgConnection,
     s: &Section,
@@ -35,6 +82,9 @@ pub(super) async fn save(
     data: &mut Value,
     old: &Value,
 ) -> Result<i32> {
+    if s.table == CLASSIFICATION {
+        return resolve_classification(db, id, action, old).await;
+    }
     if action == "remove" && id != 0 {
         match s.table {
             "course_assessment_review" => {
@@ -154,6 +204,19 @@ pub(super) async fn save(
         return Err(ApiError::invalid("classification"));
     }
     let teachers = ids(data, "teachers", false)?;
+    // Keep metadata-only edits possible even for historical duplicates.
+    let identity_changed = id == 0
+        || old["school_id"] != school
+        || community::course_name(field(old, "name")) != community::course_name(name)
+        || old["teachers"].is_null()
+        || ids(old, "teachers", true)? != teachers;
+    if identity_changed {
+        community::lock_school(db, school).await?;
+        community::check_course_identity(db, school, name, &teachers, id).await?;
+    }
+    if id != 0 && (identity_changed || old["classification"] != kind) {
+        clear_classifications(db, id).await?;
+    }
     let terms = data
         .get("terms")
         .map(|_| ids(data, "terms", true))

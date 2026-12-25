@@ -195,6 +195,7 @@ export type APICourseInfo = {
     other_dup_name_course: {
       course_id: number
       teacher_name: string
+      school: string
       rating: number
     }[]
   }
@@ -224,6 +225,34 @@ export type APICourseNew = {
     course_id: number
   }
   errors: ErrorFactory<'course' | 'classification' | 'school' | 'teacher' | 'teacher_ids'>[]
+}
+
+export type CourseMatch = {
+  id: number
+  name: string
+  classification: string
+  teachers: { id: number; name: string }[]
+}
+export type APICourseMatches = {
+  endpoint: '/api/assessment/course/matches/'
+  method: MethodMap.GET
+  query: { school: number; name: string }
+  response: { results: CourseMatch[] }
+}
+
+export type APICourseClassificationRequest = {
+  endpoint: `/api/assessment/course/${number}/classification-request/`
+  method: MethodMap.POST
+  params: { id: number }
+  query: {
+    classification: APICourseNew['query']['classification']
+    expected_classification: string
+    school: number
+    name: string
+    teacher_ids: number[]
+  }
+  response: unknown
+  errors: ErrorFactory<string>[]
 }
 
 // GET

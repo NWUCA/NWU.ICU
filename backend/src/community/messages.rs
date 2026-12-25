@@ -274,7 +274,7 @@ pub(super) async fn notices(
     // Hydrate from the current source after pagination; malformed historical
     // references should only affect that item, never the entire inbox.
     let (extra,join)=match kind{
-        "reply"=>(format!(",e.id eid,e.content,e.is_deleted,e.anonymous,coalesce(root.is_visible AND NOT root.is_deleted,e.is_visible) visible,{AUTHOR} person"),
+        "reply"=>(format!(",e.id eid,e.content,e.is_deleted,e.anonymous,coalesce(root.is_visible AND NOT root.is_deleted,e.is_visible) visible,CASE WHEN NOT e.anonymous THEN {AUTHOR} END person"),
             "LEFT JOIN guestbook_guestbookentry e ON n.payload->>'source'=e.board AND e.id=CASE
              WHEN pg_input_is_valid(n.payload#>>'{guestbook,entry_id}','bigint') THEN (n.payload#>>'{guestbook,entry_id}')::bigint END
              LEFT JOIN guestbook_guestbookentry root ON root.id=e.root_id LEFT JOIN user_user u ON u.id=e.author_id"),

@@ -3,6 +3,7 @@ import { createApp, defineComponent, h, nextTick, type App } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import AddCourseModal from './AddCourseModal.vue'
 import AddTeacherModal from './AddTeacherModal.vue'
+import type { CourseMatch } from '@/types/api/courseReview/course'
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), checkLoginStatus: vi.fn(), error: vi.fn(), success: vi.fn() }))
 vi.mock('@/lib/requests', () => ({ api: { get: mocks.get, post: mocks.post } }))
@@ -22,6 +23,10 @@ const flush = async () => {
 }
 const settle = async () => { await flush(); await vi.advanceTimersByTimeAsync(350); await flush() }
 const dialog = () => document.body.querySelector<HTMLElement>('[role="dialog"]')!
+const action = (label: string) => [...dialog().querySelectorAll('button')].find(button => button.textContent?.trim() === label)!
+const schoolResponse = { status: 200, data: { contents: { schools: [{ id: 1, name: '数学学院' }] } } }
+const matches = (results: CourseMatch[]) => ({ status: 200, content: { results } })
+const existing: CourseMatch = { id: 8, name: '测试名称', classification: 'general', teachers: [{ id: 9, name: '测试教师' }] }
 
 const mountModal = async (kind: 'course' | 'teacher') => {
   const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -51,7 +56,7 @@ const submit = async () => {
 beforeEach(() => {
   vi.useFakeTimers()
   vi.resetAllMocks()
-  mocks.get.mockResolvedValue({ status: 200, data: { contents: { schools: [{ id: 1, name: '数学学院' }] } } })
+  mocks.get.mockImplementation(async ({ url }) => url === '/api/assessment/school/' ? schoolResponse : matches([]))
   mocks.checkLoginStatus.mockResolvedValue(true)
   container = document.createElement('div')
   document.body.append(container)
@@ -116,6 +121,91 @@ describe.each(['course', 'teacher'] as const)('%s creation authentication', kind
     expect(submitButton.form).toBe(form)
     expect(dialog().getAttribute('aria-modal')).toBe('true')
     expect(dialog().querySelector('h2')?.textContent).toBe(action)
+  })
+})
+
+describe('course matches within a school', () => {
+  it('debounces names and ignores a slower previous match even when fetch resolves after cancellation', async () => {
+    let resolve!: (value: unknown) => void
+    const pending = new Promise(done => { resolve = done })
+    mocks.get.mockResolvedValueOnce(schoolResponse).mockReturnValueOnce(pending)
+    await mountModal('course')
+    const input = dialog().querySelector<HTMLInputElement>('input')!
+    const type = async (name: string) => {
+      input.value = name
+      input.dispatchEvent(new Event('input'))
+      await flush()
+    }
+    await type('数学')
+    await vi.advanceTimersByTimeAsync(150)
+    await type(' 数学分析  ')
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+    expect(mocks.get.mock.calls[1][0].options.signal.aborted).toBe(true)
+    await settle()
+    expect(mocks.get).toHaveBeenLastCalledWith(expect.objectContaining({
+      url: '/api/assessment/course/matches/', query: { school: 1, name: '数学分析' },
+    }))
+    resolve(matches([existing]))
+    await flush()
+    expect(dialog().textContent).not.toContain('查看已有课程')
+  })
+
+  it('allows a different combination even when the displayed teacher names are identical', async () => {
+    mocks.get.mockResolvedValueOnce(schoolResponse).mockResolvedValueOnce(matches([
+      { ...existing, classification: 'required', teachers: [{ id: 42, name: '测试教师' }] },
+    ]))
+    await mountModal('course')
+    expect(dialog().textContent).toContain('授课教师不同可以继续添加')
+    expect(dialog().textContent).toContain('必修课')
+    mocks.post.mockResolvedValueOnce({ status: 200, data: { contents: { course_id: 43 } } })
+    await submit()
+    expect(mocks.post).toHaveBeenCalledWith(expect.objectContaining({ url: '/api/assessment/course/' }))
+  })
+
+  it.each(['general', ''])('offers correction instead of a duplicate with existing category "%s"', async classification => {
+    mocks.get.mockResolvedValueOnce(schoolResponse).mockResolvedValueOnce(matches([{ ...existing, classification }]))
+    const { router } = await mountModal('course')
+    expect(dialog().textContent).toContain(classification ? '通识课' : '未分类')
+    await submit()
+    expect(mocks.post).not.toHaveBeenCalled()
+    mocks.post.mockResolvedValueOnce({ status: 200 })
+    action('申请改为必修课').click()
+    await settle()
+    expect(mocks.post).toHaveBeenCalledWith({
+      url: '/api/assessment/course/:id/classification-request/', params: { id: 8 },
+      query: { classification: 'required', expected_classification: classification, school: 1, name: existing.name, teacher_ids: [9] },
+    })
+    expect(dialog().textContent).toContain('分类更正申请已提交')
+    expect(action('申请改为必修课')).toBeUndefined()
+    action('查看已有课程').click()
+    await settle()
+    expect(router.currentRoute.value.path).toBe('/review/course/8')
+  })
+
+  it('rechecks a concurrent creation and an outdated correction without submitting twice', async () => {
+    await mountModal('course')
+    mocks.get.mockResolvedValueOnce(matches([existing]))
+    mocks.post.mockResolvedValueOnce({ status: 400, errors: [{ err_code: 'course_has_exist' }] })
+    await submit()
+    expect(action('查看已有课程')).toBeDefined()
+    mocks.get.mockResolvedValueOnce(matches([{ ...existing, classification: 'required' }]))
+    mocks.post.mockResolvedValueOnce({ status: 409, errors: [{ err_msg: '现有分类已变化' }] })
+    action('申请改为必修课').click()
+    await settle()
+    expect(dialog().textContent).toContain('现有分类已变化')
+    expect(action('申请改为必修课')).toBeUndefined()
+    expect(mocks.post).toHaveBeenCalledTimes(2)
+  })
+
+  it('can retry a failed lookup without losing the selected teacher', async () => {
+    mocks.get.mockResolvedValueOnce(schoolResponse).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(matches([existing]))
+    await mountModal('course')
+    expect(dialog().textContent).toContain('暂时无法查看同名课程')
+    action('重试').click()
+    await settle()
+    expect(action('查看已有课程')).toBeDefined()
+    expect(dialog().textContent).toContain('教师一致')
+    expect(mocks.post).not.toHaveBeenCalled()
   })
 })
 

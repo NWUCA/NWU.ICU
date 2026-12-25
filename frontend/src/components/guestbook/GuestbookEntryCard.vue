@@ -25,7 +25,7 @@
         </div>
         <div v-else class="flex flex-wrap items-start justify-between gap-3">
           <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <RouterLink v-if="entry.author.id" :to="`/user/${entry.author.id}`" class="break-words rounded-sm text-sm font-semibold text-zinc-950 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">{{ entry.author.nickname }}</RouterLink>
+            <RouterLink v-if="!entry.anonymous && entry.author.id" :to="`/user/${entry.author.id}`" class="break-words rounded-sm text-sm font-semibold text-zinc-950 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">{{ entry.author.nickname }}</RouterLink>
             <span v-else class="break-words text-sm font-semibold text-zinc-700">{{ entry.author.nickname }}</span>
             <span v-if="entry.is_deleted" class="text-xs text-zinc-500">已删除</span>
           </div>

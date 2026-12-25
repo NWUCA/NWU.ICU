@@ -23,14 +23,16 @@ pub(super) fn select() -> String {
     format!("SELECT e.id,e.root_id,e.parent_id,e.title,CASE WHEN e.is_deleted THEN '[内容已删除]' ELSE e.content END content,
         e.anonymous,e.is_deleted,e.created_at,e.updated_at,e.priority,e.is_visible,e.like_count,
         e.author_id=$2 is_me,EXISTS(SELECT FROM guestbook_guestbooklike l WHERE l.entry_id=e.id AND l.user_id=$2) liked_by_me,
+        e.board='guestbook' AND e.parent_id IS NULL AND e.root_id IS NULL AND e.anonymous
+            AND NOT e.is_deleted AND e.author_id=$2 AS can_reply_anonymously,
         (SELECT count(*) FROM guestbook_guestbookentry c WHERE c.parent_id=e.id) children_count,
         CASE WHEN e.parent_id IS NULL AND e.root_id IS NULL THEN (SELECT count(*) FROM guestbook_guestbookentry c WHERE c.root_id=e.id) END reply_count,
-        {AUTHOR} person FROM guestbook_guestbookentry e JOIN user_user u ON u.id=e.author_id WHERE")
+        CASE WHEN NOT e.anonymous THEN {AUTHOR} END person FROM guestbook_guestbookentry e JOIN user_user u ON u.id=e.author_id WHERE")
 }
 pub(super) fn person(app: &App, row: &mut Value) -> Value {
     let mut person = extract(row, "person");
     if row["anonymous"] == true {
-        return json!({"id":null,"nickname":"匿名用户","avatar":app.anonymous_avatar,"has_avatar":true});
+        return json!({"id":null,"nickname":"匿名楼主","avatar":app.anonymous_avatar,"has_avatar":true});
     }
     author(app, &mut person);
     person
@@ -162,6 +164,7 @@ pub(super) async fn context(
 struct Entry {
     id: i64,
     author_id: i32,
+    anonymous: bool,
     root_id: Option<i64>,
     parent_id: Option<i64>,
     is_deleted: bool,
@@ -181,8 +184,51 @@ async fn lock(conn: &mut PgConnection, kind: &str, id: i64) -> Result<Entry> {
         query("SELECT id FROM guestbook_guestbookentry WHERE id=(SELECT coalesce(root_id,id) FROM guestbook_guestbookentry WHERE id=$1) FOR UPDATE")
             .bind(id).execute(&mut *conn).await?;
     }
-    query_as(&format!("SELECT e.id,e.author_id,e.root_id,e.parent_id,e.is_deleted,e.like_count FROM guestbook_guestbookentry e WHERE {VISIBLE} AND e.id=$2 FOR UPDATE"))
+    query_as(&format!("SELECT e.id,e.author_id,e.anonymous,e.root_id,e.parent_id,e.is_deleted,e.like_count FROM guestbook_guestbookentry e WHERE {VISIBLE} AND e.id=$2 FOR UPDATE"))
         .bind(kind).bind(id).fetch_optional(conn).await?.ok_or_else(missing)
+}
+
+// The parent is already locked. A nested reply needs a stable view of the
+// original poster's anonymity until commit, even if the root is being removed.
+async fn reply_visibility(
+    conn: &mut PgConnection,
+    parent: &Entry,
+    kind: &str,
+    user: i32,
+    requested: Option<bool>,
+) -> Result<(bool, bool)> {
+    if requested == Some(false) {
+        return Ok((false, parent.is_deleted));
+    }
+    let (owner, removed) = if kind != GUEST {
+        (false, false)
+    } else if let Some(root) = parent.root_id {
+        query_as(
+            "SELECT anonymous AND author_id=$2, is_deleted FROM guestbook_guestbookentry
+            WHERE id=$1 AND board='guestbook' AND parent_id IS NULL AND root_id IS NULL FOR SHARE",
+        )
+        .bind(root)
+        .bind(user)
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(missing)?
+    } else {
+        (
+            parent.parent_id.is_none() && parent.anonymous && parent.author_id == user,
+            parent.is_deleted,
+        )
+    };
+    if requested == Some(true) && !owner {
+        return Err(err(
+            400,
+            "anonymous",
+            "anonymous_reply_forbidden",
+            "只有匿名留言的楼主可以在本帖匿名回复。",
+        ));
+    }
+    // Never fall back to a public reply if the root was removed while the
+    // editor was open. The insert path can still replay a successful request.
+    Ok((owner, parent.is_deleted || (owner && removed)))
 }
 
 pub(super) struct Draft<'a> {
@@ -286,6 +332,11 @@ pub(super) async fn reply(
     Path(id): Path<i64>,
     Input(data): Input,
 ) -> Result {
+    // A stale browser must fail closed if the server rolls back to a version
+    // that ignores the anonymous field on the regular replies endpoint.
+    if uri.path().ends_with("/anonymous-replies/") && data["anonymous"] != true {
+        return Err(invalid("anonymous"));
+    }
     post_entry(&app, &a, board(&uri), Some(id), data).await
 }
 async fn post_entry(
@@ -307,14 +358,21 @@ async fn post_entry(
     )
     .await?;
     let content = html::clean(&data, false)?;
-    let anonymous =
-        parent_id.is_none() && data.get("anonymous").is_some() && boolean(&data, "anonymous")?;
+    let requested = data
+        .get("anonymous")
+        .map(|_| boolean(&data, "anonymous"))
+        .transpose()?;
     let mut tx = app.db.begin().await?;
     let parent = if let Some(id) = parent_id {
         Some(lock(&mut tx, kind, id).await?)
     } else {
         None
     };
+    let (anonymous, deleted) = match &parent {
+        Some(entry) => reply_visibility(&mut tx, entry, kind, user, requested).await?,
+        None => (requested.unwrap_or(false), false),
+    };
+    let actor = (!anonymous).then_some(user);
     let draft = Draft {
         board: kind,
         title: "",
@@ -325,18 +383,12 @@ async fn post_entry(
         parent: parent_id,
         root: parent.as_ref().map(Entry::root),
     };
-    let (id, fresh) = insert(
-        &mut tx,
-        user,
-        &draft,
-        parent.as_ref().is_some_and(|p| p.is_deleted),
-    )
-    .await?;
+    let (id, fresh) = insert(&mut tx, user, &draft, deleted).await?;
     let mut entry = get_entry(&mut tx, app, user, kind, id).await?;
     let (event, title, path, message) = if let Some(p) = parent {
         extract(&mut entry, "reply_count");
         if fresh && p.author_id != user {
-            interaction::notice(&mut tx,&format!("guestbook:reply:{id}:{}",p.author_id),"reply",p.author_id,Some(user),
+            interaction::notice(&mut tx,&format!("guestbook:reply:{id}:{}",p.author_id),"reply",p.author_id,actor,
                 json!({"source":kind,"guestbook":{"root_id":p.root(),"entry_id":id,"target_id":p.id},
                   "reply":{"id":id},"created_by":entry["author"],"datetime":entry["created_at"]})).await?;
         }
@@ -363,7 +415,7 @@ async fn post_entry(
     if fresh {
         notify_ops(
             app,
-            user,
+            actor,
             event,
             &format!("{title} #{id}"),
             if anonymous {

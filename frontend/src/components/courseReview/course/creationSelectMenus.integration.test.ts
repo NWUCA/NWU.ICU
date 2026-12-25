@@ -81,9 +81,9 @@ beforeEach(() => {
   Object.defineProperty(Element.prototype, 'scrollTo', { configurable: true, value: () => {} })
   Element.prototype.scrollIntoView = vi.fn()
   mocks.checkLoginStatus.mockResolvedValue(true)
-  mocks.get.mockResolvedValue({ status: 200, data: { contents: { schools: [
+  mocks.get.mockImplementation(async ({ url }) => url === '/api/assessment/school/' ? { status: 200, data: { contents: { schools: [
     { id: 1, name: '数学学院' }, { id: 2, name: '物理学院' },
-  ] } } })
+  ] } } } : { status: 200, content: { results: [] } })
   mocks.post.mockImplementation(({ url }) => Promise.resolve({ status: 200, data: { contents:
     url === '/api/assessment/teacher/' ? { teacher_id: 21 } : { course_id: 42 },
   } }))

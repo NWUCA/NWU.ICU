@@ -92,6 +92,7 @@ export type RequestEndpoints = {
     // - Course
     '/api/assessment/courselist/': Course.APICourseList
     '/api/assessment/school/': Course.APISchoolList
+    '/api/assessment/course/matches/': Course.APICourseMatches
     '/api/assessment/course/:id/': Course.APICourseInfo
     '/api/assessment/semester/': Course.APISemesterList
     // - Teacher
@@ -180,6 +181,7 @@ export type RequestEndpoints = {
     // - Course
     '/api/assessment/course/like/': Course.APILikeNDislikeCourse
     '/api/assessment/course/': Course.APICourseNew
+    '/api/assessment/course/:id/classification-request/': Course.APICourseClassificationRequest
     // - Teacher
     '/api/assessment/teacher/': Teacher.APITeacherNew
 
@@ -199,6 +201,7 @@ export type RequestEndpoints = {
     '/api/message/notifications/read/': Messages.APIReadNotifications
     '/api/guestbook/': import('./guestbook').APICreateGuestbook
     '/api/guestbook/:id/replies/': import('./guestbook').APICreateGuestbookReply
+    '/api/guestbook/:id/anonymous-replies/': import('./guestbook').APICreateAnonymousGuestbookReply
     '/api/guestbook/:id/reports/': import('./guestbook').APIReportGuestbook
     '/api/announcements/': import('./guestbook').APICreateAnnouncement
     '/api/announcements/:id/replies/': import('./guestbook').APICreateAnnouncementReply

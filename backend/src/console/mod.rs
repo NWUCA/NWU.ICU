@@ -354,6 +354,13 @@ async fn save(
     };
     let audit = if s.table == USERS && action == "save" {
         format!("{}/{}", field(&data, "state"), field(&data, "role"))
+    } else if s.table == CLASSIFICATION {
+        format!(
+            "{action} course #{} {} -> {}",
+            old["course_id"],
+            field(&old, "original"),
+            field(&old, "proposed")
+        )
     } else {
         action
     };

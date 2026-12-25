@@ -1,8 +1,8 @@
 <template>
-  <section class="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-[0_1px_2px_rgb(0_0_0_/_0.025)]">
+  <section id="same-name-courses" tabindex="-1" aria-label="同名课程" class="scroll-mt-20 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-[0_1px_2px_rgb(0_0_0_/_0.025)]">
     <header class="border-b border-zinc-100 px-5 py-4 sm:px-6">
       <h2 class="text-base font-semibold text-zinc-950">同名课程</h2>
-      <p class="mt-1 text-xs text-zinc-500">其他教师开设的「{{ courseData.name }}」</p>
+      <p class="mt-1 text-xs text-zinc-500">「{{ courseData.name }}」的其他授课组合</p>
     </header>
     <ul v-if="sortedSameNameCourses.length" class="divide-y divide-zinc-100">
       <li v-for="course in sortedSameNameCourses" :key="course.course_id">
@@ -10,7 +10,10 @@
           :to="{ name: 'courseReviewItem', params: { id: course.course_id } }"
           class="flex min-w-0 items-center justify-between gap-3 px-5 py-3.5 text-sm transition-colors hover:bg-zinc-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-zinc-400 sm:px-6"
         >
-          <span class="min-w-0 break-words font-medium text-zinc-900">{{ course.teacher_name }}</span>
+          <span class="min-w-0 break-words font-medium text-zinc-900">
+            {{ course.teacher_name || '教师待补充' }}
+            <span class="mt-0.5 block text-xs font-normal text-zinc-500">{{ course.school }}</span>
+          </span>
           <span v-if="course.rating" :title="`归一化评分：${course.rating.toFixed(1)}`" class="flex shrink-0 items-center gap-1.5 text-zinc-700">
             <Star class="size-3.5 fill-amber-400 text-amber-400" aria-hidden="true" />
             <span :aria-label="`归一化评分 ${course.rating.toFixed(1)}`">{{ course.rating.toFixed(1) }}</span>
@@ -57,6 +60,7 @@ const { courseData } = defineProps<{
 }>()
 
 const sortedSameNameCourses = computed(() => {
-  return [...courseData.other_dup_name_course].sort((a, b) => b.rating - a.rating)
+  return [...courseData.other_dup_name_course].sort((a, b) =>
+    Number(b.school === courseData.school) - Number(a.school === courseData.school) || b.rating - a.rating)
 })
 </script>

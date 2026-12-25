@@ -120,7 +120,7 @@ pub(super) async fn reply(
     tx.commit().await?;
     notify_ops(
         &app,
-        user,
+        Some(user),
         "reply",
         &format!("新课程评价回复 #{id}"),
         &format!(

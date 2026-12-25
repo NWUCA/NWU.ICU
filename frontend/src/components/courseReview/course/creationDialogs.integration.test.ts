@@ -77,7 +77,9 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.resetAllMocks()
   mocks.checkLoginStatus.mockResolvedValue(true)
-  mocks.get.mockResolvedValue({ status: 200, data: { contents: { schools: [{ id: 1, name: '数学学院' }] } } })
+  mocks.get.mockImplementation(async ({ url }) => url === '/api/assessment/school/'
+    ? { status: 200, data: { contents: { schools: [{ id: 1, name: '数学学院' }] } } }
+    : { status: 200, content: { results: [] } })
   mocks.post.mockImplementation(({ url, query }) => {
     if (url === '/api/search/' && !query.keyword?.trim()) return Promise.resolve({
       status: 400, data: { errors: [{ field: 'keyword', err_msg: '该字段不能为空。' }] },
@@ -102,6 +104,34 @@ afterEach(() => {
 })
 
 describe('nested course creation dialogs with the real modal shell', () => {
+  it('recognizes a team in reverse order and reuses the current lookup when teachers change', async () => {
+    mocks.get.mockImplementation(async ({ url }) => url === '/api/assessment/school/'
+      ? { status: 200, data: { contents: { schools: [{ id: 1, name: '数学学院' }] } } }
+      : { status: 200, content: { results: [{
+        id: 17, name: '数学分析', classification: 'required', teachers: [{ id: 21, name: '新教师' }, { id: 9, name: '原教师' }],
+      }] } })
+    await mount()
+    const form = dialog('添加课程')
+    expect(form.textContent).toContain('授课教师不同可以继续添加')
+    await openSelector()
+    mocks.post.mockResolvedValueOnce({ status: 200, data: { contents: {
+      search_result: [{ id: 21, name: '新教师', school: '数学学院' }], total_pages: 1, total_count: 1,
+    } } })
+    const picker = dialog('选择教师')
+    await changeInput(picker.querySelector<HTMLInputElement>('input[type="search"]')!, '新教师')
+    await settle()
+    picker.querySelector<HTMLButtonElement>('button[aria-pressed]')!.click()
+    await flush()
+    button(picker, '确认选择').click()
+    await settle()
+    expect(button(form, '查看已有课程')).toBeDefined()
+    expect(form.textContent).not.toContain('申请改为')
+    button(form, '移除原教师').click()
+    await flush()
+    expect(button(form, '查看已有课程')).toBeUndefined()
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+  })
+
   it('restores each parent dialog and its focus without losing the course draft', async () => {
     await mount()
     expect(document.activeElement).toBe(dialog('添加课程').querySelector('input'))

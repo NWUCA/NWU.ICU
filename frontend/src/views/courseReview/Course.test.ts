@@ -12,7 +12,6 @@ vi.mock('@/lib/useUser', () => ({ useUser: () => ({
 }) }))
 vi.mock('@/components/courseReview/course/CourseMeta.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/components/courseReview/course/CourseTeachers.vue', () => ({ default: { render: () => null } }))
-vi.mock('@/components/courseReview/course/CourseAlike.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/components/courseReview/course/CourseSkeleton.vue', () => ({ default: { render: () => h('div', 'course loading') } }))
 vi.mock('@/components/courseReview/course/courseReviews/CourseReviewItem.vue', () => ({ default: defineComponent({
   props: ['review'], emits: ['reviewDeleted'],
@@ -79,7 +78,7 @@ const originalScroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrol
 const mount = async (path = '/review/course/42') => {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/review/course', component: { render: () => h('p', 'course directory') } },
-    { path: '/review/course/:id', component: Course },
+    { path: '/review/course/:id', name: 'courseReviewItem', component: Course },
     { path: '/review/teacher/:id', component: { render: () => h('p', 'teacher detail') } },
   ] })
   await router.push(path)
@@ -164,6 +163,25 @@ afterEach(() => {
 })
 
 describe('course review query state', () => {
+  it('focuses other offerings from the header and links to separate teacher teams', async () => {
+    const info = response()
+    info.content.other_dup_name_course = [
+      { course_id: 99, teacher_name: '其他学院教师', school: 'Other school', rating: 4.5 },
+      { course_id: 12, teacher_name: '张老师,李老师', school: 'School', rating: 3.3 },
+    ]
+    mocks.get.mockResolvedValueOnce(info)
+    const router = await mount()
+    container.querySelector<HTMLButtonElement>('[aria-controls="same-name-courses"]')!.click()
+    const section = container.querySelector('#same-name-courses')!
+    expect(document.activeElement).toBe(section)
+    expect(section.textContent).toContain('Other school')
+    const link = section.querySelector('a')!
+    expect(link.textContent).toContain('张老师,李老师')
+    link.click()
+    await flush()
+    expect(router.currentRoute.value.path).toBe('/review/course/12')
+  })
+
   it('keeps the active filters and refreshes both labels after deletion', async () => {
     const router = await mount('/review/course/42?semester=7&rating=5&page=1')
     expectControls('最多点赞', '2026 秋 (10)', '5 星 (10)')

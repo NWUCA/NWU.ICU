@@ -5,6 +5,8 @@ import Guestbook from '@/views/guestbook/Guestbook.vue'
 import GuestbookDetail from '@/views/guestbook/GuestbookDetail.vue'
 import GuestbookComposerModal from './GuestbookComposerModal.vue'
 import GuestbookReplyComposer from './GuestbookReplyComposer.vue'
+import GuestbookThreadNode from './GuestbookThreadNode.vue'
+import { createGuestbookThread } from '@/lib/useGuestbookThread'
 import { api } from '@/lib/requests'
 import { loadGuestbookDraft, saveGuestbookDraft } from '@/lib/guestbook'
 import type { DiscussionBoard, GuestbookEntry } from '@/types/api/guestbook'
@@ -149,7 +151,7 @@ describe.each(['guestbook', 'announcements'] as const)('%s reply safeguards', bo
     expect(api.post).toHaveBeenCalledOnce()
     expect(api.post).toHaveBeenCalledWith(expect.objectContaining({
       url: `/api/${board}/:id/replies/`, params: { id: 9 },
-      query: { content: draftContent, submission_id: expect.any(String) },
+      query: { content: draftContent, submission_id: expect.any(String), ...(board === 'guestbook' && { anonymous: false }) },
     }))
     const logout = new Event('guestbook:before-logout', { cancelable: true })
     expect(window.dispatchEvent(logout)).toBe(false)
@@ -205,6 +207,102 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn()
 })
 afterEach(() => { app?.unmount(); app = undefined; container.remove(); vi.restoreAllMocks() })
+
+describe('anonymous thread owner replies', () => {
+  const root = (): GuestbookEntry => ({
+    ...entry(1, null, 1), anonymous: true, can_reply_anonymously: true, is_me: true,
+    author: { id: null, nickname: '匿名楼主', avatar: 'default' },
+  })
+  const mountThread = async (owner = root(), board: DiscussionBoard = 'guestbook', target = 2) => {
+    const thread = createGuestbookThread(vi.fn())
+    thread.reset(owner)
+    thread.addReply({ ...entry(2, 1), author: { id: 2, nickname: '读者', avatar: null } })
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/', component: { render: () => null } }, { path: '/user/:id', component: { render: () => null } },
+    ] })
+    await router.push('/')
+    app = createApp({ render: () => h(GuestbookThreadNode, {
+      entryId: 1, thread, level: 0, pending: new Set<number>(), board,
+      replyTargetId: target, replyUserId: 1,
+    }) }).use(router)
+    app.mount(container)
+    await vi.waitFor(() => expect(container.querySelector('textarea, [role="alert"]')).not.toBeNull())
+    return thread
+  }
+  const toggle = () => container.querySelector<HTMLInputElement>('form input[type="checkbox"]')
+  const submit = async () => {
+    container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flush()
+  }
+  it.each([1, 2])('defaults to anonymous on target %i and keeps the same retry ID until the owner changes attribution', async id => {
+    const submission = crypto.randomUUID()
+    saveGuestbookDraft(1, id, { content: '旧草稿', anonymous: false, updatedAt: '', submissionId: submission })
+    vi.mocked(api.post).mockRejectedValue(new Error('网络错误'))
+    await mountThread(root(), 'guestbook', id)
+    expect(toggle()?.checked).toBe(true)
+    expect(container.textContent).toContain('管理员仍可核查')
+    expect(container.querySelector('#guestbook-1 a[href^="/user/"]')).toBeNull()
+    await submit()
+    await submit()
+    const post = { url: '/api/guestbook/:id/anonymous-replies/', params: { id }, query: { content: '旧草稿', anonymous: true, submission_id: submission } }
+    expect(api.post).toHaveBeenNthCalledWith(1, post)
+    expect(api.post).toHaveBeenNthCalledWith(2, post)
+    toggle()!.click()
+    await flush()
+    expect(container.textContent).toContain('可能暴露')
+    await submit()
+    const publicDraft = loadGuestbookDraft(1, id)!
+    expect(publicDraft.anonymous).toBe(false)
+    expect(publicDraft.submissionId).not.toBe(submission)
+    expect(api.post).toHaveBeenLastCalledWith({ ...post, url: '/api/guestbook/:id/replies/', query: { ...post.query, anonymous: false, submission_id: publicDraft.submissionId } })
+    app!.unmount()
+    await mountThread(root(), 'guestbook', id)
+    expect(toggle()?.checked).toBe(false)
+    expect(container.textContent).toContain('可能暴露')
+    await submit()
+    expect(vi.mocked(api.post).mock.calls[3]).toEqual(vi.mocked(api.post).mock.calls[2])
+  })
+  it('blocks a signed fallback when an old server does not know about anonymous replies', async () => {
+    await mountThread({ ...root(), can_reply_anonymously: undefined })
+    expect(container.querySelector('form')).toBeNull()
+    expect(container.textContent).toContain('暂不支持匿名回复')
+  })
+  it('starts a fresh reply anonymously, including after clearing a signed draft', async () => {
+    await mountThread()
+    expect(toggle()?.checked).toBe(true)
+    toggle()!.click()
+    await flush()
+    for (const text of ['清空草稿', '确认清空']) {
+      ;[...container.querySelectorAll('button')].find(button => button.textContent === text)!.click()
+      await flush()
+    }
+    expect(toggle()?.checked).toBe(true)
+  })
+  it.each([
+    ['anonymous thread from someone else', { is_me: false, can_reply_anonymously: false }, 'guestbook'],
+    ['signed thread', { anonymous: false }, 'guestbook'],
+    ['deleted root', { is_deleted: true }, 'guestbook'],
+    ['announcement', {}, 'announcements'],
+  ] as const)('does not offer anonymity on a %s', async (_, changes, board) => {
+    await mountThread({ ...root(), ...changes }, board)
+    expect(toggle()).toBeNull()
+    expect(container.textContent).toContain('公开回复')
+  })
+  it('does not silently sign an anonymous draft after the root is deleted', async () => {
+    saveGuestbookDraft(1, 2, { content: '匿名补充', anonymous: true, updatedAt: '' })
+    vi.mocked(api.post).mockRejectedValueOnce(new Error('网络异常'))
+    await mountThread({ ...root(), is_deleted: true, can_reply_anonymously: false })
+    expect(container.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true)
+    await submit()
+    expect(api.post).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('此处已不能匿名回复')
+    ;[...container.querySelectorAll('button')].find(button => button.textContent === '改为公开回复')!.click()
+    await submit()
+    expect(api.post).toHaveBeenCalledOnce()
+    expect(vi.mocked(api.post).mock.calls[0][0].query).toMatchObject({ anonymous: false })
+    expect(loadGuestbookDraft(1, 2)?.anonymous).toBe(false)
+  })
+})
 
 describe('guestbook rendered flows', () => {
   it('shows the main post while its replies load and keeps it on a failed page', async () => {
@@ -498,7 +596,7 @@ describe('guestbook modal safeguards', () => {
     await router.push('/edit')
     const created = vi.fn()
     app = createApp({ render: () => Composer === GuestbookReplyComposer
-      ? h(GuestbookReplyComposer, { userId: 1, parent: entry(9, null), onCreated: created })
+      ? h(GuestbookReplyComposer, { userId: 1, parent: entry(9, null), canReplyAnonymously: true, onCreated: created })
       : h(GuestbookComposerModal, { userId: 1, onCreated: created }) }).use(router)
     app.mount(container)
     await flush()

@@ -20,10 +20,10 @@ export type APINotificationList = {
         content: string
       }
       created_by: {
-        id: number
+        id: number | null
         nickname: string
-        avatar: string
-        uuid: string
+        avatar: string | null
+        uuid?: string | null
         has_avatar: boolean
       }
       datetime: string

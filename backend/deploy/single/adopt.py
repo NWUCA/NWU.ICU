@@ -153,7 +153,8 @@ def restore(db_container, data_root, source, manifest_sha256, *, mode, run_app, 
     before = _digest(db_container, user, name, projection)
     plan = run_app(["migrate", "--plan"], None).strip()
     pg.require(plan == b"[ ] 001 adopt business tables" or
-               re.fullmatch(rb"\[X\] 001(?:\n\[ \] download metrics)?(?:\n\[ \] review search)?(?:\n\[ \] submission receipts)?", plan),
+               re.fullmatch(rb"\[X\] 001(?:\n\[ \] download metrics)?(?:\n\[ \] review search)?"
+                            rb"(?:\n\[ \] submission receipts)?(?:\n\[ \] course classification)?", plan),
                "Unsupported migration plan")
     run_app(["migrate"], None)
     run_app(["migrate", "--check"], None)
