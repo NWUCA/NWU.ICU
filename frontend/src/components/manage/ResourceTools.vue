@@ -74,6 +74,7 @@
             <section aria-label="下载记录明细" class="overflow-hidden rounded-lg border border-zinc-200"><div class="border-b border-zinc-200 px-4 py-3"><h4 class="text-sm font-medium">下载明细 · {{ statistics.events.count }} 条</h4><p class="mt-1 text-xs leading-5 text-zinc-500">用户名为下载时的记录；排行按用户 ID 合并。点击排行可进一步筛选。</p></div><ul class="divide-y divide-zinc-100"><li v-for="item in statistics.events.results" :key="item.id" class="space-y-2 px-4 py-4 text-sm"><div class="flex flex-wrap items-center justify-between gap-2"><span class="font-medium">{{ item.authenticated ? (item.user_id ? `${item.username} #${item.user_id}` : '登录用户（历史未关联）') : '游客' }}</span><time class="text-xs text-zinc-400">{{ date(item.created_at) }}</time></div><p class="break-all text-zinc-700">{{ item.path }}</p><p class="break-all text-xs text-zinc-500">IP：{{ item.ip_address || '未记录' }}</p><details class="text-xs text-zinc-500"><summary class="cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">User-Agent</summary><p class="mt-2 break-all">{{ item.user_agent || '未记录' }}</p></details></li></ul><p v-if="!statistics.events.count" class="py-8 text-center text-sm text-zinc-500">没有匹配的下载记录。</p><ReviewPagination v-if="statistics.events.count > statistics.events.page_size" class="border-t border-zinc-200 px-4 py-4" :page="statistics.events.page" :page-count="Math.ceil(statistics.events.count / statistics.events.page_size)" @update:page="loadStatisticsPage" /></section>
           </template>
         </template>
+        <DownloadMetricsPanel v-if="tab === 'metrics'" @session-expired="emit('session-expired')" />
         <ResourceUploadBlacklist v-if="tab === 'blacklist'" @session-expired="emit('session-expired')" />
       </fieldset>
     </div>
@@ -86,6 +87,7 @@ import { AlertCircle, CheckCircle2, ChevronRight, CornerLeftUp, Database, Folder
 import ShadcnSelect from '@/components/common/ShadcnSelect.vue'
 import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import ResourceUploadBlacklist from '@/components/upload/ResourceUploadBlacklist.vue'
+import DownloadMetricsPanel from './DownloadMetricsPanel.vue'
 import { api } from '@/lib/requests'
 import { formatResourceSize } from '@/lib/resourceBrowser'
 import type { AccessData, AccessMode, AuditData, IndexData, StatisticsData, StatisticsQuery } from '@/types/api/resourceTools'
@@ -95,7 +97,7 @@ const props = withDefaults(defineProps<{ path: string; canManageFiles?: boolean;
 const emit = defineEmits<{ (event: 'session-expired'): void; (event: 'changed'): void }>()
 const router = inject(routerKey, undefined)
 const route = inject(routeLocationKey, undefined)
-const tabs = [{ id: 'access', label: '访问权限' }, { id: 'index', label: '目录索引' }, { id: 'audit', label: '操作记录' }, { id: 'statistics', label: '下载统计' }, { id: 'blacklist', label: '投稿文件夹黑名单' }] as const
+const tabs = [{ id: 'access', label: '访问权限' }, { id: 'index', label: '目录索引' }, { id: 'audit', label: '操作记录' }, { id: 'statistics', label: '下载统计' }, { id: 'metrics', label: '下载测速' }, { id: 'blacklist', label: '投稿文件夹黑名单' }] as const
 type Tab = typeof tabs[number]['id']
 const availableTabs = computed(() => tabs.filter(item => item.id === 'blacklist' ? props.canReviewUploads : props.canManageFiles))
 const localTab = ref<Tab | null>(null)
@@ -143,7 +145,7 @@ async function run(operation: () => Promise<void>, current = generation) {
 }
 async function load() {
   const selected = tab.value
-  if (!selected || selected === 'blacklist') return
+  if (!selected || selected === 'blacklist' || selected === 'metrics') return
   if (busy.value) { pendingLoad = true; return }
   const current = ++generation, path = selectedPath.value
   if (selected === 'access') { access.value = undefined; accessDirectories.value = [] }
@@ -226,6 +228,6 @@ function filterDimension(key: 'ip' | 'user_id' | 'ua', value: string | number) {
 const daily = computed(() => statistics.value?.daily || [])
 const maxDaily = computed(() => Math.max(1, ...daily.value.map(item => item.count)))
 watch(() => props.path, path => { localAccessPath.value = path })
-watch([tab, selectedPath], () => { generation++; error.value = ''; message.value = ''; if (tab.value && tab.value !== 'blacklist') void load() }, { immediate: true })
+watch([tab, selectedPath], () => { generation++; error.value = ''; message.value = ''; void load() }, { immediate: true })
 onBeforeUnmount(() => { generation++; pendingLoad = false })
 </script>

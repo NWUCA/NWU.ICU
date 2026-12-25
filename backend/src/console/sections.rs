@@ -123,6 +123,7 @@ pub(super) struct Access {
     pub publish: bool,
     pub moderate: bool,
     pub review: bool,
+    pub manage_files: bool,
 }
 
 impl Access {
@@ -133,6 +134,7 @@ impl Access {
                 publish: true,
                 moderate: true,
                 review: true,
+                manage_files: true,
             });
         }
         let grants: Vec<String> =
@@ -146,6 +148,7 @@ impl Access {
             publish: has("guestbook.publish_announcements"),
             moderate: has("guestbook.moderate_reports"),
             review: has("common.review_resource_uploads"),
+            manage_files: has("common.manage_resource_files"),
         })
     }
     pub fn allowed(&self, section: &Section) -> bool {

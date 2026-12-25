@@ -56,6 +56,7 @@
 /api/management/resources/access/ GET POST
 /api/management/resources/action/ POST
 /api/management/resources/audit/ GET
+/api/management/resources/download-metrics/ GET
 /api/management/resources/index/ GET POST
 /api/management/resources/operations/ POST
 /api/management/resources/readme/ GET POST

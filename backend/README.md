@@ -44,6 +44,7 @@ python3 -B -m scripts.recovery_smoke
 | `update-semester`、`recalculate`、`reindex` | 更新学期、重算评分和有效评价统计（`recount-reviews` 只修正评价数和最近评价时间）、按主键每批 128 行重建课程、教师及评价的拼音与向量和评价显示文字。 |
 | `crawl-course-list` | [离线教务导入和旧课合并](deploy/course-import.md)。 |
 | `index`、`storage`、`download-node` | 资料索引、[存储迁移](deploy/recovery.md)和可选只读下载节点。 |
+| `download-stats` | 查看 [R2 下载测速记录](deploy/single/README.md#可选的下载线路统计)。启用后，通过 Passkey 验证的资料管理员也可在「资料管理 → 资料维护 → 下载测速」查看速度与完整来源 IP。 |
 | `storage verify`、`storage prepare` | [R2 核验](deploy/native/backup.md#r2-核验)。`verify` 默认只核对清单，`--sample` 追加随机抽样，`--full` 按需回读全部引用，`--catalog-only` 供日常备份检查库内目录并跳过主桶访问。`prepare` 在 R2 恢复时默认抽样。`--verify-staging` 另查暂存正文。 |
 | `clean-auth`、`clean-uploads`、`clean-unused-file` | 清理到期认证记录和投稿暂存。无引用附件默认仅预览，核对结果和备份后才能给最后一项传 `--yes`。 |
 | `site-config`、`publish-site-bootstrap`、`check`、`healthcheck` | 生成公开配置、原子发布页面片段、核对站点和数据库、探测 HTTP 就绪。 |

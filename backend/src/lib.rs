@@ -36,6 +36,7 @@ pub struct App {
     pub secret: Arc<str>,
     pub default_avatar: Uuid,
     pub anonymous_avatar: Uuid,
+    download_stats_retention_days: i32,
     network: Arc<network::Network>,
 }
 // Private object-store gateways and isolated HTTPS rehearsals can add their
@@ -66,6 +67,8 @@ impl App {
         );
         let size = env("DB_POOL_SIZE", "8").parse::<u32>()?;
         anyhow::ensure!((4..=64).contains(&size), "DB_POOL_SIZE must be in 4..64");
+        let download_stats_retention_days =
+            files::metrics::retention_days(&env("DOWNLOAD_STATS_RETENTION_DAYS", "30"))?;
         let opts = PgConnectOptions::new()
             .host(&env("DB_HOST", "db"))
             .port(env("DB_PORT", "5432").parse()?)
@@ -88,6 +91,7 @@ impl App {
         Ok(Self {
             db,
             network,
+            download_stats_retention_days,
             client,
             secret: secret.into(),
             default_avatar: env(

@@ -86,6 +86,171 @@ async fn sitemap_uses_live_parent_permissions_even_for_admins() -> Result<()> {
 }
 
 const STATS: &str = "/api/management/resources/statistics/";
+const METRICS: &str = "/api/management/resources/download-metrics/";
+
+#[tokio::test]
+async fn unavailable_metrics_still_require_management_access() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    assert_eq!(app.download_stats_retention_days, 30);
+    let mut actor = admin(&app).await?;
+    assert_eq!(
+        get(&router(&app, &actor), METRICS).await?,
+        json!({"enabled": false})
+    );
+    actor.session = random();
+    for (user, code) in [(actor, 403), (Actor::default(), 404)] {
+        call(
+            &router(&app, &user),
+            request(METRICS).body(Body::empty())?,
+            code,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+// The isolated R2 test has two real handoff reports and a pg_temp-only search path.
+pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> {
+    sqlx::raw_sql(
+        "INSERT INTO user_user SELECT * FROM public.user_user WHERE is_superuser AND is_active LIMIT 1;
+         CREATE TEMP TABLE management_panel_adminpasskeystate (LIKE public.management_panel_adminpasskeystate INCLUDING ALL);
+         CREATE TEMP TABLE management_panel_adminpasskeycredential (LIKE public.management_panel_adminpasskeycredential INCLUDING ALL);
+         CREATE TEMP TABLE nwu_sessions (LIKE public.nwu_sessions INCLUDING ALL);
+         CREATE TEMP TABLE nwu_permissions (LIKE public.nwu_permissions INCLUDING ALL);",
+    )
+    .execute(&app.db)
+    .await?;
+    let mut actor = admin(app).await?;
+    actor.superuser = false;
+    let staff = router(app, &actor);
+    let console = crate::console::routes()
+        .layer(Extension(actor.clone()))
+        .with_state(app.clone());
+    let home = || async {
+        let res = console
+            .clone()
+            .oneshot(request("/admin/").body(Body::empty())?)
+            .await?;
+        assert_eq!(res.status(), 200);
+        Ok::<_, anyhow::Error>(String::from_utf8(
+            to_bytes(res.into_body(), 1 << 20).await?.to_vec(),
+        )?)
+    };
+    call(&staff, request(METRICS).body(Body::empty())?, 403).await?;
+    assert!(!home().await?.contains("tool=metrics"));
+    sqlx::query("INSERT INTO nwu_permissions(user_id,permission) VALUES($1,$2)")
+        .bind(actor.user)
+        .bind(MANAGE)
+        .execute(&app.db)
+        .await?;
+    assert!(
+        home()
+            .await?
+            .contains("/manage/files?view=maintenance&amp;tool=metrics")
+    );
+    for bad in [
+        "hours=0",
+        "hours=241",
+        "network=bad",
+        "network=::1/129",
+        "page=0",
+        "path=bad",
+    ] {
+        call(
+            &staff,
+            request(&format!("{METRICS}?{bad}")).body(Body::empty())?,
+            400,
+        )
+        .await?;
+    }
+    let result = get(&staff, METRICS).await?;
+    assert_eq!(result["enabled"], true);
+    assert_eq!(result["retention_days"], 10);
+    assert_eq!(result["hours"], 24);
+    assert_eq!(result["grants"], 2);
+    assert_eq!(result["switched"], 2);
+    assert_eq!(result["completed"], 2);
+    assert_eq!(result["direct_bytes_per_sec"], 38);
+    assert_eq!(result["relay_bytes_per_sec"], 350);
+    let row = &result["results"][1];
+    assert_eq!(row["client_ip"], "127.0.0.1");
+    assert_eq!(row["path"], path);
+    assert_eq!(row["direct_bytes_per_sec"], 25);
+    assert_eq!(row["relay_bytes_per_sec"], 500);
+    assert_eq!(row["reason"], "interrupted");
+    assert!(row.get("id").is_none() && row.get("resource_key").is_none());
+
+    sqlx::raw_sql(
+        "INSERT INTO nwu_download_metrics(id,resource_key,size,initial,client_ip,started_at)
+         SELECT gen_random_uuid(),resource_key,size,'relay','2001:db8::1',now()-interval '1 minute'
+         FROM (SELECT resource_key,size FROM nwu_download_metrics LIMIT 1) s, generate_series(1,21);
+         INSERT INTO nwu_download_metrics(id,resource_key,size,initial,client_ip,started_at)
+         SELECT gen_random_uuid(),resource_key,size,'preview','2001:db8::1',now() FROM nwu_download_metrics LIMIT 1;
+         INSERT INTO nwu_download_metrics(id,resource_key,size,initial,client_ip,started_at)
+         VALUES (gen_random_uuid(),sha256('missing'),12,'r2',NULL,now()-interval '2 hours');",
+    )
+    .execute(&app.db)
+    .await?;
+    let query = format!(
+        "{METRICS}?hours=1&network=2001:db8::/32&path={}",
+        encoded(path)
+    );
+    let page = get(&staff, &format!("{query}&page=2")).await?;
+    assert_eq!(page["grants"], 21);
+    assert_eq!(page["reports"], 0);
+    assert_eq!(page["page_size"], 20);
+    assert_eq!(page["results"].as_array().context("metrics")?.len(), 1);
+    assert_eq!(page["results"][0]["client_ip"], "2001:db8::1");
+    assert!(page["direct_bytes_per_sec"].is_null());
+    assert!(page["results"][0]["relay_bytes_per_sec"].is_null());
+    for (filter, expected) in [
+        ("network=127.0.0.1", 2),
+        ("network=2001:db8::2", 0),
+        ("hours=1", 23),
+        ("path=/unknown", 0),
+        ("hours=240", 24),
+    ] {
+        assert_eq!(
+            get(&staff, &format!("{METRICS}?{filter}")).await?["grants"],
+            expected
+        );
+    }
+    let last = get(&staff, &format!("{METRICS}?page=2")).await?;
+    let missing = &last["results"][3];
+    assert!(missing["path"].is_null() && missing["client_ip"].is_null());
+    assert_eq!(text(&missing["file_key"]).len(), 12);
+
+    // The R2 subprocess uses ten days. Both readers must exclude the old
+    // grant even before the periodic cleanup runs.
+    sqlx::query(
+        "INSERT INTO nwu_download_metrics(id,resource_key,size,initial,started_at)
+         SELECT gen_random_uuid(),sha256('boundary'),1,'r2',now()-make_interval(hours=>h)
+         FROM unnest(ARRAY[239,241]) AS t(h)",
+    )
+    .execute(&app.db)
+    .await?;
+    let full = get(&staff, &format!("{METRICS}?hours=240")).await?;
+    assert_eq!(full["grants"], 25);
+    let cli = metrics::stats(app, &["--hours".into(), "240".into()]).await?;
+    assert_eq!(cli["grants"], full["grants"]);
+    assert!(
+        metrics::stats(app, &["--hours".into(), "241".into()])
+            .await
+            .is_err()
+    );
+    assert_eq!(metrics::prune_batch(app).await?, 1);
+    let retained: bool = sqlx::query_scalar(
+        "SELECT count(*)=1 AND min(started_at)>now()-interval '240 hours'
+         FROM pg_temp.nwu_download_metrics WHERE resource_key=sha256('boundary')",
+    )
+    .fetch_one(&app.db)
+    .await?;
+    assert!(retained);
+    Ok(())
+}
 
 #[tokio::test]
 async fn statistics_require_elevation_and_valid_filters() -> Result<()> {

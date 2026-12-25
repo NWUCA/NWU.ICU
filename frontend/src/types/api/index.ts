@@ -63,6 +63,7 @@ export type RequestEndpoints = {
     '/api/management/resources/index/': ResourceTools.APIIndex
     '/api/management/resources/audit/': ResourceTools.APIAudit
     '/api/management/resources/statistics/': ResourceTools.APIStatistics
+    '/api/management/resources/download-metrics/': ResourceTools.APIDownloadMetrics
     '/api/management/resources/': APIManagementResourceFiles
     '/api/management/resources/trash/': APIManagementResourceTrash
     '/api/management/session/': APIManagementSession

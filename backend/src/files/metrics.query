@@ -1,0 +1,29 @@
+-- Native requests, previews and unlinked handoffs only have server counters.
+-- A speed sample needs a browser report, which may arrive after the grant.
+WITH downloads AS NOT MATERIALIZED (
+    SELECT id, started_at, resource_key, client_ip, size, initial, status, reason,
+           direct_bytes, direct_ms, relay_bytes, relay_ms
+    FROM nwu_download_metrics
+    WHERE initial IN ('r2','relay') AND started_at >= now()-make_interval(hours=>$1)
+      AND ($2::bytea IS NULL OR resource_key=$2)
+      AND ($3::text='' OR client_ip <<= nullif($3,'')::inet)
+), page AS (
+    SELECT * FROM downloads ORDER BY started_at DESC, id DESC LIMIT 20 OFFSET ($4::bigint-1)*20
+), detail AS (
+    SELECT p.started_at, host(p.client_ip) AS client_ip, left(encode(p.resource_key,'hex'),12) AS file_key,
+           substr(e.name, length('resources')+1) AS path, p.size, p.initial, p.status, p.reason,
+           p.direct_bytes, p.direct_ms, round(1000.0*p.direct_bytes/nullif(p.direct_ms,0)) AS direct_bytes_per_sec,
+           p.relay_bytes, p.relay_ms, round(1000.0*p.relay_bytes/nullif(p.relay_ms,0)) AS relay_bytes_per_sec
+    FROM page p LEFT JOIN common_storageentry e
+      ON e.token=encode(p.resource_key,'hex') AND NOT e.directory AND e.name LIKE 'resources/%'
+    ORDER BY p.started_at DESC, p.id DESC
+)
+SELECT jsonb_build_object(
+    'enabled',true, 'retention_days',$5::int, 'hours',$1, 'page',$4, 'page_size',20,
+    'grants',count(*), 'reports',count(status),
+    'completed',count(*) FILTER (WHERE status='complete'),
+    'switched',count(*) FILTER (WHERE initial='r2' AND relay_bytes>0),
+    'direct_bytes_per_sec',round(1000.0*sum(direct_bytes)/nullif(sum(direct_ms),0)),
+    'relay_bytes_per_sec',round(1000.0*sum(relay_bytes)/nullif(sum(relay_ms),0)),
+    'results',(SELECT coalesce(jsonb_agg(d),'[]') FROM detail d)
+) FROM downloads

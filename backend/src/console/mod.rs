@@ -162,8 +162,12 @@ async fn page(
     let mut db = app.db.acquire().await?;
     let access = Access::load(&mut db, &actor).await?;
     let nav: Vec<_> = SECTIONS.iter().filter(|s| access.allowed(s)).collect();
+    let layout = context! {
+        nav => nav, user => actor.user,
+        metrics => access.manage_files && files::metrics::available(),
+    };
     if nav.is_empty() && uri.path() == "/admin/" {
-        return render(context! {nav=>nav,user=>actor.user});
+        return render(layout);
     }
     let (s, id) = section(uri.path(), &access)?;
     let Some(id) = id else {
@@ -176,7 +180,7 @@ async fn page(
             )
             .await?;
         drop(db);
-        return render(context! {nav=>nav,s=>s,list=>list,user=>actor.user});
+        return render(context! {s=>s,list=>list,..layout});
     };
     let item = s.record(&mut db, &access, id, false).await?;
     let options: Vec<(i32, String)> = match s.table {
@@ -211,7 +215,7 @@ async fn page(
         ])
         .collect::<Vec<_>>();
     render(
-        context! {nav=>nav,s=>s,item=>item,id=>id,options=>options,files=>files,permissions=>permissions,user=>actor.user},
+        context! {s=>s,item=>item,id=>id,options=>options,files=>files,permissions=>permissions,..layout},
     )
 }
 

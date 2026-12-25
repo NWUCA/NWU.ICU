@@ -14,6 +14,26 @@ pub(super) fn enabled() -> bool {
     flag("DOWNLOAD_STATS_ENABLED", false)
 }
 
+pub(crate) fn available() -> bool {
+    enabled() && remote()
+}
+
+// Reject bad retention settings before starting cleanup. A nonzero day count
+// always allows the default 24-hour query and fits PostgreSQL's hour parameter.
+pub(crate) fn retention_days(value: &str) -> anyhow::Result<i32> {
+    value
+        .trim()
+        .parse::<std::num::NonZeroU16>()
+        .map(|days| i32::from(days.get()))
+        .map_err(|_| {
+            anyhow::anyhow!("DOWNLOAD_STATS_RETENTION_DAYS must be an integer in 1..=65535")
+        })
+}
+
+fn retention_hours(app: &App) -> i32 {
+    app.download_stats_retention_days * 24
+}
+
 fn client_ip(actor: &Actor) -> Option<String> {
     actor
         .ip
@@ -59,7 +79,7 @@ pub(super) async fn begin(app: &App, actor: &Actor, e: &Entry, direct: bool, res
     } else {
         "local"
     });
-    if !enabled() || !remote() {
+    if !available() {
         return;
     }
     let id = Uuid::new_v4();
@@ -304,16 +324,28 @@ pub async fn drain() {
     drop(SLOTS.acquire_many(PENDING).await);
 }
 
-/// Keep operational detail short-lived. Limit each transaction so a backlog
-/// cannot tie up a connection or generate a large burst of WAL at startup.
-pub async fn prune(db: PgPool) {
+// Match the rolling hour window used by the dashboard and CLI. Limit each
+// transaction so a backlog cannot tie up a connection at startup.
+pub(super) async fn prune_batch(app: &App) -> sqlx::Result<u64> {
+    let rows = sqlx::query(
+        "DELETE FROM nwu_download_metrics WHERE id IN (
+         SELECT id FROM nwu_download_metrics WHERE started_at < now()-make_interval(hours=>$1)
+         ORDER BY started_at LIMIT 4096)",
+    )
+    .bind(retention_hours(app))
+    .execute(&app.db)
+    .await?;
+    Ok(rows.rows_affected())
+}
+
+pub async fn prune(app: App) {
     // Keep expiring existing data even when collection has been turned off.
     if !enabled()
         && matches!(
             sqlx::query_scalar::<_, bool>(
                 "SELECT to_regclass('public.nwu_download_metrics') IS NOT NULL"
             )
-            .fetch_one(&db)
+            .fetch_one(&app.db)
             .await,
             Ok(false)
         )
@@ -321,15 +353,8 @@ pub async fn prune(db: PgPool) {
         return;
     }
     loop {
-        let changed = sqlx::query(
-            "DELETE FROM nwu_download_metrics WHERE id IN (
-            SELECT id FROM nwu_download_metrics WHERE started_at < now()-interval '7 days'
-            ORDER BY started_at LIMIT 4096)",
-        )
-        .execute(&db)
-        .await;
-        let delay = match changed {
-            Ok(rows) if rows.rows_affected() == 4096 => 5,
+        let delay = match prune_batch(&app).await {
+            Ok(4096) => 5,
             Ok(_) => 900,
             Err(_) => {
                 tracing::warn!("download metrics cleanup failed");
@@ -340,10 +365,59 @@ pub async fn prune(db: PgPool) {
     }
 }
 
-// The CLI remains local to the application container. No public endpoint
-// exposes the measurements or client addresses.
+// Only file managers with a live elevation can read per-transfer addresses.
+// The optional table may not exist at all on sites without collection.
+pub(super) async fn dashboard(
+    State(app): State<App>,
+    Extension(actor): Extension<Actor>,
+    Query(q): Query<Params>,
+) -> Result {
+    auth::require_admin(&app, &actor, MANAGE).await?;
+    if !available() {
+        return Ok(ok(json!({"enabled":false})));
+    }
+    let hours = param(&q, "hours", "24")
+        .parse::<i32>()
+        .ok()
+        .filter(|n| (1..=retention_hours(&app)).contains(n))
+        .ok_or_else(|| invalid("hours"))?;
+    let page = page_number(&q)?;
+    let path = param(&q, "path", "").trim();
+    if !path.is_empty() && (path == "/" || check_path(path, false).is_err()) {
+        return Err(ApiError::new(
+            400,
+            "path",
+            "invalid",
+            "请输入以 / 开头的完整文件路径",
+        ));
+    }
+    let network = param(&q, "network", "").trim();
+    if !network.is_empty()
+        && network.parse::<std::net::IpAddr>().is_err()
+        && network.parse::<ipnet::IpNet>().is_err()
+    {
+        return Err(ApiError::new(
+            400,
+            "network",
+            "invalid",
+            "请输入有效的 IP 地址或 CIDR 网段",
+        ));
+    }
+    let result: Value = sqlx::query_scalar(include_str!("metrics.query"))
+        .bind(hours)
+        .bind((!path.is_empty()).then(|| key(path)))
+        .bind(network)
+        .bind(page)
+        .bind(app.download_stats_retention_days)
+        .fetch_one(&app.db)
+        .await?;
+    Ok(ok(result))
+}
+
+// CLI output omits IPs unless the operator explicitly requests them.
 pub async fn stats(app: &App, args: &[String]) -> anyhow::Result<Value> {
     anyhow::ensure!(enabled(), "download stats disabled");
+    let max_hours = retention_hours(app);
     let mut hours: i32 = 24;
     let mut limit: i64 = 20;
     let mut file = None;
@@ -364,13 +438,13 @@ pub async fn stats(app: &App, args: &[String]) -> anyhow::Result<Value> {
             "--path" => file = Some(key(value)),
             "--network" => cidr = Some(value.parse::<ipnet::IpNet>()?.to_string()),
             _ => anyhow::bail!(
-                "download-stats [--hours 1..168] [--limit 0..100] [--path PATH] [--network CIDR] [--with-ip]"
+                "download-stats [--hours 1..{max_hours}] [--limit 0..100] [--path PATH] [--network CIDR] [--with-ip]"
             ),
         }
     }
     anyhow::ensure!(
-        (1..=168).contains(&hours) && (0..=100).contains(&limit),
-        "invalid stats window or limit"
+        (1..=max_hours).contains(&hours) && (0..=100).contains(&limit),
+        "expected --hours 1..{max_hours} and --limit 0..100"
     );
     let result:Value=sqlx::query_scalar(r#"
         WITH recent AS NOT MATERIALIZED (
@@ -405,4 +479,18 @@ pub async fn stats(app: &App, args: &[String]) -> anyhow::Result<Value> {
         FROM recent"#)
         .bind(hours).bind(file).bind(cidr).bind(limit).bind(show_ip).fetch_one(&app.db).await?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_requires_whole_positive_days() {
+        assert_eq!(retention_days(" 1 ").unwrap(), 1);
+        assert_eq!(retention_days("90").unwrap(), 90);
+        for invalid in ["", "0", "-1", "0.5", "30d", "65536"] {
+            assert!(retention_days(invalid).is_err());
+        }
+    }
 }

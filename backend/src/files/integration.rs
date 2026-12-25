@@ -31,6 +31,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
             .env("FILE_STORAGE_MODE", "r2")
             .env("R2_BROWSER_DIRECT_ENABLED", "true")
             .env("DOWNLOAD_STATS_ENABLED", "true")
+            .env("DOWNLOAD_STATS_RETENTION_DAYS", "10")
             .env("DOWNLOAD_ACCELERATOR", "local")
             .env("DOWNLOAD_HK_HOST", "node.invalid")
             .env("DOWNLOAD_HK_TOKEN", random())
@@ -285,6 +286,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         call(&client, read()?, 401).await?;
         post(&client, endpoint, resume, 401).await?;
         post(&client, endpoint, renewal, 401).await?;
+        reports::check_download_metrics(&app, path).await?;
         Ok(())
     })
     .await?

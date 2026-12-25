@@ -21,12 +21,20 @@
       {% if loop.first or nav[loop.index0-1].group != entry.group %}<p>{{ entry.group }}</p>{% endif %}
       <a href="/admin/{{ entry.key|safe }}/" {% if s.key == entry.key %}aria-current="page"{% endif %}>{{ entry.title }}</a>
     {% endfor %}
+    {% if metrics %}
+      {% if not nav or nav[-1].group != '资源' %}<p>资源</p>{% endif %}
+      <a href="/manage/files?view=maintenance&amp;tool=metrics">下载测速 ↗</a>
+    {% endif %}
   </nav>
   <main>
     <p role="alert" id="error" hidden></p>
   {% if not nav %}
     <h1>管理后台</h1>
+    {% if metrics %}
+    <p>前往<a href="/manage/files?view=maintenance&amp;tool=metrics">下载测速</a>查看直连和中继速度。</p>
+    {% else %}
     <p>当前账号没有可用的后台模块。请前往<a href="/manage">管理面板</a>查看其他功能，或联系超级管理员分配权限。</p>
+    {% endif %}
   {% else %}
     {% set path = '/admin/' ~ s.key ~ '/' %}
     <div class="heading">

@@ -1,7 +1,8 @@
 import { MethodMap } from './base'
 import type { ErrorFactory } from './errors'
+import type { TransferReport } from './resourceAccess'
 
-type Endpoint = 'operations' | 'readme' | 'access' | 'index' | 'audit' | 'statistics'
+type Endpoint = 'operations' | 'readme' | 'access' | 'index' | 'audit' | 'statistics' | 'download-metrics'
 type API<E extends Endpoint, M extends MethodMap, R, Q = never> = {
   endpoint: `/api/management/resources/${E}/`; method: M; response: R; query: Q
   errors: ErrorFactory<'auth' | 'passkey'>[]
@@ -33,3 +34,16 @@ export type APIIndex = API<'index', MethodMap.GET, IndexData>
 export type APIReindex = API<'index', MethodMap.POST, IndexData>
 export type APIAudit = API<'audit', MethodMap.GET, AuditData, { page: number; action: string; search: string }>
 export type APIStatistics = API<'statistics', MethodMap.GET, StatisticsData, StatisticsQuery>
+
+type TransferSpeeds = { direct_bytes_per_sec: number | null; relay_bytes_per_sec: number | null }
+export type DownloadMetric = TransferSpeeds & {
+  started_at: string; client_ip: string | null; path: string | null; file_key: string; size: number
+  initial: 'r2' | 'relay'; reason: TransferReport['reason']; status: TransferReport['status'] | null
+  direct_bytes: number | null; direct_ms: number | null; relay_bytes: number | null; relay_ms: number | null
+}
+export type DownloadMetrics = { enabled: false } | (TransferSpeeds & {
+  enabled: true; retention_days: number; hours: number; page: number; page_size: number
+  grants: number; reports: number; completed: number; switched: number; results: DownloadMetric[]
+})
+export type APIDownloadMetrics = API<'download-metrics', MethodMap.GET, DownloadMetrics,
+  { hours: number; page: number; network?: string; path?: string }>

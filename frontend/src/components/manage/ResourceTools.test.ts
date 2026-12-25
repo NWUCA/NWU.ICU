@@ -3,6 +3,7 @@ import { createApp, h, nextTick, ref, type App } from 'vue'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import ResourceTools from './ResourceTools.vue'
 import { api } from '@/lib/requests'
+import type { DownloadMetric, DownloadMetrics } from '@/types/api/resourceTools'
 
 vi.mock('@/lib/requests', () => ({ api: { get: vi.fn(), post: vi.fn() } }))
 let app: App, host: HTMLDivElement
@@ -75,6 +76,7 @@ describe('resource maintenance tools', () => {
     await mount({ canManageFiles: false, canReviewUploads: true })
     expect(host.textContent).toContain('投稿文件夹黑名单')
     expect(host.textContent).not.toContain('访问权限')
+    expect(host.textContent).not.toContain('下载测速')
     expect(host.textContent).not.toContain('添加目录说明')
     expect(api.get).not.toHaveBeenCalled()
     await click('投稿文件夹黑名单')
@@ -203,7 +205,7 @@ describe('resource maintenance tools', () => {
     expect(api.get).toHaveBeenLastCalledWith({ url: '/api/management/resources/index/' })
     expect(host.querySelector('[aria-pressed="true"]')?.textContent).toBe('目录索引')
   })
-  it.each(['access', 'readme', 'unknown'])('does not request a forbidden or unsupported deep-linked tool %s', async (tool) => {
+  it.each(['access', 'metrics', 'readme', 'unknown'])('does not request a forbidden or unsupported deep-linked tool %s', async (tool) => {
     await mount({ canManageFiles: false, canReviewUploads: true }, `/manage/files?tool=${tool}`)
     expect(api.get).not.toHaveBeenCalled()
     expect(host.querySelector('fieldset')).toBeNull()
@@ -218,5 +220,114 @@ describe('resource maintenance tools', () => {
     expect(host.querySelector('[aria-pressed="true"]')?.textContent).toBe('目录索引')
     expect(host.textContent).toContain('索引更新时间')
     expect(host.textContent).not.toContain('当前实际权限')
+  })
+})
+
+describe('download metrics', () => {
+  const url = '/api/management/resources/download-metrics/'
+  const client = '2001:db8:1234:5678::1'
+  const record: DownloadMetric = {
+    started_at: '2026-09-07T00:00:00Z', path: '/课程/讲义.pdf', file_key: 'abcdef012345', client_ip: client,
+    size: 1049600, initial: 'r2', status: 'complete', reason: 'slow',
+    direct_bytes: 1024, direct_ms: 2000, direct_bytes_per_sec: 512,
+    relay_bytes: 1048576, relay_ms: 500, relay_bytes_per_sec: 2097152,
+  }
+  const report: DownloadMetrics = {
+    enabled: true, retention_days: 30, hours: 24, page: 1, page_size: 20, grants: 21, reports: 20, completed: 19, switched: 1,
+    direct_bytes_per_sec: 1024, relay_bytes_per_sec: 2097152, results: [record],
+  }
+  const result = (content: DownloadMetrics) => ({ status: 200, content }) as never
+  const lastRequest = () => vi.mocked(api.get).mock.calls.at(-1)?.[0]
+  it('loads only on selection, shows full IPs, and distinguishes zero speed, missing data and handoff attempts', async () => {
+    await mount()
+    expect(api.get).not.toHaveBeenCalled()
+    vi.mocked(api.get).mockResolvedValueOnce(result({ ...report, results: [
+      record,
+      { ...record, path: null, client_ip: null, status: null, reason: null, direct_bytes: null, direct_ms: null,
+        direct_bytes_per_sec: null, relay_bytes: null, relay_ms: null, relay_bytes_per_sec: null },
+      { ...record, status: 'failed', reason: 'connect_error', client_ip: '192.0.2.1', direct_bytes: 0, direct_bytes_per_sec: 0,
+        relay_bytes: 0, relay_ms: 0, relay_bytes_per_sec: null },
+    ] }))
+    await click('下载测速')
+    expect(api.get).toHaveBeenCalledOnce()
+    expect(lastRequest()).toMatchObject({ url, query: { hours: 24, page: 1 } })
+    expect(host.querySelector('dl')?.textContent).toContain('1 KB/s')
+    const rows = [...host.querySelectorAll('[aria-label="测速明细"] ul:first-of-type > li')].map(row => row.textContent)
+    for (const label of [client, record.path, '512 B/s', '2 MB/s', '500 ms', '已完成', '直连转中继', '低速']) expect(rows[0]).toContain(label)
+    for (const label of [record.file_key, '未上报', '未记录', '—']) expect(rows[1]).toContain(label)
+    expect(rows[1]).not.toContain('0 B/s')
+    for (const label of ['192.0.2.1', '0 B/s', '尝试切换', '连接失败']) expect(rows[2]).toContain(label)
+    expect(rows[2]).not.toContain('直连转中继')
+  })
+  it('filters by IP, network, time and path and paginates without writing them into the page URL', async () => {
+    vi.mocked(api.get).mockResolvedValue(result(report))
+    await mount({}, '/manage/files?view=maintenance&tool=metrics')
+    await click(client)
+    expect(lastRequest()?.query).toEqual({ hours: 24, page: 1, network: client })
+    await click('/课程/讲义.pdf')
+    const network = host.querySelector<HTMLInputElement>('input[type="search"]')!
+    network.value = '2001:db8::/32'
+    network.dispatchEvent(new Event('input')); await flush()
+    await click('查询')
+    await chooseOption('测速时间范围', '近 30 天')
+    const filters = { hours: 720, network: '2001:db8::/32', path: record.path }
+    expect(lastRequest()?.query).toEqual({ ...filters, page: 1 })
+    host.querySelector<HTMLButtonElement>('[aria-label="下一页"]')!.click(); await flush()
+    expect(lastRequest()?.query).toEqual({ ...filters, page: 2 })
+    expect(router!.currentRoute.value.query).toEqual({ view: 'maintenance', tool: 'metrics' })
+    await click('重置')
+    expect(lastRequest()?.query).toEqual({ hours: 24, page: 1 })
+  })
+  it.each([1, 2, 7, 10, 30, 120])('caps the time menu at the configured %i days, without duplicates', async days => {
+    vi.mocked(api.get).mockResolvedValue(result({ ...report, retention_days: days }))
+    await mount(); await click('下载测速')
+    expect(host.textContent).toContain(`测速记录保留 ${days} 天`)
+    const trigger = host.querySelector<HTMLElement>('#metrics-hours')!
+    trigger.focus()
+    trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    await settle()
+    const options = [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+    const labels = options.map(item => item.textContent?.trim())
+    expect(labels.at(-1)).toBe(days === 1 ? '近 24 小时' : `近 ${days} 天`)
+    expect(new Set(labels).size).toBe(labels.length)
+    expect(labels.includes('近 7 天')).toBe(days >= 7)
+    expect(labels.includes('近 30 天')).toBe(days >= 30)
+    if (days > 1) {
+      const last = options.at(-1)!
+      last.focus()
+      last.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      await settle()
+    }
+    expect(lastRequest()?.query).toEqual({ hours: days * 24, page: 1 })
+  })
+  it('separates an empty window from disabled collection', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce(result({ ...report, grants: 0, reports: 0, switched: 0, completed: 0,
+      direct_bytes_per_sec: null, relay_bytes_per_sec: null, results: [] }))
+    await mount(); await click('下载测速')
+    expect(host.textContent).toContain('没有匹配的下载测速记录')
+    vi.mocked(api.get).mockResolvedValueOnce(result({ enabled: false }))
+    await click('刷新')
+    expect(host.textContent).toContain('下载测速未启用')
+    expect(host.querySelector('[aria-label="测速明细"]')).toBeNull()
+  })
+  it('retains results on validation errors but removes IPs when authorization expires', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce(result(report))
+    await mount(); await click('下载测速')
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 400, errors: [{ err_msg: '网段无效' }] } as never)
+    await click('刷新')
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe('网段无效')
+    expect(host.textContent).toContain(client)
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 403 } as never)
+    await click('刷新')
+    expect(expired).toHaveBeenCalledOnce()
+    expect(host.textContent).not.toContain(client)
+  })
+  it('aborts in-flight queries when leaving the tab', async () => {
+    vi.mocked(api.get).mockReturnValueOnce(new Promise(() => {}))
+    await mount(); await click('下载测速')
+    const signal = lastRequest()?.options?.signal
+    await click('目录索引')
+    expect(signal?.aborted).toBe(true)
+    expect(host.textContent).toContain('索引更新时间')
   })
 })

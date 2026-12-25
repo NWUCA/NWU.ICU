@@ -133,7 +133,7 @@ async fn main() -> Result<()> {
             if command == "serve" && env("FILE_STORAGE_MODE", "local") != "r2" {
                 files::reindex(&app).await?;
             }
-            let cleanup = tokio::spawn(files::metrics::prune(app.db.clone()));
+            let cleanup = tokio::spawn(files::metrics::prune(app.clone()));
             let http = router(app.clone());
             serve(
                 &env("LISTEN_ADDR", "0.0.0.0:8000"),

@@ -136,6 +136,10 @@ pub fn routes() -> Router<App> {
         )
         .route("/api/management/resources/audit/", get(admin::report))
         .route("/api/management/resources/statistics/", get(admin::report))
+        .route(
+            "/api/management/resources/download-metrics/",
+            get(metrics::dashboard),
+        )
 }
 fn batch_limit() -> DefaultBodyLimit {
     DefaultBodyLimit::max(COUNT * (SINGLE as usize) + (1 << 20))
