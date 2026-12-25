@@ -6,7 +6,7 @@
 
 本仓库包含 [Vue 前端](frontend/) 和 [Rust 后端](backend/)。每次部署选定一个通过 CI 的提交，`FRONTEND_COMMIT` 和 `BACKEND_COMMIT` 都使用该提交的 40 位 SHA。服务器上的部署命令默认在 `backend/` 执行。
 
-[Rust 架构与命令](backend/README.md) · [开发](docs/development.md) · [功能与测试](docs/testing.md) · [性能复测](backend/bench/README.md) · [备份与恢复](backend/deploy/recovery.md)
+[Rust 架构与命令](backend/README.md) · [开发](docs/development.md) · [功能与测试](docs/testing.md) · [性能复测](backend/bench/README.md) · [备份与恢复](backend/deploy/native/backup.md)
 
 ## 服务器部署
 
@@ -15,6 +15,8 @@
 **小内存单机推荐使用[原生发布流程](backend/deploy/native/README.md)**。宿主 Caddy 提供入口，systemd 管理一个 Rust 进程和原生 PostgreSQL 17，构建机生成固定制品。参阅[存量迁入](backend/deploy/native/migration.md)、[备份和空机恢复](backend/deploy/native/backup.md)、[原生部署演练](docs/testing.md#原生部署演练)。
 
 新站按[原生备份手册](backend/deploy/native/backup.md#异地与计划任务)配置独立的 R2 加密仓库并启用定时器。默认按主机时区每天 06:00 在线备份，随机延迟 0～5 分钟。本地保留最近 2 份，异地保留 7 个日备份、4 个周备份和 12 个月备份，重叠的快照只保留一份。
+
+R2 主桶是已发布资料的唯一在线权威存储。日常备份保存目录、哈希、配置和本地数据，故障后通过[主桶清单与随机抽样](backend/deploy/native/backup.md#r2-核验)恢复服务，无需下载整桶。主桶误删或丢失时，可从每天只增不删的外部 Dropbox 备份人工找回。
 
 已有单机 Compose 站点沿用[容器单站手册](backend/deploy/single/README.md)，在独立空实例中演练迁入。原生站点不需要运行 Docker。
 
@@ -41,4 +43,4 @@
 3. [分阶段切换服务](backend/deploy/quick-update.md#4-迁移和切换). 切换 `web` 和 `gateway`. 核心验收通过后切换投稿 worker, 最后确认清理任务并单独切换 `cron`.
 4. 按[发布验收说明](backend/deploy/release-validation.md)核对前端版本, 同源 API, 下载, 队列和容器状态. 即时验收通过后连续观察至少 15 分钟. 需要停写或回滚时按[生产发布手册](backend/deploy/production-runbook.md)操作.
 
-[已发布资料](backend/deploy/README.md#资料目录预检与备份)每次更新只核对挂载来源和权限, 试读一个已有文件. 另行定期备份整个目录及隐藏回收站, 在迁移存储或批量修改资料前制作专项快照.
+[资料挂载预检](backend/deploy/README.md#资料目录预检与备份)按存储模式执行。本地或镜像模式另行备份完整目录及隐藏回收站，批量变更前制作专项快照。R2 模式用小型公开样本验收授权、下载和续传。

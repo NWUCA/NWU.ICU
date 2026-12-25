@@ -8,7 +8,7 @@ use std::io::{BufReader, Cursor};
 #[cfg(test)]
 mod fixture;
 #[cfg(test)]
-pub(crate) use fixture::{mock, mock_with};
+pub(crate) use fixture::{mock, mock_objects, mock_with};
 
 pub(super) fn valid_hex(raw: &str, len: usize) -> bool {
     raw.len() == len

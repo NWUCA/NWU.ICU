@@ -565,6 +565,8 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual([c.args[1] for c in self.app.run.call_args_list if c.kwargs.get("bootstrap")],
                          [["init"]])
         self.app.run.assert_any_call(self.new, ["init"], bootstrap=admin)
+        self.assertEqual([c.args[1] for c in self.app.run.call_args_list if c.args[1][0] == "storage"],
+                         [["storage", "verify", "--verify-staging"]])
         self.assertFalse(self.app.cfg.keys() & admin.keys())
 
     def test_invalid_new_site_does_not_touch_database(self):

@@ -2,7 +2,7 @@
 
 > systemd 管理的 Rust 和 PostgreSQL 站点使用[原生部署手册](native/README.md)。单站容器使用[单机 Compose 手册](single/README.md)。下文适用于独立 gateway 部署。
 
-一台主机运行现有 Compose 项目。PostgreSQL 保存业务数据、权限、文件目录和版本。启用 R2 后，私有资料桶保存不可变文件，独立的备份桶保存 restic 加密恢复点。NAS 主动拉取，网页入口和下载节点单独启用。恢复主站无需启动这些可选服务。
+本手册用于已有 gateway Compose 项目。systemd 单站见[原生备份和空机恢复](native/backup.md)。PostgreSQL 保存业务数据、权限、文件目录、版本及摘要。启用 R2 后，私有主桶是已发布资料的唯一在线权威存储，独立的备份桶保存 restic 加密恢复点。网页入口和下载节点可单独启用。
 
 所有示例从固定发布的 `backend/` 执行。私有环境、清单、镜像导出、证书和测试记录都放在 Git 外。发布前按[生产手册](production-runbook.md)核对两个数据库、项目、卷、镜像和本次实际挂载。恢复工具在宿主机调用 restic 和 Docker。文件目录同步、校验与切换由应用容器中的 Rust 命令 `/nwuicu storage` 执行。启用投稿前核对[投稿暂存与审核](#投稿暂存与审核)。这份文档不自动安排发布、切流或数据删除。
 
@@ -30,8 +30,8 @@ restic snapshots --tag nwuicu-recovery-v1
 - 备份前使用当前发布的 Compose 预检，核对运行中的 web 环境、数据库实例、网络别名、卷和文件挂载。环境文件或覆盖配置变更时先确认与运行实例一致。恢复资料目录须包含有效的私有配置，脚本仅能确认非空，仍需人工核对证书和各服务配置是否齐全。
 - 复用双库备份脚本。归档全部解压检查并生成目录清单及 SHA-256，同批保存角色、扩展、表名、提交、实际镜像标识、服务端覆盖文件和站点摘要。仅支持两套独立专用库，数据库对象按各库原所有者恢复。自定义细粒度 GRANT 或多所有者需另存并复核。
 - 本地和镜像模式下复制完整的媒体和资料树，包含空目录、隐藏管理目录、回收站和 README。复制后再比对文件和路径，发生变化时整轮失败。最终迁移前暂停写入、排空队列，避免数据库和文件跨时点。两个数据库分别转储。
-- 从同一份业务库转储检查两类媒体引用、长度和已有摘要。本地模式与暂存树比对。R2 模式额外检查当前存储状态、未完成变更、目录父子关系和文件清单。按转储中的 `local_only` 标记将仍在使用的本地图片复制到快照的 `media/` 并校验大小与 SHA-256。只有远端对象进入 `objects.json` 并与桶列表核对。目录说明、回收站清单和缩略图随业务库备份。日常快照无需重下整个桶。上传、全量核验及 NAS 落盘时校验内容 SHA-256。
-- restic 每次备份后回读清单，检查仓库元数据后才添加恢复点标签。每天零点这一轮额外抽检一个分片，每月 1 日零点读取整个仓库。错过零点或备份跨过该小时可手动运行 `python3 deploy/recovery.py snapshot --full`。首次、切换前和演练时建议使用全量检查。选择带上述标签的 ID，定时任务使用[六小时定时器](systemd/nwuicu-recovery.timer)及[服务](systemd/nwuicu-recovery.service)。暂存目录必须私有。
+- 从同一份业务库转储检查两类媒体引用、长度和已有摘要。本地模式与暂存树比对。R2 模式额外检查当前存储状态、未完成变更、目录父子关系和文件清单。按转储中的 `local_only` 标记将仍在使用的本地图片复制到快照的 `media/` 并校验大小与 SHA-256。按转储生成远端对象清单 `objects.json`。目录说明、回收站清单和缩略图随业务库备份。日常快照无需列举或回读主桶。
+- restic 每次备份后回读清单，检查仓库元数据后才添加恢复点标签。默认不回读整个仓库。只有需要专项核查备份内容时，才运行 `python3 deploy/recovery.py snapshot --full`。此选项与主桶正文核验无关。选择带上述标签的 ID，定时任务使用[六小时定时器](systemd/nwuicu-recovery.timer)及[服务](systemd/nwuicu-recovery.service)。暂存目录必须私有。
 
 ## 2. 本地资料迁往 R2
 
@@ -63,7 +63,7 @@ restic snapshots --tag nwuicu-recovery-v1
    ```bash
    dc exec -T web /nwuicu storage sync
    dc exec -T web /nwuicu storage drain
-   dc exec -T web /nwuicu storage verify --full
+   dc exec -T web /nwuicu storage verify
    ```
 
 3. 可选设置 `R2_TRIAL_PATH` 为一个虚拟目录或文件的绝对路径。只有与本地来源版本匹配的单文件请求才从 R2 试读。清空该值关闭试读。对照同一文件的中文文件名、权限、预览、完整哈希、206、304、416 和 If-Range。存储拒绝读取时终止请求。
@@ -71,12 +71,11 @@ restic snapshots --tag nwuicu-recovery-v1
 
    ```bash
    dc exec -T web /nwuicu storage sync --frozen
-   dc exec -T web /nwuicu storage verify --full
-   python3 deploy/recovery.py snapshot --full
+   python3 deploy/recovery.py snapshot
    dc exec -T web /nwuicu storage promote --frozen --baseline - < "$PRIVATE_DIR/inventory.jsonl"
    ```
 
-5. `promote` 会再次完整比对本地、目录、业务引用、桶正文与初始清单。迁移期间发生的增删改也要按上一步核实差异后补充确认摘要。成功后数据库会记录 R2 为权威存储，禁止旧目录再次导入。继续保持停写，改为 `r2`，清空试读路径。验证 `/nwuicu storage verify`、`/nwuicu index`、投稿、管理、媒体、ZIP 和旧域名后开始写入。目录记录由业务库管理，改名和移动复用对象。搜索索引与静态产物可重建。本地原目录和迁移清单完整保留。创建第一份 R2 模式快照并重复恢复演练。
+5. `promote` 会完整比对本地、目录、业务引用、桶正文与初始清单。迁移期间发生的增删改也要按上一步核实差异后补充确认摘要。成功后数据库会记录 R2 为权威存储，禁止旧目录再次导入。继续保持停写，改为 `r2`，清空试读路径。验证 `/nwuicu storage verify`、`/nwuicu index`、投稿、管理、媒体、ZIP 和旧域名后开始写入。目录记录由业务库管理，改名和移动复用对象。搜索索引与静态产物可重建。保留原始迁移源和清单供核对及回滚，线上主机无需维护本地资料镜像。创建第一份 R2 模式快照并重复恢复演练。
 6. 若要回本地，先停写并创建 R2 恢复点。在容器内挂载一个独立输出盘，执行 `/nwuicu storage export --frozen --target /export/new-tree`。目标必须全新。停写期间先把导出的两个目录挂到应用实际使用的 `/app/media` 和 `/resource-storage`，保持 R2 模式。使用同一套新挂载执行 `dc run --rm -T --no-deps web /nwuicu storage adopt-local --frozen`。命令会逐项核对路径、目录类型、SHA-256 和引用，成功后才登记本地挂载并开启新的迁移批次。随后将各服务改回 `local`，执行 `/nwuicu index` 再开放流量。以后再次迁移须重新清点，不能复用旧清单。
 7. 如果本地镜像阶段检测到远端对象内容损坏，先用独立备份确认本地原件无误。停写后可用 `dc exec -T web /nwuicu storage repair --frozen --target 'resources/目录/文件.pdf'`。只允许从当前本地挂载修复对应摘要的错误对象，使用远端当前 ETag 作为写入前提。对象缺失时执行 `sync --full`。修复后重跑 `verify --full`。
 
@@ -95,18 +94,17 @@ restic snapshots --tag nwuicu-recovery-v1
 - 登录投稿桶默认名为 `nwu-upload`，与正式资料桶同账户，关闭公开访问。可用 `R2_UPLOAD_ACCESS_KEY_ID` 和 `R2_UPLOAD_SECRET_ACCESS_KEY` 单独授权投稿桶读写和删除。两项均留空时沿用应用凭据，须确认它对两个桶都有所需权限。不要给待审对象统一设置过期规则。投稿桶不可用时不会改写到匿名卷。
 - 审核下载和发布时校验新暂存文件的 SHA-256 和大小。发布时按正式存储模式写入资料目录，`r2` 模式使用主桶的 `blobs/v1/`。数据库快照包含投稿记录，正式资料清单不包含独立暂存区的文件。需要跨主机保留待审原件时，在停写后单独保存匿名卷和投稿桶，恢复后核对文件与记录再启动发布任务。
 
-## 3. NAS 拉取和保留
+## 3. 主桶故障时的人工恢复
 
-在 NAS 上初始化独立加密 restic 仓库，使用不同的口令。配置 [nas-copy.sh](nas-copy.sh)、[服务](systemd/nwuicu-nas-copy.service)和[每日定时器](systemd/nwuicu-nas-copy.timer)。脚本安装位置和凭据文件见服务模板。
+外部任务每天从 R2 主桶向 Dropbox 增量同步一次，只增不删。误删或主桶丢失时按[人工恢复](native/backup.md#主桶故障)补回缺失键。最近一次成功同步后的新增资料可能丢失。代码、容器镜像及其下载授权需另存，恢复清单只记录版本和镜像标识。
 
-- `RESTIC_REPOSITORY`、`RESTIC_PASSWORD_FILE` 指向 NAS 目标，`SOURCE_REPOSITORY`、`SOURCE_PASSWORD_FILE` 指向只读源。使用 [restic copy](https://restic.readthedocs.io/en/stable/045_working_with_repos.html) 复制已验证的历史。启用无锁读取时确保本任务独占本地写入，不并行整理两个仓库。
-- `NAS_MOUNT` 必须是真实挂载点。`NAS_OBJECT_DIR` 和目标仓库须为挂载下两个独立的已存在目录。资料副本为原始正文，目录需单独加密并限制权限。`RCLONE_DATA_ROOT` 为具有只读权限的 rclone 资料桶路径，例如 `assets:private-bucket`。使用 [rclone copy](https://rclone.org/commands/rclone_copy/) 增量拉取，核对所有保留快照引用和本地文件的 SHA-256。源端删除不会触发本地删除。
-- 若资料桶丢失，将已验证文件按原名复制回新私有桶的 `blobs/v1/`，切换应用凭据后重新全量核验。备份桶不可用时，从 NAS 的 restic 仓库选择其本地快照 ID。
-- 初期可按 7 天六小时、30 天每日和 6 个月每月规划容量。脚本不自动清理。保留的每个数据库恢复点都可能引用已下架的文件。代码、容器镜像及其下载授权需另存，恢复清单只记录版本和镜像标识。
+历史恢复点可能仍需已下架的原件。数据库回滚后保留主桶额外对象，禁止自动清理。旧版可选的 [NAS 工具](nas-copy.sh)会拉取正文，日常备份、部署和演练无需安装或运行。
+
+R2 和 mirror 模式下，恢复成功后会撤销历史快照中的私有 `pending/v1/` 删除任务，保留实际对象。若绑定的镜像没有 `pending_cleanup_cancelled` 回执，新版 `prepare-restored-site.sh` 会在已核对的独立恢复库内完成这一步。禁止在运行中的站点执行恢复脚本。
 
 ## 4. 在空白主机恢复
 
-只接受自己控制的备份仓库及受信任的 SQL 和配置。准备与备份相同的域名和站点身份，演练时隔离 DNS、邮件、推送、统计采集和清理任务，资料桶只读。要测试写入，先复制到独立测试桶。
+只接受自己控制的备份仓库及受信任的 SQL 和配置。准备与备份相同的域名和站点身份，演练时隔离 DNS、邮件、推送、统计采集和清理任务，资料桶只读。要测试写入，使用独立测试桶和样例资料。
 
 ```bash
 python3 deploy/recovery.py inspect --snapshot "$RECOVERY_SNAPSHOT"
@@ -121,7 +119,7 @@ python3 deploy/recovery.py verify --snapshot "$RECOVERY_SNAPSHOT" --target "$REC
 2. restore 先解密到新目录，逐文件核对清单，再创建随机命名的新卷，使用无网络的独立容器恢复角色和双库。遇错即停，旧卷不参与。恢复通过后读取 `restored.json` 中的卷名。失败的目录和卷保留，重试使用新目标。
 3. 保留 `snapshot/` 原样，以副本适配新主机。把 `snapshot/config/` 的发布清单、站点摘要和覆盖文件复制到新发布根，另在仓库外复制 `site.env` 及 `private/`。配置新的 `POSTGRES_VOLUME_NAME`、`COMPOSE_PROJECT_NAME`、目录、入口和独立统计环境。先禁用可选下载地址。数据库镜像须与清单一致。设置与环境匹配的上传 UID/GID 和空静态、索引目录。
 4. 本地版把 `snapshot/media` 与 `snapshot/resources` 复制到新的运行目录。R2 版将快照里的 `snapshot/media` 复制到新的媒体目录，空图片清单的快照可创建空媒体目录。资料目录使用空挂载，清空本地探针 `RESOURCE_TEST_PATH`，确认桶凭据和数据库引用。检查媒体目录的所有者和应用的读写权限。
-5. 导出 `ENV_FILE`、`RECOVERY_TARGET`、`RECOVERY_SNAPSHOT` 和 restic 环境，运行 `bash deploy/prepare-restored-site.sh`。首次要求空项目，核对卷及镜像后写入 `preparing.json`。中途出错可原命令重跑，仅接受同一项目、快照、提交及数据库卷，允许已有匹配的 db 和从未启动的 web。它仅启动恢复的数据库，创建停止状态的 web。运行容器会逐项对照快照中的文件、空目录和摘要，R2 版会完整检查桶中引用的正文。通过发布预检后，检查迁移状态和文件引用，重建索引与站点摘要。核对待发通知和未完成投稿。默认报告待核验暂存数量。`/nwuicu storage verify --verify-staging` 或 `storage prepare --verify-staging` 会逐份核验本地匿名暂存和私有桶正文，产生 R2 读取请求。缺失的暂存需单独找回。不要执行首次安装初始化。
+5. 导出 `ENV_FILE`、`RECOVERY_TARGET`、`RECOVERY_SNAPSHOT` 和 restic 环境，运行 `bash deploy/prepare-restored-site.sh`。首次要求空项目，核对卷及镜像后写入 `preparing.json`。中途出错可原命令重跑，仅接受同一项目、快照、提交及数据库卷，允许已有匹配的 db 和从未启动的 web。它仅启动恢复的数据库，创建停止状态的 web。运行容器会逐项对照快照中的文件、空目录和摘要，R2 版按[主桶清单和随机抽样](native/backup.md#r2-核验)核对引用，保留所有额外对象。旧版镜像仍可能完整回读主桶，先核对版本和流量预算。通过发布预检后，检查迁移状态和文件引用，重建索引与站点摘要。核对待发通知和未完成投稿。默认报告待核验暂存数量。在 R2 模式下，单独运行 `/nwuicu storage verify --catalog-only --verify-staging` 会逐份核验本地匿名暂存和私有桶正文，产生 R2 读取请求。缺失的暂存需单独找回。不要执行首次安装初始化。
 6. 按[发布验收](release-validation.md)分阶段启动 web 和 gateway。验证同源 API、登录、Passkey、课程、资料权限、旧域名、中文下载、续传和 ZIP。确认统计库历史。确认唯一写入者后再启动 worker 和 cron。演练保持后台发送和定时任务禁用，真实切换按发布手册观察。
 
 ## 5. 可选下载节点
@@ -175,7 +173,7 @@ python3 deploy/recovery.py verify --snapshot "$RECOVERY_SNAPSHOT" --target "$REC
 
 ### 用量与提醒
 
-在应用容器执行 `/nwuicu storage usage --days 7` 可查看最近七个 UTC 日及对应自然月的汇总。查询只读本地数据库。A 类包括上传、分片和列举，B 类包括对象读取及元数据查询，`node_GET` 已计入 B 类。主站按实际发送请求计数，包含分片与分页。节点按获准读取正文的次数估算。浏览器直连 R2 的 GET 不经过应用。直连授权时系统按预计分片数计入 `node_GET`（小文件为一次），刷新签名不重复计数。实际值会受到取消、过渡版本客户端、重试和中继接管影响。管理页的下载统计包含去重后的直链签发，无法据此判断实际 GET 次数或保存成功。中途取消、应用事务回滚、独立脚本、NAS、restic 和其他桶都会使估算与账户账单不同，最终以 Cloudflare 为准。
+在应用容器执行 `/nwuicu storage usage --days 7` 可查看最近七个 UTC 日及对应自然月的汇总。查询只读本地数据库。A 类包括上传、分片和列举，B 类包括对象读取及元数据查询，`node_GET` 已计入 B 类。主站按实际发送请求计数，包含分片与分页。节点按获准读取正文的次数估算。浏览器直连 R2 的 GET 不经过应用。直连授权时系统按预计分片数计入 `node_GET`（小文件为一次），刷新签名不重复计数。实际值会受到取消、过渡版本客户端、重试和中继接管影响。管理页的下载统计包含去重后的直链签发，无法据此判断实际 GET 次数或保存成功。中途取消、应用事务回滚、独立脚本、外部同步、restic 和其他桶都会使估算与账户账单不同，最终以 Cloudflare 为准。
 
 生产 `cron` 在 `mirror` 和 `r2` 模式下每 15 分钟检查 UTC 当日、昨日和相关月份，并定期清理过期限流记录。也可手动运行 `/nwuicu storage usage --notify` 检查用量。默认日阈值为 A 类 25,000、B 类 250,000，月阈值为 A 类 800,000、B 类 8,000,000。可在[环境模板](../.env.production.example)中调整 `R2_DAILY_ALERT_A/B` 和 `R2_MONTHLY_ALERT_A/B` 对应的四项配置。
 

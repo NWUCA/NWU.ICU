@@ -2,9 +2,9 @@
 
 ## 部署方式
 
-- 单核小内存服务器优先选择[单机发布手册](single/README.md)。安装和更新使用固定 Rust 镜像与前端目录，复用宿主 Caddy。单独提供[存量导入](single/adopt.md)、[入口配置](single/edge.md)和[备份恢复](single/backup.md)。以下内容用于已有 gateway 部署。
+- 单核小内存服务器优先选择 [systemd 原生部署](native/README.md)和[备份与空机恢复](native/backup.md)。已有单机 Compose 项目见[单机发布手册](single/README.md)。安装和更新使用固定 Rust 镜像与前端目录，复用宿主 Caddy。单独提供[存量导入](single/adopt.md)、[入口配置](single/edge.md)和[备份恢复](single/backup.md)。以下内容用于已有 gateway 部署。
 
-- 主机迁移、双库与文件恢复、私有对象存储切换、NAS 拉取及可选下载节点见[单机恢复与资料存储](recovery.md)。新部署默认继续使用本地文件。
+- 主机迁移、双库与文件恢复、私有对象存储切换、主桶恢复及可选下载节点见[单机恢复与资料存储](recovery.md)。此处 gateway 模板默认使用本地文件。
 
 - 首次安装按[安装与配置指南](first-install.md)准备域名、证书、Docker、数据库卷和持久目录。每个发布检出一个固定提交，`backend/` 与 `frontend/` 共用同一版本。除非另有说明，部署命令从 `backend/` 执行。
 - 已有站点的日常更新从[日常更新速查](quick-update.md)开始。按其中的链接完成[配套镜像发布和迁移前检查](registry-images.md)，再分阶段[验收与观察](release-validation.md)。涉及维护、入口切换或回滚时使用[生产发布手册](production-runbook.md)。
@@ -91,7 +91,7 @@ Rust 服务的归属与状态检查。审核通过后的文件由资源 worker �
 
 空站或 R2 已接管且本地挂载为空时，留空 `RESOURCE_TEST_PATH`。R2 模式必须另外抽样已知的公开对象，用同源 HTTP 和配置的下载路线验证授权、Range 与内容摘要，不能用空目录探测替代传输验收。脚本确认根目录为空或仅有真实的 `.nwuicu-management/` 目录后，报告没有可试读的文件。以本地资料为准的站点遇到目录意外为空、样本丢失或权限异常时停止发布，核对底层存储是否已正确挂载，不要新建空目录替代原挂载。
 
-独立安排整个 `RESOURCE_STORAGE_HOST_PATH` 的定期备份，包含隐藏的 `.nwuicu-management/` 及其回收站，保留目录权限并定期演练恢复。迁移存储、批量移动、改写或删除前先停写，制作专项快照并记录对应的业务库备份时间点。资料索引可以重建。下方数据库定时器只备份数据库。
+仅在 local 和 mirror 模式下安排整个 `RESOURCE_STORAGE_HOST_PATH` 的定期备份，包含隐藏的 `.nwuicu-management/` 及其回收站，保留目录权限并定期演练恢复。迁移存储、批量移动、改写或删除前先停写，制作专项快照并记录对应的业务库备份时间点。R2 模式无需保留已发布原件的本地镜像，按[恢复说明](recovery.md)保留目录、对象清单、图片和投稿暂存。资料索引可以重建。下方数据库定时器只备份数据库。
 
 ## 定时备份和异地副本
 

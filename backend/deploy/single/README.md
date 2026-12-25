@@ -169,17 +169,16 @@ python3 -B "$TOOLS/site.py" --root "$ROOT" status
 
 - 原版本仍与数据库、权威端相容时，运行 `python3 -B "$TOOLS/site.py" --root "$ROOT" resume`。已执行迁移、首装或恢复已验完数据但启动中断时，明确选用维护记录中的提交，运行 `python3 -B "$TOOLS/site.py" --root "$ROOT" resume --commit "$REV"`。工具先停留存的应用进程，再复核已选版本并切换。服务未通过检查时保留门禁。
 - 空站导入或恢复未完成时，不使用 `resume` 跳过数据检查。保留失败现场，修正原因，在另一空根目录和独立卷重试。恢复中损坏的源文件需先从可信备份补齐。
-- 按[备份与恢复手册](backup.md)配置加密异地仓库、独立凭据、六小时间隔的示例定时器和离线恢复演练。独立保护 R2 主桶及历史对象、原始制品、Caddy 及解密密钥。定时器不随安装自动启用。备份、校验与恢复时间须按真实数据量和网络复测。开发机的短测不能用作生产恢复承诺。
+- 按[备份与恢复手册](backup.md)配置加密异地仓库、独立凭据、六小时间隔的示例定时器和离线恢复演练。保留 R2 历史对象。另存原始制品、Caddy 配置及解密密钥。定时器不随安装自动启用。备份、校验与恢复时间须按真实数据量和网络复测。开发机的短测不能用作生产恢复承诺。
 
 ## 每次上线前后验收
 
 ```sh
 python3 -B "$TOOLS/site.py" --root "$ROOT" status
 python3 -B "$TOOLS/site.py" --root "$ROOT" run check
-python3 -B "$TOOLS/site.py" --root "$ROOT" run storage verify --verify-staging
 curl -fsS "https://$SITE_HOST/release.json" | sha256sum
 curl -fsS -o /dev/null "https://$SITE_HOST/api/user/csrf/"
 curl -fsS -o /dev/null "https://$SITE_HOST/api/site-config/"
 ```
 
-`SITE_HOST` 在操作员会话中单独设置为公开主域。摘要必须与准备阶段记录一致。另测真实登录、Passkey、中文和拼音搜索、私信、审核发布、图片、匿名与登录投稿、旧域别名、Range 与浏览器 ZIP。确认普通浏览不产生 R2 读取。核对配置没有外发到测试通道、网上无法访问管理回环端口和内部服务。至少连续观察 15 分钟，检查请求失败、DB 连接、队列积压及重试、容器重启、OOM、磁盘、月流量、R2 操作数与备份状态。具体隔离演练见[测试说明](../../../docs/testing.md#单机精简部署演练)。
+`SITE_HOST` 在操作员会话中单独设置为公开主域。摘要必须与准备阶段记录一致。R2 模式下，激活前工具已核对主桶清单及暂存，恢复还会[随机抽样](../native/backup.md#r2-核验)，无需重复读取。另测真实登录、Passkey、中文和拼音搜索、私信、审核发布、图片、匿名与登录投稿、旧域别名、Range 与浏览器 ZIP。确认普通浏览不产生 R2 读取。核对配置没有外发到测试通道、网上无法访问管理回环端口和内部服务。至少连续观察 15 分钟，检查请求失败、DB 连接、队列积压及重试、容器重启、OOM、磁盘、月流量、R2 操作数与备份状态。具体隔离演练见[测试说明](../../../docs/testing.md#单机精简部署演练)。

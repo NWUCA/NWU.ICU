@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import secrets
@@ -6,7 +7,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from deploy.single import backup as b
 
@@ -37,6 +38,54 @@ def sample(point, frontend="a" * 40):
 
 
 class StagingTests(unittest.TestCase):
+    def test_r2_backup_never_requests_an_inventory_or_sample(self):
+        for mode in ("r2", "mirror", "local"):
+            run = Mock()
+            b.verify_snapshot_source(mode, run)
+            options = ["--catalog-only"] if mode == "r2" else []
+            run.assert_called_once_with(["storage", "verify", *options], None)
+
+    def test_recovery_reports_only_aggregate_r2_checks(self):
+        run = Mock(return_value=(
+            b'{"staged":0}\n'
+            b'{"objects":51,"unreferenced_retained":["sensitive-key"],"verification":"sample",'
+            b'"verified_objects":3,"verified_bytes":127}\n'
+            b'{"pending_cleanup_cancelled":2}\n'
+        ))
+        sql = Mock()
+        with patch("sys.stdout", new_callable=io.StringIO) as report:
+            b.prepare_storage("r2", run, {}, restored_sql=sql)
+        sql.assert_not_called()
+        run.assert_called_once_with(["storage", "prepare", "--manifest-stdin", "--verify-staging"], b"{}")
+        self.assertIn("R2 sample objects 51 verified 3 bytes 127 unreferenced retained 1", report.getvalue())
+        self.assertIn("Cancelled historical staging cleanups 2", report.getvalue())
+        self.assertNotIn("sensitive-key", report.getvalue())
+
+    def test_legacy_rehearsal_without_sampling_receipt_warns_without_retry(self):
+        run = Mock(return_value=b'{"objects":4,"unreferenced_retained":[]}\n')
+        sql = Mock()
+        with patch("sys.stderr", new_callable=io.StringIO) as report:
+            b.prepare_storage("r2", run, {}, restored_sql=sql, rehearsal=True)
+        sql.assert_not_called()
+        run.assert_called_once_with(["storage", "verify", "--sample", "--verify-staging"], None)
+        self.assertIn("Legacy rehearsals check inventory only", report.getvalue())
+
+    def test_legacy_restore_protects_remote_staging_and_stops_on_sql_error(self):
+        for mode in ("mirror", "r2"):
+            sql = Mock(side_effect=RuntimeError("database error"))
+            with self.subTest(mode=mode), self.assertRaisesRegex(RuntimeError, "database error"):
+                b.prepare_storage(mode, Mock(return_value=b'{"objects":4}\n'), {}, restored_sql=sql)
+            sql.assert_called_once()
+            self.assertIn("to_regclass('public.pending_cleanup')", sql.call_args.args[0])
+            self.assertIn("DELETE FROM public.pending_cleanup WHERE key LIKE 'pending/v1/%'",
+                          sql.call_args.args[0])
+
+    def test_local_and_modern_mirror_recovery_do_not_run_legacy_sql(self):
+        sql = Mock()
+        b.prepare_storage("local", Mock(return_value=b""), {}, restored_sql=sql)
+        b.prepare_storage("mirror", Mock(return_value=b'{"pending_cleanup_cancelled":0}'), {}, restored_sql=sql)
+        sql.assert_not_called()
+
     def test_checks_pending_bytes_and_all_guest_references(self):
         private, guest = "b" * 32, "c" * 32 + "-1/" + "d" * 32
         rows = {
@@ -158,3 +207,19 @@ class RecoveryPointTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 b.fetch("latest", self.root / "other")
             self.assertEqual(b.verify(dest), self.meta)
+
+    def test_restic_payload_read_is_explicit_only(self):
+        key = self.root / "secret"
+        key.write_text("fake")
+        snapshot = "a" * 64
+        for full in (False, True):
+            with patch.dict(os.environ, RESTIC_PASSWORD_FILE=str(key), RESTIC_REPOSITORY="s3:example"), \
+                 patch.object(b.secrets, "token_hex", return_value="batch"), \
+                 patch.object(b, "_restic", side_effect=[
+                     json.dumps({"snapshot_id": snapshot}), json.dumps(self.meta), b"", b"",
+                     json.dumps([{"id": snapshot, "tags": ["single-batch", b.TAG]}]),
+                 ]) as restic:
+                self.assertEqual(b.push(self.point, full=full), snapshot)
+                self.assertEqual(restic.call_args_list[2].args, ("check", "--read-data") if full else ("check",))
+                self.assertEqual([c.args[0] for c in restic.call_args_list],
+                                 ["backup", "dump", "check", "tag", "snapshots"])

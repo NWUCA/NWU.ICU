@@ -169,7 +169,8 @@ def restore(db_container, data_root, source, manifest_sha256, *, mode, run_app, 
     pg.sql(db_container, user, "ANALYZE", name)
     if "pending" in files:
         backup._private(data, source, uid, gid, run_app, restore=True)
-    run_app(["storage", "prepare", "--manifest-stdin", "--verify-staging"], json.dumps(files).encode())
+    backup.prepare_storage(mode, run_app, files, initial_import=True,
+                           restored_sql=lambda query: pg.sql(db_container, user, query, name))
     run_app(["check"], None)
     return meta
 

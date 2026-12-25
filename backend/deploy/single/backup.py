@@ -149,6 +149,13 @@ def _staging(rows, files):
     pg.require({key for key in files if key.startswith("pending/")} == pending, "Private staging changed")
 
 
+def verify_snapshot_source(mode, run_app):
+    # The dump carries the published hashes. Only mutable private staging
+    # needs to be fetched from R2 when taking a recovery point.
+    options = ["--catalog-only"] if mode == "r2" else []
+    run_app(["storage", "verify", *options], None)
+
+
 def _capture(db, data, env, release, stage, mode, run_app, uid, gid):
     config = stage / "config"
     config.mkdir(mode=0o700)
@@ -158,10 +165,8 @@ def _capture(db, data, env, release, stage, mode, run_app, uid, gid):
     info = json.loads((config / "release.json").read_text())
     commit = info["commit"]
     pg.require(re.fullmatch(r"[a-f0-9]{40}", commit), "Expected a pinned release")
-    # Verify the authoritative store before freezing its catalog in pg_dump.
-    # Only pending, mutable private objects need to be downloaded per backup.
     if run_app:
-        run_app(["storage", "verify"], None)
+        verify_snapshot_source(mode, run_app)
     if mode != "local":
         _private(data, stage, uid, gid, run_app, restore=False)
     else:
@@ -263,6 +268,33 @@ def copy_mounts(data, point, files, uid, gid):
         _owned(data / root, uid, gid)
 
 
+def prepare_storage(mode, run_app, files, *, restored_sql, rehearsal=False, initial_import=False):
+    if rehearsal:
+        output = run_app(["storage", "verify", "--sample", "--verify-staging"], None)
+    else:
+        args = ["storage", "prepare", "--manifest-stdin", "--verify-staging"]
+        if initial_import and mode == "r2":
+            args.append("--full")
+        output = run_app(args, json.dumps(files).encode())
+    if mode == "local":
+        return
+    # Report the pinned binary's actual checks. Old releases can silently
+    # ignore --sample. Never print the retained object keys or staging paths.
+    reported = False
+    for report in pg.restored_storage_reports(output, mode, restored_sql, rehearsal=rehearsal):
+        if "verification" in report:
+            reported = True
+            print("R2", report["verification"], "objects", report["objects"],
+                  "verified", report["verified_objects"], "bytes", report["verified_bytes"],
+                  "unreferenced retained", len(report["unreferenced_retained"]), flush=True)
+        if "pending_cleanup_cancelled" in report:
+            print("Cancelled historical staging cleanups", report["pending_cleanup_cancelled"], flush=True)
+    if mode == "r2" and not reported:
+        print("Pinned release did not report R2 verification level. "
+              "Legacy rehearsals check inventory only and legacy prepare reads all objects.",
+              file=sys.stderr, flush=True)
+
+
 def restore(db_container, data_root, point, *, uid=10001, gid=10001, run_app=None):
     point, data = private_dir(point), pg.physical(data_root)
     meta = verify(point)
@@ -279,7 +311,8 @@ def restore(db_container, data_root, point, *, uid=10001, gid=10001, run_app=Non
     if run_app:
         if meta["mode"] != "local":
             _private(data, point, uid, gid, run_app, restore=True)
-        run_app(["storage", "prepare", "--manifest-stdin", "--verify-staging"], json.dumps(meta["files"]).encode())
+        prepare_storage(meta["mode"], run_app, meta["files"],
+                        restored_sql=lambda query: pg.sql(db_container, user, query, name))
     return meta
 
 
@@ -316,17 +349,9 @@ def push(point, full=False):
     pg.require(json.loads(_restic("dump", snapshot, "/" + MANIFEST)) == manifest,
                "Unexpected remote manifest")
     pg.require(verify(point) == manifest, "Source changed during restic backup")
-    now = datetime.now()
-    check = ["check"]
-    if full or (now.hour == 0 and now.day == 1):
-        check.append("--read-data")
-    elif now.hour == 0:
-        check.append(f"--read-data-subset={now.day - 1}/30")
-    _restic(*check)
+    _restic("check", *(["--read-data"] if full else []))
     _restic("tag", "--add", TAG, snapshot)
-    (result,) = json.loads(_restic("snapshots", "--json", "--tag", batch))
-    _published(result["id"])
-    return result["id"]
+    return pg.published_id(_restic("snapshots", "--json", "--tag", batch), batch, TAG)
 
 
 def fetch(snapshot_id, dest):
@@ -351,7 +376,7 @@ def main():
     commands.add_parser("verify").add_argument("point", type=Path)
     send = commands.add_parser("push")
     send.add_argument("point", type=Path)
-    send.add_argument("--full", action="store_true")
+    send.add_argument("--full", action="store_true", help="Read all restic backup packs")
     get = commands.add_parser("fetch")
     get.add_argument("snapshot_id")
     get.add_argument("dest", type=Path)

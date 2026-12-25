@@ -214,7 +214,12 @@ pub(super) async fn rebind_mirror(a: &App, tree: Tree, snapshot: &Manifest) -> R
     bind_tree(a, tree, &s, false).await
 }
 
-pub(super) async fn prepare(a: &App, args: &[String], mode: &str) -> Result<()> {
+pub(super) async fn prepare(
+    a: &App,
+    args: &[String],
+    mode: &str,
+    level: Verification,
+) -> Result<()> {
     let manifest = if args.iter().any(|v| v == "--manifest-stdin") {
         let mut data: Value = serde_json::from_reader(std::io::stdin().lock())?;
         let files = data.as_object_mut().context("invalid manifest")?;
@@ -231,7 +236,7 @@ pub(super) async fn prepare(a: &App, args: &[String], mode: &str) -> Result<()> 
         if let Some(m) = &manifest {
             local_images(&items, m)?;
         }
-        verify(a, &items, &s, true).await?;
+        verify(a, &items, &s, level).await?;
         None
     } else {
         require_local(a).await?;
@@ -242,21 +247,36 @@ pub(super) async fn prepare(a: &App, args: &[String], mode: &str) -> Result<()> 
         Some((tree, m))
     };
     files::reindex(a).await?;
-    let counts:Value=sqlx::query_scalar("SELECT jsonb_build_object(
+    let mut counts:Value=sqlx::query_scalar("SELECT jsonb_build_object(
         'publication_waiting',(SELECT count(*) FROM common_resourcepublishjob WHERE status IN ('pending','retry','processing')),
         'notices_waiting',(SELECT count(*) FROM common_resourcenotificationoutbox WHERE status IN ('pending','retry','processing')))").fetch_one(&a.db).await?;
-    println!("{counts}");
     // Only rebind the catalog after all recovery checks have passed.
     if let Some((tree, snapshot)) = tree {
         if mode == "mirror" {
-            return rebind_mirror(a, tree, snapshot).await;
-        }
-        for d in tree.files.values() {
-            d.check()?;
-        }
-        sqlx::query("UPDATE common_storagestate SET mounts=$1,epoch=gen_random_uuid(),revision=gen_random_uuid()
+            rebind_mirror(a, tree, snapshot).await?;
+        } else {
+            for d in tree.files.values() {
+                d.check()?;
+            }
+            sqlx::query("UPDATE common_storagestate SET mounts=$1,epoch=gen_random_uuid(),revision=gen_random_uuid()
             WHERE authority='local' AND mounts IS DISTINCT FROM $1")
             .bind(tree.mounts).execute(&a.db).await?;
+        }
     }
+    // A snapshot can fall between a private PUT and the submission commit.
+    // Its old cleanup journal cannot prove the remote object is still orphaned.
+    if manifest.is_some() && matches!(mode, "r2" | "mirror") {
+        counts["pending_cleanup_cancelled"] = json!(cancel_remote_cleanup(&a.db).await?);
+    }
+    println!("{counts}");
     Ok(())
+}
+
+pub(super) async fn cancel_remote_cleanup(db: &sqlx::PgPool) -> Result<u64> {
+    Ok(
+        sqlx::query("DELETE FROM pending_cleanup WHERE key LIKE 'pending/v1/%'")
+            .execute(db)
+            .await?
+            .rows_affected(),
+    )
 }

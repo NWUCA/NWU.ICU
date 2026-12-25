@@ -13,12 +13,22 @@ pub(crate) async fn mock<F: Future>(f: F) -> anyhow::Result<F::Output> {
 }
 
 pub(crate) async fn mock_with<F: Future>(keys: &[&str], f: F) -> anyhow::Result<F::Output> {
+    mock_objects(
+        keys.iter()
+            .map(|&key| (key.to_owned(), Bytes::new()))
+            .collect(),
+        f,
+    )
+    .await
+}
+
+pub(crate) async fn mock_objects<F: Future>(
+    data: HashMap<String, Bytes>,
+    f: F,
+) -> anyhow::Result<F::Output> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("http://{}", listener.local_addr()?).parse()?;
-    let objects = Objects::default();
-    for &key in keys {
-        objects.lock().await.insert(key.to_owned(), Bytes::new());
-    }
+    let objects = Arc::new(Mutex::new(data));
     let router = Router::new().fallback(service).with_state(objects);
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let outcome = ENDPOINT.scope(url, f).await;
@@ -45,22 +55,41 @@ async fn service(
         && matches!(bucket, "primary" | "staging")
         && query.contains("list-type=2")
     {
-        let prefix = url::form_urlencoded::parse(query.as_bytes())
-            .find_map(|(name, value)| (name == "prefix").then_some(value))
-            .unwrap_or_default();
+        let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let prefix = params.get("prefix").map_or("", |p| p.as_ref());
+        let offset = params
+            .get("continuation-token")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0_usize);
+        let limit = params
+            .get("max-keys")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000_usize);
+        let root = format!("/{bucket}/");
+        let mut entries: Vec<_> = objects
+            .iter()
+            .filter_map(|(path, value)| {
+                let key = path.strip_prefix(&root)?;
+                key.starts_with(prefix).then_some((key, value))
+            })
+            .collect();
+        entries.sort_unstable_by_key(|(key, _)| *key);
+        let next = offset.saturating_add(limit);
+        let more = next < entries.len();
         let mut xml = format!(
-            "<ListBucketResult><Name>{bucket}</Name><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>",
+            "<ListBucketResult><Name>{bucket}</Name><EncodingType>url</EncodingType><IsTruncated>{more}</IsTruncated>",
         );
+        if more {
+            xml.push_str(&format!(
+                "<NextContinuationToken>{next}</NextContinuationToken>"
+            ));
+        }
         let mut count = 0;
-        for (path, value) in objects.iter() {
-            if let Some(key) = path.strip_prefix(&format!("/{bucket}/"))
-                && key.starts_with(prefix.as_ref())
-            {
-                let encoded =
-                    percent_encoding::utf8_percent_encode(key, percent_encoding::NON_ALPHANUMERIC);
-                xml.push_str(&format!("<Contents><Key>{encoded}</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",etag(value),value.len()));
-                count += 1;
-            }
+        for (key, value) in entries.into_iter().skip(offset).take(limit) {
+            let encoded =
+                percent_encoding::utf8_percent_encode(key, percent_encoding::NON_ALPHANUMERIC);
+            xml.push_str(&format!("<Contents><Key>{encoded}</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",etag(value),value.len()));
+            count += 1;
         }
         xml.push_str(&format!("<KeyCount>{count}</KeyCount></ListBucketResult>"));
         return ([(header::CONTENT_TYPE, "application/xml")], xml).into_response();

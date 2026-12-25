@@ -31,7 +31,14 @@ python3 -IB -m unittest discover -s backend/deploy/native
 
 1. 在测试站先预热并持续请求首页、CSRF、课程、资料目录和预览。用相同频率覆盖 `site.py --site "$SITE" backup` 前、中、后三段。分开报告浏览分位延迟与下载结果，记录样本数、失败数和发起位置。核对应用和数据库的 `MainPID`、`InvocationID` 及维护标志始终未变。
 2. 让一条限速的 HTTP 206 下载跨越整个备份窗口，确认期间持续收到数据。另从 R2 直连读取前段，再经中继请求剩余字节，核对 Content-Range、ETag、总长度和拼接后的 SHA-256。勿记录签名 URL 或凭据。
-3. 在备份期间持续产生测试下载记录。恢复到新空库后，在首次业务请求前核对每表行数和归档清单，确认快照后的新记录仅留在源库。另用隔离暂存桶或模拟对象服务测试匿名与私有投稿、引用被并发清理、对象缺失和快照过期。失败时不应发布残缺恢复点、落下维护标志或重启服务。
+3. 在备份期间持续产生测试下载记录。恢复到新空库后，在首次业务请求前核对每表行数和归档清单，确认快照后的新记录仅留在源库。另用隔离暂存桶或模拟对象服务测试匿名与私有投稿、引用被并发清理、暂存缺件和快照过期。失败时不应发布残缺恢复点、落下维护标志或重启服务。
+
+**主桶访问与历史恢复。** 在本地 S3 模拟服务上使用合成数据，按[核验方式](../backend/deploy/native/backup.md#r2-核验)分开统计各桶的请求和字节数。关闭其他下载，清空本轮请求计数，保留桶中数据。
+
+1. 建立多个目录项共用同一内容、空文件、超过 16 MiB 的文件和至少 6 个小文件。日常 R2 备份不应访问主桶。确认恢复点含 `objects.json`、本地图片、匿名与私有暂存，且没有已发布正文。
+2. 主桶保留一个快照之后新增的对象。单独运行 `storage verify` 只应产生清单请求。常规恢复先核对所有清单页，再 GET 最多 5 个不同的非空引用对象，总计不超过 16 MiB。确认额外对象未下载或删除。仅有超大或空文件时应报告回读 0 个。
+3. 分别模拟缺件、长度错误和仅一个可抽样对象的等长篡改。前两种应在主桶 GET 前失败，第三种应在抽样校验时失败。用独立的微型数据集验证 `storage verify --full` 能检出未抽中对象的损坏。首次迁入和审核发布仍须核对内容摘要。
+4. 恢复带历史私有暂存清理任务的快照。确认清单核验失败时保留队列，成功后仅撤销私有暂存的过时清理任务，已有对象不被覆盖或删除。另用无私有待审文件的快照测试 `--rehearsal`，确认不改队列、不写桶。
 
 前后测量固定机器、二进制和请求组合。分别记录应用与数据库 cgroup 的 CPU 时间增量、内存事件和 `smaps_rollup` 的 PSS。辅助进程与共享容器引擎单列，整机另报 `MemAvailable`。同样预热后多轮测量串行及并发 4 的本机请求，分别报告分位延迟、吞吐中位数和离散范围。公网下载、备份和恢复分别计时，避免混入接口测试。一次性日志只保留在 Git 之外。
 
@@ -120,7 +127,7 @@ bash scripts/test.sh
 | 登录、找回、校邮、Passkey、管理后台 | [账号](../backend/src/auth/tests.rs)覆盖账号生命周期、空口令恢复、一次性证明、校邮链接并发消费、凭据注册和撤销。[控制台](../backend/src/console/tests.rs)覆盖角色、内容编辑、并发锁与审核。邮件送达与真实设备认证仍需在受控测试站检查。 |
 | 教师、课程、互动、私信 | [社区](../backend/src/community/integration.rs)覆盖检索、列表、软删除、并发重试、审核、公告可见性、未读状态与通知。[读音与高亮](../backend/src/community/phonetic.rs)覆盖词组与混输，前端另测字符区间。在线教务导入按[导入指南](../backend/deploy/course-import.md)验证。 |
 | 文件、票据和审核 | [投稿测试](../backend/src/files/integration.rs)覆盖匿名归属、配额、慢速接收、超时、幂等、版本、篡改、审核、发布回滚和人工重试。[通知测试](../backend/src/files/notice.rs)覆盖历史版本、顺序、邮件转义及无快照回退。[浏览器验收](../frontend/scripts/browser-resume/README.md)验证真实传输、过期、续传和本地 ZIP。另在实际移动设备检查临时容量、取消与保存。 |
-| 远端文件和灾备 | [对象存储替身](../backend/src/files/r2/fixture.rs)及[镜像和恢复测试](../backend/src/storage/tests.rs)覆盖条件写、范围读取、暂存、损坏修复和私有数据范围。按[历史迁移](../backend/deploy/rust-migration.md)核对原值与授权。实际桶的权限、时钟、预签名、浏览器跨域和故障切换需用独立测试桶验证。 |
+| 远端文件和灾备 | [对象存储替身](../backend/src/files/r2/fixture.rs)及[镜像和恢复测试](../backend/src/storage/tests.rs)覆盖条件写、范围读取、暂存、清单核对、抽样预算、损坏修复和私有数据范围。按[历史迁移](../backend/deploy/rust-migration.md)核对原值与授权。实际桶的权限、时钟、预签名、浏览器跨域和故障切换需用独立测试桶验证。 |
 | 账号权限和头像 | [改密](../backend/src/auth/tests.rs)核对历史密码的错误码和失败后的登录状态。[管理会话](../backend/src/console/tests.rs)核对连续续期和过期失效。[头像](../backend/src/files/integration/avatars.rs)核对图片校验、压缩、文件归属和系统头像。 |
 | 资料目录与下载统计 | [Sitemap 和统计接口](../backend/src/files/integration/reports.rs)核对父目录权限即时生效、多条件筛选、历史缺失字段、用户改名与分页。[XML 分页](../backend/src/files/document.rs)检查公开条目达到和超过一万条的边界。 |
 | 评分与私信 | [课程评分](../backend/src/community/integration/ratings.rs)核对跨课程归一化、并发提交、回滚和重算。[私信接口](../backend/src/community/integration/messaging.rs)核对双向翻页、积压未读、跨设备回执与中途退出。[聊天窗口](../frontend/src/components/message/ChatView.test.ts)覆盖可见范围、前后台切换、遮挡、发送和重试。[消息中心](../frontend/src/views/message/PMLayout.test.ts)核对跨栏目草稿与换号隔离。 |

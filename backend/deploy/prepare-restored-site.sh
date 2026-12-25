@@ -53,11 +53,21 @@ dc create --no-build --no-recreate --pull never web
 python3 deploy/verify-release-compose.py
 app() { dc run --rm -T --no-deps web /nwuicu "$@"; }
 app migrate --check
-python3 -c '
+receipt=$(python3 -c '
 import json, sys
 with open(sys.argv[1]) as source:
     print(json.dumps(json.load(source)["files"]))
-' "$RECOVERY_TARGET/snapshot/recovery.json" | app storage prepare --manifest-stdin
+' "$RECOVERY_TARGET/snapshot/recovery.json" | app storage prepare --manifest-stdin)
+printf '%s\n' "$receipt" | python3 -B -c '
+import json, os, sys
+from deploy.recovery import restored_storage_reports, sql
+with open(sys.argv[1]) as source:
+    point = json.load(source)
+db = point["postgres"]
+restored_storage_reports(sys.stdin.buffer.read(), point["mode"],
+                         lambda q: sql(os.environ["DB_CONTAINER"], db["user"], q, db["business"]))
+' "$RECOVERY_TARGET/snapshot/recovery.json"
+printf '%s\n' "$receipt"
 digest=$(app publish-site-bootstrap)
 [[ "$digest" == "$SITE_BOOTSTRAP_SHA256" ]] || {
     echo 'Restored site configuration differs from the release digest.' >&2

@@ -103,7 +103,7 @@ async fn fresh_r2_install_rolls_back_and_cannot_adopt_existing_data() -> Result<
                 assert_eq!(entries.len(), 5);
                 assert_eq!(entries.values().filter(|e| e.local_only).count(), 2);
                 assert!(entries["media/uploads"].directory);
-                verify(&a, &entries, &current, true).await?;
+                verify(&a, &entries, &current, Verification::Full).await?;
                 assert!(
                     sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS(SELECT FROM course_assessment_school)
@@ -172,19 +172,23 @@ async fn mirror_recovers_page_damage_without_reuploading() -> Result<()> {
                 .fetch_one(&a.db)
         };
         assert_eq!(usage().await?, (1, 2));
-        verify(&a, &items, &before, true).await?;
+        verify(&a, &items, &before, Verification::Full).await?;
         let verified = usage().await?;
         reconcile(&a, &sync).await?;
         assert_eq!(state(&a).await?.revision, before.revision);
         query("DELETE FROM common_storagepage WHERE kind='readme'")
             .execute(&a.db)
             .await?;
-        assert!(verify(&a, &items, &before, true).await.is_err());
+        assert!(
+            verify(&a, &items, &before, Verification::Full)
+                .await
+                .is_err()
+        );
         reconcile(&a, &sync).await?;
         assert_eq!(usage().await?, verified);
         let after = state(&a).await?;
         assert_ne!(after.revision, before.revision);
-        verify(&a, &index(&a).await?, &after, true).await?;
+        verify(&a, &index(&a).await?, &after, Verification::Full).await?;
         // Recover a different physical directory. Wrong bytes must not
         // receive fresh stamps even if they match the incoming file list.
         let previous = tmp.path().join("old");
@@ -214,7 +218,7 @@ async fn mirror_recovers_page_damage_without_reuploading() -> Result<()> {
         assert_eq!(usage().await?, unchanged);
         let rebound = state(&a).await?;
         assert_ne!(rebound.revision, after.revision);
-        verify(&a, &index(&a).await?, &rebound, true).await?;
+        verify(&a, &index(&a).await?, &rebound, Verification::Full).await?;
         query("UPDATE common_storagestate SET authority='r2'")
             .execute(&a.db)
             .await?;
@@ -354,6 +358,106 @@ async fn export_private_submission_at_original_snapshot() -> Result<()> {
         exporter.rollback().await?;
         assert!(save()?.save(&a, &mut reader, retry.path(), "r2").await.is_err());
         assert!(retry.path().read_dir()?.next().is_none());
+        Ok(())
+    })
+    .await?
+}
+
+#[test]
+fn storage_commands_select_the_expected_read_budget() -> Result<()> {
+    use Verification::*;
+    let level = |cmd, args: &[&str]| {
+        Verification::for_command(
+            cmd,
+            "r2",
+            &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(level("verify", &[])?, Inventory);
+    assert_eq!(level("verify", &["--catalog-only"])?, CatalogOnly);
+    assert_eq!(level("check-objects", &[])?, Inventory);
+    assert_eq!(
+        level("prepare", &["--manifest-stdin", "--verify-staging"])?,
+        Sample
+    );
+    assert_eq!(level("adopt-local", &["--frozen"])?, Full);
+    assert_eq!(Verification::for_command("promote", "mirror", &[])?, Full);
+    for cmd in ["prepare", "verify", "check-objects"] {
+        assert_eq!(level(cmd, &["--sample"])?, Sample);
+        assert_eq!(level(cmd, &["--full"])?, Full);
+        assert!(level(cmd, &["--sample", "--full"]).is_err());
+        assert!(level(cmd, &["--sampel"]).is_err());
+    }
+    assert!(level("prepare", &["--catalog-only"]).is_err());
+    assert!(level("verify", &["--catalog-only", "--sample"]).is_err());
+    assert!(level("check-objects", &["--catalog-only"]).is_err());
+    assert!(level("promote", &["--sample"]).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn inventory_and_restore_read_only_referenced_objects() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    use Verification::*;
+    use bytes::Bytes;
+    let app = crate::testing::with_temp_tables(&["common_r2dailyusage", "pending_cleanup"]).await?;
+    let usage = || {
+        sqlx::query_as::<_,(i64,i64)>(
+            "SELECT coalesce(sum(writes),0)::bigint, coalesce(sum(reads),0)::bigint FROM common_r2dailyusage"
+        ).fetch_one(&app.db)
+    };
+    let mut data = std::collections::HashMap::new();
+    let mut wanted = BTreeMap::new();
+    for i in 0_u32..2365 {
+        let value = Bytes::copy_from_slice(&i.to_le_bytes());
+        let hash = digest(&value);
+        data.insert(format!("/primary/blobs/v1/{hash}"), value);
+        wanted.insert(hash, 4);
+    }
+    // Newer than the restored catalog. Never read or delete it, even during --full.
+    let extra = format!("blobs/v1/{}", digest("newer"));
+    data.insert(format!("/primary/{extra}"), Bytes::from_static(b"later"));
+    let private = format!("pending/v1/{}", Uuid::new_v4().simple());
+    data.insert(format!("/staging/{private}"), Bytes::from_static(b"later"));
+    r2::mock_objects(data, async {
+        objects::check(&app, &wanted, CatalogOnly).await?;
+        assert_eq!(usage().await?, (0, 0));
+        objects::check(&app, &wanted, Inventory).await?;
+        assert_eq!(usage().await?, (3, 0));
+        objects::check(&app, &wanted, Sample).await?;
+        assert_eq!(usage().await?, (6, 5));
+        // A missing object sorting last must abort before the first body GET.
+        wanted.insert("f".repeat(64), 4);
+        assert!(objects::check(&app, &wanted, Full).await.is_err());
+        assert_eq!(usage().await?, (9, 5));
+        wanted.remove(&"f".repeat(64));
+        let mut small: BTreeMap<_, _> = wanted.into_iter().take(2).collect();
+        objects::check(&app, &small, Full).await?;
+        assert_eq!(usage().await?, (12, 7));
+        *small.last_entry().context("fixture")?.get_mut() = 5;
+        assert!(objects::check(&app, &small, Sample).await.is_err());
+        assert_eq!(usage().await?, (15, 7));
+        assert_eq!(r2::head(&app, &extra).await?, Some(5));
+        let corrupt = BTreeMap::from([(digest("newer"), 5)]);
+        objects::check(&app, &corrupt, Inventory).await?;
+        for level in [Sample, Full] {
+            assert!(objects::check(&app, &corrupt, level).await.is_err());
+        }
+        query("INSERT INTO pending_cleanup(key) VALUES ($1), ('local-path')")
+            .bind(&private)
+            .execute(&app.db)
+            .await?;
+        assert_eq!(recovery::cancel_remote_cleanup(&app.db).await?, 1);
+        assert_eq!(recovery::cancel_remote_cleanup(&app.db).await?, 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT key FROM pending_cleanup")
+                .fetch_one(&app.db)
+                .await?,
+            "local-path"
+        );
+        assert_eq!(r2::head(&app, &private).await?, Some(5));
         Ok(())
     })
     .await?

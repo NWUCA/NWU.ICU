@@ -5,7 +5,6 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -77,11 +76,13 @@ class RecoveryTests(unittest.TestCase):
             'resources\tt\t0\t\nmedia\tt\t0\t\nresources/试卷\tf\t5\t' + 'a' * 64 + '\n\\.\n'
         )
         with (
-            patch.dict(os.environ, DB_CONTAINER='db', WEB_CONTAINER='web'),
+            patch.dict(os.environ, DB_CONTAINER='db'),
             patch.object(r, 'docker', return_value=dump.encode()) as docker,
         ):
             r.dump_objects(self.source, meta)
-            self.assertEqual(json.loads(docker.call_args.kwargs['input']), {'a' * 64: 5})
+            self.assertEqual(json.loads((self.source / 'objects.json').read_bytes()), {'a' * 64: 5})
+            docker.assert_called_once()
+            self.assertEqual(docker.call_args.args[0], 'db')
 
         broken = dump.replace('file_hash) FROM stdin;\n', 'file_hash) FROM stdin;\norphan\t3\t\\N\n')
         with (
@@ -193,14 +194,20 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'volume'):
                 check()
 
-    def test_scheduled_checks_do_not_redownload_history_every_six_hours(self):
+    def test_restic_pack_reads_are_opt_in(self):
         with patch.object(r, 'run') as run:
-            r.repository_check(datetime(2026, 12, 10, 6))
+            r.repository_check()
             run.assert_called_with('restic', 'check')
-            r.repository_check(datetime(2026, 12, 10))
-            run.assert_called_with('restic', 'check', '--read-data-subset=9/30')
-            r.repository_check(datetime(2026, 12, 1))
+            r.repository_check(full=True)
             run.assert_called_with('restic', 'check', '--read-data')
+
+    def test_publication_requires_one_full_snapshot_id_with_both_tags(self):
+        point = {'id': 'a' * 64, 'tags': ['batch', r.TAG]}
+        self.assertEqual(r.published_id(json.dumps([point]), 'batch', r.TAG), point['id'])
+        for records in ([], [point, point], [dict(point, id='latest')],
+                        [dict(point, tags=[r.TAG])], [dict(point, tags=['batch'])]):
+            with self.subTest(records=records), self.assertRaises(ValueError):
+                r.published_id(json.dumps(records), 'batch', r.TAG)
 
     @unittest.skipUnless(shutil.which('restic'), 'Requires the host restic CLI')
     def test_real_encrypted_round_trip(self):
@@ -214,7 +221,7 @@ class RecoveryTests(unittest.TestCase):
         ):
             subprocess.run(['restic', 'init'], check=True, stdout=subprocess.PIPE)
             snapshot = r.archive(self.source, full=True)
-            r.repository_check(datetime(2026, 12, 2))
+            r.repository_check()
             restored = self.base / 'new'
             r.unpack(snapshot, restored, r.read_manifest(snapshot))
             self.assertEqual(r.inventory(restored), r.inventory(self.source))

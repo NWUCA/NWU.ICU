@@ -86,13 +86,20 @@ class AdoptionTests(unittest.TestCase):
         docker.assert_not_called()
         self.assertFalse(any(self.data.iterdir()))
 
-    def _simulate(self, run, digests):
-        sha = a.manifest(self.src, self.dump)
+    def _simulate(self, run, digests, mode="local"):
+        sha = a.manifest(self.src, self.dump, mode=mode)
         with patch.object(a.backup, "empty_database", return_value=("test", "test")), \
              patch.object(a, "_import"), patch.object(a, "_projection"), \
              patch.object(a, "_digest", side_effect=digests), patch.object(a.pg, "sql"):
-            a.restore("db", self.data, self.src, sha, mode="local", run_app=run,
+            a.restore("db", self.data, self.src, sha, mode=mode, run_app=run,
                       uid=os.getuid(), gid=os.getgid())
+
+    def test_initial_r2_import_requires_full_content_verification(self):
+        run = Mock(side_effect=[b"[ ] 001 adopt business tables", b"", b"", b"",
+                                b"course_review_counts_updated=4\n", b"", b""])
+        self._simulate(run, [b"a", b"a"], mode="r2")
+        self.assertEqual(run.call_args_list[-2].args[0],
+                         ["storage", "prepare", "--manifest-stdin", "--verify-staging", "--full"])
 
     def test_reject_empty_schema_or_modified_original_column(self):
         run = Mock(return_value=b"[ ] 001 initialize database\n")

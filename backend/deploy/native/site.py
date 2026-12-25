@@ -294,7 +294,7 @@ class Site:
             need(self.stopped() and property_of(self.unit, "Result") == "success",
                  "unclean shutdown, inspect logs before resuming")
 
-    def start(self, target, *, unchanged=False):
+    def start(self, target, *, unchanged=False, already_verified=False):
         need(self.stopped() and self.gate.is_file() and self.pause.is_file(),
              "expected a stopped site under maintenance")
         need(not self.restoring.exists(), "incomplete restore, do not activate")
@@ -306,7 +306,7 @@ class Site:
             # to recover after a failed snapshot.
             need(self.active_release() == target, "unexpected release during backup")
             self.run(target, ["check"])
-        else:
+        elif not already_verified:
             self.verify_app(target)
         link = self.root / (".next-" + secrets.token_hex(8))
         link.symlink_to(target.relative_to(self.root))
@@ -447,7 +447,7 @@ class Site:
                 self.freeze()
                 backup.restore(self.data, self.env, args.point, rehearsal=args.rehearsal,
                                from_compose=args.from_compose, **self.callbacks(target))
-                # Restore has just verified staging and the complete catalog.
+                # Restore has just verified staging and the catalog.
                 self.run(target, ["check"])
                 self.current.symlink_to(target.relative_to(self.root))
                 self.restoring.unlink()
@@ -464,7 +464,8 @@ class Site:
                 self.run(target, ["init"], bootstrap=admin)
             self.verify_app(target)
             self.freeze()
-            self.start(target)
+            # No writers have run between verification and the first start.
+            self.start(target, already_verified=True)
             return
         if action == "preflight":
             target = self.resolve(args.commit)

@@ -27,6 +27,53 @@ use uuid::Uuid;
 
 type Index = BTreeMap<String, Entry>;
 type Manifest = BTreeMap<String, Option<(i64, String)>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Verification {
+    CatalogOnly,
+    Inventory,
+    Sample,
+    Full,
+}
+
+impl Verification {
+    fn for_command(command: &str, mode: &str, flags: &[String]) -> Result<Self> {
+        if !matches!(command, "prepare" | "verify" | "check-objects") {
+            ensure!(
+                !flags
+                    .iter()
+                    .any(|v| matches!(v.as_str(), "--sample" | "--catalog-only")),
+                "verification option not supported for {command}"
+            );
+            return Ok(match command {
+                "promote" | "adopt-local" => Self::Full,
+                _ => Self::Inventory,
+            });
+        }
+        let mut level = None;
+        for flag in flags {
+            let selected = match flag.as_str() {
+                "--full" => Self::Full,
+                "--sample" if mode == "r2" => Self::Sample,
+                "--catalog-only" if command == "verify" && mode == "r2" => Self::CatalogOnly,
+                "--verify-staging" if command != "check-objects" => continue,
+                "--manifest-stdin" if command == "prepare" => continue,
+                _ => bail!("unsupported option for storage {command}: {flag}"),
+            };
+            ensure!(
+                level.replace(selected).is_none(),
+                "choose only one verification level"
+            );
+        }
+        Ok(level.unwrap_or(if command == "prepare" && mode == "r2" {
+            Self::Sample
+        } else {
+            Self::Inventory
+        }))
+    }
+}
+
 fn digest(s: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(s))
 }
@@ -220,7 +267,7 @@ async fn invalid_pages(conn: &mut sqlx::PgConnection, items: &Index) -> Result<H
      .into_iter().collect())
 }
 
-async fn verify(a: &App, items: &Index, s: &State, full: bool) -> Result<Manifest> {
+async fn verify(a: &App, items: &Index, s: &State, level: Verification) -> Result<Manifest> {
     let manifest: Manifest = items
         .iter()
         .map(|(k, e)| (k.clone(), e.signature()))
@@ -276,11 +323,11 @@ async fn verify(a: &App, items: &Index, s: &State, full: bool) -> Result<Manifes
                         && e.size == d.size)),
             "mirror is out of sync"
         );
-        if full {
+        if level == Verification::Full {
             t.compare(&manifest)?;
         }
     }
-    objects::check(a, &objects, full).await?;
+    objects::check(a, &objects, level).await?;
     let current = state(a).await?;
     ensure!(
         s.epoch == current.epoch && s.revision == current.revision,
@@ -495,15 +542,19 @@ fn snapshot_option<'a>(
 pub async fn run(a: &App, args: &[String]) -> Result<()> {
     let command = args.first().context("storage command required")?.as_str();
     let mode = env("FILE_STORAGE_MODE", "local");
-    let full = args.iter().any(|v| v == "--full");
+    let level = Verification::for_command(command, &mode, &args[1..])?;
     let snapshot = snapshot_option(command, args)?;
     match command {
         "scan" => return Tree::inspect()?.scan(),
         "usage" => return objects::usage(a, args).await,
         "check-objects" => {
             ensure!(mode == "r2", "expected R2");
-            return objects::check(a, &serde_json::from_reader(std::io::stdin().lock())?, full)
-                .await;
+            let wanted: BTreeMap<String, i64> = serde_json::from_reader(std::io::stdin().lock())?;
+            ensure!(
+                wanted.iter().all(|(key, &size)| hash_ok(key) && size >= 0),
+                "invalid object manifest"
+            );
+            return objects::check(a, &wanted, level).await;
         }
         "sync" | "drain" | "promote" | "repair" => {
             ensure!(mode == "mirror", "expected mirror mode")
@@ -544,7 +595,7 @@ pub async fn run(a: &App, args: &[String]) -> Result<()> {
         println!("{report}");
     }
     if command == "prepare" {
-        return recovery::prepare(a, args, &mode).await;
+        return recovery::prepare(a, args, &mode, level).await;
     }
     if mode == "local" {
         recovery::require_local(a).await?;
@@ -563,13 +614,7 @@ pub async fn run(a: &App, args: &[String]) -> Result<()> {
         let e = items.get(name).context("unknown repair target")?;
         return objects::repair(a, e).await;
     }
-    let manifest = verify(
-        a,
-        &items,
-        &s,
-        full || matches!(command, "promote" | "adopt-local"),
-    )
-    .await?;
+    let manifest = verify(a, &items, &s, level).await?;
     match command {
         "verify" => return Ok(()),
         "export" => {

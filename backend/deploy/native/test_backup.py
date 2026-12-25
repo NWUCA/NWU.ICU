@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -104,6 +105,9 @@ class Recovery(unittest.TestCase):
                 (Path(args[-1]) / key).write_bytes(b"private")
             if args[1] == "restore-staging":
                 self.assertEqual((Path(args[-1]) / key).read_bytes(), b"private")
+            return (b'{"objects":1,"verification":"sample","verified_objects":1,'
+                    b'"verified_bytes":6,"unreferenced_retained":[]}\n'
+                    b'{"pending_cleanup_cancelled":0}\n')
 
         self.app.side_effect = call
         point = backup.snapshot(self.data, self.env, self.release, self.points, **self.options,
@@ -111,6 +115,8 @@ class Recovery(unittest.TestCase):
         calls = self.app.call_args_list
         expected = ["verify"] if online and not pending else ["verify", "save-staging"]
         self.assertEqual([c.args[0][1] for c in calls], expected)
+        options = ["--catalog-only"] if mode == "r2" else []
+        self.assertEqual(calls[0].args, (["storage", "verify", *options], None))
         if online and pending:
             self.assertEqual(calls[-1].args[0][2:4], ["--snapshot", self.view.token])
             self.assertNotIn("--frozen", calls[-1].args[0])
@@ -247,7 +253,7 @@ class Recovery(unittest.TestCase):
         self.load(point, rehearsal=True)
         self.assertEqual((self.target / "media/a.jpg").read_bytes(), b"avatar")
         self.assertEqual((self.target / "guest-uploads/somebody/staged").read_bytes(), b"anon")
-        self.app.assert_called_once_with(["storage", "verify", "--verify-staging"], None)
+        self.app.assert_called_once_with(["storage", "verify", "--sample", "--verify-staging"], None)
 
     def test_tamper_stops_before_restore(self):
         point = self.create()
@@ -268,7 +274,7 @@ class Recovery(unittest.TestCase):
             self.create(pending=True, private_bytes=2**30)
         space.assert_called_once_with(self.points, backup.shared._local_size(self.release) + 2**31)
 
-    def test_private_staging_requires_full_restore(self):
+    def test_private_staging_requires_writable_restore(self):
         point = self.create(pending=True)
         with self.assertRaisesRegex(ValueError, "read-only rehearsal"):
             self.load(point, rehearsal=True)
@@ -276,7 +282,8 @@ class Recovery(unittest.TestCase):
         self.app.assert_not_called()
         self.load(point)
         self.assertEqual([c.args[0][1] for c in self.app.call_args_list], ["restore-staging", "prepare"])
-        self.assertIn("--verify-staging", self.app.call_args_list[-1].args[0])
+        self.assertEqual(self.app.call_args_list[-1].args[0],
+                         ["storage", "prepare", "--manifest-stdin", "--verify-staging"])
         self.assertEqual(json.loads(self.app.call_args_list[-1].args[1]), backup.verify(point)["files"])
 
     def test_migrate_single_host_point_from_verified_archive(self):
@@ -335,6 +342,15 @@ class Recovery(unittest.TestCase):
             self.load(point)
         self.app.assert_not_called()
 
+    def test_legacy_binary_cancels_only_restored_remote_cleanup_tasks(self):
+        point = self.create()
+        self.db.sql.reset_mock()
+        self.app.side_effect = None
+        self.app.return_value = b'{"objects":1,"unreferenced_retained":[]}\n'
+        self.load(point)
+        self.db.sql.assert_called_once()
+        self.assertIn("WHERE key LIKE 'pending/v1/%'", self.db.sql.call_args.args[0])
+
     def test_native_database_guards(self):
         for key, value in (("DB_HOST", "db"), ("DB_NAME", "template0"), ("DB_NAME", "bad;"),
                            ("DB_USER", "postgres"), ("DB_PORT", "0"), ("DB_PASSWORD", "bad")):
@@ -361,6 +377,25 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(ValueError):
             backup.fetch("latest", self.target)
         run.assert_not_called()
+
+    @unittest.skipUnless(shutil.which(os.environ.get("RESTIC_BIN", "restic")), "requires restic")
+    def test_encrypted_r2_point_round_trip_without_published_bodies(self):
+        point = self.create(online=True, pending=True)
+        key = self.base / "key"
+        key.write_text(os.urandom(32).hex())
+        key.chmod(0o600)
+        env = dict(RESTIC_BIN=shutil.which(os.environ.get("RESTIC_BIN", "restic")),
+                   RESTIC_REPOSITORY=str(self.base / "repo"), RESTIC_PASSWORD_FILE=str(key),
+                   RESTIC_CACHE_DIR=str(self.base / "cache"), HOME=str(self.base), PATH=os.environ["PATH"])
+        with patch.dict(os.environ, env, clear=True):
+            backup._restic("init")
+            snapshot = backup.push(point)
+            fetched = backup.fetch(snapshot, self.points / "fetched")
+        self.assertEqual(backup.verify(fetched), backup.verify(point))
+        self.assertFalse(any((fetched / "resources").iterdir()))
+        self.assertEqual((fetched / "guest-uploads" / self.guest).read_bytes(), b"anon")
+        self.assertEqual((fetched / "pending" / ("a" * 32)).read_bytes(), b"private")
+        self.load(fetched)
 
     @unittest.skipUnless(os.name == "posix", "POSIX permissions")
     def test_unsafe_permissions(self):

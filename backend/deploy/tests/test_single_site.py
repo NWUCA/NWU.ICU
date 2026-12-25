@@ -49,6 +49,21 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Caddy"):
             site.compatible(self.active, self.target, False)
 
+    def test_r2_restore_skips_duplicate_inventory_but_new_activation_rechecks(self):
+        self.target.mode = "r2"
+        self.target.meta = {"image_id": "web", "postgres_id": "db", "frontend": "dist"}
+        self.target.saved_config.return_value = self.target.cfg
+        (self.root / "config").mkdir()
+        (self.root / "config/release.json").write_text(json.dumps(self.target.meta))
+        saved = {"commit": self.target.rev, "mode": "r2"}
+        with patch.object(site.backup, "verify", return_value=saved), \
+                patch.object(site.backup, "restore") as restore:
+            site.initialize(self.target, SimpleNamespace(action="restore", point=self.root))
+        restore.assert_called_once()
+        self.target.run.assert_called_once_with(["check"])
+        site.activate(self.target)
+        self.target.run.assert_called_with(["storage", "verify", "--verify-staging"])
+
     def test_authority_change_only_through_promote(self):
         self.target.mode = "r2"
         with self.assertRaisesRegex(ValueError, "storage"):

@@ -331,7 +331,7 @@ def _online(db, data, stage, run_app, uid, gid, floor):
     tree = None if db.mode == "r2" else _tree(data)
     # A Rust verification scan uses live connections. Bracket it with the
     # catalog generation to prove it validated the version selected below.
-    run_app(["storage", "verify"], None)
+    shared.verify_snapshot_source(db.mode, run_app)
     if tree is not None:
         for name, (size, _, _, _) in tree.items():
             if size is None:
@@ -438,7 +438,7 @@ def snapshot(data, env_file, release_dir, backup_dir, *, run_app, uid, gid, onli
         if online:
             summary, files = _online(db, data, stage, run_app, uid, gid, floor)
         else:
-            run_app(["storage", "verify"], None)
+            shared.verify_snapshot_source(db.mode, run_app)
             if db.mode in ("r2", "mirror"):
                 _pending(data, stage, run_app, uid, gid, restore=False)
             else:
@@ -535,9 +535,7 @@ def push(point, full=False):
             and verify(point) == meta, "Restic manifest mismatch")
     _restic("check", *(["--read-data"] if full else []))
     _restic("tag", "--add", FORMAT, snapshot)
-    (result,) = json.loads(_restic("snapshots", "--json", "--tag", batch))
-    _published(result["id"])
-    return result["id"]
+    return common.published_id(_restic("snapshots", "--json", "--tag", batch), batch, FORMAT)
 
 
 def fetch(snapshot, dest):
@@ -577,12 +575,9 @@ def restore(data, env_file, point, *, run_app, uid, gid, rehearsal=False, from_c
         require(objects == json.loads((point / "objects.json").read_bytes())
                 and local == {k: v for k, v in files.items() if k.startswith("media/") and v},
                 "Restored catalog mismatch")
-    if rehearsal:
-        run_app(["storage", "verify", "--verify-staging"], None)
-    else:
-        if private:
-            _pending(data, point, run_app, uid, gid, restore=True)
-        run_app(["storage", "prepare", "--manifest-stdin", "--verify-staging"], json.dumps(files).encode())
+    if private:
+        _pending(data, point, run_app, uid, gid, restore=True)
+    shared.prepare_storage(db.mode, run_app, files, restored_sql=db.sql, rehearsal=rehearsal)
     return meta
 
 
@@ -592,7 +587,7 @@ def main():
     commands.add_parser("verify").add_argument("point", type=Path)
     send = commands.add_parser("push")
     send.add_argument("point", type=Path)
-    send.add_argument("--full", action="store_true")
+    send.add_argument("--full", action="store_true", help="Read all restic backup packs")
     get = commands.add_parser("fetch")
     get.add_argument("snapshot")
     get.add_argument("dest", type=Path)

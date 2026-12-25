@@ -356,9 +356,9 @@ def promote_storage(site):
     site.run(["index"])
 
 
-def activate(site):
+def activate(site, *, storage_prepared=False):
     site.run(["check"])
-    if site.mode != "local":
+    if site.mode != "local" and not storage_prepared:
         site.run(["storage", "verify", "--verify-staging"])
     try:
         site.start()
@@ -398,7 +398,8 @@ def initialize(site, args):
             promote_storage(site)
     # Nothing can start before the import and verification have completed.
     gate = freeze(site, site)
-    activate(site)
+    # On R2, prepare just verified the catalog, inventory and staging.
+    activate(site, storage_prepared=site.mode == "r2" and args.action in ("restore", "adopt"))
     gate.unlink()
 
 
@@ -540,7 +541,7 @@ def main():
     cmds.add_parser("resume").add_argument("--commit")
     snap = cmds.add_parser("backup")
     snap.add_argument("--push", action="store_true")
-    snap.add_argument("--full", action="store_true")
+    snap.add_argument("--full", action="store_true", help="Read all restic backup packs")
     snap.add_argument("--ephemeral", action="store_true")
     args = parser.parse_args()
     if args.action == "backup" and (args.full or args.ephemeral) and not args.push:

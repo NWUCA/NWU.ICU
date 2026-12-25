@@ -43,7 +43,8 @@ python3 -B -m scripts.recovery_smoke
 | `web`、`serve`、`resource-worker`、`cron` | 生产 HTTP、合并开发运行、发布及通知、周期调度。两个后台命令均可用 `--once` 运行一次，cron 会立即执行清理。 |
 | `update-semester`、`recalculate`、`reindex` | 更新学期、重算评分和有效评价统计（`recount-reviews` 只修正评价数和最近评价时间）、按主键每批 128 行重建课程、教师及评价的拼音与向量和评价显示文字。 |
 | `crawl-course-list` | [离线教务导入和旧课合并](deploy/course-import.md)。 |
-| `index`、`storage`、`download-node` | 资料索引、[同步、核验、恢复](deploy/recovery.md)和可选只读下载节点。 |
+| `index`、`storage`、`download-node` | 资料索引、[存储迁移](deploy/recovery.md)和可选只读下载节点。 |
+| `storage verify`、`storage prepare` | [R2 核验](deploy/native/backup.md#r2-核验)。`verify` 默认只核对清单，`--sample` 追加随机抽样，`--full` 按需回读全部引用，`--catalog-only` 供日常备份检查库内目录并跳过主桶访问。`prepare` 在 R2 恢复时默认抽样。`--verify-staging` 另查暂存正文。 |
 | `clean-auth`、`clean-uploads`、`clean-unused-file` | 清理到期认证记录和投稿暂存。无引用附件默认仅预览，核对结果和备份后才能给最后一项传 `--yes`。 |
 | `site-config`、`publish-site-bootstrap`、`check`、`healthcheck` | 生成公开配置、原子发布页面片段、核对站点和数据库、探测 HTTP 就绪。 |
 
@@ -51,7 +52,7 @@ python3 -B -m scripts.recovery_smoke
 
 [词典](src/community/readings/README.md)编入只读区。中文与拉丁字母混合输入按短语匹配读音，记录原文字符边界，统一大小写并合并重叠高亮。PostgreSQL 的 `pg_trgm`、GIN 和全文向量做候选选择，按原文和拼音相似度排序，以主键打破平局。单条查询共享命中集和计数，只补当前页的关联数据。极短检索词、宽泛查询和深分页仍需衡量候选集规模。词典外的人名和歧义读音需要用真实错例持续补充。
 
-[浏览器打包](deploy/resource-archives.md)逐个文件取票，服务器不生成 ZIP。单文件支持 Range，浏览器流式下载校验版本，R2 直连有失败接管。匿名投稿使用独立本地暂存和约 3 GiB 共享预算。登录投稿在配置的对象存储模式下使用私有暂存桶。自动图片和页面预览优先使用本地数据。仅保留 AVIF 原件传输，不引入 AVIF 编解码器。主桶内容与匿名卷、私有暂存桶必须分开核验，业务库备份不能代替文件备份。
+[浏览器打包](deploy/resource-archives.md)逐个文件取票，服务器不生成 ZIP。单文件支持 Range，浏览器流式下载校验版本，R2 直连有失败接管。匿名投稿使用独立本地暂存和约 3 GiB 共享预算。登录投稿在配置的对象存储模式下使用私有暂存桶。自动图片和页面预览优先使用本地数据。仅保留 AVIF 原件传输，不引入 AVIF 编解码器。R2 主桶是已发布资料的唯一在线权威存储。数据库保存目录、权限和哈希。用户图片及未发布的匿名和私有暂存另随恢复点保存。
 
 ### 慢速上传与单机容量
 

@@ -256,15 +256,10 @@ def snapshot_objects(stage, meta, *, container=None, media_root=None):
 
 
 def dump_objects(stage, meta):
+    # Derive the object list from the same committed snapshot. Inventory
+    # checks against the live bucket belong to restore, not daily backup.
     objects = snapshot_objects(stage, meta)
     save(stage / 'objects.json', objects)
-    docker(
-        os.environ['WEB_CONTAINER'],
-        '/nwuicu',
-        'storage',
-        'check-objects',
-        input=json.dumps(objects).encode(),
-    )
 
 
 def image(name):
@@ -429,14 +424,45 @@ def read_manifest(snapshot, *, candidate=False):
     return manifest
 
 
-def repository_check(now, full=False):
-    # Always verify metadata. Sample once daily, with a full pass each month.
-    args = ['restic', 'check']
-    if full or (now.hour == 0 and now.day == 1):
-        args.append('--read-data')
-    elif now.hour == 0:
-        args.append(f'--read-data-subset={now.day - 1}/30')
-    run(*args)
+def repository_check(*, full=False):
+    run('restic', 'check', *(['--read-data'] if full else []))
+
+
+def published_id(records, batch, tag):
+    # Tagging changes the snapshot ID. The batch query already returns the
+    # new complete ID and tags, so a second remote lookup is redundant.
+    (point,) = json.loads(records)
+    require(
+        re.fullmatch('[0-9a-f]{64}', point['id']) and {batch, tag} <= set(point['tags']),
+        'Recovery point publication failed',
+    )
+    return point['id']
+
+
+def restored_storage_reports(output, mode, restored_sql, *, rehearsal=False):
+    """Called only after successful preparation of an isolated, restored database."""
+    reports = []
+    for line in output.splitlines():
+        try:
+            report = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(report, dict):
+            reports.append(report)
+    # Older pinned binaries do not cancel the pre-commit deletion journal.
+    # A later successful upload may now own a key marked orphaned in this dump.
+    if mode in ('r2', 'mirror') and not rehearsal and not any(
+        type(row.get('pending_cleanup_cancelled')) is int for row in reports
+    ):
+        restored_sql("""
+            DO $$ BEGIN
+                IF to_regclass('public.pending_cleanup') IS NOT NULL THEN
+                    DELETE FROM public.pending_cleanup WHERE key LIKE 'pending/v1/%';
+                END IF;
+            END $$;
+        """)
+        print('Applied legacy recovery protection for historical staging cleanups', flush=True)
+    return reports
 
 
 def archive(stage, *, full=False):
@@ -446,12 +472,9 @@ def archive(stage, *, full=False):
     snapshot = json.loads(summary.splitlines()[-1])['snapshot_id']
     manifest = read_manifest(snapshot, candidate=True)
     check_tree(stage, manifest)
-    repository_check(datetime.now(), full)
-    # restic changes the snapshot ID when tagging. Publish only the verified ID.
+    repository_check(full=full)
     run('restic', 'tag', '--add', TAG, snapshot)
-    (point,) = json.loads(run('restic', 'snapshots', '--json', '--tag', batch))
-    require(TAG in point['tags'], 'Recovery point publication failed')
-    return point['id']
+    return published_id(run('restic', 'snapshots', '--json', '--tag', batch), batch, TAG)
 
 
 def restore_database(stage, manifest):
