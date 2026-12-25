@@ -39,6 +39,38 @@ function mount(open = true) {
 }
 
 describe('ResourceArchivePanel keyboard and page state', () => {
+  it('ignores Escape while busy, protects an unsaved ZIP and closes after saving', async () => {
+    mount()
+    control.state.ready = false
+    control.state.busy = true
+    await flush()
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+    const escape = () => dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    expect(escape()).toBe(false)
+    await flush()
+    expect(control.state.panel).toBe(true)
+    expect(dialog.textContent).toContain('取消打包')
+    expect(dialog.textContent).not.toContain('仍然关闭')
+
+    control.state.busy = false
+    control.state.ready = true
+    await flush()
+    expect(escape()).toBe(false)
+    await flush()
+    expect(dialog.textContent).toContain('尚未保存，关闭后需要重新下载')
+    expect(dialog.textContent).toContain('保存 ZIP')
+    expect(dialog.textContent).toContain('仍然关闭')
+    expect(escape()).toBe(false)
+    expect(control.state.panel).toBe(true)
+    control.state.saved = true
+    await flush()
+    expect(dialog.textContent).toContain('已发起保存')
+    expect(escape()).toBe(false)
+    await flush()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+  })
+
   it('focuses an initially open panel and restores the trigger and prior scroll state on close', async () => {
     document.body.style.overflow = 'clip'
     mount()

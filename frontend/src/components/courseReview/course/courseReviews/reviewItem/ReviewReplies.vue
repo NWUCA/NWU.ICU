@@ -11,6 +11,12 @@
         {{ reverseReplies ? '最新回复' : '最早回复' }}
       </button>
     </div>
+    <div v-if="linkStatus" ref="linkNotice" role="status" class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md bg-zinc-50 px-3 py-2 text-sm text-zinc-700">
+      <span>{{ linkStatus }}</span>
+      <button v-if="!locating" type="button" class="min-h-9 rounded px-2 font-medium underline underline-offset-4 hover:text-zinc-950 focus-visible:ring-2 focus-visible:ring-zinc-400" @click="retryAttempt++">
+        重试定位
+      </button>
+    </div>
     <ReviewReplyInput v-if="isLoggedIn && userInfo && !review.is_deleted && replyTarget === 0" :review="review" :reply-to="0" :user-id="userInfo.id" class="mb-4"
       @close="replyTarget = null" @reply-submitted="onReplySubmitted" />
     <div :id="`review-reply-list-${review.id}`" class="space-y-3">
@@ -29,7 +35,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { useShadcnDialog } from '@/lib/useShadcnDialog'
@@ -42,7 +48,7 @@ import type { APIPostReply, APIGetReply } from '@/types/api/courseReview/reply'
 import ReviewReplyInput from './ReviewReplyInput.vue'
 import ReviewReplyThreadNode from './ReviewReplyThreadNode.vue'
 
-const { review } = defineProps<{ review: Review }>()
+const { review, loading } = defineProps<{ review: Review; loading?: boolean }>()
 const expanded = defineModel<boolean>('expanded', { default: false })
 const emit = defineEmits<{ (e: 'replyDeleted', reviewId: number, replyId: number): void }>()
 const { userInfo, isLoggedIn } = useUser()
@@ -81,21 +87,18 @@ const mergePage = (page: APIGetReply['response']) => {
   review.reply = [...byId.values()]
   review.reply_count = Math.max(review.reply_count, page.count, byId.size)
 }
-const loadReplies = async (query: { after?: number; target?: number }) => {
-  const response = await api.get({
-    url: '/api/assessment/reply/:id/',
-    params: { id: review.id },
-    query,
-  })
-  if (response.status !== 200) throw new Error('加载回复失败')
-  return response.content
-}
+const loadReplies = (query: APIGetReply['query']) => api.get({
+  url: '/api/assessment/reply/:id/',
+  params: { id: review.id },
+  query,
+})
 const loadMoreReplies = async () => {
   if (nextCursor.value === null || loadingMore.value) return
   loadingMore.value = true
   showAllReplies.value = true
   try {
-    const content = await loadReplies({ after: nextCursor.value })
+    const { status, content } = await loadReplies({ after: nextCursor.value })
+    if (status !== 200) throw new Error('加载回复失败')
     mergePage(content)
     nextCursor.value = content.next_cursor
   } catch {
@@ -177,24 +180,64 @@ const onReplySubmitted = (content: string, parent: number, reply: APIPostReply['
   }
 }
 
-// Keep incoming notification/profile links usable; replies have no in-thread jump controls.
-const linkedReplyId = computed(() => Number(/^#reply-(\d+)$/.exec(route.hash)?.[1]) || null)
-let stopFocusAnimation: (() => void) | undefined
-watch([linkedReplyId, () => review.focus_reply_id, () => thread.value.byId.has(linkedReplyId.value ?? -1)], async ([id, target, exists], _, onCleanup) => {
+// While a new course query is in flight the visible replies still belong to the old page.
+const linkedReplyId = computed(() => loading ? null : Number(/^#reply-(\d+)$/.exec(route.hash)?.[1]) || null)
+const retryAttempt = ref(0)
+const locating = ref(false)
+const linkStatus = ref('')
+const linkNotice = useTemplateRef('linkNotice')
+watch([linkedReplyId, () => review.focus_reply_id, retryAttempt], async ([id, target], _, onCleanup) => {
+  linkStatus.value = ''
+  locating.value = false
   if (!id) return
   let canceled = false
-  onCleanup(() => { canceled = true })
-  if (!exists) {
+  let stopFocusAnimation: (() => void) | undefined
+  const stale = () => canceled || linkedReplyId.value !== id
+  const startedAtTop = window.scrollY === 0
+  const showFailure = (status: string) => {
+    if (stale()) return
+    linkStatus.value = status
+    // A notification may point several screens down. Reveal the retry action
+    // on initial navigation, but don't interrupt reading or editing.
+    void nextTick(() => {
+      const notice = linkNotice.value
+      if (!notice || stale() || !expanded.value || !startedAtTop || window.scrollY !== 0 ||
+        document.activeElement?.matches('input, textarea, [contenteditable="true"]')) return
+      if (notice.getBoundingClientRect().bottom > window.innerHeight) notice.scrollIntoView({ block: 'center' })
+    })
+  }
+  onCleanup(() => {
+    canceled = true
+    stopFocusAnimation?.()
+  })
+  if (!thread.value.byId.has(id)) {
     if (target !== id) return
+    expanded.value = true
+    locating.value = true
+    linkStatus.value = '正在定位回复…'
     try {
-      const page = await loadReplies({ target: id })
-      if (canceled || linkedReplyId.value !== id) return
-      mergePage(page)
+      const { status, content } = await loadReplies({ target: id })
+      if (stale()) return
+      if (status === 404 || (status === 200 && !content.results.some(reply => reply.id === id))) {
+        showFailure('找不到这条回复，链接可能已失效。')
+        return
+      }
+      if (status !== 200) throw new Error('加载回复失败')
+      if (!expanded.value) {
+        linkStatus.value = '已暂停定位回复。'
+        return
+      }
+      mergePage(content)
+      // Inserting an early branch can push a visible reply (and its draft) past the preview limit.
+      if (hasMoreLoadedReplies.value) showAllReplies.value = true
     } catch {
+      showFailure('暂时没能定位这条回复。')
       return
+    } finally {
+      if (!stale()) locating.value = false
     }
   }
-  if (canceled || linkedReplyId.value !== id || !thread.value.byId.has(id)) return
+  linkStatus.value = ''
   expanded.value = true
   if (visibleIds.value && !visibleIds.value.has(id)) showAllReplies.value = true
   let ancestor: number | undefined = id
@@ -203,12 +246,9 @@ watch([linkedReplyId, () => review.focus_reply_id, () => thread.value.byId.has(l
     ancestor = thread.value.parents.get(ancestor)
   }
   await nextTick()
-  if (canceled || linkedReplyId.value !== id) return
+  if (stale() || !expanded.value) return
   const element = replySection.value?.querySelector<HTMLElement>(`[data-reply-card="${id}"]`)
-  if (element) {
-    stopFocusAnimation?.()
-    stopFocusAnimation = scrollToReviewTarget(element)
-  }
+  if (element) stopFocusAnimation = scrollToReviewTarget(element)
+  else showFailure('暂时没能定位这条回复。')
 }, { immediate: true, flush: 'post' })
-onUnmounted(() => stopFocusAnimation?.())
 </script>

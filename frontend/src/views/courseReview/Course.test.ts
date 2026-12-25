@@ -44,6 +44,7 @@ const response = (id = 42, page = 1, name = `Course ${id}`) => {
       like: { like: 0, dislike: 0, user_option: 0 }, difficulty: 3, grade: 3, homework: 3, reward: 3, semester: '2026 秋',
       author: { id: 2, nickname: 'Author', avatar: '', anonymous: false, is_student: false }, reply_count: 0, reply_next_cursor: null, reply: [],
     }], facets: {
+      selected_semester_name: null,
       semesters: [{ semester_id: 7, semester__name: '2026 秋', count: 10 }], ratings: [{ rating: 5, count: 10 }],
     } },
   }
@@ -166,8 +167,9 @@ describe('course review query state', () => {
   it('focuses other offerings from the header and links to separate teacher teams', async () => {
     const info = response()
     info.content.other_dup_name_course = [
-      { course_id: 99, teacher_name: '其他学院教师', school: 'Other school', rating: 4.5 },
-      { course_id: 12, teacher_name: '张老师,李老师', school: 'School', rating: 3.3 },
+      { course_id: 99, teacher_name: '其他学院教师', school: 'Other school', rating: 4.5, normalized_rating: 3.7 },
+      { course_id: 12, teacher_name: '张老师,李老师', school: 'School', rating: 3.25, normalized_rating: 2.8 },
+      { course_id: 53, teacher_name: '王老师', school: 'School', rating: 0, normalized_rating: 3 },
     ]
     mocks.get.mockResolvedValueOnce(info)
     const router = await mount()
@@ -177,6 +179,9 @@ describe('course review query state', () => {
     expect(section.textContent).toContain('Other school')
     const link = section.querySelector('a')!
     expect(link.textContent).toContain('张老师,李老师')
+    expect(link.querySelector('svg')?.parentElement?.textContent).toContain('均分 3.3')
+    expect(link.textContent).toContain('归一化平均分 2.8')
+    expect(section.querySelector('a[href="/review/course/53"]')?.textContent).toContain('暂无评分')
     link.click()
     await flush()
     expect(router.currentRoute.value.path).toBe('/review/course/12')
@@ -195,15 +200,130 @@ describe('course review query state', () => {
     expectControls('最多点赞', '2026 秋 (9)', '5 星 (9)')
   })
 
-  it('displays an expired term and lets readers clear the filter', async () => {
+  it.each([
+    ['2025 春', '2025 春（已无评价）'],
+    [null, '所选学期（已无评价）'],
+  ])('displays an expired term (%s) without an internal ID and lets readers clear it', async (name, label) => {
     const next = response()
+    next.content.reviews.facets.selected_semester_name = name
+    next.content.reviews.facets.ratings = []
     next.content.reviews.results = []
     mocks.get.mockResolvedValueOnce(next)
     const router = await mount('/review/course/42?semester=99')
-    expect(filterTrigger('学期').textContent).toContain('学期 #99 (0)')
+    expect(filterTrigger('学期').textContent).toContain(label)
+    expect(filterTrigger('学期').textContent).not.toContain('99')
     ;[...container.querySelectorAll('button')].find(b => b.textContent?.trim() === '清除筛选')!.click()
     await flush()
     expect(router.currentRoute.value.query.semester).toBeUndefined()
+  })
+
+  it('updates cross-filter counts, disables unavailable stars and keeps compatible choices', async () => {
+    const all = response()
+    all.content.reviews.facets.ratings.push({ rating: 3, count: 3 })
+    const term = response()
+    term.content.reviews.facets.ratings = [{ rating: 5, count: 2 }, { rating: 4, count: 8 }]
+    const both = response()
+    both.content.reviews.facets = {
+      selected_semester_name: '2026 秋',
+      semesters: [
+        { semester_id: 7, semester__name: '2026 秋', count: 2 },
+        { semester_id: 8, semester__name: '2026 春', count: 8 },
+      ],
+      ratings: term.content.reviews.facets.ratings,
+    }
+    mocks.get.mockResolvedValueOnce(all).mockResolvedValueOnce(term).mockResolvedValueOnce(both)
+    const router = await mount()
+    await selectFilter('学期', '2026 秋 (10)')
+    const trigger = filterTrigger('评分')
+    trigger.focus()
+    await key(trigger, 'ArrowDown')
+    await vi.waitFor(() => {
+      const options = [...document.body.querySelectorAll('[data-shadcn-select-menu] [role="option"]')]
+      expect(options.find(option => option.textContent?.trim() === '3 星 (0)')?.getAttribute('aria-disabled')).toBe('true')
+    }, waitOptions)
+    await key(document.activeElement as HTMLElement, 'Escape')
+    await waitForFocus(trigger)
+    await selectFilter('评分', '5 星 (2)')
+    expectControls('最多点赞', '2026 秋 (2)', '5 星 (2)')
+    expect(router.currentRoute.value.query).toMatchObject({ semester: '7', rating: '5' })
+  })
+
+  it('blocks only the filter with stale counts while the other choice is loading', async () => {
+    const term = deferred()
+    const both = deferred()
+    const all = response()
+    all.content.reviews.facets.ratings.push({ rating: 3, count: 3 })
+    mocks.get.mockResolvedValueOnce(all).mockReturnValueOnce(term.promise).mockReturnValueOnce(both.promise)
+    await mount()
+    await selectFilter('学期', '2026 秋 (10)')
+    expect(filterTrigger('评分').matches(':disabled')).toBe(true)
+    expect(filterTrigger('评分').textContent).toContain('正在更新评分')
+    expect(filterTrigger('学期').matches(':disabled')).toBe(false)
+    term.resolve(response())
+    await flush()
+    expect(filterTrigger('评分').matches(':disabled')).toBe(false)
+    await selectFilter('评分', '5 星 (10)')
+    expect(filterTrigger('学期').matches(':disabled')).toBe(true)
+    expect(filterTrigger('学期').textContent).not.toContain('(10)')
+    expect(filterTrigger('评分').matches(':disabled')).toBe(false)
+    const next = response()
+    next.content.reviews.facets.semesters[0].count = 4
+    next.content.reviews.facets.ratings[0].count = 4
+    both.resolve(next)
+    await flush()
+    expect(filterTrigger('学期').matches(':disabled')).toBe(false)
+    expectControls('最多点赞', '2026 秋 (4)', '5 星 (4)')
+  })
+
+  it('recovers an empty combination from an old link by clearing only the rating', async () => {
+    const empty = response()
+    empty.content.reviews.results = []
+    empty.content.reviews.facets = {
+      selected_semester_name: '2026 秋',
+      semesters: [{ semester_id: 8, semester__name: '2026 春', count: 3 }],
+      ratings: [{ rating: 5, count: 10 }],
+    }
+    mocks.get.mockResolvedValueOnce(empty)
+    const router = await mount('/review/course/42?semester=7&rating=3')
+    expectControls('最多点赞', '2026 秋（无匹配）', '3 星 (0)')
+    await selectFilter('评分', '全部评分')
+    expect(router.currentRoute.value.query).toEqual({ semester: '7', page: '1' })
+    expectControls('最多点赞', '2026 秋 (10)', '全部评分')
+    expect(container.querySelector('[data-review="9"]')).toBeTruthy()
+  })
+
+  it('anchors paging and filtering above both the title and the review action', async () => {
+    mocks.get.mockResolvedValue(editable())
+    await mount()
+    const header = container.querySelector('[aria-busy] > header')!
+    expect(header.textContent).toContain('同学评价')
+    expect(header.textContent).toContain('编辑评价')
+    expect(header.classList.contains('scroll-mt-24')).toBe(true)
+    const scroll = vi.mocked(Element.prototype.scrollIntoView)
+    container.querySelector<HTMLButtonElement>('button[aria-label="下一页"]')!.click()
+    await flush()
+    expect(scroll.mock.contexts.at(-1)).toBe(header)
+    scroll.mockClear()
+    await selectFilter('学期', '2026 秋 (10)')
+    expect(scroll.mock.contexts).toContain(header)
+  })
+
+  it('offers to locate a filtered reply without losing the hash and explains an expired link', async () => {
+    const target = response()
+    target.content.reviews.results[0].focus_reply_id = 22
+    mocks.get.mockResolvedValueOnce(response()).mockResolvedValueOnce(target)
+    const router = await mount('/review/course/42?semester=7&rating=5&sort=newest#reply-22')
+    expect(container.textContent).toContain('当前筛选结果中没有这条回复')
+    ;[...container.querySelectorAll('button')].find(b => b.textContent?.trim() === '清除筛选并重新定位')!.click()
+    await flush()
+    expect(router.currentRoute.value.query).toEqual({ sort: 'newest', page: '1' })
+    expect(router.currentRoute.value.hash).toBe('#reply-22')
+    expect(mocks.get.mock.lastCall?.[0].query.focus_reply_id).toBe(22)
+    expect(container.textContent).not.toContain('没有这条回复')
+    expect(container.textContent).not.toContain('链接可能已失效')
+    await router.push({ hash: '#reply-999' })
+    await flush()
+    expect(container.textContent).toContain('链接可能已失效')
   })
 
   it('keeps the original identity and draft on conflict even when the course refreshes in the editor', async () => {
@@ -316,7 +436,7 @@ describe('course review query state', () => {
   })
 
   it('preserves controls and the editor during refresh and keeps every filter on the next page', async () => {
-    await mount()
+    await mount('/review/course/42?rating=5')
     const toolbar = sortTrigger()
     const previousReview = container.querySelector('[data-review="9"]')
     const writeReview = [...container.querySelectorAll<HTMLButtonElement>('button')]
@@ -327,9 +447,9 @@ describe('course review query state', () => {
     editor.value = 'unfinished review'
     const pending = [deferred(), deferred(), deferred()]
     mocks.get.mockReturnValueOnce(pending[0].promise).mockReturnValueOnce(pending[1].promise).mockReturnValueOnce(pending[2].promise)
-    await selectSort('最新点评')
+    await selectSort('最旧点评')
     await selectFilter('学期', '2026 秋 (10)')
-    await selectFilter('评分', '5 星 (10)')
+    await selectSort('最新点评')
     expect(sortTrigger()).toBe(toolbar)
     expect(container.querySelector('[data-review="9"]')).toBe(previousReview)
     expect(container.querySelector('textarea')).toBe(editor)

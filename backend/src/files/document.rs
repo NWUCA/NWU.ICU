@@ -395,6 +395,7 @@ mod tests {
                 size: 1,
                 ns: 0,
                 hash: String::new(),
+                local_identity: None,
             })
             .collect();
         let all = Rules::from_rows(Access::Public, vec![]);

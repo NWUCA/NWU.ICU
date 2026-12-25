@@ -137,6 +137,7 @@ export type APICourseInfo = {
       max_page: number
       count: number
       facets: {
+        selected_semester_name: string | null
         semesters: { semester_id: number; semester__name: string; count: number }[]
         ratings: { rating: number; count: number }[]
       }
@@ -197,6 +198,7 @@ export type APICourseInfo = {
       teacher_name: string
       school: string
       rating: number
+      normalized_rating: number
     }[]
   }
 }

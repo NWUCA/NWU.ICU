@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, defineComponent, h, nextTick, type App } from 'vue'
 import { api } from '@/lib/requests'
-import { useUser } from './useUser'
+import { useUnreadBadge, useUser } from './useUser'
 import ActionButtons from '@/components/navbar/ActionButtons.vue'
 
 vi.mock('@/lib/requests', () => ({ api: { get: vi.fn() } }))
@@ -31,9 +31,45 @@ afterEach(() => {
   container?.remove(); container = undefined
   useUser(false).logout()
   vi.restoreAllMocks()
+  vi.useRealTimers()
 })
 
 describe('shared unread counts', () => {
+  it('refreshes the visible badge once a minute outside messages and stops for hidden tabs and guests', async () => {
+    vi.useFakeTimers()
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    let messages = false
+    const pending = deferred()
+    vi.mocked(api.get).mockReturnValueOnce(pending.promise)
+    container = document.createElement('div')
+    app = createApp({ setup() {
+      useUnreadBadge(() => messages)
+      return () => null
+    } })
+    app.mount(container)
+    await vi.advanceTimersByTimeAsync(59_999)
+    expect(api.get).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(60_001)
+    expect(api.get).toHaveBeenCalledExactlyOnceWith({ url: '/api/message/unread/' })
+    pending.resolve(response(4))
+    await nextTick()
+    expect(useUser(false).userInfo.value?.unread.total).toBe(4)
+    messages = true
+    await vi.advanceTimersByTimeAsync(60_000)
+    messages = false
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(60_000)
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(api.get).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(api.get).toHaveBeenCalledTimes(2)
+    useUser(false).logout()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(api.get).toHaveBeenCalledTimes(2)
+  })
+
   it('skips the unread endpoint until a profile confirms a signed-in user', async () => {
     useUser(false).logout()
     const pending = deferred()

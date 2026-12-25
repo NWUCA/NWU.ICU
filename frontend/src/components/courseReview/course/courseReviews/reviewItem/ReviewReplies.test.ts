@@ -500,6 +500,120 @@ describe('course review reply conversations', () => {
     expect(scroll).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['initial', 'reading', 'typing'])('reveals an offscreen retry without interrupting %s navigation', async mode => {
+    review.focus_reply_id = 22
+    let fail!: (error: Error) => void
+    vi.mocked(api.get).mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+    const y = vi.spyOn(window, 'scrollY', 'get').mockReturnValue(0)
+    await mount('#reply-22')
+    const notice = section().querySelector<HTMLElement>('[role="status"]')!
+    vi.spyOn(notice, 'getBoundingClientRect').mockReturnValue(new DOMRect(16, 2187, 250, 50))
+    if (mode === 'reading') y.mockReturnValue(240)
+    if (mode === 'typing') {
+      const input = document.createElement('textarea')
+      container.append(input)
+      input.focus()
+    }
+    fail(new Error('offline'))
+    await flush()
+    expect(scroll).toHaveBeenCalledTimes(mode === 'initial' ? 1 : 0)
+    if (mode === 'initial') expect(scroll.mock.contexts[0]).toBe(notice)
+  })
+
+  it('retries a failed deep link locally and preserves the draft, loaded replies and next page', async () => {
+    review.focus_reply_id = 22
+    review.reply = Array.from({ length: 20 }, (_, i) => makeReply(i + 1))
+    review.reply_count = 26
+    review.reply_next_cursor = 20
+    let resolve!: (response: never) => void
+    vi.mocked(api.get).mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(new Promise(res => { resolve = res }))
+    const router = await mount('#reply-22')
+    expect(section().querySelector('[role="status"]')?.textContent).toContain('暂时没能定位这条回复')
+    expect(scroll).not.toHaveBeenCalled()
+    expect(visibleReplyIds()).toEqual([1, 2, 3, 4, 5])
+    button('[data-reply-card="5"] button', '回复').click()
+    await flush()
+    const draft = container.querySelector('textarea')!
+    draft.value = '还在写的回复'
+    draft.dispatchEvent(new Event('input', { bubbles: true }))
+    button('button[aria-label="折叠第1楼回复"]').click()
+    const retry = button('button', '重试定位')
+    retry.click()
+    retry.click()
+    await flush()
+    expect(api.get).toHaveBeenCalledTimes(2)
+    expect(api.get).toHaveBeenLastCalledWith({ url: '/api/assessment/reply/:id/', params: { id: 119 }, query: { target: 22 } })
+    expect(section().textContent).toContain('正在定位回复')
+    resolve({ status: 200, content: { results: [makeReply(1), makeReply(21, 1), makeReply(22, 21)], count: 26, next_cursor: null } } as never)
+    await flush()
+    expect(visibleReplyIds()).toContain(22)
+    expect(visibleReplyIds()).toContain(5)
+    expect(branch(1).contains(branch(22))).toBe(true)
+    expect(scroll).toHaveBeenCalledTimes(1)
+    expect(scroll.mock.contexts[0]).toBe(container.querySelector('[data-reply-card="22"]'))
+    expect(container.querySelector('textarea')).toBe(draft)
+    expect(draft.value).toBe('还在写的回复')
+    expect(section().textContent).not.toContain('重试定位')
+    expect(router.currentRoute.value.hash).toBe('#reply-22')
+    vi.mocked(api.get).mockResolvedValueOnce({
+      status: 200, content: { results: [makeReply(21, 1), makeReply(22, 21), ...[23, 24, 25, 26].map(id => makeReply(id))], count: 26, next_cursor: null },
+    } as never)
+    button('button', '加载更多（已显示 22/26）').click()
+    await flush()
+    expect(api.get).toHaveBeenLastCalledWith(expect.objectContaining({ query: { after: 20 } }))
+    expect(review.reply).toHaveLength(26)
+    expect(mocks.error).not.toHaveBeenCalled()
+    expect(scroll).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { status: 404 },
+    { status: 200, content: { results: [makeReply(5)], count: 5, next_cursor: null } },
+  ])('reports a missing target ($status) without merging unrelated replies', async response => {
+    review.focus_reply_id = 99
+    vi.mocked(api.get).mockResolvedValueOnce(response as never)
+    const router = await mount('#reply-99')
+    expect(section().textContent).toContain('链接可能已失效')
+    expect(button('button', '重试定位')).toBeTruthy()
+    expect(review.reply).toHaveLength(4)
+    expect(scroll).not.toHaveBeenCalled()
+    await router.push('/review/course/42')
+    await flush()
+    expect(section().textContent).not.toContain('重试定位')
+    expect(section().textContent).not.toContain('链接可能已失效')
+  })
+
+  it('ignores a late failure after the reader navigates to another reply during retry', async () => {
+    review.focus_reply_id = 99
+    let reject!: (error: Error) => void
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 503 } as never).mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+    const router = await mount('#reply-99')
+    button('button', '重试定位').click()
+    await flush()
+    await router.push('/review/course/42#reply-3')
+    await flush()
+    reject(new Error('offline'))
+    await flush()
+    expect(section().textContent).not.toContain('重试定位')
+    expect(scroll).toHaveBeenCalledTimes(1)
+    expect(scroll.mock.contexts[0]).toBe(container.querySelector('[data-reply-card="3"]'))
+  })
+
+  it('does not reopen a conversation collapsed while a link request was pending', async () => {
+    review.focus_reply_id = 99
+    let resolve!: (response: never) => void
+    vi.mocked(api.get).mockReturnValueOnce(new Promise(res => { resolve = res }))
+    await mount('#reply-99')
+    button('button', '收起回复').click()
+    await flush()
+    resolve({ status: 200, content: { results: [makeReply(99)], count: 5, next_cursor: null } } as never)
+    await flush()
+    expect(section().style.display).toBe('none')
+    expect(scroll).not.toHaveBeenCalled()
+    await expandReplies()
+    expect(section().textContent).toContain('重试定位')
+  })
+
   it('reveals a linked reply beyond the fifth node together with its ancestor chain', async () => {
     review.reply = Array.from({ length: 7 }, (_, index) => makeReply(index + 1, index))
     review.reply_count = 7

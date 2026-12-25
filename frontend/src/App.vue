@@ -26,7 +26,7 @@
 import { siteConfig } from '@/lib/siteConfig'
 import { computed, onBeforeUnmount, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { useUser } from '@/lib/useUser'
+import { useUnreadBadge, useUser } from '@/lib/useUser'
 import { identityReady, identityRevision, signedOutRevision } from '@/lib/requestIdentity'
 import LoadError from '@/components/common/LoadError.vue'
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
@@ -37,6 +37,7 @@ import CaptchaChallenge from '@/components/common/CaptchaChallenge.vue'
 const route = useRoute()
 const { profileError, fetchUserInfo } = useUser()
 const isMessagePage = computed(() => /^\/message(?:\/|$)/.test(route.path))
+useUnreadBadge(() => isMessagePage.value)
 const isManagement = computed(() => Boolean(route.meta.isManagement))
 // Course details and profile activity may reveal the owner's anonymous posts.
 // Wait for the same identity that will own their editor and drafts.

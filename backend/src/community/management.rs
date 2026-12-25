@@ -183,15 +183,27 @@ pub(super) async fn list(
             ));
         }
     };
+    // A concurrent edit can move the announcement to another page or hide it.
+    // Let the editor retrieve that one current version with the same grants.
+    let target = q
+        .get("id")
+        .map(|raw| {
+            raw.parse::<i64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| invalid("id"))
+        })
+        .transpose()?;
     let count = query_scalar(&format!(
-        "SELECT count(*) FROM guestbook_guestbookentry e WHERE {ROOTS} {filter}"
+        "SELECT count(*) FROM guestbook_guestbookentry e WHERE {ROOTS} {filter} AND ($2::bigint IS NULL OR e.id=$2)"
     ))
     .bind(ANN)
+    .bind(target)
     .fetch_one(&app.db)
     .await?;
     let p = Page::from(&q, count)?;
     let stmt = as_json(&format!(
-        "{} {ROOTS} {filter} ORDER BY e.priority DESC,e.updated_at DESC,e.id DESC LIMIT $3 OFFSET $4",
+        "{} {ROOTS} {filter} AND ($5::bigint IS NULL OR e.id=$5) ORDER BY e.priority DESC,e.updated_at DESC,e.id DESC LIMIT $3 OFFSET $4",
         board::select()
     ));
     let mut rows: Vec<Value> = query_scalar(&stmt)
@@ -199,6 +211,7 @@ pub(super) async fn list(
         .bind(a.user)
         .bind(p.size)
         .bind(p.offset())
+        .bind(target)
         .fetch_all(&app.db)
         .await?;
     for row in &mut rows {
@@ -261,9 +274,18 @@ struct Announcement {
     is_visible: bool,
     priority: i16,
 }
-async fn lock(conn: &mut PgConnection, id: i64) -> Result<Announcement> {
-    query_as(&format!("SELECT title,content,is_visible,priority,to_jsonb(updated_at) AS updated_at FROM guestbook_guestbookentry e WHERE {ROOTS} AND id=$2 FOR UPDATE"))
-        .bind(ANN).bind(id).fetch_optional(conn).await?.ok_or_else(||err(404,"announcement","not_found","公告不存在"))
+async fn lock(conn: &mut PgConnection, id: i64, data: &Value) -> Result<Announcement> {
+    let old: Announcement = query_as(&format!("SELECT title,content,is_visible,priority,to_jsonb(updated_at) AS updated_at FROM guestbook_guestbookentry e WHERE {ROOTS} AND id=$2 FOR UPDATE"))
+        .bind(ANN).bind(id).fetch_optional(conn).await?.ok_or_else(||err(404,"announcement","not_found","公告不存在"))?;
+    if data.get("expected_updated_at") != Some(&old.updated_at) {
+        return Err(err(
+            409,
+            "announcement",
+            "edit_conflict",
+            "公告已被其他管理员修改，请核对最新公告后重试。",
+        ));
+    }
+    Ok(old)
 }
 pub(super) async fn edit(
     State(app): State<App>,
@@ -277,15 +299,7 @@ pub(super) async fn edit(
     let weight = priority(&data, false)?;
     let mut tx = app.db.begin().await?;
     files::lock_file_lifecycle(&mut tx).await?;
-    let old = lock(&mut tx, id).await?;
-    if data.get("expected_updated_at") != Some(&old.updated_at) {
-        return Err(err(
-            409,
-            "announcement",
-            "edit_conflict",
-            "公告已被其他管理员修改，请保留草稿并核对最新公告。",
-        ));
-    }
+    let old = lock(&mut tx, id, &data).await?;
     if old.title != title || old.content != content || old.priority != weight {
         files::check_references(&mut tx, &content, &old.content, Some(a.user)).await?;
         query("UPDATE guestbook_guestbookentry SET title=$1,content=$2,priority=$3,updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond') WHERE id=$4")
@@ -304,7 +318,7 @@ pub(super) async fn visibility(
     auth::require_admin(&app, &a, PUBLISH).await?;
     let visible = boolean(&data, "visible")?;
     let mut tx = app.db.begin().await?;
-    if lock(&mut tx, id).await?.is_visible != visible {
+    if lock(&mut tx, id, &data).await?.is_visible != visible {
         query("UPDATE guestbook_guestbookentry SET is_visible=$1,updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond') WHERE id=$2")
             .bind(visible)
             .bind(id)
@@ -326,10 +340,11 @@ pub(super) async fn remove(
     State(app): State<App>,
     Extension(a): Extension<Actor>,
     Path(id): Path<i64>,
+    Input(data): Input,
 ) -> Result {
     auth::require_admin(&app, &a, PUBLISH).await?;
     let mut tx = app.db.begin().await?;
-    if lock(&mut tx, id).await?.is_visible {
+    if lock(&mut tx, id, &data).await?.is_visible {
         return Err(err(
             409,
             "announcement",

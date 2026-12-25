@@ -5,19 +5,30 @@
   </div>
   <div v-if="control.state.selecting && !hideSelection" class="fixed inset-x-0 bottom-0 z-30 border-t border-zinc-200 bg-white/95 px-4 pt-3 shadow-[0_-4px_16px_rgba(0,0,0,0.04)] backdrop-blur-sm" style="padding-bottom: max(12px, env(safe-area-inset-bottom))">
     <div class="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-sm text-zinc-950">
-      <div class="flex items-center gap-3">
+      <button type="button" :disabled="!state.selected.length" :aria-expanded="showSelected" :aria-controls="selectionId" class="flex items-center gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="showSelected = !showSelected">
         <span class="inline-flex h-9 w-9 items-center justify-center rounded-md bg-zinc-100 text-zinc-600"><Files class="h-4 w-4" aria-hidden="true" /></span>
-        <p><span class="font-medium">已选 {{ control.state.selected.length }} 个</span><span class="ml-2 text-zinc-500">· {{ formatResourceSize(control.selectedBytes) }}</span></p>
-      </div>
-      <button type="button" :disabled="!control.state.selected.length || control.state.busy" class="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50" @click="control.submit()">
+        <span>
+          <span class="font-medium">已选 {{ state.selected.length }} 个</span><span class="ml-2 text-zinc-500">· {{ formatResourceSize(control.selectedBytes) }}</span>
+          <span v-if="state.selected.length && selectionPending" class="block text-xs text-zinc-500">等待核对搜索结果</span>
+          <span v-else-if="control.offPageCount" class="block text-xs text-zinc-500">含其他页 {{ control.offPageCount }} 个</span>
+        </span>
+        <ChevronUp v-if="state.selected.length" class="h-4 w-4" :class="{ 'rotate-180': showSelected }" aria-hidden="true" />
+      </button>
+      <button type="button" :disabled="selectionPending || !state.selected.length || state.busy" class="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50" @click="control.submit()">
         <LoaderCircle v-if="control.state.busy" class="h-4 w-4 animate-spin" aria-hidden="true" />
         <Archive v-else class="h-4 w-4" aria-hidden="true" />
-        {{ control.state.busy ? '正在处理…' : '打包下载' }}
+        {{ state.busy ? '正在处理…' : !selectionPending && control.offPageCount ? `打包全部 ${state.selected.length} 个` : '打包下载' }}
       </button>
+      <ul v-show="showSelected" :id="selectionId" aria-label="已选文件" class="order-first max-h-[35dvh] w-full divide-y divide-zinc-100 overflow-y-auto overscroll-contain border-b border-zinc-200">
+        <li v-for="item in state.selected" :key="item.path" class="flex items-center justify-between gap-3 py-1">
+          <span class="break-all">{{ item.path }}</span>
+          <button type="button" :disabled="state.busy" :aria-label="`移除 ${item.path}`" class="h-9 shrink-0 rounded-md px-2 text-zinc-600 hover:bg-zinc-100" @click="control.toggle(item)">移除</button>
+        </li>
+      </ul>
     </div>
   </div>
   <Teleport to="body">
-    <div v-if="control.state.panel" class="fixed inset-0 z-40 flex items-center justify-center bg-black/50 p-4" @keydown.esc.stop.prevent>
+    <div v-if="control.state.panel" class="fixed inset-0 z-40 flex items-center justify-center bg-black/50 p-4" @keydown.esc.stop.prevent="!state.busy && requestClose()">
       <section ref="panel" role="dialog" aria-modal="true" :aria-labelledby="titleId" :aria-describedby="descriptionId" tabindex="-1" class="flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col rounded-xl border border-zinc-200 bg-white text-zinc-950 shadow-[0_20px_60px_-12px_rgba(0,0,0,0.25)] outline-none" @keydown.tab="trapFocus">
         <header class="flex shrink-0 items-start justify-between gap-4 px-5 pt-5 sm:px-6 sm:pt-6">
           <div>
@@ -74,11 +85,11 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
-import { Archive, CircleAlert, CircleCheck, Download, Files, LoaderCircle, RotateCcw, X } from 'lucide-vue-next'
+import { Archive, ChevronUp, CircleAlert, CircleCheck, Download, Files, LoaderCircle, RotateCcw, X } from 'lucide-vue-next'
 import type { ArchiveController } from '@/lib/useResourceArchives'
 import { formatResourceSize } from '@/lib/resourceBrowser'
 
-const props = defineProps<{ control: ArchiveController; hideSelection?: boolean }>()
+const props = defineProps<{ control: ArchiveController; hideSelection?: boolean; selectionPending?: boolean }>()
 const emit = defineEmits<{ refresh: [] }>()
 const confirmDiscard = ref(false)
 function requestClose() {
@@ -91,12 +102,15 @@ function refresh() {
   emit('refresh')
 }
 const state = computed(() => props.control.state)
+const showSelected = ref(false)
+watch(() => state.value.selected.length, count => { if (!count) showSelected.value = false })
 const busyDescription = computed(() => state.value.relayed
   ? '请保持页面打开，关闭窗口将取消任务~'
   : '请保持页面打开，关闭窗口将取消任务。')
 const file = computed(() => state.value.files[state.value.progress.index])
 const panel = ref<HTMLElement>()
 const id = useId()
+const selectionId = `archive-selection-${id}`
 const titleId = `archive-panel-title-${id}`
 const descriptionId = `archive-panel-description-${id}`
 let previousFocus: HTMLElement | null = null

@@ -154,6 +154,13 @@ pub async fn authorize(
 ) -> Result {
     let p = data["path"].as_str().ok_or_else(|| invalid("path"))?;
     let e = inspect(&app, &a, p).await?;
+    // The browser may keep a selection across pages. Check the catalog
+    // revision before issuing any URL, including for native downloads.
+    if let Some(revision) = data.get("revision")
+        && revision.as_str() != Some(e.version().as_str())
+    {
+        return Err(changed());
+    }
     if uri.path().ends_with("/authorize/") {
         let inline = match &data["inline"] {
             Value::Null => false,
@@ -378,6 +385,14 @@ struct TransferSource {
     version: String,
     stamp: String,
 }
+fn changed() -> ApiError {
+    ApiError::new(
+        412,
+        "download",
+        "resource_changed",
+        "资料已更新，请重新选择。",
+    )
+}
 /// Local versions are bound to the descriptor that supplies the response.
 /// An atomic replacement can preserve both size and modification time.
 async fn open_transfer(e: &Entry) -> Result<TransferSource> {
@@ -396,13 +411,15 @@ async fn open_transfer(e: &Entry) -> Result<TransferSource> {
     })
     .await
     .map_err(|_| missing())?;
+    #[cfg(unix)]
+    if let Some(snapshot) = e.local_identity {
+        use std::os::unix::fs::MetadataExt;
+        if (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()) != snapshot {
+            return Err(changed());
+        }
+    }
     if m.len() != e.size as u64 || store::epoch_ns(m.modified()?) != e.ns {
-        return Err(ApiError::new(
-            412,
-            "download",
-            "resource_changed",
-            "资料已更新，请重新选择。",
-        ));
+        return Err(changed());
     }
     let stamp = crate::storage::stamp(&m)?;
     Ok(TransferSource {

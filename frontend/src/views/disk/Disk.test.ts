@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, type App } from 'vue'
 import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
 import Disk from './Disk.vue'
-import { resourcePageUrl, type ResourceContents } from '@/lib/resourceBrowser'
+import { resourcePageUrl, type ResourceContents, type ResourceEntry } from '@/lib/resourceBrowser'
 import { captureResourceDocument, resourceDocumentKey } from '@/lib/resourceDocument'
 
 const toast = vi.hoisted(() => ({ warning: vi.fn(), success: vi.fn(), error: vi.fn() }))
@@ -17,6 +17,7 @@ const folder = (path = '/', readme = '# 目录说明'): ResourceContents => ({
   ],
 })
 const response = (data: ResourceContents) => ({ ok: true, json: async () => ({ contents: data }) })
+const searchResponse = (entries: ResourceEntry[], total_count = entries.length) => ({ ok: true, json: async () => ({ contents: { entries, total_count } }) })
 const flush = async () => { for (let i = 0; i < 20; i++) { await Promise.resolve(); await nextTick() } }
 let app: App
 let host: HTMLDivElement
@@ -63,6 +64,148 @@ async function mount(path = '/disk') {
   app.mount(host)
   await flush()
 }
+
+const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === label)!
+const selectPage = () => host.querySelector<HTMLInputElement>('[aria-label="全选本页文件"]')!
+async function startBatch(maxBytes = 200 * 1024 ** 2) {
+  fetchMock.mockResolvedValueOnce({
+    status: 200, statusText: 'OK', headers: new Headers(),
+    text: async () => JSON.stringify({ errors: [], contents: {
+      max_files: 20, max_bytes: maxBytes, idle_ttl: 1800, queue_limit: 100, anonymous: true,
+    } }),
+  })
+  button('批量下载').click()
+  await flush()
+}
+async function editQuery(value: string) {
+  const input = host.querySelector<HTMLInputElement>('input[type="search"]')!
+  input.value = value
+  input.dispatchEvent(new Event('input'))
+  await flush()
+}
+
+describe('resource search selections', () => {
+  const files: ResourceEntry[] = ['甲组', '乙组'].map(group => ({
+    name: '水温记录.csv', path: `/${group}/水温记录.csv`, type: 'file', size: 20, modified_at: '2026-09-07T00:00:00Z',
+  }))
+  async function selectResults(entries = files, total = entries.length) {
+    vi.useFakeTimers()
+    fetchMock.mockResolvedValueOnce(response(folder())).mockResolvedValueOnce(searchResponse(entries, total))
+    await mount('/disk?q=csv')
+    await vi.advanceTimersByTimeAsync(1); await flush()
+    await startBatch()
+    selectPage().click(); await flush()
+    expect(host.textContent).toContain(`已选 ${entries.length} 个`)
+  }
+
+  it('keeps same-version selections through sorting, editing a keyword and returning from file details', async () => {
+    await selectResults()
+    expect([...host.querySelectorAll('.resource-entry input')].map(box => box.getAttribute('aria-label')))
+      .toEqual(['选择 水温记录.csv，所在目录 /甲组', '选择 水温记录.csv，所在目录 /乙组'])
+    fetchMock.mockClear().mockResolvedValue(searchResponse([...files].reverse()))
+    host.querySelector<HTMLButtonElement>('[data-sort="size"]')!.click(); await flush()
+    await vi.advanceTimersByTimeAsync(5); await flush()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(selectPage().checked).toBe(true)
+    await editQuery('.csv')
+    expect(host.textContent).toContain('已选 2 个')
+    expect(button('打包下载').disabled).toBe(true)
+    await vi.advanceTimersByTimeAsync(600); await flush()
+    expect(selectPage().checked).toBe(true)
+    expect(button('打包下载').disabled).toBe(false)
+
+    fetchMock.mockResolvedValueOnce(response({ ...folder(files[0].path), ...files[0] }))
+    await router.push(resourcePageUrl(files[0].path)); await flush()
+    expect(host.querySelector('[aria-label="文件详情"]')).not.toBeNull()
+    expect(host.textContent).not.toContain('已选')
+    fetchMock.mockResolvedValueOnce(response(folder()))
+    router.back(); await flush()
+    await vi.advanceTimersByTimeAsync(1); await flush()
+    expect(selectPage().checked).toBe(true)
+    expect(host.textContent).toContain('已选 2 个')
+    expect(toast.warning).not.toHaveBeenCalled()
+
+    fetchMock.mockResolvedValueOnce(searchResponse([files[0], { ...files[1], modified_at: '2026-09-08T00:00:00Z' }]))
+    await editQuery('水温')
+    await vi.advanceTimersByTimeAsync(600); await flush()
+    expect(selectPage().indeterminate).toBe(true)
+    expect(host.textContent).toContain('已选 1 个')
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining(files[1].path))
+  })
+
+  it('lists and removes off-page files, then excludes missing matches on a different partial search', async () => {
+    await selectResults(files, 201)
+    const nextFile = { ...files[0], path: '/丙组/水温记录.csv' }
+    fetchMock.mockResolvedValueOnce(searchResponse([nextFile], 201))
+    host.querySelector<HTMLButtonElement>('[aria-label="下一页"]')!.click(); await flush()
+    await vi.advanceTimersByTimeAsync(1); await flush()
+    expect(host.textContent).toContain('含其他页 2 个')
+    expect(selectPage().checked).toBe(false)
+    selectPage().click(); await flush()
+    expect(button('打包全部 3 个').disabled).toBe(false)
+    host.querySelector<HTMLButtonElement>('button[aria-controls^="archive-selection-"]')!.click(); await flush()
+    const list = host.querySelector<HTMLElement>('[aria-label="已选文件"]')!
+    expect(list.style.display).not.toBe('none')
+    expect(list.textContent).toContain(files[0].path)
+    expect(list.textContent).toContain(nextFile.path)
+    list.querySelector<HTMLButtonElement>(`[aria-label="移除 ${files[0].path}"]`)!.click(); await flush()
+    expect(host.textContent).toContain('含其他页 1 个')
+    fetchMock.mockResolvedValueOnce(searchResponse([nextFile], 201))
+    await editQuery('记录')
+    await vi.advanceTimersByTimeAsync(600); await flush()
+    expect(selectPage().checked).toBe(true)
+    expect(host.textContent).toContain('已选 1 个')
+    expect(list.textContent).not.toContain(files[1].path)
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining(files[1].path))
+  })
+
+  it('does not report zero results or allow a stale batch on search failure and rechecks upon retry', async () => {
+    await selectResults()
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 503 })
+    await editQuery('温度')
+    await vi.advanceTimersByTimeAsync(600); await flush()
+    expect(host.textContent).toContain('搜索暂时不可用')
+    expect(host.textContent).toContain('搜索未完成')
+    expect(host.textContent).not.toContain('共 0 条搜索结果')
+    expect(host.textContent).not.toContain('没有找到匹配的资料')
+    expect(button('打包下载').disabled).toBe(true)
+    fetchMock.mockResolvedValueOnce(searchResponse([]))
+    button('重试搜索').click(); await flush()
+    await vi.advanceTimersByTimeAsync(1); await flush()
+    expect(host.textContent).toContain('共 0 条搜索结果')
+    expect(host.textContent).toContain('已选 0 个')
+    expect(button('打包下载').disabled).toBe(true)
+  })
+
+  it('limits cleared searches to the actual directory and resets when a different directory opens', async () => {
+    await selectResults([files[0], folder().entries![1]])
+    await editQuery('')
+    expect(host.textContent).toContain('已选 1 个')
+    expect(selectPage().checked).toBe(true)
+    fetchMock.mockResolvedValueOnce(response(folder('/课程.2026')))
+    await router.push(resourcePageUrl('/课程.2026')); await flush()
+    expect(host.textContent).toContain('已选 0 个')
+    expect(button('打包下载').disabled).toBe(true)
+  })
+
+  it('downloads the chosen row without opening its details or disturbing the batch', async () => {
+    const post = vi.fn()
+    vi.stubGlobal('Worker', class { postMessage = post })
+    await selectResults()
+    for (const batch of [true, false]) {
+      if (!batch) { button('取消选择').click(); await flush() }
+      const download = host.querySelector<HTMLButtonElement>('[aria-label="下载 水温记录.csv，所在目录 /乙组"]')!
+      expect(download.closest('a, label')).toBeNull()
+      download.click(); await flush()
+      expect(post).toHaveBeenLastCalledWith({
+        type: 'start', job: { zip: false, files: [expect.objectContaining({ path: files[1].path })] },
+      })
+      expect(router.currentRoute.value.fullPath).toBe('/disk?q=csv')
+      document.querySelector<HTMLButtonElement>('[aria-label="关闭下载窗口"]')!.click(); await flush()
+      if (batch) expect(selectPage().checked).toBe(true)
+    }
+  })
+})
 
 describe('resource browser page', () => {
   it.each(['file', 'directory'] as const)('restores search, sort and page after going back from a %s result', async (type) => {
@@ -168,15 +311,7 @@ describe('resource browser page', () => {
     fetchMock.mockResolvedValue(response(data))
     await mount()
     expect(host.querySelector('[aria-label="全选本页文件"]')).toBeNull()
-    document.cookie = 'csrftoken=test-token; path=/'
-    fetchMock.mockResolvedValueOnce({
-      status: 200, statusText: 'OK', headers: new Headers(),
-      text: async () => JSON.stringify({ errors: [], contents: {
-        max_files: 20, max_bytes: 200 * 1024 ** 2, idle_ttl: 1800, queue_limit: 100, anonymous: true,
-      } }),
-    })
-    ;[...host.querySelectorAll('button')].find(b => b.textContent === '批量下载')!.click()
-    await flush()
+    await startBatch()
     const selectAll = host.querySelector<HTMLInputElement>('[aria-label="全选本页文件"]')!
     const nameHeading = host.querySelector('[data-sort="name"]')!
     expect(selectAll.compareDocumentPosition(nameHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
@@ -199,16 +334,8 @@ describe('resource browser page', () => {
     expect(host.querySelector('[aria-label="全选本页文件"]')).toBeNull()
   })
   it('restores a native checkbox when archive size limits reject the file', async () => {
-    document.cookie = 'csrftoken=test-token; path=/'
     await mount()
-    fetchMock.mockResolvedValueOnce({
-      status: 200, statusText: 'OK', headers: new Headers(),
-      text: async () => JSON.stringify({ errors: [], contents: {
-        max_files: 20, max_bytes: 1, idle_ttl: 1800, queue_limit: 100, anonymous: true,
-      } }),
-    })
-    ;[...host.querySelectorAll('button')].find(b => b.textContent === '批量下载')!.click()
-    await flush()
+    await startBatch(1)
     const checkbox = host.querySelector<HTMLInputElement>('[aria-label="选择 试卷 #1%.pdf"]')!
     checkbox.click(); await flush()
     expect(checkbox.checked).toBe(false)

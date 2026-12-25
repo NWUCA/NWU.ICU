@@ -62,17 +62,21 @@ async fn list_directory(db: &PgPool, p: &str) -> Result<Vec<Entry>> {
     }
     list(db, p).await
 }
-async fn destination(db: &PgPool, dir: &str, n: &str) -> Result<String> {
+async fn destination(db: &PgPool, dir: &str, n: &str, rename_from: Option<&str>) -> Result<String> {
     filename(n)?;
+    let dest = join(dir, n);
     let key = fold(n);
-    if children(db, dir)
-        .await?
-        .iter()
-        .any(|e| fold(name(&e.path)) == key)
+    // Only the exact, version-checked source can be exempt from collision
+    // detection. Another equivalent name in a legacy directory still blocks it.
+    if rename_from == Some(dest.as_str())
+        || children(db, dir)
+            .await?
+            .iter()
+            .any(|e| Some(e.path.as_str()) != rename_from && fold(name(&e.path)) == key)
     {
         return Err(conflict());
     }
-    Ok(join(dir, n))
+    Ok(dest)
 }
 pub async fn directory(
     State(app): State<App>,
@@ -90,7 +94,10 @@ pub async fn directory(
         .iter()
         .map(|e| {
             let mut row = e.file();
-            row["version"] = json!(e.version());
+            row["version"] = row
+                .as_object_mut()
+                .and_then(|o| o.remove("revision"))
+                .unwrap_or_else(|| json!(e.version()));
             row
         })
         .collect();
@@ -338,7 +345,7 @@ pub async fn change(
             if n.eq_ignore_ascii_case("readme.md") {
                 return Err(invalid("name"));
             }
-            let dst = destination(&app.db, p, n).await?;
+            let dst = destination(&app.db, p, n, None).await?;
             changes.mkdir(&mut tx, &dst).await?;
             audit(&mut tx, &a, action, &dst, "", json!({})).await?;
         }
@@ -352,7 +359,7 @@ pub async fn change(
                 Some(n) => n.as_str().ok_or_else(|| invalid("name"))?,
                 None => name(path),
             };
-            let dst = destination(&app.db, parent(path), restored_name).await?;
+            let dst = destination(&app.db, parent(path), restored_name, None).await?;
             let key = join(TRASH, &id.to_string());
             let e = stat(&app.db, &format!("{key}.data")).await?;
             changes.move_entry(&mut tx, &app, &e, &dst).await?;
@@ -369,17 +376,8 @@ pub async fn change(
                 return Err(conflict());
             }
             let dst = match action {
-                "rename" => {
-                    let next = text(&data["name"]);
-                    if name(p) != next && fold(name(p)) == fold(next) {
-                        return Err(file_error(
-                            409,
-                            "新旧文件名仅大小写或字符形式不同，请先改为其他临时名称，再改为目标名称。",
-                        ));
-                    }
-                    destination(&app.db, parent(p), next).await?
-                }
-                "move" => destination(&app.db, text(&data["destination"]), name(p)).await?,
+                "rename" => destination(&app.db, parent(p), text(&data["name"]), Some(p)).await?,
+                "move" => destination(&app.db, text(&data["destination"]), name(p), None).await?,
                 _ => {
                     if let Err(error) = stat(&app.db, TRASH).await {
                         if error.status != StatusCode::NOT_FOUND {

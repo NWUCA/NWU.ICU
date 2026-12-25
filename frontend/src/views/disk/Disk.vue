@@ -58,8 +58,8 @@
       <section v-if="contents.type === 'directory'" ref="listing" aria-label="文件列表" class="scroll-mt-20 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm">
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 p-4 sm:px-5">
           <div class="flex flex-wrap items-center gap-3 text-sm">
-            <span v-if="searching" class="text-zinc-500">{{ searchLoading ? '正在搜索…' : `共 ${searchTotal} 条搜索结果` }}</span>
-            <span v-else class="text-zinc-500">{{ directoryCount }} 个文件夹 · {{ fileCount }} 个文件</span>
+            <span v-if="!searching" class="text-zinc-500">{{ directoryCount }} 个文件夹 · {{ fileCount }} 个文件</span>
+            <span v-else-if="!searchError" class="text-zinc-500">{{ searchLoading ? '正在搜索…' : `共 ${searchTotal} 条搜索结果` }}</span>
             <template v-if="archives.state.selecting">
               <button type="button" :disabled="archives.state.busy" class="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-md border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50" @click="archives.state.selecting = false; archives.state.selected = []"><X aria-hidden="true" class="h-4 w-4 shrink-0" />取消选择</button>
             </template>
@@ -86,12 +86,12 @@
         <p v-if="searching && searchLoading" role="status" class="px-5 py-8 text-center text-sm text-zinc-500">正在搜索全部资料…</p>
         <div v-else-if="searching && searchError" role="alert" class="px-5 py-8 text-center text-sm text-red-600">{{ searchError }} <button type="button" class="ml-2 rounded-sm font-medium text-zinc-700 underline underline-offset-4 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="queueSearch(0)">重试搜索</button></div>
         <ul v-else>
-          <li v-for="entry in pagedEntries" :key="entry.path" class="resource-row resource-entry group border-b border-zinc-100 px-4 py-3 transition-colors last:border-b-0 hover:bg-zinc-50 sm:px-5">
+          <li v-for="entry in pagedEntries" :key="entry.path" class="resource-row resource-entry group relative border-b border-zinc-100 px-4 py-3 transition-colors last:border-b-0 hover:bg-zinc-50 sm:px-5">
             <label v-if="archives.state.selecting && entry.type === 'file'" class="resource-entry-name flex min-h-9 min-w-0 cursor-pointer items-center gap-3 text-sm text-zinc-900">
-              <input type="checkbox" class="h-4 w-4 shrink-0 rounded border-zinc-300 accent-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" :aria-label="`选择 ${entry.name}`" :checked="archives.state.selected.some(item => item.path === entry.path)" :disabled="archives.state.busy" @change="toggleArchiveFile($event, entry)" />
+              <input type="checkbox" class="h-4 w-4 shrink-0 rounded border-zinc-300 accent-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" :aria-label="entryActionLabel('选择', entry)" :checked="archives.state.selected.some(item => item.path === entry.path)" :disabled="archives.state.busy" @change="toggleArchiveFile($event, entry)" />
               <span class="min-w-0 break-all">{{ entry.name }}<span v-if="searching" class="mt-1 block text-xs text-zinc-500">{{ entryParent(entry.path) }}</span></span>
             </label>
-            <RouterLink v-else :to="resourcePageUrl(entry.path)" :data-entry="entry.path" @click="rememberEntry(entry.path, $event)" class="resource-entry-name flex min-h-9 min-w-0 items-center gap-3 rounded-sm text-sm text-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">
+            <RouterLink v-else :to="resourcePageUrl(entry.path)" :data-entry="entry.path" @click="rememberEntry(entry.path, $event)" class="resource-entry-name flex min-h-9 min-w-0 items-center gap-3 rounded-sm text-sm text-zinc-900 after:absolute after:inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">
               <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-100"><component :is="entry.type === 'directory' ? Folder : FileText" class="h-4 w-4 text-zinc-500" aria-hidden="true" /></span>
               <span class="min-w-0 break-all">{{ entry.name }}<span v-if="searching" class="mt-1 block text-xs text-zinc-500">{{ entryParent(entry.path) === currentPath ? '当前目录' : entryParent(entry.path) }}</span></span>
             </RouterLink>
@@ -99,7 +99,7 @@
               <time :datetime="entry.modified_at || undefined" class="text-xs text-zinc-500">{{ formatDate(entry.modified_at) }}</time>
               <span class="text-right text-xs tabular-nums text-zinc-500">{{ formatResourceSize(entry.size) }}</span>
             </div>
-            <button v-if="entry.type === 'file'" type="button" :aria-label="`下载 ${entry.name}`" class="resource-entry-action inline-flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="archives.submit(entry)"><Download class="h-4 w-4" aria-hidden="true" /></button>
+            <button v-if="entry.type === 'file'" type="button" :aria-label="entryActionLabel('下载', entry)" class="resource-entry-action relative inline-flex h-8 w-8 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="archives.submit(entry)"><Download class="h-4 w-4" aria-hidden="true" /></button>
             <ChevronRight v-else class="resource-entry-action h-4 w-4 justify-self-center text-zinc-400" aria-hidden="true" />
           </li>
         </ul>
@@ -112,7 +112,7 @@
       </section>
       <div v-if="contents.type === 'directory' && pageCount > 1" class="mt-8 flex justify-center"><ReviewPagination :page="page" :page-count="pageCount" @update:page="changePage" /></div>
     </template>
-    <ResourceArchivePanel :control="archives" :hide-selection="contents?.type !== 'directory'" @refresh="loadContents" />
+    <ResourceArchivePanel :control="archives" :hide-selection="contents?.type !== 'directory'" :selection-pending="searchLoading || !!searchError" @refresh="loadContents" />
   </AppPageLayout>
 </template>
 
@@ -220,12 +220,15 @@ let searchController: AbortController | undefined
 let searchVersion = 0
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 const entryParent = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/'
+function entryActionLabel(action: string, entry: ResourceEntry) {
+  return `${action} ${entry.name}` + (searching.value ? `，所在目录 ${entryParent(entry.path)}` : '')
+}
 
 function searchParams() {
   return { q: filter.value.trim(), path: currentPath.value, page: String(page.value), sort: sort.value, direction: sortDirection.value }
 }
 function showSearchResults(data: ResourceSearchPage) {
-  archives.reconcile(data.entries, false)
+  archives.reconcile(data.entries, data.entries.length === data.total_count, filter.value.trim())
   searchEntries.value = data.entries
   searchTotal.value = data.total_count
   searchLoading.value = false
@@ -241,7 +244,10 @@ function resetSearch() {
 }
 function queueSearch(delay = 600) {
   const version = resetSearch()
-  if (!searching.value) return
+  if (!searching.value) {
+    if (contents.value?.type === 'directory') archives.reconcile(entries.value, true, '')
+    return
+  }
   searchTimer = setTimeout(async () => {
     const active = new AbortController(); searchController = active
     try {
@@ -289,9 +295,14 @@ async function loadContents() {
     const html = await renderResourceReadme(data.readme || '', data.type === 'directory' ? data.path : parentPath.value, data.download_gate_enabled)
     if (signal.aborted) return
     contents.value = data
-    if (data.type === 'directory' && !searching.value) {
-      if (data.entries) archives.reconcile(data.entries, true)
-      void restoreEntry()
+    if (data.type === 'directory') {
+      archiveDirectory.value = data.path
+      if (!searching.value) {
+        archives.reconcile(entries.value, true, '')
+        void restoreEntry()
+      }
+    } else {
+      archives.reconcile([data], false)
     }
     setPageMetadata(resourceMetadata(data))
     readmeHtml.value = html
@@ -351,7 +362,9 @@ const pagedEntries = computed(() => {
   const start = (Math.min(page.value, pageCount.value) - 1) * pageSize.value
   return filteredEntries.value.slice(start, start + pageSize.value)
 })
-const archives = useResourceArchives(pagedEntries, computed(() => `${currentPath.value}\n${filter.value.trim()}`))
+// File details share this route. Only a loaded directory changes the selection scope.
+const archiveDirectory = ref('')
+const archives = useResourceArchives(pagedEntries, archiveDirectory)
 function toggleArchivePage(event: Event) {
   archives.selectPage()
   const checkbox = event.target as HTMLInputElement

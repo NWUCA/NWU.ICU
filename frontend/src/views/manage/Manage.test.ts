@@ -1035,6 +1035,138 @@ describe('management Passkey flow', () => {
       },
     })
     expect(container.textContent).toContain('公告已发布。')
+    expect(title.value).toBe('')
+    title.value = '下一条公告'
+    title.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    expect(container.textContent).not.toContain('公告已发布。')
+    expect(api.post).toHaveBeenCalledTimes(1)
+  })
+
+  const editField = async (input: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    input.value = value
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+  }
+  const startAnnouncementEdit = async (entries: (id?: number) => typeof announcementEntry[]) => {
+    vi.mocked(api.get).mockImplementation(async ({ url, query }: { url: string; query?: { id?: number } }) => {
+      if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
+      const results = url === '/api/management/announcements/' ? entries(query?.id) : []
+      return { status: 200, content: { results, page: 1, max_page: 1, count: results.length } } as never
+    })
+    await mountManage('?tab=announcements')
+    findExactButton('编辑').click()
+    await flush()
+    return {
+      title: container.querySelector<HTMLInputElement>('input[maxlength="100"]')!,
+      body: container.querySelector<HTMLTextAreaElement>('textarea[aria-label="公告正文"]')!,
+      priority: container.querySelector<HTMLInputElement>('input[type="number"]')!,
+    }
+  }
+
+  it('compares the latest announcement without losing a draft priority and merges against that version explicitly', async () => {
+    let entry = announcementEntry
+    const { body, priority } = await startAnnouncementEdit(() => [entry])
+    await editField(priority, '90')
+    entry = { ...announcementEntry, content: '<p>周五答疑</p>', updated_at: '2026-09-23T00:00:00Z' }
+    vi.mocked(api.put).mockResolvedValueOnce({ status: 409, errors: [] } as never)
+    findExactButton('保存修改').click()
+    await flush()
+    expect(api.put).toHaveBeenCalledWith(expect.objectContaining({
+      query: expect.objectContaining({ expected_updated_at: announcementEntry.updated_at }),
+    }))
+    const comparison = container.querySelector('[aria-label="公告版本对照"]')!
+    expect(comparison.textContent).toContain('公告已被其他管理员修改')
+    expect(comparison.textContent).toContain('优先级 20')
+    expect(comparison.textContent).toContain('周五答疑')
+    expect(comparison.querySelector('input,textarea,[contenteditable]')).toBeNull()
+    expect(findExactButton('保存修改').disabled).toBe(true)
+    findExactButton('保存修改').click()
+    findExactButton('编辑').click()
+    expect(priority.value).toBe('90')
+    expect(body.value).toBe(announcementEntry.content)
+    findExactButton('合并到草稿').click()
+    await flush()
+    expect(priority.value).toBe('90')
+    expect(body.value).toBe(entry.content)
+    expect(api.put).toHaveBeenCalledTimes(1)
+    vi.mocked(api.put).mockResolvedValueOnce({ status: 200, content: { entry } } as never)
+    findExactButton('保存修改').click()
+    await flush()
+    expect(api.put).toHaveBeenLastCalledWith({
+      url: '/api/management/announcements/:id/', params: { id: entry.id },
+      query: { title: entry.title, content: entry.content, priority: 90, expected_updated_at: entry.updated_at },
+    })
+    expect(container.textContent).toContain('公告已更新。')
+  })
+
+  it('retries a missing conflict by id after a visibility change and confirms replacing overlapping edits', async () => {
+    const latest = { ...announcementEntry, content: '<p>新版</p>', updated_at: '2026-09-24T00:00:00Z', is_visible: false }
+    let moved = false
+    let lookupFailed = true
+    const { body, priority } = await startAnnouncementEdit(id => {
+      if (!moved) return [announcementEntry]
+      if (id !== announcementEntry.id) return []
+      if (lookupFailed) throw new Error('获取失败')
+      return [latest]
+    })
+    await editField(body, '<p>本地稿</p>')
+    await editField(priority, '90')
+    moved = true
+    vi.mocked(api.put).mockResolvedValueOnce({ status: 409, errors: [] } as never)
+    findExactButton('保存修改').click()
+    await flush()
+    expect(findExactButton('保存修改').disabled).toBe(true)
+    expect(container.textContent).toContain('暂时无法读取最新版')
+    lookupFailed = false
+    findExactButton('重新核对').click()
+    await flush()
+    expect(api.get).toHaveBeenCalledWith({ url: '/api/management/announcements/', query: { id: announcementEntry.id } })
+    expect(container.textContent).toContain('已隐藏')
+    expect(container.textContent).toContain('双方都修改了正文')
+    findExactButton('载入最新版').click()
+    await confirmAction('放弃公告草稿？', '继续编辑')
+    expect(body.value).toBe('<p>本地稿</p>')
+    expect(priority.value).toBe('90')
+    findExactButton('载入最新版').click()
+    await confirmAction('放弃公告草稿？', '放弃修改')
+    expect(body.value).toBe(latest.content)
+    expect(priority.value).toBe('20')
+    expect(container.querySelector('[aria-label="公告版本对照"]')).toBeNull()
+    expect(api.put).toHaveBeenCalledTimes(1)
+  })
+
+  it('protects unsaved announcements against reselecting, switching, changing visibility, deleting and cancelling', async () => {
+    const second = { ...announcementEntry, id: 92, title: '另一条' }
+    const { body, title } = await startAnnouncementEdit(() => [announcementEntry, second])
+    await editField(body, '<p>未保存正文</p>')
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false)
+    expect(findExactButton('编辑').disabled).toBe(true)
+    expect(findExactButton('隐藏').disabled).toBe(true)
+    findExactButton('编辑').click()
+    findExactButton('隐藏').click()
+    findExactButton('取消编辑').click()
+    await confirmAction('放弃公告草稿？', '继续编辑')
+    expect(body.value).toBe('<p>未保存正文</p>')
+    const switchEdit = () => container.querySelectorAll('article')[1]!.querySelector('button')!.click()
+    switchEdit()
+    await confirmAction('放弃公告草稿？', '继续编辑')
+    expect(body.value).toBe('<p>未保存正文</p>')
+    switchEdit()
+    await confirmAction('放弃公告草稿？', '放弃修改')
+    expect(title.value).toBe(second.title)
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true)
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it('blocks publishing or deleting a hidden announcement while it has unsaved changes', async () => {
+    const { priority } = await startAnnouncementEdit(() => [{ ...announcementEntry, is_visible: false }])
+    await editField(priority, '65')
+    expect(findExactButton('发布').disabled).toBe(true)
+    expect(findExactButton('删除').disabled).toBe(true)
+    await editField(priority, '20')
+    expect(findExactButton('发布').disabled).toBe(false)
+    expect(findExactButton('删除').disabled).toBe(false)
   })
 
   it('prefills an announcement and saves title, content, and bounded priority through PUT', async () => {
@@ -1115,8 +1247,75 @@ describe('management Passkey flow', () => {
     expect(container.textContent).not.toContain('原公告')
   })
 
+  it('does not act on an independently refreshed list while an older body is open', async () => {
+    let entries = [announcementEntry]
+    const { body } = await startAnnouncementEdit(() => entries)
+    entries = []
+    await selectFilter('公告状态', '已隐藏')
+    entries = [{ ...announcementEntry, content: '<p>返校安排</p>', updated_at: '2026-09-25T00:00:00Z' }]
+    await selectFilter('公告状态', '已发布')
+    findExactButton('隐藏').click()
+    await flush()
+    expect(api.post).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('编辑区与列表中的公告版本不同')
+    expect(body.value).toBe(announcementEntry.content)
+    findExactButton('编辑').click()
+    await flush()
+    expect(body.value).toBe(entries[0].content)
+  })
+
+  it.each(['发布', '隐藏'])('requires a fresh decision before attempting %s on a changed announcement', async label => {
+    let entry = { ...announcementEntry, is_visible: label === '隐藏' }
+    const { body } = await startAnnouncementEdit(() => [entry])
+    entry = { ...entry, content: '<p>最新安排</p>', updated_at: '2026-09-22T00:00:00Z' }
+    vi.mocked(api.post).mockResolvedValueOnce({ status: 409 } as never)
+    findExactButton(label).click()
+    await flush()
+    expect(api.post).toHaveBeenCalledTimes(1)
+    expect(api.post).toHaveBeenCalledWith(expect.objectContaining({
+      query: { visible: !entry.is_visible, expected_updated_at: announcementEntry.updated_at },
+    }))
+    expect(container.textContent).toContain(`本次未${label}`)
+    expect(container.querySelector('article')?.textContent).toContain('最新安排')
+    expect(body.value).toBe(entry.content)
+    vi.mocked(api.post).mockResolvedValueOnce({ status: 200, content: { entry: { ...entry, is_visible: !entry.is_visible } } } as never)
+    findExactButton(label).click()
+    await flush()
+    expect(api.post).toHaveBeenLastCalledWith(expect.objectContaining({
+      query: { visible: !entry.is_visible, expected_updated_at: entry.updated_at },
+    }))
+    expect(container.textContent).not.toContain(`本次未${label}`)
+  })
+
+  it('keeps another draft during a stale deletion and requires confirmation against the new version', async () => {
+    let hidden = { ...announcementEntry, id: 92, is_visible: false }
+    const { body } = await startAnnouncementEdit(() => [announcementEntry, hidden])
+    await editField(body, '<p>还在编辑</p>')
+    findExactButton('删除').click()
+    hidden = { ...hidden, content: '<p>刚修改的隐藏稿</p>', updated_at: '2026-09-23T00:00:00Z' }
+    vi.mocked(api.delete).mockResolvedValueOnce({ status: 409 } as never)
+    await confirmAction('删除公告', '删除公告')
+    expect(api.delete).toHaveBeenCalledTimes(1)
+    expect(api.delete).toHaveBeenCalledWith(expect.objectContaining({
+      params: { id: hidden.id }, query: { expected_updated_at: announcementEntry.updated_at },
+    }))
+    expect(container.textContent).toContain('本次未删除')
+    expect(container.textContent).toContain('刚修改的隐藏稿')
+    expect(body.value).toBe('<p>还在编辑</p>')
+    findExactButton('删除').click()
+    await confirmAction('删除公告', '取消')
+    expect(api.delete).toHaveBeenCalledTimes(1)
+    vi.mocked(api.delete).mockResolvedValueOnce({ status: 200, content: { entry_id: hidden.id } } as never)
+    findExactButton('删除').click()
+    await confirmAction('删除公告', '删除公告')
+    expect(api.delete).toHaveBeenLastCalledWith(expect.objectContaining({
+      params: { id: hidden.id }, query: { expected_updated_at: hidden.updated_at },
+    }))
+    expect(body.value).toBe('<p>还在编辑</p>')
+  })
+
   it('toggles visibility and only offers deletion for hidden announcements', async () => {
-    const hidden = { ...announcementEntry, is_visible: false }
+    const hidden = { ...announcementEntry, is_visible: false, updated_at: '2026-09-22T00:00:00Z' }
     vi.mocked(api.get).mockImplementation(async ({ url, query }: any) => {
       if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
       return {
@@ -1135,7 +1334,8 @@ describe('management Passkey flow', () => {
     findButton('隐藏').click()
     await flush()
     expect(api.post).toHaveBeenCalledWith({
-      url: '/api/management/announcements/:id/visibility/', params: { id: 91 }, query: { visible: false },
+      url: '/api/management/announcements/:id/visibility/', params: { id: 91 },
+      query: { visible: false, expected_updated_at: announcementEntry.updated_at },
     })
 
     await selectFilter('公告状态', '已隐藏')
@@ -1143,7 +1343,8 @@ describe('management Passkey flow', () => {
     findExactButton('发布').click()
     await flush()
     expect(api.post).toHaveBeenCalledWith({
-      url: '/api/management/announcements/:id/visibility/', params: { id: 91 }, query: { visible: true },
+      url: '/api/management/announcements/:id/visibility/', params: { id: 91 },
+      query: { visible: true, expected_updated_at: hidden.updated_at },
     })
     findButton('删除').click()
     await flush()
@@ -1154,6 +1355,8 @@ describe('management Passkey flow', () => {
     expect(container.textContent).toContain('原公告')
     findButton('删除').click()
     await confirmAction('删除公告', '删除公告')
-    expect(api.delete).toHaveBeenCalledWith({ url: '/api/management/announcements/:id/', params: { id: 91 } })
+    expect(api.delete).toHaveBeenCalledWith({
+      url: '/api/management/announcements/:id/', params: { id: 91 }, query: { expected_updated_at: hidden.updated_at },
+    })
   })
 })

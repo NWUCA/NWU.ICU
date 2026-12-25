@@ -8,6 +8,7 @@ export type ResourceEntry = {
   type: 'directory' | 'file'
   size: number | null
   modified_at: string | null
+  revision?: string
 }
 export type ResourceContents = ResourceEntry & {
   entries?: ResourceEntry[]

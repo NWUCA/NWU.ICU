@@ -1,6 +1,7 @@
 import { ref, onMounted, onUnmounted, readonly } from 'vue'
 import { api } from '@/lib/requests'
 import { setRequestIdentity } from './requestIdentity'
+import { useVisiblePolling } from './useVisiblePolling'
 import { APIUserProfile } from '@/types/api/user/profilePage'
 import { APIUnreadMessageCount } from '@/types/api/messages/messages'
 
@@ -60,6 +61,14 @@ const fetchUnreadCount = async ({ background = false } = {}) => {
   } finally {
     if (version === unreadRequestVersion) unreadPending = false
   }
+}
+
+// Profile loading already refreshes the badge on mount, focus and resume.
+// The message center has its own faster poll while open.
+export function useUnreadBadge(inMessageCenter: () => boolean) {
+  useVisiblePolling(() => {
+    if (!inMessageCenter()) void fetchUnreadCount({ background: true })
+  }, 60_000, { immediate: false })
 }
 
 const fetchUserInfo = async (force = false) => {

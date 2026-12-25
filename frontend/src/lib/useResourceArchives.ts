@@ -7,6 +7,9 @@ import { temporaryDirectory, type DownloadJob, type WorkerReply, type WorkerRequ
 
 type Output = Extract<WorkerReply, { type: 'ready' }>
 
+// A 404 on a resume request can also mean the relay is no longer available.
+const staleGrant = (status: number, resume?: string) => status === 412 || (status === 404 && !resume)
+
 async function removeTemporary(name?: string) {
   if (!name) return
   try {
@@ -25,7 +28,7 @@ function saveLink(url: string, name: string) {
   link.remove()
 }
 
-export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<string>) {
+export function useResourceArchives(entries: Ref<ResourceEntry[]>, directory: Ref<string>) {
   const selectionMessages = useShadcnToast()
   const state = reactive({
     selecting: false, panel: false, selected: [] as ResourceEntry[], config: null as ArchiveConfig | null,
@@ -38,6 +41,7 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
   const totalBytes = computed(() => state.files.reduce((sum, file) => sum + file.size, 0))
   const selectedBytes = computed(() => state.selected.reduce((sum, file) => sum + (file.size || 0), 0))
   const pageFiles = computed(() => entries.value.filter(e => e.type === 'file'))
+  const offPageCount = computed(() => state.selected.filter(file => !pageFiles.value.some(e => e.path === file.path)).length)
   const pageSelected = computed(() => pageFiles.value.length > 0 && pageFiles.value.every(e => state.selected.some(s => s.path === e.path)))
   const pagePartiallySelected = computed(() => !pageSelected.value && pageFiles.value.some(e => state.selected.some(s => s.path === e.path)))
   function fail(error: unknown) { state.error = error instanceof Error ? error.message : '请求失败，请稍后重试。' }
@@ -76,19 +80,26 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
     if (allowed(next)) state.selected = next
   }
 
-  // Search responses are paginated. Only a complete directory can establish
-  // that an absent selection has been removed.
-  function reconcile(listing: ResourceEntry[], complete: boolean) {
+  // Keep off-page selections only within the same successful search. Pending
+  // searches, errors and file details don't establish a new set of results.
+  let lastKeyword = ''
+  function reconcile(listing: ResourceEntry[], complete: boolean, keyword = lastKeyword) {
+    const keywordChanged = keyword !== lastKeyword
+    const keepOffPage = !complete && !keywordChanged
+    lastKeyword = keyword
     if (!state.selected.length) return
     const byPath = new Map(listing.map(entry => [entry.path, entry]))
     const stale: string[] = []
     state.selected = state.selected.filter(old => {
       const entry = byPath.get(old.path)
-      if (entry ? entry.type === 'file' && entry.size === old.size && entry.modified_at === old.modified_at : !complete) return true
+      if (entry ? entry.type === 'file' && entry.size === old.size && entry.modified_at === old.modified_at && entry.revision === old.revision : keepOffPage) return true
       stale.push(old.path)
       return false
     })
-    if (stale.length) selectionMessages.warning(`已取消选择 ${stale.length} 个变更或移走的文件，请重新核对：${stale.slice(0, 3).join('、')}${stale.length > 3 ? '…' : ''}`)
+    if (stale.length) {
+      const reason = keywordChanged ? `已变更或不在${keyword ? '新结果页' : '当前目录'}中的` : '变更或移走的'
+      selectionMessages.warning(`已取消选择 ${stale.length} 个${reason}文件，请重新核对：${stale.slice(0, 3).join('、')}${stale.length > 3 ? '…' : ''}`)
+    }
   }
 
   function cancel() {
@@ -113,13 +124,20 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
     setTimeout(() => URL.revokeObjectURL(url), 60_000)
   }
 
+  function markOutdated(path: string) {
+    state.changedPath = path
+    state.selected = state.selected.filter(entry => entry.path !== path)
+    state.error = `${path} 已更新或不再可用，请刷新后重新选择。`
+  }
+
   async function nativeDownload(signal: AbortSignal) {
     try {
       if (job.zip) throw new Error('当前浏览器不支持打包，请单独下载或换用系统浏览器。')
       const response = await api.post({
-        url: '/api/resources/file/authorize/', query: { path: job.files[0].path }, options: { signal },
+        url: '/api/resources/file/authorize/', query: { path: job.files[0].path, revision: job.files[0].revision }, options: { signal },
       })
       if (signal.aborted) return
+      if (staleGrant(response.status)) return markOutdated(job.files[0].path)
       if (response.status !== 200) throw new Error(response.errors?.[0]?.err_msg || '下载授权失败，请重试。')
       saveLink(response.content.url, state.filename)
       state.saved = true
@@ -184,10 +202,11 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
         try {
           const response = await api.post({
             url: '/api/resources/file/transfer/',
-            query: { path: task.files[index].path, resume, refresh, stats_token, reason, trigger_at, trigger_ms },
+            query: { path: task.files[index].path, revision: task.files[index].revision, resume, refresh, stats_token, reason, trigger_at, trigger_ms },
             options: { signal },
           })
           if (signal.aborted) return
+          if (staleGrant(response.status, resume)) return send({ type: 'grant', id, changed: true })
           if (response.status === 200 && response.content?.stats_token) state.showIpNotice = true
           send(response.status === 200
             ? { type: 'grant', id, data: response.content }
@@ -214,11 +233,8 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
         output = data
         state.ready = true
       } else if (data.type === 'failed') {
-        if (data.changed) {
-          state.changedPath = task.files[state.progress.index].path
-          state.selected = state.selected.filter(entry => entry.path !== state.changedPath)
-        }
-        state.error = state.changedPath ? `${state.changedPath} 已更新，请刷新后重新选择。` : data.error
+        if (data.changed) markOutdated(task.files[data.index ?? state.progress.index].path)
+        else state.error = data.error
       }
     }
     send({ type: 'start', job: task })
@@ -229,14 +245,18 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
     if (!single && !allowed(files)) return
     start({
       zip: !single,
-      files: files.map(({ path, name, size, modified_at }) => ({ path, name, size: size ?? 0, modified_at })),
+      files: files.map(({ path, name, size, modified_at, revision }) => ({ path, name, size: size ?? 0, modified_at, revision })),
     })
   }
 
-  watch(context, () => { state.selected = []; if (!state.panel) state.error = '' })
+  watch(directory, () => {
+    if (state.selected.length) selectionMessages.warning(`已切换目录，已取消选择原目录的 ${state.selected.length} 个文件。`)
+    state.selected = []
+    if (!state.panel) state.error = ''
+  }, { flush: 'sync' })
   watch(() => state.panel, open => { if (!open) { cancel(); state.error = '' } }, { flush: 'sync' })
   onBeforeUnmount(cancel)
-  return reactive({ state, selectedBytes, pageSelected, pagePartiallySelected, totalBytes,
+  return reactive({ state, selectedBytes, offPageCount, pageSelected, pagePartiallySelected, totalBytes,
     startSelection, toggle, selectPage, reconcile, submit, cancel, save, retry: () => { if (!state.changedPath) start(job) } })
 }
 export type ArchiveController = ReturnType<typeof useResourceArchives>

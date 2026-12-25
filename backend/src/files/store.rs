@@ -9,6 +9,10 @@ pub(crate) struct Entry {
     pub size: i64,
     pub ns: i64,
     pub hash: String,
+    // Local files have no catalog digest. An inode replacement or in-place
+    // write can preserve both the length and mtime seen by the user.
+    #[serde(default)]
+    pub(super) local_identity: Option<(u64, u64, i64, i64)>,
 }
 
 #[derive(Serialize)]
@@ -18,6 +22,8 @@ pub(super) struct FileView<'a> {
     r#type: &'static str,
     size: Option<i64>,
     modified_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
 }
 
 impl Entry {
@@ -29,12 +35,19 @@ impl Entry {
             size: (!self.dir).then_some(self.size),
             modified_at: DateTime::from_timestamp_nanos(self.ns)
                 .to_rfc3339_opts(chrono::SecondsFormat::Micros, false),
+            revision: (!self.dir).then(|| self.version()),
         }
     }
     pub fn file(&self) -> Value {
         json!(self.view())
     }
     pub fn version(&self) -> String {
+        if let Some((dev, ino, sec, nanos)) = self.local_identity {
+            return digest(format!(
+                "{}:{}:{}:{dev}:{ino}:{sec}:{nanos}",
+                self.path, self.size, self.ns
+            ));
+        }
         digest(format!(
             "{}:{}:{}:{}",
             self.path, self.hash, self.size, self.ns
@@ -89,8 +102,17 @@ fn local(path: &str, m: cap_std::fs::Metadata) -> io::Result<Entry> {
     if !m.is_file() && !m.is_dir() {
         return Err(io::ErrorKind::NotFound.into());
     }
+    #[cfg(unix)]
+    let local_identity = {
+        use cap_std::fs::MetadataExt;
+        m.is_file()
+            .then(|| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let local_identity = None;
     Ok(Entry {
         path: path.into(),
+        local_identity,
         dir: m.is_dir(),
         size: if m.is_file() { m.len() as i64 } else { 0 },
         ns: epoch_ns(m.modified()?.into_std()),
@@ -138,6 +160,7 @@ fn from_record(row: sqlx::postgres::PgRow) -> Result<Entry> {
         size: row.try_get("size")?,
         ns: row.try_get("modified_ns")?,
         hash: row.try_get("digest")?,
+        local_identity: None,
     };
     if !safe(path)
         || digest(n) != row.try_get::<&str, _>("token")?
@@ -744,8 +767,23 @@ impl Changes {
                 return Err(conflict());
             }
         } else {
-            move_local(&e.path, dest)?;
-            self.undo.push(Undo::Moved(e.path.clone(), dest.into()));
+            match move_local(&e.path, dest) {
+                Ok(()) => self.undo.push(Undo::Moved(e.path.clone(), dest.into())),
+                // A case-insensitive mount may resolve both spellings to the
+                // source. Keep both steps reversible and never replace a file.
+                Err(err)
+                    if err.kind() == io::ErrorKind::AlreadyExists
+                        && e.path != dest
+                        && fold(&e.path) == fold(dest) =>
+                {
+                    let tmp = join(parent(&e.path), &format!(".rename-{}", random()));
+                    move_local(&e.path, &tmp)?;
+                    self.undo.push(Undo::Moved(e.path.clone(), tmp.clone()));
+                    move_local(&tmp, dest)?;
+                    self.undo.push(Undo::Moved(tmp, dest.into()));
+                }
+                Err(err) => return Err(err.into()),
+            }
             mark(c, &src).await?;
             mark(c, &dst).await?;
         }

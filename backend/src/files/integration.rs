@@ -89,7 +89,14 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         std::fs::write(tmp.path(), b"abcdefgh")?;
         r2::put(&app, &format!("blobs/v1/{hash}"), 8, tmp.path()).await?;
         let endpoint = "/api/resources/file/transfer/";
-        let grant = post(&client, endpoint, json!({"path":path}), 200).await?;
+        let current = store::stat(&app.db, path).await?;
+        let mut old = current.clone();
+        old.hash = digest("ABCDEFGH");
+        // Same path, size and timestamp, different R2 object.
+        for url in [endpoint, "/api/resources/file/authorize/"] {
+            post(&client, url, json!({"path":path,"revision":old.file()["revision"]}), 412).await?;
+        }
+        let grant = post(&client, endpoint, json!({"path":path,"revision":current.file()["revision"]}), 200).await?;
         assert!(text(&grant["url"]).contains("X-Amz-Signature="));
         assert_eq!(grant["route"], "r2");
         assert_eq!(grant["range_bytes"],0);
@@ -605,6 +612,37 @@ async fn idempotent_submission_publication_and_management() -> anyhow::Result<()
         .find(|e| e["path"] == path)
         .context("no file")?;
     let action = format!("{base}action/");
+    let notes = join(&folder, "notes.pdf");
+    let original = files["entries"]
+        .as_array()
+        .context("listing")?
+        .iter()
+        .find(|e| e["path"] == notes)
+        .context("notes")?;
+    let mut rename = json!({"action":"rename","path":notes,"version":"stale","name":"Notes.PDF"});
+    post(&admin, &action, rename.clone(), 409).await?;
+    rename["version"] = original["version"].clone();
+    for (next, status) in [
+        ("notes.pdf", 409),
+        ("README.MD", 409),
+        ("../notes.pdf", 400),
+        ("Notes.PDF", 200),
+    ] {
+        rename["name"] = json!(next);
+        post(&admin, &action, rename.clone(), status).await?;
+    }
+    let renamed = get(&admin, &format!("{base}?path={}", encoded(&folder))).await?;
+    let entries = renamed["entries"].as_array().context("renamed listing")?;
+    assert!(!entries.iter().any(|e| e["path"] == notes));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["path"] == join(&folder, "Notes.PDF"))
+    );
+    assert_eq!(
+        std::fs::read(storage_root().join(&folder[1..]).join("Notes.PDF"))?,
+        b"notes"
+    );
     post(
         &admin,
         &action,
@@ -979,10 +1017,13 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
     tx.commit().await?;
     let results = get(&r, &query).await?;
     assert_eq!(results["entries"][0]["path"], logical);
+    let revision = results["entries"][0]["revision"]
+        .as_str()
+        .context("file revision")?;
     let grant = post(
         &r,
         "/api/resources/file/transfer/",
-        json!({"path":logical}),
+        json!({"path":logical,"revision":revision}),
         200,
     )
     .await?;
@@ -995,6 +1036,14 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
     std::fs::write(&tmp, b"next")?;
     std::fs::File::open(&tmp)?.set_modified(old_time)?;
     std::fs::rename(tmp, &path)?;
+    #[cfg(unix)]
+    post(
+        &r,
+        "/api/resources/file/transfer/",
+        json!({"path":logical,"revision":revision}),
+        412,
+    )
+    .await?;
     assert_eq!(to_bytes(opened.into_body(), 32).await?, "data");
     call(
         &r,

@@ -1,7 +1,7 @@
 import type { TransferGrant, TransferReason, TransferReport, TransferTrigger } from '@/types/api/resourceAccess'
 import type { ResourceEntry } from './resourceBrowser'
 
-export type DownloadFile = Pick<ResourceEntry, 'name' | 'path' | 'modified_at'> & { size: number }
+export type DownloadFile = Pick<ResourceEntry, 'name' | 'path' | 'modified_at' | 'revision'> & { size: number }
 export type Authorize = (index: number, resume?: string, trigger?: TransferTrigger) => Promise<TransferGrant>
 export type TransferEvent = { type: 'relayed' } | { type: 'report'; data: TransferReport }
 

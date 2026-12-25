@@ -47,6 +47,62 @@ async fn scores(db: &PgPool, ids: &[i32]) -> Result<Scores> {
 }
 
 #[tokio::test]
+async fn course_facets_follow_the_other_filter_and_related_scores_match_detail() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = catalogue().await?;
+    let (ids, term) = courses(&app.db).await?;
+    let (spring, name): (i32, String) = query_as(
+        r"SELECT id,name FROM course_assessment_semeseter WHERE id<>$1 AND name ~ '\S' ORDER BY id LIMIT 1",
+    ).bind(term).fetch_one(&app.db).await?;
+    query("UPDATE course_assessment_course SET name=(SELECT name FROM course_assessment_course WHERE id=$1) WHERE id=$2")
+        .bind(ids[0]).bind(ids[1]).execute(&app.db).await?;
+    let me = Client::new(&app, false).await?;
+    me.post(PATH, review(ids[1], term, 2), 200).await?;
+    for (semester, stars) in [(term, 3), (spring, 4), (spring, 5), (spring, 4)] {
+        Client::new(&app, false)
+            .await?
+            .post(PATH, review(ids[0], semester, stars), 200)
+            .await?;
+    }
+    let path = format!("assessment/course/{}/", ids[0]);
+    let detail = me
+        .get(&format!("{path}?semester={spring}&rating=3"))
+        .await?;
+    let reviews = &detail["reviews"];
+    assert_eq!(reviews["count"], 0);
+    let facets = &reviews["facets"];
+    assert_eq!(facets["selected_semester_name"], name);
+    assert_eq!(
+        facets["ratings"],
+        json!([{"rating":5,"count":1},{"rating":4,"count":2}])
+    );
+    assert_eq!(
+        facets["semesters"].as_array().context("semesters")?.len(),
+        1
+    );
+    assert_eq!(facets["semesters"][0]["semester_id"], term);
+    assert_eq!(facets["semesters"][0]["count"], 1);
+    let related = &detail["other_dup_name_course"][0];
+    assert_eq!(related["course_id"], ids[1]);
+    assert_eq!(related["rating"].as_f64(), Some(2.));
+    let actual = scores(&app.db, &ids).await?;
+    assert_ne!(actual[1].1, 2.);
+    assert_eq!(related["normalized_rating"].as_f64(), Some(actual[1].1));
+    let filtered = me
+        .get(&format!("{path}?semester={spring}&rating=4"))
+        .await?;
+    assert_eq!(filtered["reviews"]["count"], 2);
+    assert_eq!(filtered["reviews"]["facets"]["semesters"][0]["count"], 2);
+    let missing = me.get(&format!("{path}?semester=-1")).await?;
+    assert!(missing["reviews"]["facets"]["selected_semester_name"].is_null());
+    assert_eq!(missing["reviews"]["facets"]["ratings"], json!([]));
+    assert_eq!(me.get(&path).await?["reviews"]["count"], 4);
+    Ok(())
+}
+
+#[tokio::test]
 async fn shared_prior_is_independent_of_order_and_votes() -> Result<()> {
     if std::env::var_os("NWU_INTEGRATION").is_none() {
         return Ok(());

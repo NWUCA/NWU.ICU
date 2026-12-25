@@ -43,12 +43,13 @@ const flush = async () => {
 let app: App | undefined
 let container: HTMLDivElement
 
-const mountEditor = async (initialValue = '') => {
+const mountEditor = async (initialValue = '', disabled = ref(false)) => {
   const values: string[] = []
   const value = ref(initialValue)
   app = createApp({
     setup: () => () => h(GuestbookEditor, {
       modelValue: value.value,
+      disabled: disabled.value,
       allowImages: true,
       'onUpdate:modelValue': (updatedValue: string) => {
         value.value = updatedValue
@@ -75,6 +76,18 @@ afterEach(() => {
 })
 
 describe('GuestbookEditor announcement rich text', () => {
+  it('does not emit draft changes when an announcement is locked and unlocked for saving', async () => {
+    const disabled = ref(false)
+    const values = await mountEditor('', disabled)
+    disabled.value = true
+    await flush()
+    expect(container.querySelector('.ProseMirror')?.getAttribute('contenteditable')).toBe('false')
+    disabled.value = false
+    await flush()
+    expect(container.querySelector('.ProseMirror')?.getAttribute('contenteditable')).toBe('true')
+    expect(values).toEqual([])
+  })
+
   it('inserts a safe internal link and serializes a selected image after changing its size', async () => {
     const values = await mountEditor('<p>公告开头</p><img src="/api/download/00000000-0000-4000-8000-000000000001/" data-size="25">')
 

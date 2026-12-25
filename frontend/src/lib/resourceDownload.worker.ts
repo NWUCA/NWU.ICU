@@ -10,14 +10,18 @@ const controller = new AbortController()
 const { signal } = controller
 const memoryLimit = 32 * 1024 ** 2
 let requestId = 0
-const grants = new Map<number, { resolve: (g: TransferGrant) => void; reject: (e: Error) => void }>()
+const grants = new Map<number, { index: number; resolve: (g: TransferGrant) => void; reject: (e: Error) => void }>()
+
+class ChangedGrant extends ResourceChanged {
+  constructor(readonly index: number) { super() }
+}
 
 // Keep cookies, CSRF and any interactive verification in the page.
 function authorize(index: number, resume?: string, trigger?: TransferTrigger) {
   signal.throwIfAborted()
   return new Promise<TransferGrant>((resolve, reject) => {
     const id = ++requestId
-    grants.set(id, { resolve, reject })
+    grants.set(id, { index, resolve, reject })
     send({ type: 'authorize', id, index, resume, ...trigger })
   })
 }
@@ -98,7 +102,10 @@ worker.onmessage = ({ data }: MessageEvent<WorkerRequest>) => {
     run(data.job).catch(error => {
       if (signal.aborted) return send({ type: 'cancelled' })
       controller.abort()
-      if (error instanceof ResourceChanged) return send({ type: 'failed', error: error.message, changed: true })
+      if (error instanceof ResourceChanged) return send({
+        type: 'failed', error: error.message, changed: true,
+        index: error instanceof ChangedGrant ? error.index : undefined,
+      })
       const message = error instanceof Error && error.constructor === Error
         ? error.message : '下载中断，请检查网络和剩余存储空间后重试。'
       send({ type: 'failed', error: message })
@@ -111,6 +118,6 @@ worker.onmessage = ({ data }: MessageEvent<WorkerRequest>) => {
     const grant = grants.get(data.id)
     grants.delete(data.id)
     if (data.data) grant?.resolve(data.data)
-    else grant?.reject(new Error(data.error || '文件授权失败，请重试。'))
+    else if (grant) grant.reject(data.changed ? new ChangedGrant(grant.index) : new Error(data.error || '文件授权失败，请重试。'))
   }
 }

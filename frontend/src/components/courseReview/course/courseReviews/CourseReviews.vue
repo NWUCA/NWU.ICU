@@ -1,6 +1,6 @@
 <template>
   <section class="mt-6 min-w-0" :aria-busy="loading">
-    <header class="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+    <header ref="reviewHeader" class="mb-4 flex scroll-mt-24 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <div>
         <h2 class="text-lg font-semibold tracking-tight text-zinc-950">同学评价</h2>
         <p class="mt-1 text-sm text-zinc-500">{{ courseData.total_review_count }} 条评价</p>
@@ -22,12 +22,13 @@
         编辑评价
       </button>
     </header>
-    <div ref="filters" class="flex scroll-mt-24 flex-wrap items-center gap-2" role="group" aria-label="评价筛选与排序">
+    <div class="flex flex-wrap items-center gap-2" role="group" aria-label="评价筛选与排序">
       <div class="grid w-full min-w-0 grid-cols-2 gap-2 sm:flex sm:w-auto">
         <div class="min-w-0 sm:w-40">
           <ShadcnSelect
             :value="semesterSelectorValue"
             :options="semesterSelectorOptions"
+            :loading="updatingSemesters"
             aria-label="学期"
             class="min-w-0 text-zinc-700 [&>span:first-child]:min-w-0 [&>span:first-child]:flex-1 [&>span:first-child]:truncate [&>span:first-child]:text-left"
             @update:value="updateSemester"
@@ -37,6 +38,7 @@
           <ShadcnSelect
             :value="rankSelectorValue"
             :options="rankSelectorOptions"
+            :loading="updatingRatings"
             aria-label="评分"
             class="min-w-0 text-zinc-700 [&>span:first-child]:min-w-0 [&>span:first-child]:flex-1 [&>span:first-child]:truncate [&>span:first-child]:text-left"
             @update:value="updateRating"
@@ -81,10 +83,18 @@
       </div>
     </div>
 
+    <p v-if="missingReplyLink" role="status" class="mt-4 rounded-md bg-zinc-100 px-3 py-2 text-sm text-zinc-700">
+      <template v-if="reviewQuery.semester || reviewQuery.rating">
+        当前筛选结果中没有这条回复。
+        <button type="button" class="underline" @click="clearFilters">清除筛选并重新定位</button>
+      </template>
+      <template v-else>找不到这条回复，链接可能已失效。</template>
+    </p>
     <div :key="reviewResultsGeneration" class="mt-4 space-y-4">
       <div v-for="review in reviewsDisplayed" :key="review.id" class="min-w-0">
         <CourseReviewItem
           :review="review"
+          :loading="loading"
           :review-version="review.id === courseData.request_user_review?.id ? courseData.request_user_review.version : undefined"
           @reviewDeleted="handleReviewDeleted"
           @review-conflict="handleReviewDeleted"
@@ -95,7 +105,7 @@
       </div>
       <div v-if="reviewsDisplayed.length === 0" class="rounded-xl border border-dashed border-zinc-200 bg-white px-4 py-12 text-center text-sm text-zinc-500">
         暂时没有符合筛选条件的评价。
-        <button v-if="reviewQuery.semester || reviewQuery.rating" type="button" class="underline" @click="updateFilter({ semester: undefined, rating: undefined })">清除筛选</button>
+        <button v-if="!missingReplyLink && (reviewQuery.semester || reviewQuery.rating)" type="button" class="underline" @click="clearFilters">清除筛选</button>
       </div>
     </div>
     <div v-if="courseData.reviews.max_page > 1" class="mt-6 flex justify-center">
@@ -123,7 +133,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, shallowRef, watch, watchEffect } from 'vue'
 import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import { ArrowDownUp, Check, ChevronDown } from 'lucide-vue-next'
 import { DropdownMenuContent, DropdownMenuItemIndicator, DropdownMenuPortal, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuRoot, DropdownMenuTrigger } from 'reka-ui'
@@ -193,92 +203,82 @@ const updateSort = (value: unknown) => {
   if (option) sortSelectorValue.value = option.value
 }
 
+// The URL updates before the new counts arrive. Only the opposite filter
+// depends on those counts, so sorting and revising a choice remain available.
+const loadedQuery = shallowRef(props.reviewQuery)
+watchEffect(() => {
+  if (!props.loading) loadedQuery.value = props.reviewQuery
+})
+const updatingSemesters = computed(() => loadedQuery.value.rating !== props.reviewQuery.rating)
+const updatingRatings = computed(() => loadedQuery.value.semester !== props.reviewQuery.semester)
+
 // - semester
 const semesterSelectorValue = computed({
   get: () => props.reviewQuery.semester === undefined ? 'all' : String(props.reviewQuery.semester),
   set: (semester: string) => updateFilter({ semester: semester === 'all' ? undefined : Number(semester) }),
 })
-const semesterSelectorOptions = computed(() => [
-  {
-    label: '全部学期',
-    value: 'all',
-  },
-  ...props.courseData.reviews.facets.semesters
+const semesterSelectorOptions = computed(() => {
+  if (updatingSemesters.value) return [{ label: '正在更新学期…', value: semesterSelectorValue.value }]
+  const { semesters, selected_semester_name } = props.courseData.reviews.facets
+  const options = semesters
     .filter(it => it.semester__name?.trim())
     .map((it) => ({
       label: `${it.semester__name} (${it.count})`,
       value: String(it.semester_id),
-    })),
-  ...(props.reviewQuery.semester && !props.courseData.reviews.facets.semesters.some(
-    it => it.semester_id === props.reviewQuery.semester && it.semester__name?.trim(),
-  ) ? [{ label: `学期 #${props.reviewQuery.semester} (0)`, value: String(props.reviewQuery.semester) }] : []),
-])
+    }))
+  const value = semesterSelectorValue.value
+  if (value !== 'all' && !options.some(option => option.value === value)) {
+    const name = selected_semester_name?.trim() || '所选学期'
+    const suffix = props.reviewQuery.rating ? '（无匹配）' : '（已无评价）'
+    options.push({ label: props.loading ? '正在加载学期…' : name + suffix, value })
+  }
+  return [{ label: '全部学期', value: 'all' }, ...options]
+})
 const updateSemester = (value: string | number | null) => {
   if (typeof value === 'string') semesterSelectorValue.value = value
 }
 
 // - rank filter
-enum Rank {
-  All = 0,
-  Five = 5,
-  Four = 4,
-  Three = 3,
-  Two = 2,
-  One = 1,
-}
-
 const rankSelectorValue = computed({
-  get: () => props.reviewQuery.rating ?? Rank.All,
-  set: (rating: number) => updateFilter({ rating: rating === Rank.All ? undefined : rating }),
+  get: () => props.reviewQuery.rating ?? 0,
+  set: (rating: number) => updateFilter({ rating: rating || undefined }),
 })
-const rankSelectorOptions = computed(() => [
-  {
-    label: '全部评分',
-    value: Rank.All,
-  },
-  {
-    label: `5 星 (${ratingFacetCount(5)})`,
-    value: Rank.Five,
-  },
-  {
-    label: `4 星 (${ratingFacetCount(4)})`,
-    value: Rank.Four,
-  },
-  {
-    label: `3 星 (${ratingFacetCount(3)})`,
-    value: Rank.Three,
-  },
-  {
-    label: `2 星 (${ratingFacetCount(2)})`,
-    value: Rank.Two,
-  },
-  {
-    label: `1 星 (${ratingFacetCount(1)})`,
-    value: Rank.One,
-  },
+const rankSelectorOptions = computed(() => updatingRatings.value ? [{ label: '正在更新评分…', value: rankSelectorValue.value }] : [
+  { label: '全部评分', value: 0 },
+  ...[5, 4, 3, 2, 1].map(value => {
+    const count = props.courseData.reviews.facets.ratings.find(item => item.rating === value)?.count ?? 0
+    return { label: `${value} 星 (${count})`, value, disabled: count === 0 }
+  }),
 ])
 const updateRating = (value: string | number | null) => {
   if (typeof value === 'number') rankSelectorValue.value = value
 }
 
 // - calculate result
-const ratingFacetCount = (rating: number) =>
-  props.courseData.reviews.facets.ratings.find((item) => item.rating === rating)?.count ?? 0
 const reviewsDisplayed = computed(() => props.courseData.reviews.results)
+const missingReplyLink = computed(() => {
+  const id = Number(/^#reply-(\d+)$/.exec(route.hash)?.[1])
+  return !props.loading && id > 0 && !reviewsDisplayed.value.some(review =>
+    review.focus_reply_id === id || review.reply.some(reply => reply.id === id))
+})
 const reviewResultsGeneration = ref(0)
 // Reply cursors and notification targets belong to the server's current result snapshot.
 watch(() => props.courseData.reviews, () => { reviewResultsGeneration.value += 1 })
 
-const filters = ref<HTMLElement>()
-const showFilters = () => filters.value?.scrollIntoView({ block: 'start' })
-const updateFilter = (filter: Partial<APICourseInfo['query']>) => {
+const reviewHeader = ref<HTMLElement>()
+const navigateReviews = async (query: LocationQueryRaw, hash = '') => {
+  const failure = await router.push({ query, hash })
+  if (!failure && !hash) reviewHeader.value?.scrollIntoView({ block: 'start' })
+}
+const updateFilter = (filter: Partial<APICourseInfo['query']>, hash = '') => {
   const query: LocationQueryRaw = { ...route.query, page: '1' }
   for (const [key, value] of Object.entries(filter)) {
     query[key] = value === undefined ? undefined : String(value)
   }
-  void router.push({ query }).then(showFilters)
+  void navigateReviews(query, hash)
 }
-const handlePageChange = (page: number) => router.push({ query: { ...route.query, page: String(page) } }).then(showFilters)
+const clearFilters = () => updateFilter({ semester: undefined, rating: undefined }, missingReplyLink.value ? route.hash : '')
+const handlePageChange = (page: number) => navigateReviews({ ...route.query, page: String(page) })
 
 const showEditor = ref(false)
 const isSubmittingReview = ref(false)

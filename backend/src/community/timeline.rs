@@ -235,7 +235,8 @@ pub(super) async fn course(
     result["request_user_review_id"] = result["request_user_review"]["id"].clone();
     let name = result["name"].as_str().unwrap_or_default();
     let others: Vec<Value> = query_scalar(&as_json(&format!(
-        "SELECT c.id course_id,{TEACHERS} teacher_name,coalesce(c.normalized_rating,0) rating,{SCHOOL} school
+        "SELECT c.id course_id,{TEACHERS} teacher_name,coalesce(c.average_rating,0) rating,
+            coalesce(c.normalized_rating,0) normalized_rating,{SCHOOL} school
         FROM course_assessment_course c JOIN course_assessment_school s ON s.id=c.school_id
         WHERE {NAME}=$1 AND c.id<>$2 ORDER BY c.school_id,c.id"
     )))
@@ -354,12 +355,31 @@ async fn discussion(
             }
         }
     }
-    let facets:Value=query_scalar(r"WITH reviews AS (SELECT semester_id,rating FROM course_assessment_review WHERE course_id=$1 AND NOT is_deleted)
-        SELECT json_build_object('semesters',coalesce((SELECT json_agg(s) FROM (
-            SELECT v.semester_id,t.name semester__name,count(*) AS count FROM reviews v JOIN course_assessment_semeseter t ON t.id=v.semester_id
-            WHERE t.name ~ '\S' GROUP BY v.semester_id,t.name ORDER BY t.name DESC) s),'[]'::json),
-        'ratings',coalesce((SELECT json_agg(r) FROM (SELECT rating,count(*) AS count FROM reviews GROUP BY rating ORDER BY rating DESC) r),'[]'::json))")
-        .bind(course).fetch_one(conn).await?;
+    // Each option counts the rows it would show if the other filter stayed set.
+    // A bookmarked term can still have a name after its last review was deleted.
+    let facets: Value = query_scalar(
+        r"WITH reviews AS (
+            SELECT semester_id, rating FROM course_assessment_review
+            WHERE course_id=$1 AND NOT is_deleted
+        )
+        SELECT json_build_object(
+          'selected_semester_name', (SELECT name FROM course_assessment_semeseter WHERE id=$2 AND name ~ '\S'),
+          'semesters', coalesce((SELECT json_agg(s) FROM (
+            SELECT v.semester_id, t.name semester__name, count(*) AS count
+            FROM reviews v JOIN course_assessment_semeseter t ON t.id=v.semester_id
+            WHERE t.name ~ '\S' AND ($3::int IS NULL OR v.rating=$3)
+            GROUP BY v.semester_id,t.name ORDER BY t.name DESC,v.semester_id DESC
+          ) s),'[]'::json),
+          'ratings', coalesce((SELECT json_agg(r) FROM (
+            SELECT rating, count(*) AS count FROM reviews
+            WHERE $2::int IS NULL OR semester_id=$2 GROUP BY rating ORDER BY rating DESC
+          ) r),'[]'::json))",
+    )
+    .bind(course)
+    .bind(term)
+    .bind(rating)
+    .fetch_one(conn)
+    .await?;
     let mut result = p.contents(rows);
     result["facets"] = facets;
     Ok(result)

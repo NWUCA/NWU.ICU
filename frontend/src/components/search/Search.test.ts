@@ -4,6 +4,7 @@ import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import SearchComponent from './Search.vue'
 import { api } from '@/lib/requests'
 import { resourcePageUrl } from '@/lib/resourceBrowser'
+import { setRequestIdentity } from '@/lib/requestIdentity'
 
 vi.mock('@/lib/requests', () => ({ api: { get: vi.fn(), post: vi.fn() } }))
 vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ error: vi.fn() }) }))
@@ -45,9 +46,9 @@ describe('navbar resource search', () => {
     expect(api.post).not.toHaveBeenCalled()
     const link = host.querySelector<HTMLAnchorElement>(`a[href="${resourcePageUrl(path)}"]`)!
     expect(link).not.toBeNull(); expect(link.hasAttribute('target')).toBe(false)
-    expect(link.textContent).toBe('资料 #1%.docx')
-    expect(host.textContent).toContain('所在目录：/其他')
-    link.click(); await flush()
+    expect(link.textContent).toContain('资料 #1%.docx')
+    expect(link.querySelector('p')?.textContent).toBe('所在目录：/其他')
+    link.querySelector('p')!.click(); await flush()
     expect(router.currentRoute.value.fullPath).toBe(resourcePageUrl(path))
     expect(close).toHaveBeenCalledOnce()
   })
@@ -81,7 +82,7 @@ describe('navbar resource search', () => {
     expect(kinds[1].getAttribute('aria-pressed')).toBe('true')
     finishFiles({ status: 200, content: { entries: [{ name: '课程旧文件', path: '/课程旧文件', type: 'file' }], page: 1, page_size: 100, total_count: 1 } } as never)
     await flush()
-    expect([...host.querySelectorAll('a')].map(link => link.textContent)).toEqual(['课程文件夹'])
+    expect([...host.querySelectorAll('a')].map(link => link.querySelector('span')?.textContent)).toEqual(['课程文件夹'])
   })
 })
 
@@ -109,6 +110,46 @@ const scrollToEnd = async () => {
 }
 
 describe('global search interactions', () => {
+  async function reopen(path: string) {
+    app.unmount()
+    await router.push(path)
+    app = createApp(SearchComponent).use(router)
+    app.mount(host)
+    await flush()
+    return host.querySelector('input')?.value
+  }
+
+  it('keeps independent searches when briefly opening the dialog elsewhere and clears only the edited source', async () => {
+    vi.mocked(api.post).mockResolvedValue(searchResponse([course]) as never)
+    await mount('/')
+    await submit('数学')
+    host.querySelector('a')!.click()
+    await flush()
+    expect(await reopen('/review/course/42')).toBe('')
+    expect(await reopen('/')).toBe('数学')
+    expect(await reopen('/review/course/42')).toBe('')
+    await submit('分析')
+    host.querySelector('a')!.click()
+    await flush()
+    expect(await reopen('/')).toBe('数学')
+    await input('')
+    expect(await reopen('/')).toBe('')
+    expect(await reopen('/review/course/42')).toBe('分析')
+  })
+
+  it('forgets all sources across account transitions, including a return to the original identity', async () => {
+    setRequestIdentity(0)
+    vi.mocked(api.post).mockResolvedValue(searchResponse([course]) as never)
+    await mount('/')
+    await submit('数学')
+    host.querySelector('a')!.click()
+    await flush()
+    setRequestIdentity(7)
+    setRequestIdentity(0)
+    expect(await reopen('/')).toBe('')
+    expect(api.post).toHaveBeenCalledOnce()
+  })
+
   it('restores the search and refreshes results after returning to its source', async () => {
     vi.mocked(api.post).mockResolvedValueOnce(searchResponse([course]) as never)
       .mockResolvedValueOnce(searchResponse([{ ...course, name: '更新后的标题' }]) as never)

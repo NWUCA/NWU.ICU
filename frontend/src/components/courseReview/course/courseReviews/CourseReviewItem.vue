@@ -22,7 +22,7 @@
         @review-delete="handleDeleteReview"
       />
     </div>
-    <ReviewReplies ref="reviewReplies" v-model:expanded="repliesExpanded" :review="review" @reply-deleted="handleReplyDeleted" />
+    <ReviewReplies ref="reviewReplies" v-model:expanded="repliesExpanded" :review="review" :loading="loading" @reply-deleted="handleReplyDeleted" />
   </article>
 </template>
 
@@ -47,9 +47,10 @@ import ReviewContent from './reviewItem/ReviewContent.vue'
 import ReviewBottom from './reviewItem/ReviewBottom.vue'
 import ReviewReplies from './reviewItem/ReviewReplies.vue'
 
-const { review, reviewVersion } = defineProps<{
+const { review, reviewVersion, loading } = defineProps<{
   review: Review
   reviewVersion?: string
+  loading?: boolean
 }>()
 
 const emit = defineEmits<{

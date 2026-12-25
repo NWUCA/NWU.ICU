@@ -14,9 +14,12 @@
             {{ course.teacher_name || '教师待补充' }}
             <span class="mt-0.5 block text-xs font-normal text-zinc-500">{{ course.school }}</span>
           </span>
-          <span v-if="course.rating" :title="`归一化评分：${course.rating.toFixed(1)}`" class="flex shrink-0 items-center gap-1.5 text-zinc-700">
-            <Star class="size-3.5 fill-amber-400 text-amber-400" aria-hidden="true" />
-            <span :aria-label="`归一化评分 ${course.rating.toFixed(1)}`">{{ course.rating.toFixed(1) }}</span>
+          <span v-if="course.rating" class="shrink-0 text-right tabular-nums text-zinc-700">
+            <span class="flex items-center justify-end gap-1">
+              <Star class="size-3.5 fill-amber-400 text-amber-400" aria-hidden="true" />
+              均分 {{ formatCourseRating(course.rating) }}
+            </span>
+            <span v-if="course.normalized_rating" class="mt-0.5 block text-xs text-zinc-500">归一化平均分 {{ formatCourseRating(course.normalized_rating) }}</span>
           </span>
           <span v-else class="shrink-0 text-xs text-zinc-400">暂无评分</span>
         </router-link>
@@ -53,6 +56,7 @@
 <script setup lang="ts">
 import { ChevronRight, Star } from 'lucide-vue-next'
 import { computed } from 'vue'
+import { formatCourseRating } from '@/lib/reviewMetrics'
 import type { CourseData } from '@/types/courseReview'
 
 const { courseData } = defineProps<{

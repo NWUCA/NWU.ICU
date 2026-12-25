@@ -160,7 +160,7 @@ async fn conditional_put_range_and_staging() -> anyhow::Result<()> {
         let mut tx=app.db.begin().await?;
         sqlx::query("CREATE TEMP TABLE common_storagepage (LIKE public.common_storagepage INCLUDING INDEXES) ON COMMIT DROP")
             .execute(&mut *tx).await?;
-        let original=Entry{path:"/notes.md".into(),size:8,ns:0,dir:false,hash:digest("12345678")};
+        let original=Entry{path:"/notes.md".into(),size:8,ns:0,dir:false,hash:digest("12345678"),local_identity:None};
         store::move_page(&mut tx,&app,&original,"/README.md").await?;
         let page:Vec<u8>=sqlx::query_scalar("SELECT data FROM common_storagepage WHERE entry_id=$1 AND kind='readme'")
             .bind(digest("resources/README.md")).fetch_one(&mut *tx).await?;

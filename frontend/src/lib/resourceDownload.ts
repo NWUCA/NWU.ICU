@@ -7,13 +7,13 @@ export type Progress = { index: number; received: number; totalReceived: number 
 export type WorkerRequest =
   | { type: 'start'; job: DownloadJob }
   | { type: 'cancel' }
-  | { type: 'grant'; id: number; data?: TransferGrant; error?: string }
+  | { type: 'grant'; id: number; data?: TransferGrant; error?: string; changed?: boolean }
 export type WorkerReply =
   | ({ type: 'authorize'; id: number; index: number; resume?: string } & TransferTrigger)
   | TransferEvent
   | { type: 'progress'; data: Progress }
   | { type: 'ready'; blob: Blob; temporary?: string }
-  | { type: 'failed'; error: string; changed?: boolean }
+  | { type: 'failed'; error: string; changed?: boolean; index?: number }
   | { type: 'cancelled' | 'native' }
 
 export const temporaryDirectory = 'resource-downloads'

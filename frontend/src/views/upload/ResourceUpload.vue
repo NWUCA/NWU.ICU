@@ -77,8 +77,7 @@
             <p>{{ guestLimit }}</p>
             <a href="/login?redirect=%2Fupload" target="_blank" rel="noopener noreferrer" class="font-medium underline underline-offset-4" @click="continueAfterLogin = true">注册或登录</a>后可使用个人额度。返回此页可继续提交已选文件。
           </div>
-          <div v-else-if="totalSize > quotaRemaining" role="alert" class="mt-4 rounded-md border border-red-200 bg-red-50/40 px-3 py-2 text-xs leading-5 text-red-600">所选文件超过剩余上传额度，请减少文件后重试。</div>
-          <p v-if="configError" role="alert" class="mt-4 text-sm text-red-700">暂时无法获取上传额度。<button type="button" class="underline" @click="loadUploadConfig">重试</button></p>
+          <div v-else-if="configReady && totalSize > quotaRemaining" role="alert" class="mt-4 rounded-md border border-red-200 bg-red-50/40 px-3 py-2 text-xs leading-5 text-red-600">所选文件超过剩余上传额度，请减少文件后重试。</div>
           <div v-if="submitError" role="alert" class="mt-4 flex items-start gap-2 rounded-md border border-red-200 bg-red-50/40 p-3 text-sm leading-5 text-red-600"><AlertCircle class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" /><p class="min-w-0 break-words">{{ submitError }}</p></div>
           <button type="button" :class="[primaryButtonClass, 'mt-5 min-h-10 h-auto w-full py-2.5']" :disabled="!canSubmit" @click="submitUpload"><Loader2 v-if="isSubmitting" class="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" /><span class="min-w-0">{{ submitButtonText }}</span></button>
           <div v-if="isSubmitting" class="mt-3 h-1.5 overflow-hidden rounded-full bg-zinc-100" role="progressbar" :aria-valuenow="uploadProgress" :aria-valuemin="0" :aria-valuemax="100" aria-label="文件上传进度"><div class="h-full rounded-full bg-zinc-950 transition-all duration-300" :style="{ width: `${uploadProgress}%` }"></div></div>
@@ -87,9 +86,13 @@
         <section class="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm" aria-labelledby="upload-quota-title">
           <h2 id="upload-quota-title" class="text-sm font-medium">{{ anonymous ? '匿名投稿共享空间' : '上传额度' }}</h2>
           <p v-if="anonymous" class="mt-2 text-xs leading-5 text-zinc-600">所有游客共用，每次最多 {{ formatBytes(maxBatchSize) }}。提交后可在此浏览器查看审核结果，无法编辑。</p>
-          <div class="mt-3 flex items-baseline justify-between gap-2 text-xs tabular-nums"><span class="text-zinc-500">已用 {{ formatBytes(quotaUsed) }}</span><span class="text-zinc-500">共 {{ formatBytes(quotaLimit) }}</span></div>
-          <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-100" role="meter" :aria-valuenow="quotaUsed" :aria-valuemin="0" :aria-valuemax="quotaLimit" aria-label="已使用上传额度"><div class="h-full rounded-full bg-zinc-500" :style="{ width: `${quotaLimit > 0 ? Math.min(100, quotaUsed / quotaLimit * 100) : 0}%` }"></div></div>
-          <p class="mt-3 text-xs text-zinc-500">剩余 <span class="font-medium tabular-nums text-zinc-950">{{ formatBytes(quotaRemaining) }}</span></p>
+          <p v-if="configState === 'loading'" role="status" class="mt-3 text-sm text-zinc-600">正在刷新上传额度，可先选择文件。</p>
+          <p v-else-if="configState === 'error'" role="alert" class="mt-3 text-sm text-red-700">暂时无法获取上传额度。<button type="button" class="underline" @click="loadUploadConfig">重试</button></p>
+          <template v-else>
+            <div class="mt-3 flex items-baseline justify-between gap-2 text-xs tabular-nums"><span class="text-zinc-500">已用 {{ formatBytes(quotaUsed) }}</span><span class="text-zinc-500">共 {{ formatBytes(quotaLimit) }}</span></div>
+            <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-100" role="meter" :aria-valuenow="quotaUsed" :aria-valuemin="0" :aria-valuemax="quotaLimit" aria-label="已使用上传额度"><div class="h-full rounded-full bg-zinc-500" :style="{ width: `${quotaLimit > 0 ? Math.min(100, quotaUsed / quotaLimit * 100) : 0}%` }"></div></div>
+            <p class="mt-3 text-xs text-zinc-500">剩余 <span class="font-medium tabular-nums text-zinc-950">{{ formatBytes(quotaRemaining) }}</span></p>
+          </template>
         </section>
       </aside>
     </div>
@@ -352,7 +355,9 @@
                   保存后将清除原退回原因，并重新进入待审核状态。
                 </p>
               </div>
-              <p v-if="editTotalSize > editQuotaRemaining" role="alert" class="mt-3 rounded-md border border-red-200 px-3 py-2 text-sm leading-5 text-red-600">修改后文件超过可用上传额度，请减少文件后重试。</p>
+              <p v-if="configState === 'loading'" role="status" class="mt-3 text-sm text-zinc-600">正在刷新上传额度，刷新后可保存。</p>
+              <p v-else-if="configState === 'error'" role="alert" class="mt-3 text-sm text-red-700">暂时无法获取上传额度。<button type="button" class="underline" @click="loadUploadConfig">重试</button></p>
+              <p v-else-if="editTotalSize > editQuotaRemaining" role="alert" class="mt-3 rounded-md border border-red-200 px-3 py-2 text-sm leading-5 text-red-600">修改后文件超过可用上传额度，请减少文件后重试。</p>
               <p v-if="editSubmitError" role="alert" class="mt-3 rounded-md border border-red-200 px-3 py-2 text-sm leading-5 text-red-600">{{ editSubmitError }}</p>
             </section>
           </fieldset>
@@ -384,8 +389,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { matchedRouteKey, onBeforeRouteLeave } from 'vue-router'
 import ShadcnModal from '@/components/common/ShadcnModal.vue'
+import { useShadcnDialog } from '@/lib/useShadcnDialog'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import {
   AlertCircle,
@@ -414,6 +421,7 @@ import ResourceDirectoryPicker from '@/components/upload/ResourceDirectoryPicker
 import ResourceUploadHistory from '@/components/upload/ResourceUploadHistory.vue'
 
 const message = useShadcnToast()
+const dialog = useShadcnDialog()
 const primaryButtonClass = 'inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50'
 const secondaryButtonClass = 'inline-flex h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-950 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50'
 const DEFAULT_MAX_FILE_COUNT = 20
@@ -508,9 +516,10 @@ const allowedExtensions = ref(DEFAULT_ALLOWED_EXTENSIONS)
 const quotaLimit = ref(1024 ** 3)
 const quotaUsed = ref(0)
 const quotaRemaining = ref(1024 ** 3)
-const anonymous = ref(false)
-const configReady = ref(false)
-const configError = ref(false)
+const anonymous = ref<boolean>()
+const configState = ref<'loading' | 'ready' | 'error'>('loading')
+const configReady = computed(() => configState.value === 'ready')
+let configVersion = 0
 const maxBatchSize = ref(DEFAULT_MAX_FILE_SIZE)
 const serverFull = ref(false)
 let uploadHistoryRefreshTimer: ReturnType<typeof setInterval> | undefined
@@ -540,7 +549,7 @@ watch([anonymous, selectedFiles, currentPath, createNewFolder, newFolderName], c
 const acceptExtensions = computed(() => [...allowedExtensions.value].join(','))
 const totalSize = computed(() => selectedFiles.value.reduce((sum, item) => sum + item.file.size, 0))
 const guestLimit = computed(() => {
-  if (!anonymous.value) return ''
+  if (!configReady.value || !anonymous.value) return ''
   if (serverFull.value || quotaRemaining.value <= 0 || totalSize.value > quotaRemaining.value) return '匿名投稿空间不足。'
   if (totalSize.value > maxBatchSize.value) return `匿名投稿每次最多 ${formatBytes(maxBatchSize.value)}。`
   return ''
@@ -572,7 +581,7 @@ const canConfirmDirectory = computed(
     && !directoryDraftRootBlocked.value,
 )
 const canSubmit = computed(
-  () => !isSubmitting.value
+  () => !isSubmitting.value && !editSubmitting.value
     && configReady.value
     && !guestLimit.value
     && selectedFiles.value.length > 0
@@ -618,7 +627,7 @@ const editDirectoryChanged = computed(() => !!editingRequest.value && (
 ))
 const editChanged = computed(() => editDirectoryChanged.value || editSelectedFiles.value.length > 0 || removedExistingFileIds.value.length > 0)
 const canSaveEdit = computed(
-  () => !editSubmitting.value && !editConflict.value
+  () => !editSubmitting.value && !isSubmitting.value && !editConflict.value && configReady.value
     && (editChanged.value || editingRequest.value?.status === 'rejected')
     && editResultFileCount.value > 0
     && editResultFileCount.value <= maxFileCount.value
@@ -852,9 +861,30 @@ const resetEditDialog = () => {
   editUploadStage.value = 'idle'
 }
 
-const closeEditDialog = () => {
-  if (!editSubmitting.value) resetEditDialog()
+let discardDecision: Promise<boolean> | undefined
+const canLeaveEdit = () => {
+  if (editSubmitting.value) return false
+  const original = editingRequest.value
+  if (!original || !editChanged.value) return true
+  discardDecision ??= dialog.confirm({
+    title: '放弃投稿修改？',
+    description: '关闭后，本次选择的文件、删除标记和目录修改将丢失。',
+    confirmText: '放弃修改',
+    cancelText: '继续编辑',
+    destructive: true,
+  }).then(accepted => accepted && editingRequest.value === original && !editSubmitting.value)
+    .finally(() => { discardDecision = undefined })
+  return discardDecision
 }
+const closeEditDialog = async () => {
+  if (await canLeaveEdit()) resetEditDialog()
+}
+const warnUnsavedEdit = (event: BeforeUnloadEvent) => {
+  if (!editChanged.value) return
+  event.preventDefault()
+  event.returnValue = true
+}
+if (inject(matchedRouteKey, undefined)?.value) onBeforeRouteLeave(canLeaveEdit)
 
 const openEditDialog = (record: ResourceUploadRequest) => {
   editConflict.value = undefined
@@ -966,17 +996,19 @@ const removeEditFile = (id: string) => {
 
 const loadUploadConfig = async () => {
   const { signal } = requestIdentity()
+  const version = ++configVersion
+  configState.value = 'loading'
   try {
     const response = await api.get({ url: '/api/upload/config/' })
-    if (signal.aborted) return
+    if (signal.aborted || version !== configVersion) return
     if (response.status !== 200) throw new Error('配置加载失败')
     const guest = Boolean(response.content.anonymous)
-    if (configReady.value && anonymous.value !== guest) {
+    if (anonymous.value !== undefined && anonymous.value !== guest) {
       uploadHistory.value = []
       lastSubmittedId.value = undefined
       submitError.value = ''
       requestIdsByTarget.clear()
-      closeEditDialog()
+      resetEditDialog()
       void loadUploadHistory()
     }
     anonymous.value = guest
@@ -988,10 +1020,9 @@ const loadUploadConfig = async () => {
     quotaLimit.value = response.content.quota.limit
     quotaUsed.value = response.content.quota.used
     quotaRemaining.value = response.content.quota.remaining
-    configReady.value = true
-    configError.value = false
+    configState.value = 'ready'
   } catch {
-    if (!signal.aborted) configError.value = true
+    if (!signal.aborted && version === configVersion) configState.value = 'error'
   }
 }
 
@@ -1031,7 +1062,7 @@ watch(identityRevision, () => {
   lastSubmittedId.value = undefined
   expandedRecordIds.value = []
   submitError.value = ''
-  configReady.value = false
+  anonymous.value = undefined
   void loadUploadConfig()
   void loadUploadHistory()
 })
@@ -1155,7 +1186,7 @@ const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
 }
 
 const submitUpload = async () => {
-  if (isSubmitting.value || formOwner.signal.aborted) return
+  if (isSubmitting.value || editSubmitting.value || formOwner.signal.aborted) return
   submitError.value = ''
   if (!selectedFiles.value.length) {
     submitError.value = '请先选择要投稿的文件'
@@ -1214,7 +1245,7 @@ const submitUpload = async () => {
     await completeSubmission(submitted)
     if (signal.aborted) return
     message.success(`投稿 #${submitted.id} 已提交，请等待管理员审核`)
-    await loadUploadConfig()
+    void loadUploadConfig()
   } finally {
     isSubmitting.value = false
     uploadStage.value = 'idle'
@@ -1230,7 +1261,7 @@ const checkEditConflict = async (id: number) => {
 }
 
 const saveEdit = async () => {
-  if (!editingRequest.value || editSubmitting.value || formOwner.signal.aborted || editConflict.value) return
+  if (!editingRequest.value || editSubmitting.value || isSubmitting.value || !configReady.value || formOwner.signal.aborted || editConflict.value) return
   if (!editChanged.value && editingRequest.value.status === 'pending') return
   editSubmitError.value = ''
   if (!editResultFileCount.value) {
@@ -1298,7 +1329,7 @@ const saveEdit = async () => {
     recordSubmission(response.content.upload_request)
     resetEditDialog()
     message.success(`投稿 #${requestId} 已更新${response.content.upload_request.status === 'pending' ? '，当前为待审核状态' : ''}`)
-    await loadUploadConfig()
+    void loadUploadConfig()
   } catch (error) {
     if (signal.aborted) return
     editSubmitError.value = error instanceof Error
@@ -1329,6 +1360,7 @@ const refreshOnReturn = () => {
 onMounted(() => {
   loadUploadConfig()
   loadUploadHistory()
+  window.addEventListener('beforeunload', warnUnsavedEdit)
   window.addEventListener('focus', refreshOnReturn)
   document.addEventListener('visibilitychange', refreshOnReturn)
   uploadHistoryRefreshTimer = setInterval(refreshUploadHistoryWhenVisible, 60_000)
@@ -1336,6 +1368,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   clearGuestRetryProof()
+  window.removeEventListener('beforeunload', warnUnsavedEdit)
   window.removeEventListener('focus', refreshOnReturn)
   document.removeEventListener('visibilitychange', refreshOnReturn)
   if (uploadHistoryRefreshTimer) clearInterval(uploadHistoryRefreshTimer)

@@ -476,7 +476,7 @@ async fn announcements_visibility_and_notification_hydration() -> Result<()> {
     form["content"] = json!("第二版");
     staff.call("PUT", &edit, form.clone(), 409).await?;
     form["expected_updated_at"] = result["entry"]["updated_at"].clone();
-    staff.call("PUT", &edit, form.clone(), 200).await?;
+    let saved = staff.call("PUT", &edit, form.clone(), 200).await?;
     form["priority"] = json!(10);
     form["content"] = json!("第一版");
     staff.call("PUT", &edit, form, 409).await?;
@@ -484,9 +484,20 @@ async fn announcements_visibility_and_notification_hydration() -> Result<()> {
         peer.get("message/system/").await?["results"][0]["content"],
         "第二版"
     );
-    staff.call("DELETE", &edit, json!({}), 409).await?;
+    let visibility = format!("{edit}visibility/");
+    let version = |entry: &Value| json!({"expected_updated_at":entry["updated_at"]});
+    let change = |entry: &Value, visible: bool| json!({"visible":visible,"expected_updated_at":entry["updated_at"]});
     staff
-        .post(&format!("{edit}visibility/"), json!({"visible":false}), 200)
+        .call("DELETE", &edit, version(&saved["entry"]), 409)
+        .await?;
+    staff
+        .post(&visibility, json!({"visible":false}), 409)
+        .await?;
+    staff
+        .post(&visibility, change(&result["entry"], false), 409)
+        .await?;
+    staff
+        .post(&visibility, change(&saved["entry"], false), 200)
         .await?;
     for tail in ["", "context/", "replies/"] {
         peer.call("GET", &format!("{child}{tail}"), Value::Null, 404)
@@ -502,7 +513,52 @@ async fn announcements_visibility_and_notification_hydration() -> Result<()> {
     staff
         .get("management/announcements/?visibility=hidden")
         .await?;
-    staff.call("DELETE", &edit, json!({}), 200).await?;
+    let lookup = format!("{base}?id={id}");
+    peer.call("GET", &lookup, Value::Null, 404).await?;
+    let current = staff.get(&lookup).await?;
+    assert_eq!(current["count"], 1);
+    let entry = &current["results"][0];
+    assert_eq!(entry["id"], *id);
+    assert_eq!(entry["content"], "第二版");
+    assert_eq!(entry["priority"], 2);
+    assert_eq!(entry["is_visible"], false);
+    assert_ne!(entry["updated_at"], result["entry"]["updated_at"]);
+    assert_eq!(
+        staff.get(&format!("{lookup}&visibility=published")).await?["count"],
+        0
+    );
+    staff
+        .call("GET", &format!("{base}?id=invalid"), Value::Null, 400)
+        .await?;
+    assert_eq!(
+        staff
+            .get(&format!("{base}?id={}", reply["entry"]["id"]))
+            .await?["count"],
+        0
+    );
+    // Another administrator revises the hidden draft before this tab acts.
+    let editor = Client::new(&app, true).await?;
+    let revision = json!({"title":"公告","content":"第三版","priority":2,"expected_updated_at":entry["updated_at"]});
+    let revised = editor.call("PUT", &edit, revision, 200).await?;
+    peer.post(&visibility, change(&revised["entry"], true), 404)
+        .await?;
+    peer.call("DELETE", &edit, version(&revised["entry"]), 404)
+        .await?;
+    staff.post(&visibility, change(entry, true), 409).await?;
+    staff.call("DELETE", &edit, version(entry), 409).await?;
+    staff.call("DELETE", &edit, json!({}), 409).await?;
+    let fresh = staff.get(&lookup).await?;
+    let latest = &fresh["results"][0];
+    assert_eq!(latest["is_visible"], false);
+    assert_eq!(latest["content"], "第三版");
+    let published = staff.post(&visibility, change(latest, true), 200).await?;
+    let hidden = staff
+        .post(&visibility, change(&published["entry"], false), 200)
+        .await?;
+    staff
+        .call("DELETE", &edit, version(&hidden["entry"]), 200)
+        .await?;
+    assert_eq!(staff.get(&lookup).await?["count"], 0);
     assert_eq!(peer.get("message/system/").await?["count"], 0);
     let about = "management/about/";
     let stamp = staff.get(about).await?["about"]["update_time"].clone();

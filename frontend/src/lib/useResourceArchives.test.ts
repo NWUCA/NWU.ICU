@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref, type App } from 'vue'
 import { useResourceArchives, type ArchiveController } from './useResourceArchives'
 import type { ResourceEntry } from './resourceBrowser'
+import type { WorkerReply, WorkerRequest } from './resourceDownload'
 import type { TransferReport } from '@/types/api/resourceAccess'
 import ResourceArchivePanel from '@/components/disk/ResourceArchivePanel.vue'
 
@@ -45,6 +46,21 @@ const directMessage = '请保持页面打开，关闭窗口将取消任务。'
 const relayMessage = '请保持页面打开，关闭窗口将取消任务~'
 
 describe('mobile archive flow', () => {
+  it('checks catalog revisions even when size and modification time have not changed', async () => {
+    mount(true)
+    await control.startSelection()
+    const selected = { ...file('a'), revision: 'original' }
+    control.toggle(selected)
+    control.reconcile([{ ...selected, revision: 'replacement' }], false)
+    expect(control.state.selected).toHaveLength(0)
+    control.toggle(selected)
+    control.submit()
+    mocks.post.mockResolvedValueOnce(ok({}))
+    TestWorker.current.emit({ type: 'authorize', index: 0, id: 1 })
+    await flush()
+    expect(mocks.post.mock.calls[0][0].query).toMatchObject({ path: '/a', revision: 'original' })
+  })
+
   it('checks the whole refreshed directory but preserves selections outside a partial result', async () => {
     mount()
     await control.startSelection()
@@ -77,6 +93,79 @@ describe('mobile archive flow', () => {
     ;[...dialog.querySelectorAll('button')].find(button => button.textContent === '刷新并重新选择')!.click()
     await flush()
     expect(control.state.panel).toBe(false)
+  })
+
+  it.each([404, 412, 503])('handles HTTP %i from the second file grant through the ZIP worker', async status => {
+    mount(true)
+    await control.startSelection()
+    control.selectPage()
+    entries.value = [file('a')]
+    expect(control.offPageCount).toBe(1)
+
+    // Run the worker module in-process. Skip progress to check that the failed
+    // grant itself identifies the off-page file, even if the UI still shows /a.
+    const scope = {
+      onmessage: (_event: { data: WorkerRequest }) => {},
+      postMessage: (data: WorkerReply) => {
+        if (data.type !== 'progress') TestWorker.current.emit(data)
+      },
+    }
+    const main = self
+    vi.stubGlobal('self', scope)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('0123456789')))
+    vi.resetModules()
+    await import('./resourceDownload.worker')
+    vi.stubGlobal('self', main)
+    mocks.post.mockResolvedValueOnce(ok({ ...file('a'), version: 'first', url: '/a', resume: null }))
+      .mockResolvedValueOnce({ status, errors: status === 412 ? [{ err_code: 'resource_changed' }] : [] })
+    control.submit()
+    const worker = TestWorker.current
+    worker.postMessage.mockImplementation((data: WorkerRequest) => scope.onmessage({ data }))
+    scope.onmessage({ data: worker.postMessage.mock.calls[0][0] })
+    await vi.waitFor(() => expect(control.state.busy).toBe(false))
+    expect(mocks.post.mock.calls.map(([request]) => request.query.path)).toEqual(['/a', '/b'])
+    const panel = document.querySelector('[role="dialog"]')!
+    if (status === 503) {
+      expect(control.state.changedPath).toBe('')
+      expect(control.state.selected.map(entry => entry.path)).toEqual(['/a', '/b'])
+      expect(panel.textContent).toContain('重试')
+      control.retry()
+      expect(TestWorker.current).not.toBe(worker)
+      expect(control.state.busy).toBe(true)
+    } else {
+      expect(control.state.changedPath).toBe('/b')
+      expect(control.state.selected.map(entry => entry.path)).toEqual(['/a'])
+      expect(panel.textContent).toContain('/b 已更新或不再可用')
+      expect(panel.textContent).toContain('刷新并重新选择')
+      control.retry()
+      expect(TestWorker.current).toBe(worker)
+    }
+  })
+
+  it('does not discard a selection when only the resume route returns 404', async () => {
+    mount()
+    await control.startSelection()
+    control.selectPage()
+    control.submit()
+    mocks.post.mockResolvedValueOnce({ status: 404 })
+    const worker = TestWorker.current
+    worker.emit({ type: 'authorize', id: 2, index: 1, resume: 'proof' })
+    await flush()
+    expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'grant', id: 2, error: expect.any(String) })
+    expect(control.state.selected).toHaveLength(2)
+  })
+
+  it('offers a refresh when the native single-file fallback cannot find the selected file', async () => {
+    mount(true)
+    await control.startSelection()
+    control.selectPage()
+    mocks.post.mockResolvedValueOnce({ status: 404 })
+    control.submit(file('b'))
+    TestWorker.current.emit({ type: 'native' })
+    await flush()
+    expect(control.state.changedPath).toBe('/b')
+    expect(control.state.selected.map(entry => entry.path)).toEqual(['/a'])
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain('刷新并重新选择')
   })
 
   it('signs each file only when requested and never polls an archive queue', async () => {
@@ -300,7 +389,7 @@ describe('mobile archive flow', () => {
     control.toggle(file('large', 30))
     expect(control.selectedBytes).toBe(10)
   })
-  it('retains selection across pages but clears on directory or search change', async () => {
+  it('retains selection across pages and explains a reset when changing directory', async () => {
     mount(); await control.startSelection(); control.toggle(file('a'))
     entries.value = [file('b')]; await nextTick()
     expect(control.state.selected).toHaveLength(1)
@@ -308,5 +397,19 @@ describe('mobile archive flow', () => {
     expect(control.state.selected.map(f => f.path)).toEqual(['/a'])
     context.value = '/next'; await nextTick()
     expect(control.state.selected).toHaveLength(0)
+    expect(mocks.warning).toHaveBeenCalledWith(expect.stringContaining('已切换目录'))
+  })
+  it('sends only unchanged matches in the new result page to the ZIP worker', async () => {
+    mount(); await control.startSelection()
+    control.reconcile(entries.value, false, 'term')
+    control.selectPage()
+    control.reconcile([file('b')], false, 'term')
+    expect(control.state.selected).toHaveLength(2)
+    control.reconcile([file('b')], false, 'new term')
+    expect(mocks.warning).toHaveBeenCalledWith(expect.stringContaining('/a'))
+    control.submit()
+    expect(TestWorker.current.postMessage).toHaveBeenCalledWith({
+      type: 'start', job: { zip: true, files: [expect.objectContaining({ path: '/b' })] },
+    })
   })
 })

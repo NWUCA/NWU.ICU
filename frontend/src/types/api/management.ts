@@ -193,7 +193,7 @@ export type APIManagementAnnouncementCreate = {
 export type APIManagementAnnouncementList = {
   endpoint: '/api/management/announcements/'
   method: MethodMap.GET
-  query: { visibility: 'published' | 'hidden'; page?: number; pageSize?: number }
+  query: { visibility?: 'published' | 'hidden'; id?: number; page?: number; pageSize?: number }
   response: Page<GuestbookEntry>
   errors: ManagementErrors
 }
@@ -211,7 +211,7 @@ export type APIManagementAnnouncementVisibility = {
   endpoint: '/api/management/announcements/:id/visibility/'
   method: MethodMap.POST
   params: { id: number }
-  query: { visible: boolean }
+  query: { visible: boolean; expected_updated_at: string }
   response: { entry: GuestbookEntry }
   errors: ManagementErrors
 }
@@ -220,6 +220,7 @@ export type APIManagementAnnouncementDelete = {
   endpoint: '/api/management/announcements/:id/'
   method: MethodMap.DELETE
   params: { id: number }
+  query: { expected_updated_at: string }
   response: { entry_id: number }
   errors: ManagementErrors
 }

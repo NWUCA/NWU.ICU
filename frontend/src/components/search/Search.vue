@@ -116,10 +116,11 @@
 <script lang="ts">
 // Retain only navigation context in this tab. AbortSignal changes on every
 // account transition. Fetch results afresh when returning to the source page.
-const previousSearch = new WeakMap<AbortSignal, {
-  router: Router
-  source: string; keyword: string; tab: SearchType; kind: 'file' | 'directory'; top: number; page: number
-}>()
+type SavedSearch = {
+  keyword: string; tab: SearchType; kind: 'file' | 'directory'; top: number; page: number
+}
+const previousSearch = new WeakMap<AbortSignal, { router: Router; pages: Map<string, SavedSearch> }>()
+const maxSources = 8
 </script>
 
 <script setup lang="ts">
@@ -190,11 +191,18 @@ const focusResult = (event: KeyboardEvent, step: number) => {
   else links[Math.min(next, links.length - 1)].focus()
 }
 const identity = requestIdentity().signal
+const source = route.fullPath
+const previous = previousSearch.get(identity)
+const pages = previous?.router === router ? previous.pages : new Map<string, SavedSearch>()
 const openResult = () => {
-  previousSearch.set(identity, {
-    router, source: route.fullPath, keyword: searchQuery.value, tab: activeTab.value, kind: resourceKind.value,
+  pages.delete(source)
+  pages.set(source, {
+    keyword: searchQuery.value, tab: activeTab.value, kind: resourceKind.value,
     top: scrollContainer.value?.scrollTop ?? 0, page: currentPage.value,
   })
+  const oldest = pages.keys().next().value
+  if (pages.size > maxSources && oldest !== undefined) pages.delete(oldest)
+  previousSearch.set(identity, { router, pages })
   closeSearch()
 }
 const closeSearch = () => {
@@ -273,6 +281,7 @@ const handleSearch = async (loadMore = false) => {
 }
 const scheduleSearch = (event: Event) => {
   if ((event as InputEvent).isComposing || (event.target as HTMLInputElement & { composing?: boolean }).composing) return
+  pages.delete(source)
   searchRequestId++
   searchLoading.value = false
   scrollLoading.value = false
@@ -300,6 +309,7 @@ const submitSearch = () => {
 }
 const handleTabClick = (tab: SearchType) => {
   if (activeTab.value === tab || showAddCourseModal.value || checkingLogin.value) return
+  pages.delete(source)
   activeTab.value = tab
   cancelScheduledSearch()
   void handleSearch()
@@ -319,6 +329,7 @@ const handleTabKeydown = (event: KeyboardEvent, tab: SearchType) => {
 }
 const handleResourceKindClick = (kind: 'file' | 'directory') => {
   if (resourceKind.value === kind) return
+  pages.delete(source)
   resourceKind.value = kind
   cancelScheduledSearch()
   void handleSearch()
@@ -330,9 +341,8 @@ const handleScroll = () => {
 }
 onMounted(async () => {
   void nextTick(() => searchInput.value?.focus())
-  const saved = previousSearch.get(identity)
-  previousSearch.delete(identity)
-  if (!saved || saved.router !== router || saved.source !== route.fullPath) return
+  const saved = pages.get(source)
+  if (!saved) return
   searchQuery.value = saved.keyword
   activeTab.value = saved.tab
   resourceKind.value = saved.kind

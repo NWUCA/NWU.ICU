@@ -4,7 +4,7 @@ import type { ErrorFactory } from './errors'
 export type APIResourceFileAuthorize = {
   endpoint: '/api/resources/file/authorize/'
   method: MethodMap.POST
-  query: { path: string; inline?: boolean }
+  query: { path: string; inline?: boolean; revision?: string }
   response: { url: string; expires_in: number | null; gate_enabled: boolean }
   errors: ErrorFactory<'captcha' | 'path'>[]
 }
@@ -48,7 +48,7 @@ export type TransferReport = {
 export type APIResourceTransfer = {
   endpoint: '/api/resources/file/transfer/'
   method: MethodMap.POST
-  query: { path: string; resume?: string } & TransferTrigger
+  query: { path: string; resume?: string; revision?: string } & TransferTrigger
   response: TransferGrant
   errors: ErrorFactory<string>[]
 }

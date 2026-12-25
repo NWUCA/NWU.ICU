@@ -126,7 +126,7 @@ watch(() => props.modelValue, (value) => {
     editor.value.commands.setContent(sanitize(value), { emitUpdate: false })
   }
 })
-watch(() => props.disabled, disabled => editor.value?.setEditable(!disabled))
+watch(() => props.disabled, disabled => editor.value?.setEditable(!disabled, false))
 
 const buttons = computed(() => [
   { name: 'bold', title: '加粗', icon: Bold, toggle: () => editor.value?.chain().focus().toggleBold().run() },
