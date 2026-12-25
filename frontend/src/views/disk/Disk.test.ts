@@ -459,6 +459,10 @@ describe('resource browser page', () => {
     else fetchMock.mockResolvedValue({ ok: false, status: 503 })
     await mount('/disk/课程')
     expect(host.querySelector('[role="alert"]')).not.toBeNull()
+    if (failure === 'network') {
+      expect(host.textContent).toContain('网络连接异常，请检查网络后重试')
+      expect(host.textContent).not.toContain('Failed to fetch')
+    }
     expect(document.head.querySelector('meta[name="robots"]')).toBeNull()
   })
   it.each([true, false])('keeps file content and indexable=%s when an optional image preview fails', async (indexable) => {

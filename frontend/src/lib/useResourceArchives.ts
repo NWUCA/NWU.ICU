@@ -24,15 +24,14 @@ function saveLink(url: string, name: string) {
   link.href = url
   link.download = name
   document.body.appendChild(link)
-  link.click()
-  link.remove()
+  try { link.click() } finally { link.remove() }
 }
 
 export function useResourceArchives(entries: Ref<ResourceEntry[]>, directory: Ref<string>) {
   const selectionMessages = useShadcnToast()
   const state = reactive({
     selecting: false, panel: false, selected: [] as ResourceEntry[], config: null as ArchiveConfig | null,
-    error: '', changedPath: '', busy: false, relayed: false, showIpNotice: false, ready: false, saved: false, zip: true, filename: '',
+    error: '', changedPath: '', busy: false, relayed: false, ready: false, saved: false, zip: true, filename: '',
     files: [] as DownloadJob['files'], progress: { index: 0, received: 0, totalReceived: 0 },
   })
   let job: DownloadJob
@@ -119,9 +118,9 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, directory: Re
   function save() {
     if (!output) return
     const url = URL.createObjectURL(output.blob)
+    setTimeout(() => URL.revokeObjectURL(url), 60_000)
     saveLink(url, state.filename)
     state.saved = true
-    setTimeout(() => URL.revokeObjectURL(url), 60_000)
   }
 
   function markOutdated(path: string) {
@@ -138,7 +137,7 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, directory: Re
       })
       if (signal.aborted) return
       if (staleGrant(response.status)) return markOutdated(job.files[0].path)
-      if (response.status !== 200) throw new Error(response.errors?.[0]?.err_msg || '下载授权失败，请重试。')
+      if (response.status !== 200) throw new Error(response.errors?.[0]?.err_msg || '下载失败，请重试。')
       saveLink(response.content.url, state.filename)
       state.saved = true
     } catch (error) {
@@ -157,7 +156,7 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, directory: Re
     const { signal } = controller
     Object.assign(state, {
       zip: task.zip, files: task.files, filename: task.zip ? '资料包.zip' : task.files[0].name,
-      error: '', changedPath: '', panel: true, busy: true, relayed: false, showIpNotice: false, saved: false,
+      error: '', changedPath: '', panel: true, busy: true, relayed: false, saved: false,
       progress: { index: 0, received: 0, totalReceived: 0 },
     })
     if (typeof ReadableStream === 'undefined' || typeof Response === 'undefined' ||
@@ -207,7 +206,6 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, directory: Re
           })
           if (signal.aborted) return
           if (staleGrant(response.status, resume)) return send({ type: 'grant', id, changed: true })
-          if (response.status === 200 && response.content?.stats_token) state.showIpNotice = true
           send(response.status === 200
             ? { type: 'grant', id, data: response.content }
             : { type: 'grant', id, error: response.errors?.[0]?.err_msg || '无法读取资料，请刷新后重试。' })
@@ -232,6 +230,7 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, directory: Re
       if (data.type === 'ready') {
         output = data
         state.ready = true
+        try { save() } catch { /* Keep the manual save button available. */ }
       } else if (data.type === 'failed') {
         if (data.changed) markOutdated(task.files[data.index ?? state.progress.index].path)
         else state.error = data.error

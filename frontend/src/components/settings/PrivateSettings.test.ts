@@ -83,7 +83,7 @@ describe('privacy settings', () => {
   it.each([
     { result: { status: 403, errors: [{ err_msg: '请先登录后读取隐私设置' }] }, message: '请先登录后读取隐私设置' },
     { result: { status: 500 }, message: '获取隐私设置失败，请重试' },
-    { result: response(7, 0), message: '服务器返回的隐私设置无效，请重新加载' },
+    { result: response(7, 0), message: '隐私设置加载失败，请重试' },
   ])('keeps saving disabled after a read failure and safely retries: $message', async ({ result, message }) => {
     mocks.get.mockResolvedValueOnce(result)
     await mount()

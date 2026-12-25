@@ -12,6 +12,15 @@ afterEach(() => {
 })
 
 describe('bounded requests', () => {
+  it('translates network failures while keeping the original cause', async () => {
+    const cause = new TypeError('Failed to fetch')
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(cause))
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    await expect(api.get({ url: '/api/user/profile/' })).rejects.toMatchObject({
+      message: '网络连接异常，请检查网络后重试', cause,
+    })
+  })
+
   it('binds personalized review data without blocking initial session discovery', async () => {
     setRequestIdentity(7)
     const fetchMock = vi.fn().mockResolvedValue({ status: 200, text: async () => '{}' })

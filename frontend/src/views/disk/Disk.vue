@@ -117,6 +117,7 @@
 </template>
 
 <script setup lang="ts">
+import { requestErrorMessage } from '@/lib/requestSignal'
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowDown, ArrowUp, ArrowUpDown, BookOpen, ChevronDown, ChevronRight, CircleAlert, CornerLeftUp, Download, ExternalLink, FileText, Folder, FolderOpen, House, Link, LoaderCircle, RefreshCw, Search, Upload, X } from 'lucide-vue-next'
@@ -258,7 +259,7 @@ function queueSearch(delay = 600) {
       if (version !== searchVersion) return
       showSearchResults(data)
     } catch (cause) {
-      if (version === searchVersion && !active.signal.aborted) searchError.value = cause instanceof Error ? cause.message : '搜索失败。'
+      if (version === searchVersion && !active.signal.aborted) searchError.value = requestErrorMessage(cause, '搜索失败。')
     } finally { if (version === searchVersion) searchLoading.value = false }
   }, delay)
 }
@@ -317,7 +318,7 @@ async function loadContents() {
     }
   } catch (reason) {
     if (!signal.aborted) {
-      error.value = reason instanceof Error ? reason.message : '加载资料失败。'
+      error.value = requestErrorMessage(reason, '加载资料失败。')
       setPageMetadata({ title: loginRequired.value ? '资料需要登录' : '资料暂不可用', noindex })
     }
   } finally {
@@ -386,7 +387,7 @@ function formatDate(date: string | null) {
 
 async function authorizedResourceUrl(path: string, inline: boolean, signal?: AbortSignal) {
   const response = await api.post({ url: '/api/resources/file/authorize/', query: { path, inline }, options: { signal } })
-  if (response.status !== 200) throw new Error(response.errors?.[0]?.err_msg || '资料授权失败，请稍后重试')
+  if (response.status !== 200) throw new Error(response.errors?.[0]?.err_msg || '暂时无法打开资料')
   return response.content.url
 }
 
@@ -437,7 +438,7 @@ async function openPreview(path: string) {
     else window.location.assign(url)
   } catch (cause) {
     previewWindow?.close()
-    toast.error(cause instanceof Error ? cause.message : '资料访问失败，请稍后重试')
+    toast.error(requestErrorMessage(cause, '资料访问失败，请稍后重试'))
   }
 }
 

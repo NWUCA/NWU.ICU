@@ -75,6 +75,7 @@
 </template>
 
 <script lang="ts" setup>
+import { networkMessage } from '@/lib/requestSignal';
 import { reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import CustomInput from './CustomInput.vue';
@@ -217,9 +218,7 @@ const handleLogin = async () => {
       emit('login-success', content);
     }
   } catch (e) {
-    if (e instanceof Error) {
-      errors.general = '网络错误，请重试或联系管理员\n' + e.message;
-    }
+    errors.general = networkMessage;
     console.error(e);
   } finally {
     submitting.value = false;

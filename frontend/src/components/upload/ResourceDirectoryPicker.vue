@@ -1,9 +1,5 @@
 <template>
   <div>
-    <p v-if="directoryUpdatedAt" class="text-xs leading-5 text-zinc-500">
-      目录缓存更新于 <Time :time="directoryUpdatedAt" />，通常每天 03:00 重新扫描。
-    </p>
-
     <div class="mt-3 overflow-hidden rounded-xl border border-zinc-200">
       <div class="flex min-h-12 items-center gap-1 overflow-x-auto border-b border-zinc-200 bg-zinc-50 px-3 py-2">
         <button
@@ -143,7 +139,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { AlertCircle, ChevronRight, Folder, FolderPlus, Home, Loader2 } from 'lucide-vue-next'
-import Time from '@/components/tinyComponents/Time.vue'
 import { api } from '@/lib/requests'
 import type { APIResourceDirectories } from '@/types/api/resourceUpload'
 
@@ -171,7 +166,6 @@ const emit = defineEmits<{
 }>()
 
 const directories = ref<ResourceDirectory[]>([])
-const directoryUpdatedAt = ref<string | null>(null)
 const directoryLoading = ref(false)
 const directoryError = ref('')
 let directoryRequestId = 0
@@ -218,15 +212,14 @@ const loadDirectories = async (requestedPath: string) => {
     })
     if (props.disabled || requestId !== directoryRequestId) return
     if (response.status !== 200) {
-      directoryError.value = getErrorMessage(response.errors, '目录缓存暂时不可用，请稍后重试')
+      directoryError.value = getErrorMessage(response.errors, '暂时无法加载目录')
       return
     }
     directories.value = response.content.directories
-    directoryUpdatedAt.value = response.content.updated_at
     emit('update:path', response.content.path)
   } catch {
     if (props.disabled || requestId !== directoryRequestId) return
-    directoryError.value = '暂时无法读取本地目录缓存，请稍后重试'
+    directoryError.value = '目录加载失败，请稍后重试'
   } finally {
     if (requestId === directoryRequestId) directoryLoading.value = false
   }

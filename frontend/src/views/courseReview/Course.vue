@@ -151,7 +151,7 @@ const loadData = async () => {
     if (error instanceof Error) {
       errorMsg.value = {
         component: Page500,
-        detail: error.toString(),
+        detail: '课程加载失败，请稍后重试',
       }
     }
   } finally {

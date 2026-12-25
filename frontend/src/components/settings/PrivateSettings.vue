@@ -109,7 +109,7 @@ const isPrivacyLevel = (value: unknown): value is PrivacyLevel => value === 0 ||
 const parseSettings = (content: APIPrivate['response']): PrivacySettings => {
   const review = content?.review?.setting
   const reply = content?.reply?.setting
-  if (!isPrivacyLevel(review) || !isPrivacyLevel(reply)) throw new Error('服务器返回的隐私设置无效，请重新加载')
+  if (!isPrivacyLevel(review) || !isPrivacyLevel(reply)) throw new Error('隐私设置加载失败，请重试')
   return { review, reply }
 }
 

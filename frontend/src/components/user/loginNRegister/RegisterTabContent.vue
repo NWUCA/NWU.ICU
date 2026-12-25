@@ -61,6 +61,7 @@
 </template>
 
 <script lang="ts" setup>
+import { networkMessage } from '@/lib/requestSignal';
 import { ref, reactive, onMounted, onBeforeUnmount, computed, watch } from 'vue';
 import { Check, X, CircleAlert, LoaderCircle } from 'lucide-vue-next';
 import { debounce } from 'lodash-es';
@@ -306,9 +307,7 @@ const handleSignUp = async () => {
       emit('register-success', content);
     }
   } catch (e) {
-    if (e instanceof Error) {
-      errors.general = '网络错误，请重试或联系管理员\n' + e.message;
-    }
+    errors.general = networkMessage;
     console.error(e);
     await updateCaptcha();
   } finally {

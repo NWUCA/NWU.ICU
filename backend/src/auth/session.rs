@@ -220,7 +220,7 @@ async fn handle(app: App, mut req: Request, next: Next) -> Result {
             403,
             "csrf",
             "csrf_failed",
-            "CSRF 验证失败，请刷新页面重试",
+            "请刷新页面后重试",
         ));
     }
     let name = env("THROTTLE_BROWSER_COOKIE_NAME", "nwu_client_id");

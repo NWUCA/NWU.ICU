@@ -1219,7 +1219,7 @@ const submitUpload = async () => {
   const targetKey = JSON.stringify([currentPath.value, createNewFolder.value ? newFolderName.value : null])
   const clientRequestId = requestIdsByTarget.get(targetKey) ?? createUploadRequestId()
   if (!clientRequestId) {
-    submitError.value = '当前浏览器无法生成投稿编号，请升级或更换浏览器后重试。'
+    submitError.value = '请升级或更换浏览器后重试。'
     return
   }
   requestIdsByTarget.set(targetKey, clientRequestId)

@@ -636,7 +636,7 @@ describe('resource upload simplified flow', () => {
     buttonWithText('提交审核').click()
     await flush()
     expect(api.post).not.toHaveBeenCalled()
-    expect(container.textContent).toContain('当前浏览器无法生成投稿编号')
+    expect(container.textContent).toContain('请升级或更换浏览器后重试')
     expect(container.querySelector('[aria-label="已选择的文件"]')?.textContent).toContain('资料.pdf')
   })
 

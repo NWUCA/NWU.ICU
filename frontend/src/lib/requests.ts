@@ -1,7 +1,7 @@
 import { APIBase, MethodMap } from '@/types/api/base'
 import { RequestEndpoints } from '@/types/api'
 import { requestCaptchaProof } from '@/lib/captchaChallenge'
-import { requestSignal, UPLOAD_RESPONSE_TIMEOUT_MS, UPLOAD_TIMEOUT_MS } from './requestSignal'
+import { networkMessage, networkErrorMessage, requestSignal, UPLOAD_RESPONSE_TIMEOUT_MS, UPLOAD_TIMEOUT_MS } from './requestSignal'
 import { requestIdentity } from './requestIdentity'
 
 type APIResponse<T extends APIBase> = {
@@ -31,6 +31,15 @@ const parseResponseBody = <T extends APIBase>(body: string, statusText = ''): AP
       contents: {} as T['response'],
     }
   }
+}
+
+function requestFailure(error: unknown): never {
+  const message = networkErrorMessage(error)
+  if (!message) throw error
+  if (typeof error === 'object' && error && 'name' in error && error.name === 'TimeoutError') {
+    throw new DOMException(message, 'TimeoutError')
+  }
+  throw new Error(message, { cause: error })
 }
 
 function checkAccount(status: number, errors: APIBase['errors']) {
@@ -79,7 +88,7 @@ async function request<T extends APIBase>({
   if (signal?.aborted) throw signal.reason
 
   if (writing && !getCsrfToken()) {
-    const csrf = await fetch('/api/user/csrf/', { credentials: 'include', signal: requestSignal(signal) })
+    const csrf = await fetch('/api/user/csrf/', { credentials: 'include', signal: requestSignal(signal) }).catch(requestFailure)
     if (signal?.aborted) throw signal.reason
     if (!csrf.ok) throw new Error('暂时无法提交，请重试')
   }
@@ -168,7 +177,7 @@ async function request<T extends APIBase>({
             })
           }
 
-          xhr.onerror = () => reject(new Error('网络连接中断'))
+          xhr.onerror = () => reject(new Error(networkMessage))
           xhr.onabort = () => reject(new Error('上传已取消'))
           if (signal?.aborted) { reject(signal.reason); return }
           signal?.addEventListener('abort', abort, { once: true })
@@ -191,8 +200,8 @@ async function request<T extends APIBase>({
 
   try {
     mergedOptions.signal = requestSignal(signal, query instanceof FormData || query instanceof File ? UPLOAD_TIMEOUT_MS : undefined)
-    const response = await fetch(fullUrl, mergedOptions)
-    const result = parseResponseBody<T>(await response.text(), response.statusText)
+    const response = await fetch(fullUrl, mergedOptions).catch(requestFailure)
+    const result = parseResponseBody<T>(await response.text().catch(requestFailure), response.statusText)
     if (signal?.aborted) throw signal.reason
     checkAccount(response.status, result.errors)
 
