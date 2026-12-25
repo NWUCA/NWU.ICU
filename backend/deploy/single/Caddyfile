@@ -88,7 +88,7 @@
 				Pragma no-cache
 				X-Frame-Options DENY
 				Permissions-Policy "publickey-credentials-create=(self), publickey-credentials-get=(self)"
-				Content-Security-Policy "default-src 'self'; script-src 'self' moz-extension: chrome-extension:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+				Content-Security-Policy "default-src 'self'; script-src 'self' moz-extension: chrome-extension:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 			}
 			rewrite * /manage.html
 			file_server

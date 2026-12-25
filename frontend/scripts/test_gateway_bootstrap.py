@@ -202,6 +202,7 @@ print(json.dumps({'status': response.status, 'headers': headers, 'body': respons
                 self.assert_security_headers(response, 'DENY' if url.startswith('/manage') else 'SAMEORIGIN')
                 if url.startswith('/manage'):
                     self.assertIn("script-src 'self' moz-extension: chrome-extension:;", response['body'])
+                    self.assertIn("img-src 'self' data: blob:;", response['headers']['Content-Security-Policy'][0])
                     self.assertIn("connect-src 'self';", response['headers']['Content-Security-Policy'][0])
         self.set_state('ok', 'Campus B')
         self.assertIn('Campus B', self.request('/')['body'])

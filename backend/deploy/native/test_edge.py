@@ -29,6 +29,11 @@ class NativeEdge(unittest.TestCase):
                      "skip_install_trust", "never-export-this", "do-not-export", "25777"):
             self.assertNotIn(text, output)
 
+    def test_management_image_preview(self):
+        manage = edge.render("demo").split("handle @manage {", 1)[1].split("rewrite * /manage.html", 1)[0]
+        self.assertIn("img-src 'self' data: blob:;", manage)
+        self.assertIn("connect-src 'self';", manage)
+
     def test_lab_needs_explicit_internal_ca(self):
         self.cfg.update(SITE_HOST="new.test", SITE_ORIGIN="https://new.test")
         with self.assertRaisesRegex(ValueError, "internal-tls"):
