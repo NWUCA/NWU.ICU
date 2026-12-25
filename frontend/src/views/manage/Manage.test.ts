@@ -60,6 +60,11 @@ const baseSession = {
   },
 }
 
+const notificationChannels = [
+  { id: 'telegram', label: 'Telegram', target: '已配置的管理群组', unavailable: null },
+  { id: 'email', label: '邮箱', target: '当前管理员的邮箱', unavailable: null },
+]
+
 const announcementEntry = {
   id: 91,
   root_id: null,
@@ -293,7 +298,7 @@ describe('management navigation and pending indicators', () => {
     await mountManage()
     const navigation = container.querySelector('nav[aria-label="管理功能"]')!
     expect([...navigation.querySelectorAll('button')].map(button => button.textContent?.trim())).toEqual([
-      '文件审核', '公告管理', '资料管理', 'Telegram 通知', '举报处理', '关于本站',
+      '文件审核', '公告管理', '资料管理', '通知设置', '举报处理', '关于本站',
     ])
     expect(findExactButton('文件审核').getAttribute('aria-pressed')).toBe('true')
     expect(dot('reports')?.getAttribute('aria-label')).toBe('有待处理举报')
@@ -407,6 +412,9 @@ describe('management section routes', () => {
       if (url === '/api/management/about/') return { status: 200, content: {
         about: { title: '关于本站', content: '<p>本站介绍</p>', update_time: '2026-10-08T00:00:00Z' },
       } } as never
+      if (url === '/api/management/notifications/channels/') {
+        return { status: 200, content: { channels: notificationChannels } } as never
+      }
       if (url === '/api/management/notifications/telegram/') return { status: 200, content: {
         user_registration_enabled: true, guestbook_entry_enabled: false, course_review_enabled: true, reply_enabled: false,
       } } as never
@@ -427,7 +435,7 @@ describe('management section routes', () => {
 
   it.each([
     ['uploads', '文件审核'], ['announcements', '公告管理'], ['files', '资料管理'],
-    ['notifications', 'Telegram 通知'], ['reports', '举报处理'], ['about', '关于本站'],
+    ['notifications', '通知设置'], ['reports', '举报处理'], ['about', '关于本站'],
   ])('opens the %s section from a direct link', async (section, label) => {
     const router = await mountManage(`/${section}`)
     expect(router.currentRoute.value.path).toBe(`/manage/${section}`)
@@ -495,20 +503,81 @@ describe('management section routes', () => {
     router.back()
     await vi.waitFor(() => {
       expect(router.currentRoute.value.path).toBe('/manage/notifications')
-      assertSection('notifications', 'Telegram 通知')
+      assertSection('notifications', '通知设置')
     }, waitOptions)
   })
 
-  it.each(['/files?next=%2Fadmin%2F&context=mail', '?tab=files&next=%2Fadmin%2F&context=mail'])('replaces unauthorized %s with the first permitted section', async location => {
+  it('tests each channel independently without saving or resetting Telegram switches', async () => {
+    const telegram = deferred<never>()
+    vi.mocked(api.post).mockReturnValueOnce(telegram.promise).mockResolvedValueOnce({
+      status: 502, errors: [{ err_msg: '邮件服务器连接失败。' }],
+    } as never)
+    await mountManage('/notifications')
+    const button = (name: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="测试 ${name}"]`)!
+    const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!
+    toggle.click()
+    button('Telegram').click()
+    button('Telegram').click()
+    await flush()
+    expect(button('Telegram').disabled).toBe(true)
+    expect(button('邮箱').disabled).toBe(false)
+    button('邮箱').click()
+    await flush()
+    expect(button('邮箱').disabled).toBe(false)
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('邮件服务器连接失败。')
+    telegram.resolve({ status: 200, content: { channel: 'telegram' }, data: { message: '测试消息已发送。' } } as never)
+    await flush()
+    expect(button('Telegram').disabled).toBe(false)
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('测试消息已发送。')
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('邮件服务器连接失败。')
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(vi.mocked(api.post).mock.calls.map(([request]) => request)).toEqual([
+      { url: '/api/management/notifications/test/', query: { channel: 'telegram' } },
+      { url: '/api/management/notifications/test/', query: { channel: 'email' } },
+    ])
+  })
+
+  it('supports new channels from the server, blocks unavailable ones and handles expired sessions', async () => {
+    let elevated = true
+    vi.mocked(api.get).mockImplementation(async ({ url }) => {
+      if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated } } as never
+      if (url === '/api/management/notifications/channels/') return { status: 200, content: { channels: [
+        { ...notificationChannels[1], unavailable: '调试模式下不发送邮件。' },
+        { id: 'extra', label: '新渠道', target: '管理员', unavailable: null },
+      ] } } as never
+      return { status: 200, content: {} } as never
+    })
+    vi.mocked(api.post).mockResolvedValueOnce({ status: 429, retryAfter: 15 } as never)
+      .mockResolvedValueOnce({ status: 403 } as never)
+    await mountManage('/notifications')
+    const mail = container.querySelector<HTMLButtonElement>('button[aria-label="测试 邮箱"]')!
+    expect(mail.disabled).toBe(true)
+    expect(container.textContent).toContain('调试模式下不发送邮件。')
+    mail.click()
+    const extra = container.querySelector<HTMLButtonElement>('button[aria-label="测试 新渠道"]')!
+    extra.click()
+    await flush()
+    expect(api.post).toHaveBeenCalledExactlyOnceWith({ url: '/api/management/notifications/test/', query: { channel: 'extra' } })
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('15 秒')
+    elevated = false
+    extra.click()
+    await flush()
+    expect(container.textContent).toContain('使用 Passkey 继续')
+    expect(container.textContent).not.toContain('通知测试')
+  })
+
+  it.each(['/files?next=%2Fadmin%2F&context=mail', '?tab=files&next=%2Fadmin%2F&context=mail', '/notifications?next=%2Fadmin%2F&context=mail'])('replaces unauthorized %s with the first permitted section', async location => {
     vi.mocked(api.get).mockImplementation(async ({ url }) => (url === '/api/management/session/'
       ? { status: 200, content: { ...baseSession, elevated: true, permissions: {
-        ...baseSession.permissions, review_resource_uploads: false, manage_resource_files: false,
+        ...baseSession.permissions, review_resource_uploads: false, manage_resource_files: false, manage_telegram_notifications: false,
       } } } : { status: 200, content: { count: 0, results: [], page: 1, max_page: 1 } }) as never)
     const router = await mountManage(location)
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/manage/announcements'), waitOptions)
     expect(router.currentRoute.value.query).toEqual({ next: '/admin/', context: 'mail' })
     assertSection('announcements', '公告管理')
     expect(findExactButton('资料管理')).toBeUndefined()
+    expect(findExactButton('通知设置')).toBeUndefined()
+    expect(vi.mocked(api.get).mock.calls.some(([request]) => request.url.startsWith('/api/management/notifications/'))).toBe(false)
     expect(fileManagerSetup).not.toHaveBeenCalled()
     expect(vi.mocked(api.get).mock.calls.some(([request]) => request.url.startsWith('/api/management/resources/'))).toBe(false)
   })
@@ -858,6 +927,9 @@ describe('management Passkey flow', () => {
       if (url === '/api/management/notifications/telegram/') {
         return { status: 200, content: settings } as never
       }
+      if (url === '/api/management/notifications/channels/') {
+        return { status: 200, content: { channels: notificationChannels } } as never
+      }
       return { status: 200, content: { results: [], page: 1, max_page: 1, count: 0 } } as never
     })
     vi.mocked(api.post).mockResolvedValue({
@@ -866,7 +938,7 @@ describe('management Passkey flow', () => {
     } as never)
     await mountManage()
 
-    findButton('Telegram 通知').click()
+    findButton('通知设置').click()
     await flush()
     const switches = container.querySelectorAll<HTMLButtonElement>('[role="switch"]')
     expect(switches).toHaveLength(4)

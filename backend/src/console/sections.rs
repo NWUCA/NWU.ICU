@@ -124,6 +124,7 @@ pub(super) struct Access {
     pub moderate: bool,
     pub review: bool,
     pub manage_files: bool,
+    pub manage_notifications: bool,
 }
 
 impl Access {
@@ -135,6 +136,7 @@ impl Access {
                 moderate: true,
                 review: true,
                 manage_files: true,
+                manage_notifications: true,
             });
         }
         let grants: Vec<String> =
@@ -149,6 +151,7 @@ impl Access {
             moderate: has("guestbook.moderate_reports"),
             review: has("common.review_resource_uploads"),
             manage_files: has("common.manage_resource_files"),
+            manage_notifications: has(crate::admin::PERM),
         })
     }
     pub fn allowed(&self, section: &Section) -> bool {

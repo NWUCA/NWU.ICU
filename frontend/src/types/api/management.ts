@@ -119,6 +119,28 @@ export type APIManagementSession = {
   errors: ManagementErrors
 }
 
+export type NotificationChannel = {
+  id: string
+  label: string
+  target: string
+  unavailable: string | null
+}
+
+export type APIManagementNotificationChannels = {
+  endpoint: '/api/management/notifications/channels/'
+  method: MethodMap.GET
+  response: { channels: NotificationChannel[] }
+  errors: ManagementErrors
+}
+
+export type APIManagementNotificationTest = {
+  endpoint: '/api/management/notifications/test/'
+  method: MethodMap.POST
+  query: { channel: string }
+  response: { channel: string }
+  errors: ErrorFactory<'auth' | 'channel' | 'throttle'>[]
+}
+
 export type APIManagementTelegramNotificationSettings = {
   endpoint: '/api/management/notifications/telegram/'
   method: MethodMap.GET

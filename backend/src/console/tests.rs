@@ -223,6 +223,62 @@ async fn content_edit_waits_for_media_before_locking_the_admin() -> Result<()> {
 }
 
 #[tokio::test]
+async fn notification_tests_require_a_live_grant_and_only_accept_channel_ids() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let staff = Client::new(&app, false).await?;
+    let list = "/api/management/notifications/channels/";
+    let test = "/api/management/notifications/test/";
+    let link = "/manage/notifications";
+    let email = json!({"channel":"email"});
+    assert!(!staff.call("", None, 200).await?.contains(link));
+    staff.request("GET", list, None, 403).await?;
+    staff
+        .request("POST", test, Some(email.clone()), 403)
+        .await?;
+
+    query("INSERT INTO nwu_permissions(user_id,permission) VALUES($1,$2)")
+        .bind(staff.user)
+        .bind(crate::admin::PERM)
+        .execute(&app.db)
+        .await?;
+    assert!(staff.call("", None, 200).await?.contains(link));
+    let channels = staff.api("GET", list, None).await?;
+    let channels = channels["channels"].as_array().context("channels")?;
+    for id in ["telegram", "email"] {
+        let channel = channels.iter().find(|c| c["id"] == id).context("channel")?;
+        assert_eq!(channel.as_object().context("metadata")?.len(), 4);
+        // The isolated environment has no Telegram credentials and DEBUG
+        // skips SMTP, so neither channel may report a successful delivery.
+        let reason = channel["unavailable"].as_str().context("reason")?;
+        assert!(!reason.is_empty());
+        let response = staff
+            .request("POST", test, Some(json!({"channel":id})), 409)
+            .await?;
+        let error: Value = serde_json::from_str(&response)?;
+        assert_eq!(error["errors"][0]["err_code"], "channel_unavailable");
+        assert_eq!(error["errors"][0]["err_msg"], reason);
+    }
+    for invalid in [
+        json!({}),
+        json!({"channel":"unknown"}),
+        json!({"channel":"email","to":"other@example.org"}),
+        json!({"channel":"telegram","text":"custom"}),
+    ] {
+        staff.request("POST", test, Some(invalid), 400).await?;
+    }
+    query("UPDATE nwu_sessions SET elevated_until=now() WHERE user_id=$1")
+        .bind(staff.user)
+        .execute(&app.db)
+        .await?;
+    staff.request("GET", list, None, 403).await?;
+    staff.request("POST", test, Some(email), 403).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn console_permissions_and_writes() -> Result<()> {
     if std::env::var_os("NWU_INTEGRATION").is_none() {
         return Ok(());

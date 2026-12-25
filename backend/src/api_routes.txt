@@ -45,7 +45,9 @@
 /api/management/announcements/ GET POST
 /api/management/announcements/1/ PUT DELETE
 /api/management/announcements/1/visibility/ POST
+/api/management/notifications/channels/ GET
 /api/management/notifications/telegram/ GET POST
+/api/management/notifications/test/ POST
 /api/management/passkeys/authentication/options/ POST
 /api/management/passkeys/authentication/verify/ POST
 /api/management/passkeys/registration/options/ POST

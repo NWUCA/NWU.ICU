@@ -1,9 +1,15 @@
 use crate::{Actor, ApiError, App, Input, Result, auth, env, ok, success};
-use axum::{Extension, Router, extract::State, routing::get};
+use axum::{
+    Extension, Router,
+    extract::State,
+    routing::{get, post},
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const PERM: &str = "management_panel.change_telegramnotificationsettings";
+mod channels;
+
+pub(crate) const PERM: &str = "management_panel.change_telegramnotificationsettings";
 const FIELDS: [&str; 4] = [
     "user_registration_enabled",
     "guestbook_entry_enabled",
@@ -12,10 +18,16 @@ const FIELDS: [&str; 4] = [
 ];
 const SELECT: &str = "SELECT to_jsonb(t)-'id'-'updated_at' FROM management_panel_telegramnotificationsettings t WHERE id=1";
 pub fn routes() -> Router<App> {
-    Router::new().route(
-        "/api/management/notifications/telegram/",
-        get(read).post(update),
-    )
+    Router::new()
+        .route(
+            "/api/management/notifications/telegram/",
+            get(read).post(update),
+        )
+        .route(
+            "/api/management/notifications/channels/",
+            get(channels::list),
+        )
+        .route("/api/management/notifications/test/", post(channels::test))
 }
 async fn settings(app: &App) -> Result<Value> {
     Ok(sqlx::query_scalar(SELECT)

@@ -138,6 +138,17 @@ pub(super) async fn email(app: &App, actor: &Actor, address: &str) -> Result<()>
     .await
 }
 
+pub(crate) async fn limit_notification_test(app: &App, actor: &Actor, channel: &str) -> Result<()> {
+    let mut db = app.db.acquire().await?;
+    enforce(
+        &mut db,
+        "notification_test",
+        &format!("{}:{channel}", actor.id()),
+        "3/minute",
+    )
+    .await
+}
+
 pub async fn limit(app: &App, actor: &Actor, kind: &str) -> Result<()> {
     if matches!(
         kind,

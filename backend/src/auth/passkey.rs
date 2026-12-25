@@ -25,10 +25,7 @@ pub(crate) const PERMISSIONS: [(&str, &str); 5] = [
     ("publish_announcements", "guestbook.publish_announcements"),
     ("review_resource_uploads", "common.review_resource_uploads"),
     ("manage_resource_files", "common.manage_resource_files"),
-    (
-        "manage_telegram_notifications",
-        "management_panel.change_telegramnotificationsettings",
-    ),
+    ("manage_telegram_notifications", crate::admin::PERM),
 ];
 
 fn staff(actor: &Actor) -> Result<()> {

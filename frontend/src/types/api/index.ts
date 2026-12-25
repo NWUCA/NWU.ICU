@@ -50,6 +50,8 @@ import type {
   APIManagementUploadBlacklist,
   APIManagementUploadBlacklistUpdate,
   APIManagementUploadDirectories,
+  APIManagementNotificationChannels,
+  APIManagementNotificationTest,
   APIManagementTelegramNotificationSettings,
   APIManagementTelegramNotificationSettingsUpdate,
 } from './management'
@@ -67,6 +69,7 @@ export type RequestEndpoints = {
     '/api/management/resources/': APIManagementResourceFiles
     '/api/management/resources/trash/': APIManagementResourceTrash
     '/api/management/session/': APIManagementSession
+    '/api/management/notifications/channels/': APIManagementNotificationChannels
     '/api/management/notifications/telegram/': APIManagementTelegramNotificationSettings
     '/api/management/reports/': APIManagementReportList
     '/api/management/announcements/': APIManagementAnnouncementList
@@ -153,6 +156,7 @@ export type RequestEndpoints = {
     '/api/management/announcements/:id/visibility/': APIManagementAnnouncementVisibility
     '/api/management/uploads/:id/': APIManagementUploadReview
     '/api/management/uploads/blacklist/': APIManagementUploadBlacklistUpdate
+    '/api/management/notifications/test/': APIManagementNotificationTest
     '/api/management/notifications/telegram/': APIManagementTelegramNotificationSettingsUpdate
     // User
     // - Profile

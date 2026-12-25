@@ -165,6 +165,7 @@ async fn page(
     let layout = context! {
         nav => nav, user => actor.user,
         metrics => access.manage_files && files::metrics::available(),
+        notifications => access.manage_notifications,
     };
     if nav.is_empty() && uri.path() == "/admin/" {
         return render(layout);
@@ -211,7 +212,7 @@ async fn page(
             "发布公告",
             "审核资源投稿",
             "管理资料文件",
-            "管理 Telegram 通知",
+            "管理通知设置和渠道测试",
         ])
         .collect::<Vec<_>>();
     render(

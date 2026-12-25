@@ -25,6 +25,10 @@
       {% if not nav or nav[-1].group != '资源' %}<p>资源</p>{% endif %}
       <a href="/manage/files?view=maintenance&amp;tool=metrics">下载测速 ↗</a>
     {% endif %}
+    {% if notifications %}
+      <p>通知</p>
+      <a href="/manage/notifications">通知设置 ↗</a>
+    {% endif %}
   </nav>
   <main>
     <p role="alert" id="error" hidden></p>
@@ -32,7 +36,11 @@
     <h1>管理后台</h1>
     {% if metrics %}
     <p>前往<a href="/manage/files?view=maintenance&amp;tool=metrics">下载测速</a>查看直连和中继速度。</p>
-    {% else %}
+    {% endif %}
+    {% if notifications %}
+    <p>前往<a href="/manage/notifications">通知设置</a>测试通知渠道。</p>
+    {% endif %}
+    {% if not metrics and not notifications %}
     <p>当前账号没有可用的后台模块。请前往<a href="/manage">管理面板</a>查看其他功能，或联系超级管理员分配权限。</p>
     {% endif %}
   {% else %}

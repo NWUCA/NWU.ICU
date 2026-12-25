@@ -31,8 +31,8 @@ pub use mail::send_mail;
 pub(crate) use passkey::{BUMP, PERMISSIONS, require_staff};
 pub use passkey::{has_perm, require_admin};
 pub use password::hash_password;
-pub(crate) use rate::validate_rates;
 pub use rate::{limit, limit_in};
+pub(crate) use rate::{limit_notification_test, validate_rates};
 pub use session::middleware;
 
 pub fn routes() -> Router<App> {

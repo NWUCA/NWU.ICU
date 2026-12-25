@@ -71,7 +71,7 @@
           <button v-if="session.permissions.review_resource_uploads" :aria-pressed="tab === 'uploads'" :class="tabClass('uploads')" @click="selectTab('uploads')">文件审核<span v-if="hasPendingUploads" data-pending-dot="uploads" role="img" aria-label="有待审核文件" class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-red-500" /></button>
           <button v-if="session.permissions.publish_announcements" :aria-pressed="tab === 'announcements'" :class="tabClass('announcements')" @click="selectTab('announcements')">公告管理</button>
           <button v-if="session.permissions.manage_resource_files || session.permissions.review_resource_uploads" :aria-pressed="tab === 'files'" :class="tabClass('files')" @click="selectTab('files')">资料管理</button>
-          <button v-if="session.permissions.manage_telegram_notifications" :aria-pressed="tab === 'notifications'" :class="tabClass('notifications')" @click="selectTab('notifications')">Telegram 通知</button>
+          <button v-if="session.permissions.manage_telegram_notifications" :aria-pressed="tab === 'notifications'" :class="tabClass('notifications')" @click="selectTab('notifications')">通知设置</button>
           <button v-if="session.permissions.moderate_reports" :aria-pressed="tab === 'reports'" :class="tabClass('reports')" @click="selectTab('reports')">举报处理<span v-if="hasPendingReports" data-pending-dot="reports" role="img" aria-label="有待处理举报" class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-red-500" /></button>
           <button v-if="session.permissions.publish_announcements" :aria-pressed="tab === 'about'" :class="tabClass('about')" @click="selectTab('about')">关于本站</button>
         </nav>
@@ -209,12 +209,11 @@
           </div>
         </section>
 
-        <section v-else-if="tab === 'notifications'" class="surface-card p-5">
-          <div class="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h2 class="font-semibold">Telegram 通知</h2>
-              <p class="mt-2 text-sm text-zinc-600">分别控制网站事件是否发送到已配置的 Telegram 管理群组。关闭开关不会影响站内通知。</p>
-            </div>
+        <section v-else-if="tab === 'notifications' && session.permissions.manage_telegram_notifications" class="surface-card p-5">
+          <NotificationTests @session-expired="loadSession" />
+          <div class="mt-6 border-t border-zinc-200 pt-5">
+            <h2 class="font-semibold">Telegram 事件通知</h2>
+            <p class="mt-2 text-sm text-zinc-600">选择要发到管理群组的事件。开关不影响站内通知和测试消息。</p>
           </div>
           <p v-if="telegramMessage" :role="telegramSucceeded ? 'status' : 'alert'" class="mt-4 flex items-start gap-2 rounded-lg border bg-white p-3 text-sm" :class="telegramSucceeded ? 'border-zinc-200 text-zinc-700' : 'border-red-200 text-red-700'"><component :is="telegramSucceeded ? CheckCircle2 : CircleAlert" class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />{{ telegramMessage }}</p>
           <LoadingSkeleton v-if="sectionLoading && !telegramLoaded" label="正在加载通知设置" variant="form" />
@@ -289,6 +288,7 @@ import { useShadcnDialog } from '@/lib/useShadcnDialog'
 import ShadcnSelect from '@/components/common/ShadcnSelect.vue'
 import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import GuestbookEditor from '@/components/guestbook/GuestbookEditor.vue'
+import NotificationTests from '@/components/manage/NotificationTests.vue'
 import ResourceTools from '@/components/manage/ResourceTools.vue'
 import ResourceFileManager from '@/components/manage/ResourceFileManager.vue'
 import { api } from '@/lib/requests'
