@@ -46,6 +46,9 @@
               </span>
               <span class="h-px max-w-16 flex-1 bg-zinc-200" aria-hidden="true" />
             </div>
+            <div v-if="msg.id === unreadDivider" class="flex items-center justify-center gap-3 text-xs text-zinc-500">
+              <span class="h-px flex-1 bg-zinc-200" />以下是未读消息<span class="h-px flex-1 bg-zinc-200" />
+            </div>
             <div :class="[
               'flex items-start gap-2.5',
               { 'flex-row-reverse': msg.chatter.id !== chatTarget.chatter.id }
@@ -76,35 +79,48 @@
                   'max-w-sm rounded-xl px-3.5 py-2.5',
                   msg.chatter.id === chatTarget.chatter.id ? 'rounded-tl-sm bg-zinc-100 text-zinc-900' : 'rounded-tr-sm bg-zinc-950 text-white'
                 ]">
-                  <p class="whitespace-pre-wrap break-words text-sm [overflow-wrap:anywhere]">{{ msg.content }}</p>
+                  <p :data-incoming="msg.chatter.id === chatTarget.chatter.id && msg.id > through ? msg.id : undefined"
+                    class="whitespace-pre-wrap break-words text-sm [overflow-wrap:anywhere]">{{ msg.content }}</p>
                 </div>
               </div>
             </div>
           </template>
+          <button v-if="hasNewer" type="button" class="mx-auto block rounded-md px-3 py-2 text-xs text-zinc-600 hover:bg-zinc-100"
+            :disabled="isFetchingNew" @click="fetchNewMessages(true)">
+            {{ isFetchingNew ? '正在加载…' : '加载后续消息' }}
+          </button>
         </template>
       </div>
     </div>
 
-    <button v-if="pendingMessages" type="button" class="mx-auto mb-2 shrink-0 rounded-full bg-zinc-950 px-4 py-2 text-xs text-white focus-visible:ring-2" @click="jumpToLatest">
-      <span role="status">下方有新消息，回到最新</span>
+    <button v-if="missedAbove || pendingMessages" type="button" class="mx-auto mb-2 shrink-0 rounded-full bg-zinc-950 px-4 py-2 text-xs text-white focus-visible:ring-2" @click="jumpToUnread">
+      <span role="status">{{ missedAbove ? '上方有未读消息，返回查看' : '下方有新消息，继续阅读' }}</span>
     </button>
     <div class="shrink-0 border-t border-zinc-200 bg-white p-3 sm:p-4">
       <div class="max-w-2xl mx-auto">
+        <div v-if="pendingSend?.status === 'failed'" role="alert" class="mb-3 rounded-md bg-red-50 px-3 pb-2 text-xs text-red-800">
+          <div class="flex flex-wrap items-center gap-x-3">
+            <span class="mr-auto font-medium">上一条发送未确认</span>
+            <button type="button" class="min-h-9 rounded font-medium underline underline-offset-2 focus-visible:ring-2" @click="sendMessage(true)">重试发送</button>
+            <button type="button" class="min-h-9 rounded text-zinc-700 focus-visible:ring-2" @click="discardFailed">放弃重试</button>
+          </div>
+          <p class="max-h-16 overflow-y-auto whitespace-pre-wrap break-words leading-5 [overflow-wrap:anywhere]">{{ pendingSend.content }}</p>
+        </div>
         <div class="flex items-center gap-2">
-          <input type="text" aria-label="消息内容" placeholder="发送消息..." maxlength="500"
-            :readonly="isSending"
+          <input :key="chatTarget.chatter.id" type="text" aria-label="消息内容" placeholder="发送消息..." maxlength="500"
             class="h-10 min-w-0 flex-1 rounded-md border border-zinc-200 bg-white px-3 text-sm shadow-sm transition-shadow placeholder:text-zinc-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-zinc-50 disabled:opacity-60"
             v-model="newMessage" @keydown.enter="onEnter" />
-          <button type="button" @click="sendMessage" aria-label="发送消息" :aria-busy="isSending"
+          <button type="button" @click="sendMessage()" aria-label="发送消息" :aria-busy="isSending"
             class="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50"
-            :disabled="!newMessage.trim() || isSending">
+            :disabled="!newMessage.trim() || !!pendingSend">
             <span v-if="!isSending">发送</span>
             <Loader2 v-else class="w-4 h-4 animate-spin" />
             <Send class="w-4 h-4" />
           </button>
         </div>
-        <div class="mt-2 flex items-center justify-end text-xs text-zinc-400">
-          <span :class="{ 'text-red-600': newMessage.length >= 500 }">{{ newMessage.length }}/500</span>
+        <div class="mt-2 flex items-center gap-3 text-xs text-zinc-500">
+          <span v-if="isSending" role="status" class="truncate">发送中 · {{ pendingSend?.content }}</span>
+          <span class="ml-auto shrink-0" :class="{ 'text-red-600': newMessage.length >= 500 }">{{ newMessage.length }}/500</span>
         </div>
       </div>
     </div>
@@ -125,9 +141,9 @@ import { ArrowLeft, Send, Loader2, Clock, CalendarIcon, InboxIcon } from 'lucide
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import Time from '@/components/tinyComponents/Time.vue'
 import { drainAfterCursor, mergeByMessageId } from '@/lib/messageCursor'
+import { useChatReading } from '@/lib/useChatReading'
 import { chatDraftsKey, createChatDrafts } from '@/lib/chatDrafts'
 
-// TODO: Using Cache(LRU) to cache messages while tab switching
 const message = useShadcnToast()
 const { userInfo } = useUser()
 
@@ -136,28 +152,37 @@ const props = defineProps<{
   chatTarget: Conversation
   syncSummary?: (conversation: Conversation, unreadDelta?: number) => void
 }>()
-const emit = defineEmits<{ read: [chatterId: number, throughMessageId: number]; close: [] }>()
+const emit = defineEmits<{ read: [chatterId: number, throughMessageId: number, remaining: number, snapshot: number]; close: [] }>()
 
 const messageList = ref<APIUserMessageDetail['response']['results']>([])
 const isLoading = ref(true)
 const loadError = ref('')
-const { entries: drafts, sending } = inject(chatDraftsKey, createChatDrafts, true)
+const { entries: drafts, outgoing } = inject(chatDraftsKey, createChatDrafts, true)
+const newContact = () => props.chatTarget.conversation_id ? undefined : props.chatTarget.chatter
 const newMessage = computed({
   get: () => drafts.get(props.chatTarget.chatter.id)?.content ?? '',
   set: (content: string) => {
     const id = props.chatTarget.chatter.id
-    if (content !== drafts.get(id)?.content) drafts.set(id, { content })
+    if (content) drafts.set(id, { content, contact: newContact() })
+    else drafts.delete(id)
   },
 })
 const messageContainer = useTemplateRef('messageContainer')
-const isSending = computed(() => sending.has(props.chatTarget.chatter.id))
+const pendingSend = computed(() => outgoing.get(props.chatTarget.chatter.id))
+const isSending = computed(() => pendingSend.value?.status === 'sending')
+const discardFailed = () => {
+  if (pendingSend.value?.status === 'failed') outgoing.delete(props.chatTarget.chatter.id)
+}
 const isLoadingMore = ref(false)
 const hasMoreMessages = ref(true)
 const isFetchingNew = ref(false)
 const afterCursor = ref(0)
 const pendingMessages = ref(false)
-let readThrough = 0
-let readingThrough = 0
+const hasNewer = ref(false)
+const unreadDivider = ref<number | null>(null)
+const reading = useChatReading(messageContainer, (...args) => emit('read', ...args))
+const { through, missedAbove } = reading
+reading.reset(props.chatTarget.chatter.id)
 let conversationGeneration = 0
 let active = true
 type ConversationContext = { id: number; generation: number }
@@ -191,29 +216,22 @@ const syncLatest = (items: APIUserMessageDetail['response']['results'], conversa
 const isMissingConversation = (response: { status: number; errors?: { err_code: string }[] }) =>
   response.status === 404 && response.errors?.some(error => error.err_code === 'chat_not_exist')
 
-const markLatestRead = async (context: ConversationContext) => {
-  if (!isCurrent(context) || document.hidden || !isScrolledToBottom(2)) return
-  pendingMessages.value = false
-  const throughMessageId = afterCursor.value
-  if (throughMessageId <= Math.max(readThrough, readingThrough)) return
-  readingThrough = throughMessageId
-  try {
-    const response = await api.post({
-      url: '/api/message/user/:id/read/',
-      params: { id: context.id },
-      query: { through_message_id: throughMessageId },
-    })
-    if (!isCurrent(context) || throughMessageId <= readThrough) return
-    if (response.status !== 200) throw new Error('Failed to mark conversation read')
-    readThrough = throughMessageId
-    emit('read', context.id, throughMessageId)
-  } catch (error) {
-    if (isCurrent(context)) console.error('Error marking conversation read:', error)
-  } finally {
-    if (isCurrent(context) && readingThrough === throughMessageId) readingThrough = 0
-  }
+// The newest message in the database can be well beyond our first page.
+// Never use that snapshot, or our own send result, as a fetch cursor.
+const openPage = async (context: ConversationContext, page: APIUserMessageDetail['response']) => {
+  reading.sync(page, true)
+  unreadDivider.value = page.first_unread_id
+  mergeMessages(page.results)
+  syncLatest(page.results, page.conversation_id)
+  hasMoreMessages.value = page.has_older
+  hasNewer.value = page.has_newer
+  afterCursor.value = page.after_id ?? 0
+  isLoading.value = false
+  await nextTick()
+  if (!isCurrent(context)) return
+  if (page.first_unread_id) jumpToUnread()
+  else scrollToBottom(context)
 }
-
 const loadInitMessages = async (context: ConversationContext) => {
   if (isFetchingNew.value) return
   isFetchingNew.value = true
@@ -223,25 +241,16 @@ const loadInitMessages = async (context: ConversationContext) => {
     const resp = await api.get({
       url: '/api/message/user/:id',
       params: { id: context.id },
-      query: {},
+      query: { start: 'unread' },
     })
     // If hidden during the request, leave the first page pending until visible.
     if (!isCurrent(context) || document.hidden) return
     if (isMissingConversation(resp)) {
-      // Opening a profile's message link before either user has sent a message is an empty chat.
       hasMoreMessages.value = false
       return
     }
-    if (resp.status.toString().startsWith('2')) {
-      mergeMessages(resp.content.results)
-      syncLatest(resp.content.results, resp.content.conversation_id)
-      hasMoreMessages.value = resp.content.has_more
-      afterCursor.value = resp.content.snapshot_latest_message_id
-      isLoading.value = false
-      await nextTick()
-      if (!isCurrent(context)) return
-      scrollToBottom(context)
-      await markLatestRead(context)
+    if (resp.status === 200) {
+      await openPage(context, resp.content)
     } else {
       throw new Error('Failed to fetch messages')
     }
@@ -273,7 +282,7 @@ const fetchOldMessage = async () => {
       const oldScrollHeight = messageContainer.value?.scrollHeight || 0
       const oldScrollTop = messageContainer.value?.scrollTop || 0
       const newMessages = resp.content.results
-      hasMoreMessages.value = resp.content.has_more
+      hasMoreMessages.value = resp.content.has_older
 
       if (newMessages.length > 0) {
         mergeMessages(newMessages)
@@ -282,6 +291,7 @@ const fetchOldMessage = async () => {
         if (isCurrent(context) && messageContainer.value) {
           const newScrollHeight = messageContainer.value.scrollHeight
           messageContainer.value.scrollTop = oldScrollTop + newScrollHeight - oldScrollHeight
+          reading.schedule()
         }
       }
     } else {
@@ -296,85 +306,99 @@ const fetchOldMessage = async () => {
 
 const loadOnScroll = useDebounceFn((context: ConversationContext) => {
   if (!isCurrent(context) || document.hidden || !messageContainer.value) return
-  void markLatestRead(context)
-
-  // If scrolled to top (with a threshold), load older messages
+  if (isScrolledToBottom()) {
+    pendingMessages.value = false
+    if (hasNewer.value) void fetchNewMessages(true)
+  }
   if (messageContainer.value.scrollTop < 100 && hasMoreMessages.value) {
-    fetchOldMessage()
+    void fetchOldMessage()
   }
 }, 200)
-const handleScroll = () => loadOnScroll(currentContext())
+const handleScroll = () => {
+  reading.schedule()
+  loadOnScroll(currentContext())
+}
 
-const fetchNewMessages = async () => {
-  if (!active || isLoading.value || loadError.value || isFetchingNew.value) return
+const fetchNewMessages = async (continuing = false) => {
+  if (!active || document.hidden || isLoading.value || loadError.value || isFetchingNew.value) return
+  if (hasNewer.value && !continuing) {
+    // Leave a large backlog paged while the reader is still on an earlier page.
+    reading.schedule()
+    return
+  }
   const context = currentContext()
   try {
     isFetchingNew.value = true
     const initialCursor = afterCursor.value
-    let incoming: APIUserMessageDetail['response']['results']
-    let cursor: number
-    let conversationId = props.chatTarget.conversation_id
     if (initialCursor === 0) {
-      // An empty conversation needs a first page before it has a valid after cursor.
       const response = await api.get({
         url: '/api/message/user/:id',
         params: { id: context.id },
-        query: {},
+        query: { start: 'unread' },
       })
-      if (!isCurrent(context)) return
-      if (isMissingConversation(response)) return
-      if (!response.status.toString().startsWith('2')) throw new Error('Failed to fetch new messages')
-      incoming = response.content.results
-      conversationId = response.content.conversation_id
-      cursor = response.content.snapshot_latest_message_id
-      hasMoreMessages.value = response.content.has_more
-    } else {
-      const drained = await drainAfterCursor(initialCursor, async afterId => {
-        if (!isCurrent(context) || document.hidden) throw new Error('Conversation inactive')
-        const response = await api.get({
-          url: '/api/message/user/:id',
-          params: { id: context.id },
-          query: { after_id: afterId },
-        })
-        if (!isCurrent(context)) throw new Error('Conversation changed')
-        if (!response.status.toString().startsWith('2')) throw new Error('Failed to fetch new messages')
-        return response.content
-      })
-      incoming = drained.results
-      cursor = drained.cursor
+      if (!isCurrent(context) || document.hidden || isMissingConversation(response)) return
+      if (response.status !== 200) throw new Error('Failed to fetch new messages')
+      if (response.content.results.length) await openPage(context, response.content)
+      return
     }
-    // Keep the cursor unchanged so a background response is read on return.
+    const { results, cursor, hasMore } = await drainAfterCursor(initialCursor, async afterId => {
+      if (!isCurrent(context) || document.hidden) throw new Error('Conversation inactive')
+      const response = await api.get({
+        url: '/api/message/user/:id',
+        params: { id: context.id },
+        query: { after_id: afterId, include_count: false },
+      })
+      if (!isCurrent(context) || document.hidden) throw new Error('Conversation changed')
+      if (response.status !== 200) throw new Error('Failed to fetch new messages')
+      reading.sync(response.content)
+      return response.content
+    }, continuing ? 1 : 2)
     if (!isCurrent(context) || document.hidden) return
-    const wasAtBottom = isScrolledToBottom()
-    mergeMessages(incoming)
-    syncLatest(incoming, conversationId, !wasAtBottom)
+    const follow = !continuing && isScrolledToBottom() && !hasUnreadRow()
+    mergeMessages(results)
+    syncLatest(results, props.chatTarget.conversation_id, !follow)
     afterCursor.value = cursor
+    hasNewer.value = hasMore
     if (cursor > initialCursor) {
       await nextTick()
       if (!isCurrent(context)) return
-      if (wasAtBottom) scrollToBottom(context)
-      else if (incoming.some(item => item.chatter.id === context.id)) pendingMessages.value = true
+      if (follow) jumpToUnread()
+      else if (!continuing && results.some(item => item.chatter.id === context.id)) pendingMessages.value = true
     }
-    await markLatestRead(context)
+    reading.schedule()
   } catch (e) {
-    if (isCurrent(context) && !document.hidden) console.error('Error fetching new messages:', e)
+    if (!isCurrent(context) || document.hidden) return
+    if (continuing) message.error('后续消息加载失败，请重试')
+    else console.error('Error fetching new messages:', e)
   } finally {
     if (isCurrent(context)) isFetchingNew.value = false
   }
 }
-
 const isScrolledToBottom = (threshold = 50) => {
   if (!messageContainer.value) return false
   const { scrollTop, scrollHeight, clientHeight } = messageContainer.value
   return scrollHeight - scrollTop - clientHeight < threshold
 }
 
-const jumpToLatest = () => {
-  const context = currentContext()
-  scrollToBottom(context)
-  void markLatestRead(context)
+const hasUnreadRow = () => !!messageContainer.value?.querySelector('[data-incoming]')
+const followSentMessage = (context: ConversationContext) => {
+  if (!hasNewer.value && !hasUnreadRow()) scrollToBottom(context)
 }
 
+const jumpToUnread = () => {
+  const pane = messageContainer.value
+  if (!pane) return
+  pendingMessages.value = false
+  const first = pane.querySelector<HTMLElement>('[data-incoming]')
+  // Keep the divider in view. Small batches can still follow the latest bubble.
+  if (first) {
+    const box = first.getBoundingClientRect()
+    const frame = pane.getBoundingClientRect()
+    const offset = Math.min(80, Math.max(0, frame.height - box.height - 10))
+    pane.scrollTop += box.top - frame.top - offset
+  } else scrollToBottom(currentContext())
+  reading.schedule()
+}
 const onEnter = (event: KeyboardEvent) => {
   // A candidate-selection Enter can finish composition before keyup.
   if (event.isComposing || event.keyCode === 229 || event.repeat) return
@@ -382,67 +406,64 @@ const onEnter = (event: KeyboardEvent) => {
   void sendMessage()
 }
 
-const sendMessage = async () => {
-  if (!newMessage.value.trim() || isSending.value) return
+const sendMessage = async (retry = false) => {
+  const previous = pendingSend.value
+  if (retry ? previous?.status !== 'failed' : previous || !newMessage.value.trim()) return
   const context = currentContext()
-  const draft = drafts.get(context.id)
-  if (!draft) return
-  const { content } = draft
   const sender = userInfo.value
   const { chatTarget, syncSummary } = props
   if (!sender) {
     message.error('登录状态已失效')
     return
   }
-  sending.add(context.id)
-
-  try {
-    draft.submissionId ??= crypto.randomUUID()
-    const resp = await api.post({
-      url: '/api/message/',
-      query: {
-        receiver: context.id,
-        content,
-        submission_id: draft.submissionId,
-      }
-    })
-    if (resp.status.toString().startsWith('2')) {
-      if (sender.id !== userInfo.value?.id) return
-      // The conversation may already be closed on mobile. The inbox owns the
-      // summary, and can still accept this result while the chat is unmounted.
-      syncSummary?.({
-        ...chatTarget,
-        conversation_id: resp.content.conversation_id,
-        last_message: { id: resp.content.message, content: content.trim(), datetime: resp.content.datetime },
-      })
-      // Complete the original draft even when another conversation is now open.
-      if (drafts.get(context.id) === draft) drafts.delete(context.id)
-      if (!isCurrent(context)) return
-      mergeMessages([{
-        id: resp.content.message,
-        content,
-        datetime: resp.content.datetime,
-        chatter: {
-          id: sender.id,
-          nickname: sender.nickname,
-          avatar: sender.avatar,
-          uuid: sender.uuid,
-          has_avatar: sender.has_avatar,
-        }
-      }])
-      await nextTick()
-      scrollToBottom(context)
-    } else {
-      throw new Error('Failed to send message')
-    }
-  } catch (e) {
-    if (isCurrent(context)) {
-      message.error('发送消息失败，请重试')
-      console.error('Error sending message:', e)
-    }
-  } finally {
-    sending.delete(context.id)
+  const submissionId = previous?.submissionId ?? globalThis.crypto?.randomUUID?.()
+  if (!submissionId) {
+    message.error('无法生成发送标识，请使用支持 HTTPS 的浏览器访问')
+    return
   }
+  const content = previous?.content ?? newMessage.value
+  const attempt = { content, submissionId, status: 'sending', contact: newContact() } as const
+  outgoing.set(context.id, attempt)
+  if (!retry) drafts.delete(context.id)
+
+  const resp = await api.post({
+    url: '/api/message/',
+    query: { receiver: context.id, content, submission_id: submissionId },
+  }).catch(() => null)
+  if (outgoing.get(context.id) !== attempt || sender.id !== userInfo.value?.id) return
+  if (!resp || resp.status < 200 || resp.status >= 300 || !resp.content?.message || !resp.content.datetime) {
+    outgoing.set(context.id, { ...attempt, status: 'failed' })
+    return
+  }
+  outgoing.delete(context.id)
+  // A mobile chat may have closed. The original inbox can still accept its
+  // summary. Neither this acknowledgment nor a retry moves the read cursor.
+  syncSummary?.({
+    ...chatTarget,
+    conversation_id: resp.content.conversation_id,
+    last_message: { id: resp.content.message, content: content.trim(), datetime: resp.content.datetime },
+  })
+  if (!isCurrent(context)) return
+  // The confirmed message may be many pages ahead. Let forward pagination
+  // reach it in order instead of rendering it next to an unrelated old page.
+  if (hasNewer.value) {
+    pendingMessages.value = true
+    return
+  }
+  mergeMessages([{
+    id: resp.content.message,
+    content: content.trim(),
+    datetime: resp.content.datetime,
+    chatter: {
+      id: sender.id,
+      nickname: sender.nickname,
+      avatar: sender.avatar,
+      uuid: sender.uuid,
+      has_avatar: sender.has_avatar,
+    }
+  }])
+  await nextTick()
+  followSentMessage(context)
 }
 
 const scrollToBottom = (context: ConversationContext) => {
@@ -459,11 +480,8 @@ const showDateDivider = (msg: APIUserMessageDetail['response']['results'][0], in
   return currDate.toDateString() !== prevDate.toDateString()
 }
 
-const finalMessageList = computed(() => {
-  // Sort by time
-  return messageList.value.slice().sort((a, b) => new Date(a.datetime).getTime() - new Date(b.datetime).getTime())
-})
-
+// Both paging directions, receipts and optimistic sends use message ID order.
+const finalMessageList = messageList
 const firstMessage = computed(() => {
   return finalMessageList.value[0]
 })
@@ -478,8 +496,9 @@ watch(
     isLoadingMore.value = false
     isFetchingNew.value = false
     afterCursor.value = 0
-    readThrough = 0
-    readingThrough = 0
+    reading.reset(props.chatTarget.chatter.id)
+    unreadDivider.value = null
+    hasNewer.value = false
     pendingMessages.value = false
     if (!document.hidden) void loadInitMessages(currentContext())
   },

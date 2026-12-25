@@ -41,6 +41,8 @@ export const APIUserMessageDetailParams = z.object({
   id: z.number(),
 })
 export const APIUserMessageDetailQuery = z.object({
+  start: z.literal('unread').optional(),
+  include_count: z.boolean().optional(),
   page_size: z.number().optional(),
   before_id: z.number().optional(),
   after_id: z.number().optional(),
@@ -54,7 +56,12 @@ export type APIUserMessageDetail = {
   query: z.infer<typeof APIUserMessageDetailQuery>
   response: {
     conversation_id: number
-    count: number
+    count: number | null
+    last_read_message_id: number
+    first_unread_id: number | null
+    unread_count: number
+    has_older: boolean
+    has_newer: boolean
     has_more: boolean
     before_id: number | null
     after_id: number | null
@@ -101,6 +108,11 @@ export type APIReadConversation = {
   method: MethodMap.POST
   params: z.infer<typeof APIReadConversationParams>
   query: z.infer<typeof APIReadConversationBody>
-  response: { through_message_id: number }
+  response: {
+    through_message_id: number
+    last_read_message_id: number
+    unread_count: number
+    snapshot_latest_message_id: number
+  }
   errors: ErrorFactory<'auth'>[]
 }

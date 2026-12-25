@@ -15,6 +15,7 @@ vi.mock('./ChatView.vue', () => ({ default: defineComponent({
   setup: (props, { emit }) => () => h('div', { 'data-chat': props.chatTarget.chatter.id }, [
     h('span', props.chatTarget.chatter.nickname),
     h('button', { 'data-read-a': '', onClick: () => emit('read', 2, 2) }, 'read A'),
+    h('button', { 'data-partial': '', onClick: () => emit('read', 2, 1, 1, 2) }, 'partial'),
     h('button', { 'data-send': '', onClick: () => props.syncSummary({
       ...props.chatTarget, conversation_id: 7, last_message: { id: 14, content: '最新私信', datetime: '2026-09-21T00:00:14Z' },
     }) }, 'send'),
@@ -143,6 +144,23 @@ describe('inbox conversation refresh', () => {
     await flush()
     expect(container.querySelector('[data-chat="3"]')?.textContent).toContain('User 3 refreshed')
     expect(container.querySelector('[data-chat="2"]')).toBeNull()
+  })
+
+  it('applies partial receipts without clearing newer messages', async () => {
+    await mount()
+    rows()[0].click()
+    await flush()
+    const partial = container.querySelector<HTMLButtonElement>('[data-partial]')!
+    partial.click()
+    await flush()
+    expect(rows()[0].querySelector('[data-unread-badge]')?.textContent).toBe('1')
+    const newer = list()
+    newer.data.contents.results[0].last_message.id = 9
+    mocks.get.mockResolvedValue(newer)
+    await vi.advanceTimersByTimeAsync(15_000)
+    partial.click()
+    await flush()
+    expect(rows()[0].querySelector('[data-unread-badge]')?.textContent).toBe('2')
   })
 
   it('applies read events to their own conversation instead of whichever conversation is selected', async () => {

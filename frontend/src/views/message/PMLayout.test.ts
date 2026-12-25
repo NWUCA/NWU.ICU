@@ -1,18 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, defineComponent, h, nextTick, onMounted, onUnmounted, ref, type App } from 'vue'
+import { createApp, defineComponent, h, nextTick, onMounted, onUnmounted, ref, type App, type Component } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import InBox from '@/components/message/InBox.vue'
 import PMLayout from './PMLayout.vue'
 
 type BooleanRef = { value: boolean }
-type UserRef = { value: { unread: { unread: { user: number; reply: number; like: number; system: number } } } }
+type UserRef = { value: { id?: number; unread: { unread: { user: number; reply: number; like: number; system: number } } } }
 
 const mocks = vi.hoisted(() => ({
+  get: vi.fn(),
+  post: vi.fn(),
   fetchUnreadCount: vi.fn(),
   userInfo: undefined as unknown as UserRef,
   isLoggedIn: undefined as unknown as BooleanRef,
   isLoading: undefined as unknown as BooleanRef,
 }))
 
+vi.mock('@/lib/requests', () => ({ api: { get: mocks.get, post: mocks.post } }))
+vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ error: vi.fn() }) }))
+vi.mock('@/components/common/UserAvatar.vue', () => ({ default: { render: () => null } }))
+vi.mock('@/components/tinyComponents/Time.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/lib/useUser', () => ({
   useUser: () => ({
     isLoggedIn: mocks.isLoggedIn,
@@ -26,9 +33,10 @@ let app: App | undefined
 let container: HTMLDivElement
 let originalBodyOverflow: string
 
-const mountLayout = async (path = '/message/inbox', content = defineComponent({ render: () => null })) => {
+const mountLayout = async (path = '/message/inbox', content: Component = defineComponent({ render: () => null })) => {
   const router = createRouter({ history: createMemoryHistory(), routes: [
-    { path: '/message/:section', component: content },
+    { path: '/message/inbox', component: content },
+    { path: '/message/:section', component: defineComponent({ render: () => null }) },
     { path: '/login', component: defineComponent({ render: () => null }) },
     { path: '/', component: defineComponent({ render: () => null }) },
   ] })
@@ -61,6 +69,84 @@ afterEach(() => {
 })
 
 describe('message layout authentication refresh', () => {
+  it('remembers a private draft across inbox unmounts and invalidates pending sends on account change', async () => {
+    const chatter = { id: 2, nickname: '周同学', avatar: '', uuid: '2', has_avatar: false }
+    const chat = { conversation_id: 1, chatter, last_message: { id: 4, content: '上条消息', datetime: null }, unread_count: 0 }
+    mocks.userInfo.value.id = 1
+    mocks.get.mockImplementation(async ({ url }) => {
+      if (url === '/api/user/profile/:id/') return { status: 200, content: chatter }
+      if (url === '/api/message/user/') return { status: 200, data: { contents: { page: 1, max_page: 1, results: [chat] } } }
+      return { status: 200, content: { results: [], first_unread_id: null, has_older: false, has_newer: false, last_read_message_id: 4 } }
+    })
+    const input = () => container.querySelector<HTMLInputElement>('[aria-label="消息内容"]')!
+    const typeDraft = async (text: string) => {
+      input().value = text
+      input().dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+    }
+    const path = '/message/inbox?talkTo=2'
+    const router = await mountLayout(path, InBox)
+    await vi.advanceTimersByTimeAsync(0)
+    await typeDraft('周四来南门吗')
+    await router.push('/message/replies')
+    expect(input()).toBeNull()
+    await router.push('/message/inbox')
+    await vi.advanceTimersByTimeAsync(0)
+    const summary = container.querySelector('[aria-label="与周同学的对话"]')
+    expect(summary?.textContent).toContain('[草稿]')
+    expect(summary?.textContent).not.toContain('周四来南门吗')
+    await router.push(path)
+    await vi.advanceTimersByTimeAsync(0)
+    mocks.userInfo.value = { ...mocks.userInfo.value }
+    await nextTick()
+    expect(input().value).toBe('周四来南门吗')
+
+    let reject!: (error: Error) => void
+    mocks.post.mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+    container.querySelector<HTMLButtonElement>('[aria-label="发送消息"]')!.click()
+    await nextTick()
+    await typeDraft('周五也可以')
+    mocks.userInfo.value.id = 3
+    await nextTick()
+    expect(input().value).toBe('')
+    expect(container.textContent).not.toContain('周四来南门吗')
+    mocks.userInfo.value.id = 1
+    await nextTick()
+    await typeDraft('新的草稿')
+    reject(new Error('old response'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(input().value).toBe('新的草稿')
+    mocks.isLoggedIn.value = false
+    await nextTick()
+    mocks.isLoggedIn.value = true
+    await vi.advanceTimersByTimeAsync(0)
+    expect(input().value).toBe('')
+  })
+
+  it('keeps a draft-only contact reachable before their first server-side conversation', async () => {
+    const chatter = { id: 2, nickname: '周同学', avatar: '', uuid: '2', has_avatar: false }
+    mocks.userInfo.value.id = 1
+    mocks.get.mockImplementation(async ({ url }) => {
+      if (url === '/api/message/user/') return { status: 200, data: { contents: { results: [], max_page: 1 } } }
+      if (url === '/api/user/profile/:id/') return { status: 200, content: chatter }
+      return { status: 404, errors: [{ err_code: 'chat_not_exist' }] }
+    })
+    const router = await mountLayout('/message/inbox?talkTo=2', InBox)
+    await vi.advanceTimersByTimeAsync(0)
+    const input = () => container.querySelector<HTMLInputElement>('[aria-label="消息内容"]')!
+    input().value = '第一次写信'
+    input().dispatchEvent(new Event('input', { bubbles: true }))
+    await router.push('/message/system')
+    await router.push('/message/inbox')
+    await vi.advanceTimersByTimeAsync(0)
+    const contact = container.querySelector<HTMLButtonElement>('[aria-label="与周同学的对话"]')!
+    expect(contact.textContent).toContain('[草稿]')
+    contact.click()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(input().value).toBe('第一次写信')
+  })
+
   it('waits for a slow poll before starting another unread request', async () => {
     let finish!: () => void
     mocks.fetchUnreadCount.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))

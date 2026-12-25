@@ -13,7 +13,7 @@ describe('message cursor helpers', () => {
     ])
   })
 
-  it('drains every after page without gaps', async () => {
+  it('drains consecutive pages without gaps', async () => {
     const fetchPage = vi.fn(async (cursor: number) => {
       if (cursor === 1) return { results: [{ id: 2 }, { id: 3 }], after_id: 3, has_more: true }
       return { results: [{ id: 4 }, { id: 5 }], after_id: 5, has_more: false }
@@ -21,8 +21,17 @@ describe('message cursor helpers', () => {
     await expect(drainAfterCursor(1, fetchPage)).resolves.toEqual({
       results: [{ id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }],
       cursor: 5,
+      hasMore: false,
     })
     expect(fetchPage).toHaveBeenCalledTimes(2)
+  })
+
+  it('bounds a burst even if new messages keep arriving', async () => {
+    const next = vi.fn(async (id: number) => ({ results: [{ id: id + 1 }], after_id: id + 1, has_more: true }))
+    await expect(drainAfterCursor(10, next)).resolves.toEqual({
+      results: [{ id: 11 }, { id: 12 }], cursor: 12, hasMore: true,
+    })
+    expect(next).toHaveBeenCalledTimes(2)
   })
 
   it('rejects a non-advancing cursor instead of polling forever', async () => {

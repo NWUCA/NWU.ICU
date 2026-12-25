@@ -110,7 +110,7 @@ bash scripts/test.sh
 | 远端文件和灾备 | [对象存储替身](../backend/src/files/r2/fixture.rs)及[镜像和恢复测试](../backend/src/storage/tests.rs)覆盖条件写、范围读取、暂存、损坏修复和私有数据范围。按[历史迁移](../backend/deploy/rust-migration.md)核对原值与授权。实际桶的权限、时钟、预签名、浏览器跨域和故障切换需用独立测试桶验证。 |
 | 账号权限和头像 | [改密](../backend/src/auth/tests.rs)核对历史密码的错误码和失败后的登录状态。[管理会话](../backend/src/console/tests.rs)核对连续续期和过期失效。[头像](../backend/src/files/integration/avatars.rs)核对图片校验、压缩、文件归属和系统头像。 |
 | 资料目录与下载统计 | [Sitemap 和统计接口](../backend/src/files/integration/reports.rs)核对父目录权限即时生效、多条件筛选、历史缺失字段、用户改名与分页。[XML 分页](../backend/src/files/document.rs)检查公开条目达到和超过一万条的边界。 |
-| 评分与私信 | [课程评分](../backend/src/community/integration/ratings.rs)核对跨课程归一化、并发提交、回滚和重算。[私信](../backend/src/community/integration/messaging.rs)按两个方向连续翻页，逐条比对消息编号。 |
+| 评分与私信 | [课程评分](../backend/src/community/integration/ratings.rs)核对跨课程归一化、并发提交、回滚和重算。[私信接口](../backend/src/community/integration/messaging.rs)核对双向翻页、积压未读、跨设备回执与中途退出。[聊天窗口](../frontend/src/components/message/ChatView.test.ts)覆盖可见范围、前后台切换、遮挡、发送和重试。[消息中心](../frontend/src/views/message/PMLayout.test.ts)核对跨栏目草稿与换号隔离。 |
 | 通知与告警重试 | [站内通知](../backend/src/files/worker/delivery_tests.rs)注入数据库确认失败，检查回滚、退避和去重。[R2 告警](../backend/src/storage/objects/usage_tests.rs)核对 UTC 跨月阈值、未配置渠道、发送失败和中断恢复，使用模拟发送器。 |
 
 旧框架的调试页、自动生成的管理页面和历史服务端 ZIP 收据不纳入客户端合约。管理入口由新的控制台处理。客户端批量选择仍读取配置，后端只处理各文件的授权和传输。

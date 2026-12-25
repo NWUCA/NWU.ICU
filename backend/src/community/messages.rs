@@ -44,9 +44,11 @@ fn missing() -> ApiError {
 }
 
 struct Cursor {
-    size: usize,
+    size: i64,
     after: bool,
     bound: i32,
+    start_unread: bool,
+    include_count: bool,
 }
 impl Cursor {
     fn parse(q: &Params) -> Result<Self> {
@@ -81,13 +83,67 @@ impl Cursor {
         }
         let forward = after.is_some() || (before.is_none() && order == "after" && last.is_some());
         let bound = after.or(before).or(last).unwrap_or(0);
+        let start_unread = match q.get("start").map(String::as_str) {
+            None => false,
+            Some("unread") if bound == 0 && !q.contains_key("order") => true,
+            _ => return Err(invalid("start")),
+        };
+        let include_count = match param(q, "include_count", "true") {
+            "true" => true,
+            "false" if after.is_some() => false,
+            _ => return Err(invalid("include_count")),
+        };
         Ok(Self {
-            size: size as usize,
+            size: i64::from(size),
             after: forward,
             bound,
+            start_unread,
+            include_count,
         })
     }
 }
+
+#[derive(sqlx::FromRow)]
+struct ChatState {
+    id: i32,
+    earliest: Option<i32>,
+    latest: i32,
+    count: Option<i64>,
+    last_read: i64,
+    first_unread: Option<i32>,
+    unread_count: i64,
+}
+
+// Read both ends and the participant's progress in one snapshot. Polls can
+// skip counting the entire history while still detecting reads on other devices.
+async fn chat_state<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    user: i32,
+    other: i32,
+    include_count: bool,
+) -> Result<Option<ChatState>> {
+    Ok(query_as(
+        "SELECT c.id, coalesce(c.last_message_id,0) AS latest,
+            (SELECT min(id) FROM common_directmessage WHERE conversation_id=c.id) AS earliest,
+            CASE WHEN $3 THEN (SELECT count(*) FROM common_directmessage WHERE conversation_id=c.id) END AS count,
+            coalesce(p.last_read_message_id,0) AS last_read, unread.first_unread, unread.unread_count
+        FROM common_conversation c
+        LEFT JOIN common_conversationparticipant p ON p.conversation_id=c.id AND p.user_id=$1
+        CROSS JOIN LATERAL (
+            SELECT min(m.id) AS first_unread, count(*) AS unread_count
+            FROM common_directmessage m
+            WHERE m.conversation_id=c.id AND m.sender_id=$2
+                AND m.id>coalesce(p.last_read_message_id,0) AND m.id<=c.last_message_id
+        ) unread
+        WHERE c.user_low_id=least($1,$2) AND c.user_high_id=greatest($1,$2)",
+    )
+    .bind(user)
+    .bind(other)
+    .bind(include_count)
+    .fetch_optional(db)
+    .await?)
+}
+
 pub(super) async fn chat(
     State(app): State<App>,
     Extension(a): Extension<Actor>,
@@ -95,10 +151,8 @@ pub(super) async fn chat(
     Query(q): Query<Params>,
 ) -> Result {
     let user = a.login()?;
-    let conv:Option<(i32,i32,i64)>=query_as("SELECT c.id,coalesce(c.last_message_id,0),(SELECT count(*) FROM common_directmessage m WHERE m.conversation_id=c.id)
-        FROM common_conversation c WHERE user_low_id=$1 AND user_high_id=$2")
-        .bind(user.min(other)).bind(user.max(other)).fetch_optional(&app.db).await?;
-    let Some((id, last, count)) = conv else {
+    let cursor = Cursor::parse(&q)?;
+    let Some(state) = chat_state(&app.db, user, other, cursor.include_count).await? else {
         if !query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM user_user WHERE id=$1)")
             .bind(other)
             .fetch_one(&app.db)
@@ -108,34 +162,62 @@ pub(super) async fn chat(
         }
         return Err(missing());
     };
-    let cursor = Cursor::parse(&q)?;
-    let clause = if cursor.after {
-        "m.id>$3 ORDER BY m.id"
+    let start = state.first_unread.filter(|_| cursor.start_unread);
+    // Find at most one page from the first unread, then read backwards from
+    // its end. A short unread tail gets older context without a second page.
+    let (bound, clause) = if let Some(first) = start {
+        (
+            first,
+            "m.id <= (SELECT max(id) FROM (
+            SELECT id FROM common_directmessage
+            WHERE conversation_id=$1 AND id BETWEEN $3 AND $2 ORDER BY id LIMIT $4
+        ) page) ORDER BY m.id DESC",
+        )
+    } else if cursor.after {
+        (cursor.bound, "m.id>$3 ORDER BY m.id")
     } else {
-        "($3=0 OR m.id<$3) ORDER BY m.id DESC"
+        (cursor.bound, "($3=0 OR m.id<$3) ORDER BY m.id DESC")
     };
     // Never leak messages committed after the reported high-water mark.
     let stmt=as_json(&format!("SELECT m.id,m.content,m.created_at AS datetime,{AUTHOR} chatter
         FROM common_directmessage m JOIN user_user u ON u.id=m.sender_id WHERE m.conversation_id=$1 AND m.id<=$2 AND {clause} LIMIT $4"));
-    let mut rows: Vec<Value> = query_scalar(&stmt)
-        .bind(id)
-        .bind(last)
-        .bind(cursor.bound)
-        .bind(cursor.size as i64 + 1)
-        .fetch_all(&app.db)
-        .await?;
-    let more = rows.len() > cursor.size;
-    rows.truncate(cursor.size);
+    let mut rows: Vec<Value> = if cursor.after && bound >= state.latest {
+        Vec::new()
+    } else {
+        query_scalar(&stmt)
+            .bind(state.id)
+            .bind(state.latest)
+            .bind(bound)
+            .bind(cursor.size)
+            .fetch_all(&app.db)
+            .await?
+    };
     if !cursor.after {
         rows.reverse()
     }
     for row in &mut rows {
         author(&app, &mut row["chatter"])
     }
-    Ok(ok(
-        json!({"conversation_id":id,"count":count,"results":rows,"has_more":more,
-        "before_id":rows.first().map(|v|&v["id"]),"after_id":rows.last().map(|v|&v["id"]),"snapshot_latest_message_id":last}),
-    ))
+    // An empty directional page is beyond the corresponding end of the chat.
+    let has_older = state
+        .earliest
+        .is_some_and(|id| rows.first().map_or(cursor.after, |row| row["id"] != id));
+    let has_newer = state.latest > 0
+        && rows
+            .last()
+            .map_or(!cursor.after, |row| row["id"] != state.latest);
+    let more = if cursor.after || start.is_some() {
+        has_newer
+    } else {
+        has_older
+    };
+    Ok(ok(json!({
+        "conversation_id": state.id, "count": state.count, "results": rows,
+        "has_more": more, "has_older": has_older, "has_newer": has_newer,
+        "before_id": rows.first().map(|v| &v["id"]), "after_id": rows.last().map(|v| &v["id"]),
+        "snapshot_latest_message_id": state.latest, "last_read_message_id": state.last_read,
+        "first_unread_id": state.first_unread, "unread_count": state.unread_count,
+    })))
 }
 
 pub(super) async fn send(
@@ -196,15 +278,25 @@ pub(super) async fn read_chat(
 ) -> Result {
     let user = a.login()?;
     let through = id(&data, "through_message_id", true)?;
+    let mut tx = app.db.begin().await?;
     let changed=query("INSERT INTO common_conversationparticipant AS p(conversation_id,user_id,last_read_message_id)
         SELECT c.id,$3,$4 FROM common_conversation c WHERE user_low_id=$1 AND user_high_id=$2 AND
         ($4=0 OR EXISTS(SELECT FROM common_directmessage m WHERE m.id=$4 AND m.conversation_id=c.id))
         ON CONFLICT(conversation_id,user_id) DO UPDATE SET last_read_message_id=greatest(p.last_read_message_id,excluded.last_read_message_id)")
-        .bind(user.min(other)).bind(user.max(other)).bind(user).bind(through).execute(&app.db).await?;
+        .bind(user.min(other)).bind(user.max(other)).bind(user).bind(through).execute(&mut *tx).await?;
     if changed.rows_affected() == 0 {
         return Err(missing());
     }
-    Ok(ok(json!({"through_message_id":through})))
+    // The upsert may have waited for a later receipt on another device.
+    // Take a fresh snapshot while we still hold the participant row lock.
+    let state = chat_state(&mut *tx, user, other, false)
+        .await?
+        .ok_or_else(missing)?;
+    tx.commit().await?;
+    Ok(ok(json!({
+        "through_message_id": through, "last_read_message_id": state.last_read,
+        "unread_count": state.unread_count, "snapshot_latest_message_id": state.latest,
+    })))
 }
 pub(super) async fn read_notices(
     State(app): State<App>,

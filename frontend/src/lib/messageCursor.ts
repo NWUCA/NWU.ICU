@@ -13,13 +13,14 @@ export function mergeByMessageId<T extends { id: number }>(existing: T[], incomi
 export async function drainAfterCursor<T extends { id: number }>(
   initialCursor: number,
   fetchPage: (afterId: number) => Promise<CursorPage<T>>,
+  maxPages = 2,
 ) {
   let cursor = initialCursor
-  let results: T[] = []
+  const results: T[] = []
   let hasMore = false
   do {
     const page = await fetchPage(cursor)
-    results = mergeByMessageId(results, page.results)
+    results.push(...page.results)
     hasMore = page.has_more
     if (page.after_id !== null) {
       if (page.after_id <= cursor) throw new Error('Message cursor did not advance')
@@ -27,6 +28,6 @@ export async function drainAfterCursor<T extends { id: number }>(
     } else if (hasMore) {
       throw new Error('Message cursor is missing while more pages are available')
     }
-  } while (hasMore)
-  return { results, cursor }
+  } while (hasMore && --maxPages > 0)
+  return { results, cursor, hasMore }
 }

@@ -31,6 +31,12 @@ async fn consecutive_chat_pages_have_no_duplicates_or_gaps_in_either_direction()
             let suffix = cursor.map(|id| format!("&{key}={id}")).unwrap_or_default();
             let page = peer.get(&format!("{path}?page_size=10{suffix}")).await?;
             assert_eq!(page["has_more"], n < 2);
+            assert_eq!(page["count"], 26);
+            assert_eq!(page["has_older"], key == "after_id" || n < 2);
+            assert_eq!(
+                page["has_newer"],
+                if key == "after_id" { n < 2 } else { n > 0 }
+            );
             assert_eq!(page["snapshot_latest_message_id"], ids[25]);
             let mut chunk = page["results"]
                 .as_array()
@@ -54,10 +60,131 @@ async fn consecutive_chat_pages_have_no_duplicates_or_gaps_in_either_direction()
     assert_eq!(drained["results"], json!([]));
     assert_eq!(drained["has_more"], false);
     assert_eq!(drained["after_id"], Value::Null);
-    for bad in ["before_id=1&after_id=2", "page_size=101", "after_id=0"] {
+    for bad in [
+        "before_id=1&after_id=2",
+        "page_size=101",
+        "after_id=0",
+        "start=unknown",
+        "start=unread&before_id=1",
+        "start=unread&after_id=1",
+        "start=unread&order=before",
+        "start=unread&last_message_id=1",
+        "include_count=false",
+        "after_id=1&include_count=bad",
+    ] {
         peer.call("GET", &format!("{path}?{bad}"), Value::Null, 400)
             .await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_resumes_at_first_unread_across_pages_and_devices() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let reader = Client::new(&app, false).await?;
+    let peer = Client::new(&app, false).await?;
+    let other = Client::new(&app, false).await?;
+    let mut ids = Vec::new();
+    for n in 0..15 {
+        // The reader's replies belong on the page but never in their unread count.
+        let (from, to) = if matches!(n, 4 | 10 | 14) {
+            (&reader, &peer)
+        } else {
+            (&peer, &reader)
+        };
+        if n == 6 {
+            peer.post(
+                "message/",
+                json!({"receiver":other.user,"content":"别的会话"}),
+                201,
+            )
+            .await?;
+        }
+        let sent = from
+            .post(
+                "message/",
+                json!({"receiver":to.user,"content":format!("消息{n}")}),
+                201,
+            )
+            .await?;
+        ids.push(sent["message"].clone());
+    }
+    let path = format!("message/user/{}", peer.user);
+    let open = format!("{path}?start=unread");
+    let read = format!("{path}/read/");
+    let latest = reader.get(&path).await?;
+    assert_eq!(latest["before_id"], ids[5]);
+    assert_eq!(latest["first_unread_id"], ids[0]);
+    let first = reader.get(&open).await?;
+    assert_eq!(first["count"], 15);
+    assert_eq!(first["unread_count"], 12);
+    assert_eq!(first["last_read_message_id"], 0);
+    assert_eq!(first["before_id"], ids[0]);
+    assert_eq!(first["after_id"], ids[9]);
+    assert_eq!(first["snapshot_latest_message_id"], ids[14]);
+    assert_eq!(first["has_older"], false);
+    assert_eq!(first["has_newer"], true);
+    assert_eq!(first["has_more"], true);
+    let next = reader
+        .get(&format!("{path}?after_id={}&include_count=false", ids[9]))
+        .await?;
+    assert_eq!(next["count"], Value::Null);
+    assert_eq!(next["before_id"], ids[10]);
+    assert_eq!(next["after_id"], ids[14]);
+    assert_eq!(next["has_older"], true);
+    assert_eq!(next["has_newer"], false);
+    assert_eq!(next["unread_count"], 12);
+    assert_eq!(next["first_unread_id"], ids[0]);
+
+    let acknowledge = |n: usize| reader.post(&read, json!({"through_message_id":ids[n]}), 200);
+    let partial = acknowledge(3).await?;
+    assert_eq!(partial["unread_count"], 8);
+    assert_eq!(partial["last_read_message_id"], ids[3]);
+    assert_eq!(partial["snapshot_latest_message_id"], ids[14]);
+    let resumed = reader.get(&format!("{open}&page_size=4")).await?;
+    assert_eq!(resumed["first_unread_id"], ids[5]);
+    assert_eq!(resumed["before_id"], ids[5]);
+    assert_eq!(resumed["after_id"], ids[8]);
+    assert_eq!(resumed["has_older"], true);
+    assert_eq!(resumed["has_newer"], true);
+    let older = reader
+        .get(&format!("{path}?before_id={}&page_size=3", ids[5]))
+        .await?;
+    assert_eq!(older["before_id"], ids[2]);
+    assert_eq!(older["after_id"], ids[4]);
+    assert_eq!(older["first_unread_id"], ids[5]);
+    assert_eq!(older["unread_count"], 8);
+
+    let (_, newer) = tokio::try_join!(acknowledge(7), acknowledge(12))?;
+    assert_eq!(newer["unread_count"], 1);
+    let stale = acknowledge(5).await?;
+    assert_eq!(stale["through_message_id"], ids[5]);
+    assert_eq!(stale["last_read_message_id"], ids[12]);
+    assert_eq!(stale["unread_count"], 1);
+    let idle = reader
+        .get(&format!("{path}?after_id={}&include_count=false", ids[14]))
+        .await?;
+    assert_eq!(idle["results"], json!([]));
+    assert_eq!(idle["count"], Value::Null);
+    assert_eq!(idle["last_read_message_id"], ids[12]);
+    assert_eq!(idle["first_unread_id"], ids[13]);
+    assert_eq!(idle["unread_count"], 1);
+
+    let tail = reader.get(&open).await?;
+    assert_eq!(tail["first_unread_id"], ids[13]);
+    assert_eq!(tail["results"], latest["results"]);
+    assert_eq!(tail["has_older"], true);
+    assert_eq!(tail["has_newer"], false);
+    assert_eq!(tail["has_more"], false);
+    assert_eq!(acknowledge(13).await?["unread_count"], 0);
+    let caught_up = reader.get(&open).await?;
+    assert_eq!(caught_up["first_unread_id"], Value::Null);
+    assert_eq!(caught_up["results"], latest["results"]);
+    assert_eq!(caught_up["has_more"], true);
+    assert_eq!(reader.get("message/unread/").await?["unread"]["user"], 0);
     Ok(())
 }
 

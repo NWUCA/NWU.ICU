@@ -22,7 +22,10 @@
               </span>
               <span class="min-w-0 flex-1">
                 <span class="mb-1 flex items-center justify-between gap-2"><span class="truncate text-sm font-medium">{{ item.chatter.nickname }}</span><span v-if="item.unread_count > 0" data-unread-badge class="min-w-5 shrink-0 rounded-md bg-zinc-950 px-1.5 py-0.5 text-center text-xs font-medium tabular-nums text-white">{{ item.unread_count > 99 ? '99+' : item.unread_count }}</span></span>
-                <span class="block truncate text-xs leading-5 text-zinc-500">{{ item.last_message.content || '开始新对话' }}</span>
+                <span class="block truncate text-xs leading-5 text-zinc-500">
+                  <span v-if="draftStatus(item.chatter.id)" class="mr-1 font-medium text-amber-700">{{ draftStatus(item.chatter.id) }}</span>
+                  {{ item.last_message.content || '开始新对话' }}
+                </span>
                 <span v-if="item.last_message.datetime" class="mt-1.5 block text-xs text-zinc-400"><Time :time="item.last_message.datetime" mode="message" /></span>
               </span>
             </span>
@@ -51,7 +54,7 @@
 </template>
 <script setup lang="ts">
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
-import { ref, watch, computed, onMounted, onUnmounted, provide } from 'vue'
+import { ref, watch, computed, onMounted, onUnmounted, provide, inject } from 'vue'
 import { chatDraftsKey, createChatDrafts } from '@/lib/chatDrafts'
 import ChatView from './ChatView.vue'
 import { api } from '@/lib/requests'
@@ -69,7 +72,13 @@ const route = useRoute()
 const router = useRouter()
 const message = useShadcnToast()
 const { fetchUnreadCount } = useUser(false)
-provide(chatDraftsKey, createChatDrafts())
+const drafts = inject(chatDraftsKey, createChatDrafts, true)
+provide(chatDraftsKey, drafts)
+const draftStatus = (id: number) => {
+  const pending = drafts.outgoing.get(id)
+  if (pending) return pending.status === 'failed' ? '[待重试]' : '[发送中]'
+  return drafts.entries.has(id) ? '[草稿]' : ''
+}
 const loadError = ref('')
 const loading = ref(true)
 const messages = ref<APIUserMessageList['response']['results'] | null>(null)
@@ -157,37 +166,26 @@ const closeConversation = () => {
   void router.push({ query: { ...route.query, talkTo: undefined } })
 }
 
-const handleConversationRead = (chatterId: number, throughMessageId: number) => {
+const handleConversationRead = (chatterId: number, throughMessageId: number, unread = 0, snapshot = throughMessageId) => {
   const listed = messages.value?.find(item => item.chatter.id === chatterId)
-  if (listed && (listed.last_message.id ?? 0) <= throughMessageId) {
-    listed.unread_count = 0
+  if (listed && (listed.last_message.id ?? 0) <= snapshot) {
+    listed.unread_count = unread
     if (isFetchingMessages.value) changesDuringFetch.set(chatterId, listed)
   }
   void fetchUnreadCount()
 }
 
-const newMessage = ref<{
-  chatter: {
-    id: number
-    nickname: string
-    avatar: string
-    uuid: string
-    has_avatar: boolean
-  }
-}>()
+const newMessage = ref<Pick<Conversation, 'chatter'>>()
 
 const finalMessages = computed(() => {
   const result = [...(messages.value || [])]
-  if (newMessage.value && !result.find((msg) => msg.chatter.id === newMessage.value!.chatter.id)) {
+  const contacts = [...drafts.entries.values(), ...drafts.outgoing.values()].map(draft => draft.contact)
+  contacts.push(newMessage.value?.chatter)
+  for (const chatter of contacts) {
+    if (!chatter || result.some(msg => msg.chatter.id === chatter.id)) continue
     result.unshift({
       conversation_id: 0,
-      chatter: {
-        id: newMessage.value.chatter.id,
-        nickname: newMessage.value.chatter.nickname,
-        avatar: newMessage.value.chatter.avatar,
-        uuid: newMessage.value.chatter.uuid,
-        has_avatar: newMessage.value.chatter.has_avatar,
-      },
+      chatter,
       last_message: {
         id: null,
         content: '',

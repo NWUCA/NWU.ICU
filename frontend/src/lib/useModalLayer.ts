@@ -1,6 +1,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 const openModals = ref<symbol[]>([])
+export const hasOpenModal = computed(() => openModals.value.length > 0)
 
 export function useModalLayer(show: () => boolean) {
   const id = Symbol('modal')

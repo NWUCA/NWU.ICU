@@ -48,12 +48,17 @@
 import { ThumbsUp, MessageSquare, Users, Bell, PanelLeftClose, PanelLeftOpen } from 'lucide-vue-next'
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
 import LoadError from '@/components/common/LoadError.vue'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { chatDraftsKey, createChatDrafts } from '@/lib/chatDrafts'
 import { useUser } from '@/lib/useUser'
 import { useVisiblePolling } from '@/lib/useVisiblePolling'
 
 const { isLoggedIn, isLoading, userInfo, fetchUnreadCount, profileError, fetchUserInfo } = useUser()
+const drafts = createChatDrafts()
+provide(chatDraftsKey, drafts)
+watch(() => isLoggedIn.value ? userInfo.value?.id : null, drafts.clear, { flush: 'sync' })
+onBeforeUnmount(drafts.clear)
 const route = useRoute()
 const loginTo = computed(() => ({ path: '/login', query: { redirect: route.fullPath } }))
 const isSidebarOpen = ref(true)
