@@ -617,6 +617,46 @@ describe('resource upload simplified flow', () => {
     expect(await submitAndReadKey()).not.toBe(removed)
   })
 
+  it.each(['rejected', 'revised'])('keeps the proposed replacement while reconciling a %s edit', async (kind) => {
+    const request = makeRequest(1, 'pending', '/课程资料', '2026-09-05T08:00:00Z')
+    mockApi([request])
+    await mount()
+    buttonWithText('编辑投稿').click()
+    await flush()
+    container.querySelector<HTMLButtonElement>('[aria-label="删除 资料.pdf"]')!.click()
+    await flush()
+    setInputFiles(container.querySelectorAll<HTMLInputElement>('input[type="file"]')[2]!, [file('修订.pdf')])
+    await flush()
+    mockApi([kind === 'rejected'
+      ? makeRequest(1, 'rejected', request.target_path, request.created_at)
+      : { ...request, revision: 2 }])
+    vi.mocked(api.put).mockResolvedValueOnce({ status: 409, errors: [] } as never)
+    buttonWithText('保存修改').click()
+    await flush()
+    expect(buttonWithText('保存修改').disabled).toBe(true)
+    expect(container.querySelector('p[title="修订.pdf"]')).not.toBeNull()
+    expect(container.querySelector('[aria-label="撤销删除 资料.pdf"]')).not.toBeNull()
+    expect(api.put).toHaveBeenCalledTimes(1)
+    if (kind === 'revised') {
+      buttonWithText('放弃本地修改并载入新版').click()
+      await flush()
+      expect(container.querySelector('p[title="修订.pdf"]')).toBeNull()
+      expect(buttonWithText('保存修改').disabled).toBe(true)
+      return
+    }
+    expect(container.textContent).toContain('管理员已退回投稿。退回原因：目录不合适')
+    buttonWithText('已阅读退回原因，保留修改继续编辑').click()
+    await flush()
+    vi.mocked(api.put).mockResolvedValueOnce({ status: 200, content: { upload_request: { ...request, revision: 2 } } } as never)
+    buttonWithText('保存修改').click()
+    await flush()
+    const data = vi.mocked(api.put).mock.calls[1]![0].query as unknown as FormData
+    expect(data.get('expected_status')).toBe('rejected')
+    expect(data.getAll('remove_file_ids')).toEqual(['10'])
+    expect((data.get('files') as File).name).toBe('修订.pdf')
+    expect(data.getAll('relative_paths')).toEqual(['修订.pdf'])
+  })
+
   it('counts only added file size against the remaining quota when editing', async () => {
     const request = makeRequest(1, 'pending', '/课程资料', '2026-09-05T08:00:00Z')
     mockApi([request], { limit: 2048, used: 2044, remaining: 4 })
@@ -624,7 +664,7 @@ describe('resource upload simplified flow', () => {
     buttonWithText('编辑投稿').click()
     await flush()
     const editFileInput = container.querySelectorAll<HTMLInputElement>('input[type="file"]')[2]!
-    expect(buttonWithText('保存修改').disabled).toBe(false)
+    expect(buttonWithText('保存修改').disabled).toBe(true)
 
     setInputFiles(editFileInput, [new File(['12345'], '超额.pdf', { type: 'application/pdf' })])
     await flush()

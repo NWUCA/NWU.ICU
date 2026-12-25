@@ -62,7 +62,7 @@ import { ArrowRight, CheckCircle2, CircleAlert, LoaderCircle, MailCheck, ShieldC
 import EmailActionLayout from '@/components/user/EmailActionLayout.vue'
 import { useUser } from '@/lib/useUser'
 import { api } from '@/lib/requests'
-import { clearActionToken, getActionToken } from '@/lib/actionTokens'
+import { clearActionToken, getActionToken, rememberActionToken, removeRouteToken, routeActionToken } from '@/lib/actionTokens'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 
 const route = useRoute()
@@ -94,9 +94,10 @@ const pageDescription = computed(() => {
     : '确认你的注册邮箱，完成账号激活。'
 })
 
-watch(() => [route.name, route.query.token], () => {
-  requestVersion += 1
+watch([() => route.name, () => routeActionToken(route)], ([name, incoming], [previous]) => {
   if (route.name !== 'userActivate' && route.name !== 'bindCollegeMail') return
+  if (!incoming && name === previous) return
+  requestVersion += 1
   loading.value = true
   success.value = false
   error.value = ''
@@ -106,7 +107,11 @@ watch(() => [route.name, route.query.token], () => {
     void router.replace('/')
     return
   }
-  token.value = getActionToken(purpose.value, route.query.token)
+  if (incoming) {
+    rememberActionToken(purpose.value, incoming)
+    void removeRouteToken(route, router)
+  }
+  token.value = getActionToken(purpose.value)
   if (!token.value) {
     error.value = isBindingCollegeEmail.value
       ? '验证链接不完整，请重新打开绑定邮件中的链接。'

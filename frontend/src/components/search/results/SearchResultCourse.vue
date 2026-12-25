@@ -1,5 +1,5 @@
 <template>
-  <article class="flex gap-3 px-4 py-4 transition-colors hover:bg-zinc-50">
+  <article class="relative flex gap-3 px-4 py-4 transition-colors hover:bg-zinc-50">
     <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-100 text-zinc-500" aria-hidden="true">
       <BookOpen class="h-4 w-4" />
     </div>
@@ -8,7 +8,7 @@
       <div class="flex items-start justify-between gap-3">
         <RouterLink
           :to="{ name: 'courseReviewItem', params: { id: course.id } }"
-          class="rounded-sm text-sm font-medium leading-5 text-zinc-950 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2"
+          class="after:absolute after:inset-0 rounded-sm text-sm font-medium leading-5 text-zinc-950 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2"
           @click="handleClick"
         >
           <SearchHighlight :text="course.name" :highlight-ranges="course.name_highlight_ranges" />
@@ -18,12 +18,13 @@
           :title="`标准化评分：${course.rating.normalized_rating.toFixed(2)}`"
         >
           <Star class="h-3 w-3" aria-hidden="true" />
-          {{ course.rating.average_rating.toFixed(1) }}
+          {{ formatCourseRating(course.rating.average_rating) }}
         </span>
       </div>
 
       <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs leading-5 text-zinc-500">
         <span v-if="course.teacher">{{ course.teacher }}</span>
+        <span v-if="course.course_code">{{ course.course_code }}</span>
         <span v-if="course.school">{{ course.school }}</span>
         <span v-if="course.classification" class="rounded bg-zinc-100 px-1.5 text-zinc-600">{{ course.classification }}</span>
         <span v-if="course.semester">{{ course.semester }}</span>
@@ -48,6 +49,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatCourseRating } from '@/lib/reviewMetrics'
 import { RouterLink } from 'vue-router'
 import { BookOpen, Star, ThumbsDown, ThumbsUp } from 'lucide-vue-next'
 import Time from '@/components/tinyComponents/Time.vue'

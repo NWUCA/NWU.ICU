@@ -21,7 +21,7 @@ const VISIBLE:&str="e.board=$1 AND ($1='guestbook' OR
     AND root.parent_id IS NULL AND root.root_id IS NULL AND root.is_visible AND NOT root.is_deleted))";
 pub(super) fn select() -> String {
     format!("SELECT e.id,e.root_id,e.parent_id,e.title,CASE WHEN e.is_deleted THEN '[内容已删除]' ELSE e.content END content,
-        e.anonymous,e.is_deleted,e.created_at::timestamp,e.updated_at::timestamp,e.priority,e.is_visible,e.like_count,
+        e.anonymous,e.is_deleted,e.created_at,e.updated_at,e.priority,e.is_visible,e.like_count,
         e.author_id=$2 is_me,EXISTS(SELECT FROM guestbook_guestbooklike l WHERE l.entry_id=e.id AND l.user_id=$2) liked_by_me,
         (SELECT count(*) FROM guestbook_guestbookentry c WHERE c.parent_id=e.id) children_count,
         CASE WHEN e.parent_id IS NULL AND e.root_id IS NULL THEN (SELECT count(*) FROM guestbook_guestbookentry c WHERE c.root_id=e.id) END reply_count,

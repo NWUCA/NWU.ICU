@@ -6,6 +6,7 @@
 
 <script lang="ts" setup>
 import { computed } from 'vue'
+import { reviewPlainText } from '@/lib/reviewPlainText'
 import SearchHighlight from './SearchHighlight.vue'
 
 const props = withDefaults(defineProps<{
@@ -23,9 +24,5 @@ const lineClampClass = computed(() => ({
     'line-clamp-3': props.lines === 3,
 }))
 
-const processedContent = computed(() => {
-    const newContent = props.content.replace(/<img\b[^>]*>/gi, '[图片]\n')
-    const doc = new DOMParser().parseFromString(newContent, 'text/html')
-    return doc.body.textContent ?? ''
-})
+const processedContent = computed(() => reviewPlainText(props.content))
 </script>

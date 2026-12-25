@@ -934,6 +934,42 @@ describe('management Passkey flow', () => {
     expect(container.querySelector('a[href="/api/management/uploads/files/102/download/"]')).not.toBeNull()
   })
 
+  it('retains an unsaved about draft across tabs and after another editor saves first', async () => {
+    vi.mocked(api.get).mockImplementation(async ({ url }) => {
+      if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
+      if (url === '/api/management/about/') return { status: 200, content: { about: { content: '原文', update_time: null } } } as never
+      return { status: 200, content: { results: [], page: 1, max_page: 1, count: 0 } } as never
+    })
+    vi.mocked(api.put).mockResolvedValueOnce({ status: 409, errors: [{ err_msg: '已有更新' }] } as never)
+    await mountManage('?tab=about')
+    const editor = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="公告正文"]')!
+    editor().value = '本地草稿'
+    editor().dispatchEvent(new Event('input', { bubbles: true }))
+    findExactButton('公告管理').click()
+    await flush()
+    findExactButton('关于本站').click()
+    await flush()
+    expect(editor().value).toBe('本地草稿')
+    findExactButton('保存内容').click()
+    await flush()
+    expect(editor().value).toBe('本地草稿')
+    expect(findExactButton('保存内容').disabled).toBe(true)
+    const stale = deferred<never>()
+    vi.mocked(api.get).mockReturnValueOnce(stale.promise)
+    findExactButton('放弃草稿并载入最新版').click()
+    await flush()
+    findExactButton('公告管理').click()
+    await flush()
+    stale.resolve({ status: 200, content: { about: { content: '过期响应', update_time: null } } } as never)
+    findExactButton('关于本站').click()
+    await flush()
+    expect(editor().value).toBe('本地草稿')
+    expect(findExactButton('放弃草稿并载入最新版').disabled).toBe(false)
+    findExactButton('放弃草稿并载入最新版').click()
+    await flush()
+    expect(editor().value).toBe('原文')
+  })
+
   it('loads and saves the about page with the announcement rich text editor', async () => {
     let content = '<p>原介绍</p>'
     vi.mocked(api.get).mockImplementation(async ({ url }) => {
@@ -957,7 +993,7 @@ describe('management Passkey flow', () => {
 
     expect(api.put).toHaveBeenCalledWith({
       url: '/api/management/about/',
-      query: { content: '<p>新介绍</p><a href="/announcements">公告</a>' },
+      query: { content: '<p>新介绍</p><a href="/announcements">公告</a>', expected_update_time: '2026-09-23T00:00:00Z' },
     })
     expect(container.textContent).toContain('内容已保存。')
     expect(editor.value).toBe(content)
@@ -1028,7 +1064,7 @@ describe('management Passkey flow', () => {
     expect(api.put).toHaveBeenCalledWith({
       url: '/api/management/announcements/:id/',
       params: { id: 91 },
-      query: { title: '更新公告', content: '<p>原正文</p>', priority: 100 },
+      query: { title: '更新公告', content: '<p>原正文</p>', priority: 100, expected_updated_at: announcementEntry.updated_at },
     })
     expect(container.textContent).toContain('公告已更新。')
   })

@@ -29,7 +29,7 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
   const selectionMessages = useShadcnToast()
   const state = reactive({
     selecting: false, panel: false, selected: [] as ResourceEntry[], config: null as ArchiveConfig | null,
-    error: '', busy: false, relayed: false, showIpNotice: false, ready: false, saved: false, zip: true, filename: '',
+    error: '', changedPath: '', busy: false, relayed: false, showIpNotice: false, ready: false, saved: false, zip: true, filename: '',
     files: [] as DownloadJob['files'], progress: { index: 0, received: 0, totalReceived: 0 },
   })
   let job: DownloadJob
@@ -74,6 +74,21 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
     const next = pageSelected.value ? state.selected.filter(e => !paths.has(e.path))
       : [...state.selected.filter(e => !paths.has(e.path)), ...pageFiles.value]
     if (allowed(next)) state.selected = next
+  }
+
+  // Search responses are paginated. Only a complete directory can establish
+  // that an absent selection has been removed.
+  function reconcile(listing: ResourceEntry[], complete: boolean) {
+    if (!state.selected.length) return
+    const byPath = new Map(listing.map(entry => [entry.path, entry]))
+    const stale: string[] = []
+    state.selected = state.selected.filter(old => {
+      const entry = byPath.get(old.path)
+      if (entry ? entry.type === 'file' && entry.size === old.size && entry.modified_at === old.modified_at : !complete) return true
+      stale.push(old.path)
+      return false
+    })
+    if (stale.length) selectionMessages.warning(`已取消选择 ${stale.length} 个变更或移走的文件，请重新核对：${stale.slice(0, 3).join('、')}${stale.length > 3 ? '…' : ''}`)
   }
 
   function cancel() {
@@ -124,7 +139,7 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
     const { signal } = controller
     Object.assign(state, {
       zip: task.zip, files: task.files, filename: task.zip ? '资料包.zip' : task.files[0].name,
-      error: '', panel: true, busy: true, relayed: false, showIpNotice: false, saved: false,
+      error: '', changedPath: '', panel: true, busy: true, relayed: false, showIpNotice: false, saved: false,
       progress: { index: 0, received: 0, totalReceived: 0 },
     })
     if (typeof ReadableStream === 'undefined' || typeof Response === 'undefined' ||
@@ -198,7 +213,13 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
       if (data.type === 'ready') {
         output = data
         state.ready = true
-      } else if (data.type === 'failed') state.error = data.error
+      } else if (data.type === 'failed') {
+        if (data.changed) {
+          state.changedPath = task.files[state.progress.index].path
+          state.selected = state.selected.filter(entry => entry.path !== state.changedPath)
+        }
+        state.error = state.changedPath ? `${state.changedPath} 已更新，请刷新后重新选择。` : data.error
+      }
     }
     send({ type: 'start', job: task })
   }
@@ -216,6 +237,6 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, context: Ref<
   watch(() => state.panel, open => { if (!open) { cancel(); state.error = '' } }, { flush: 'sync' })
   onBeforeUnmount(cancel)
   return reactive({ state, selectedBytes, pageSelected, pagePartiallySelected, totalBytes,
-    startSelection, toggle, selectPage, submit, cancel, save, retry: () => start(job) })
+    startSelection, toggle, selectPage, reconcile, submit, cancel, save, retry: () => { if (!state.changedPath) start(job) } })
 }
 export type ArchiveController = ReturnType<typeof useResourceArchives>

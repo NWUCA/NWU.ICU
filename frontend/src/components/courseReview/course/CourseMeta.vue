@@ -123,6 +123,7 @@ const props = defineProps<{
   loading: boolean
 }>()
 
+const emit = defineEmits<{ (event: 'reloadData'): void }>()
 const isButtonDisabled = ref(false)
 
 enum LikeValue {
@@ -138,27 +139,19 @@ const handleLikeNDislike = async (likeValue: LikeValue) => {
   }
   isButtonDisabled.value = true
 
-  const resp = await api.post({
-    url: '/api/assessment/course/like/',
-    query: {
-      course_id: props.courseData.id,
-      like: likeValue,
-    },
-  })
-
-  if (resp.status === 200) {
-    props.courseData.like.dislike = resp.content.like.dislike
-    props.courseData.like.like = resp.content.like.like
-
-    if (props.courseData.like.user_option === parseInt(likeValue)) {
-      props.courseData.like.user_option = 0
-    } else {
-      props.courseData.like.user_option = parseInt(likeValue)
-    }
-  } else {
-    message.error(`${likeValue === '1' ? '推荐' : '不推荐'}失败，请稍后再试`)
+  const target = props.courseData
+  try {
+    const resp = await api.post({
+      url: '/api/assessment/course/like/',
+      query: { course_id: target.id, like: likeValue, selected: target.like.user_option !== Number(likeValue) },
+    })
+    if (resp.status !== 200) throw new Error()
+    Object.assign(target.like, resp.content.like, { user_option: resp.content.user_option })
+  } catch {
+    message.error('无法确认投票结果，正在重新加载课程。')
+    if (target === props.courseData) emit('reloadData')
+  } finally {
+    isButtonDisabled.value = false
   }
-
-  isButtonDisabled.value = false
 }
 </script>

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, defineComponent, h, nextTick, type App } from 'vue'
+import { createApp, defineComponent, h, nextTick, ref, type App } from 'vue'
 import ReviewEditorModal from './ReviewEditorModal.vue'
 import type { CourseData, ReviewDataBase } from '@/types/courseReview'
 import { loadCourseReviewDraft, saveCourseReviewDraft } from '@/lib/courseReviewDraft'
@@ -33,11 +33,12 @@ const flush = async () => {
 let app: App | undefined
 let container: HTMLDivElement
 const submit = vi.fn()
+const submitting = ref(false)
 const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>('button')]
   .find(item => item.textContent?.trim() === text)!
 const mount = async (initContent: ReviewDataBase | null) => {
   app = createApp({ render: () => h(ReviewEditorModal, {
-    courseData: { id: 42 } as CourseData, initContent, modelValue: true, submitting: false, userId: 1,
+    courseData: { id: 42 } as CourseData, initContent, modelValue: true, submitting: submitting.value, userId: 1,
     reviewId: initContent ? 9 : null, onSubmit: submit,
     reviewVersion: initContent ? 'current' : undefined, onReload: mocks.reload,
     'onUpdate:modelValue': mocks.close,
@@ -47,6 +48,7 @@ const mount = async (initContent: ReviewDataBase | null) => {
 }
 
 beforeEach(() => {
+  submitting.value = false
   vi.clearAllMocks()
   localStorage.clear()
   mocks.get.mockResolvedValue({ status: 200, content: { 7: '2026-2027 秋', 9: '2026-2027 春' } })
@@ -56,10 +58,73 @@ beforeEach(() => {
 })
 afterEach(() => {
   app?.unmount()
+  vi.unstubAllGlobals()
   container.remove()
 })
 
 describe('review semester initialization', () => {
+  it('locks all submission fields and navigation while the response is pending', async () => {
+    await mount(review(7))
+    button('继续').click()
+    await flush()
+    button('发布评价').click()
+    submitting.value = true
+    await flush()
+    for (const text of ['返回修改', '上一步', '清空草稿']) expect(button(text).disabled).toBe(true)
+    expect(container.querySelector<HTMLInputElement>('#anonymous')?.disabled).toBe(true)
+    expect(container.querySelector<HTMLButtonElement>('[role=radio][type=button]')?.disabled).toBe(true)
+    expect(container.querySelector('select')?.hasAttribute('disabled')).toBe(true)
+    button('返回修改').click()
+    await flush()
+    expect(container.querySelector('textarea')).toBeNull()
+  })
+
+  it('persists an image alone on close but keeps the text requirement for publishing', async () => {
+    await mount(null)
+    const editor = container.querySelector('textarea')!
+    editor.value = '<img src="/api/download/picture/"><p></p>'
+    editor.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    expect(button('继续').disabled).toBe(true)
+    button('取消').click()
+    await flush()
+    expect(mocks.confirm).toHaveBeenCalledOnce()
+    app!.unmount()
+    await mount(null)
+    expect(container.querySelector('textarea')?.value).toContain('/api/download/picture/')
+  })
+
+  it('offers only the same account and course’s orphaned drafts without touching the replacement', async () => {
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+    const draft = { ...review(7), content: '<p>暗室开放时间</p><img src="/api/download/picture/">', updatedAt: '', baseVersion: 'old' }
+    saveCourseReviewDraft(1, 42, 8, draft)
+    saveCourseReviewDraft(2, 42, 8, draft)
+    saveCourseReviewDraft(1, 41, 8, draft)
+    await mount({ ...review(7), anonymous: true })
+    expect(container.querySelectorAll('details')).toHaveLength(1)
+    const details = container.querySelector('details')!
+    details.open = true
+    details.dispatchEvent(new Event('toggle'))
+    await flush()
+    expect(details.querySelector('.ProseMirror')?.textContent).toContain('暗室开放时间')
+    expect(details.querySelector('.ProseMirror')?.getAttribute('contenteditable')).toBe('false')
+    expect(details.querySelector('img')?.getAttribute('src')).toBe('/api/download/picture/')
+    const write = vi.fn()
+    vi.stubGlobal('ClipboardItem', class { constructor(readonly data: Record<string, Blob>) {} })
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { write } })
+    button('复制正文').click()
+    await flush()
+    expect(write.mock.calls[0][0][0].data['text/html']).toBeInstanceOf(Blob)
+    expect(container.querySelector<HTMLTextAreaElement>('textarea:not([readonly])')?.value).toBe(review(7).content)
+    button('舍弃旧草稿').click()
+    await flush()
+    expect(loadCourseReviewDraft(1, 42, 8)).toBeNull()
+    expect(loadCourseReviewDraft(2, 42, 8)).not.toBeNull()
+    button('继续').click()
+    await flush()
+    expect(container.querySelector<HTMLInputElement>('#anonymous')?.checked).toBe(true)
+  })
+
   it('keeps a cleared editing draft empty through close, beforeunload and disposal', async () => {
     saveCourseReviewDraft(1, 42, 9, { ...review(7), content: '待清空的草稿', updatedAt: '', baseVersion: 'current' })
     await mount(review(7))

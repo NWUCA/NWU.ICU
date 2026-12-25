@@ -96,7 +96,14 @@
 
     <section v-if="lastSubmittedRequest" role="status" class="mt-6 flex items-start gap-3 rounded-lg border border-zinc-200 bg-white p-4 text-sm shadow-sm">
       <CheckCircle2 class="mt-0.5 h-5 w-5 shrink-0 text-zinc-600" aria-hidden="true" />
-      <div class="min-w-0"><p class="font-medium text-zinc-950">投稿 #{{ lastSubmittedRequest.id }} 已提交</p><p class="mt-1 break-words text-sm leading-6 text-zinc-500">共 {{ lastSubmittedRequest.files.length }} 个文件，将归档到 <span class="break-all text-zinc-700">{{ lastSubmittedRequest.target_path }}</span>。{{ lastSubmittedRequest.uploaded_by ? '审核结果会通过站内信和邮件告知，待审核期间可在下方编辑。' : '请在此浏览器的匿名投稿记录中查看审核结果。' }}</p></div>
+      <div class="min-w-0">
+        <p class="font-medium text-zinc-950">投稿 #{{ lastSubmittedRequest.id }} {{ submissionState[lastSubmittedRequest.status] }}</p>
+        <p class="mt-1 break-words text-sm leading-6 text-zinc-500">
+          共 {{ lastSubmittedRequest.files.length }} 个文件，{{ lastSubmittedRequest.status === 'approved' ? '已归档到' : '投稿目录' }}
+          <span class="break-all text-zinc-700">{{ lastSubmittedRequest.target_path }}</span>。
+          <template v-if="lastSubmittedRequest.status === 'pending'">{{ lastSubmittedRequest.uploaded_by ? '审核结果会通过站内信和邮件告知，待审核期间可在下方编辑。' : '请在此浏览器的匿名投稿记录中查看审核结果。' }}</template>
+        </p>
+      </div>
     </section>
 
     <ResourceUploadHistory class="mt-8" :records="uploadHistory" :loading="historyLoading" :error="historyError" v-model:filter="selectedHistoryFilter" :highlighted-request-id="highlightedRequestId" :expanded-record-ids="expandedRecordIds" @refresh="loadUploadHistory" @toggle-files="toggleRecordFiles" @edit="openEditDialog" />
@@ -189,7 +196,17 @@
             </button>
           </div>
 
-          <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-6"><fieldset :disabled="editSubmitting" class="grid min-w-0 gap-6 lg:grid-cols-2 disabled:opacity-70">
+          <div v-if="editConflict" role="alert" class="max-h-[35dvh] shrink-0 overflow-y-auto border-b border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950 sm:px-6">
+            <p v-if="editConflict.failed">暂时无法核对最新投稿。已保留当前修改，请重新检查。</p>
+            <p v-else-if="!editConflict.latest?.can_edit">这份投稿已无法编辑，当前修改未提交。</p>
+            <p v-else-if="canKeepEdits">管理员已退回投稿。退回原因：{{ editConflict.latest.rejection_reason }}</p>
+            <p v-else>其他窗口已提交新版。请先核对文件，载入新版会放弃本窗口选择的文件和目录修改。</p>
+            <p class="mt-1 break-all">本窗口拟提交 {{ editResultFileCount }} 个文件（新增 {{ editSelectedFiles.length }} 个，删除 {{ removedExistingFileIds.length }} 个），共 {{ editTotalSizeDisplay }}，目录 {{ editFinalTargetPath }}。</p>
+            <button v-if="editConflict.failed" type="button" class="mt-2 underline" :disabled="historyLoading" @click="checkEditConflict(editingRequest.id)">重新检查</button>
+            <button v-else-if="canKeepEdits" type="button" class="mt-2 underline" @click="keepEdits">已阅读退回原因，保留修改继续编辑</button>
+            <button v-else-if="editConflict.latest?.can_edit" type="button" class="mt-2 underline" @click="openEditDialog(editConflict.latest)">放弃本地修改并载入新版</button>
+          </div>
+          <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-6"><fieldset :disabled="editSubmitting || !!editConflict" class="grid min-w-0 gap-6 lg:grid-cols-2 disabled:opacity-70">
             <section>
               <div class="flex items-center justify-between gap-3">
                 <div>
@@ -324,12 +341,13 @@
                   <span class="text-zinc-500">删除 {{ removedExistingFileIds.length }} 个</span>
                   <span class="text-right text-zinc-500">新增 {{ editSelectedFiles.length }} 个</span>
                 </div>
-                <div class="mt-2 border-t border-zinc-200 pt-2 text-xs">
+                <div v-if="editDirectoryChanged" class="mt-2 border-t border-zinc-200 pt-2 text-xs">
                   <p class="text-zinc-400">目录变更</p>
                   <p class="mt-1 break-all text-zinc-600">{{ editingRequest.target_path }}</p>
                   <p class="my-1 text-zinc-400">↓</p>
                   <p class="break-all font-medium text-zinc-950">{{ editFinalTargetPath }}</p>
                 </div>
+                <p v-if="!editChanged && editingRequest.status === 'pending'" class="mt-2 text-xs text-zinc-500">尚未修改</p>
                 <p v-if="editingRequest.status === 'rejected'" class="mt-2 border-t border-zinc-200 pt-2 text-xs font-medium text-amber-700">
                   保存后将清除原退回原因，并重新进入待审核状态。
                 </p>
@@ -450,10 +468,28 @@ const historyLoading = ref(false)
 const historyError = ref('')
 const selectedHistoryFilter = ref<UploadHistoryFilter>('all')
 const expandedRecordIds = ref<number[]>([])
-const lastSubmittedRequest = ref<ResourceUploadRequest | null>(null)
+const submissionState = { pending: '已提交', rejected: '已退回', approved: '已通过', publishing: '发布中', publish_failed: '发布失败' }
+const lastSubmittedId = ref<number>()
+const lastSubmittedRequest = computed(() => uploadHistory.value.find(item => item.id === lastSubmittedId.value))
+let historyVersion = 0
 const highlightedRequestId = ref<number | null>(null)
 
 const editingRequest = ref<ResourceUploadRequest | null>(null)
+const editConflict = ref<{ latest?: ResourceUploadRequest; failed: boolean }>()
+const canKeepEdits = computed(() => {
+  const latest = editConflict.value?.latest
+  const original = editingRequest.value
+  return original?.status === 'pending' && latest?.status === 'rejected' && latest.can_edit
+    && latest.id === original.id && latest.revision === original.revision
+    && latest.target_path === original.target_path && latest.creates_new_folder === original.creates_new_folder
+    && latest.files.length === original.files.length
+    && latest.files.every(file => original.files.some(old => old.id === file.id && old.relative_path === file.relative_path && old.size === file.size))
+})
+const keepEdits = () => {
+  if (!canKeepEdits.value || !editConflict.value?.latest) return
+  editingRequest.value = editConflict.value.latest
+  editConflict.value = undefined
+}
 const removedExistingFileIds = ref<number[]>([])
 const editSelectedFiles = ref<SelectedFile[]>([])
 const editFileError = ref('')
@@ -576,8 +612,14 @@ const editFolderNameInvalid = computed(() =>
 const editRootUploadBlocked = computed(
   () => editCurrentPath.value === '/' && (!editCreateNewFolder.value || !editNewFolderName.value),
 )
+const editDirectoryChanged = computed(() => !!editingRequest.value && (
+  editingRequest.value.target_path !== editFinalTargetPath.value
+  || editingRequest.value.creates_new_folder !== editCreateNewFolder.value
+))
+const editChanged = computed(() => editDirectoryChanged.value || editSelectedFiles.value.length > 0 || removedExistingFileIds.value.length > 0)
 const canSaveEdit = computed(
-  () => !editSubmitting.value
+  () => !editSubmitting.value && !editConflict.value
+    && (editChanged.value || editingRequest.value?.status === 'rejected')
     && editResultFileCount.value > 0
     && editResultFileCount.value <= maxFileCount.value
     && !editFolderNameInvalid.value
@@ -798,6 +840,7 @@ const toggleRecordFiles = (requestId: number) => {
 }
 
 const resetEditDialog = () => {
+  editConflict.value = undefined
   editingRequest.value = null
   removedExistingFileIds.value = []
   editSelectedFiles.value = []
@@ -814,6 +857,7 @@ const closeEditDialog = () => {
 }
 
 const openEditDialog = (record: ResourceUploadRequest) => {
+  editConflict.value = undefined
   editingRequest.value = record
   removedExistingFileIds.value = []
   editSelectedFiles.value = []
@@ -929,7 +973,7 @@ const loadUploadConfig = async () => {
     const guest = Boolean(response.content.anonymous)
     if (configReady.value && anonymous.value !== guest) {
       uploadHistory.value = []
-      lastSubmittedRequest.value = null
+      lastSubmittedId.value = undefined
       submitError.value = ''
       requestIdsByTarget.clear()
       closeEditDialog()
@@ -952,12 +996,13 @@ const loadUploadConfig = async () => {
 }
 
 const loadUploadHistory = async () => {
+  const version = ++historyVersion
   const { signal } = requestIdentity()
   historyLoading.value = true
   historyError.value = ''
   try {
     const response = await api.get({ url: '/api/upload/request/' })
-    if (signal.aborted) return
+    if (signal.aborted || version !== historyVersion) return
     if (response.status !== 200) {
       historyError.value = getErrorMessage(response.errors, '投稿记录加载失败')
       return
@@ -967,9 +1012,9 @@ const loadUploadHistory = async () => {
     )
     return uploadHistory.value
   } catch {
-    if (!signal.aborted) historyError.value = '暂时无法加载投稿记录'
+    if (!signal.aborted && version === historyVersion) historyError.value = '暂时无法加载投稿记录'
   } finally {
-    if (!signal.aborted) historyLoading.value = false
+    if (!signal.aborted && version === historyVersion) historyLoading.value = false
   }
 }
 
@@ -983,7 +1028,7 @@ watch(identityRevision, () => {
   clearGuestRetryProof()
   resetEditDialog()
   uploadHistory.value = []
-  lastSubmittedRequest.value = null
+  lastSubmittedId.value = undefined
   expandedRecordIds.value = []
   submitError.value = ''
   configReady.value = false
@@ -991,7 +1036,10 @@ watch(identityRevision, () => {
   void loadUploadHistory()
 })
 
-const completeSubmission = async (uploadRequest: ResourceUploadRequest) => {
+const recordSubmission = (uploadRequest: ResourceUploadRequest) => {
+  const refresh = historyLoading.value
+  historyVersion++
+  historyLoading.value = false
   const existingIndex = uploadHistory.value.findIndex((item) => item.id === uploadRequest.id)
   if (existingIndex >= 0) {
     uploadHistory.value = uploadHistory.value.map((item) =>
@@ -1001,8 +1049,14 @@ const completeSubmission = async (uploadRequest: ResourceUploadRequest) => {
   else {
     uploadHistory.value = [uploadRequest, ...uploadHistory.value]
   }
+  // The pending GET may predate this write and contain other, older uploads.
+  if (refresh) void loadUploadHistory()
+}
+
+const completeSubmission = async (uploadRequest: ResourceUploadRequest) => {
+  recordSubmission(uploadRequest)
   selectedHistoryFilter.value = 'all'
-  lastSubmittedRequest.value = uploadRequest
+  lastSubmittedId.value = uploadRequest.id
   highlightedRequestId.value = uploadRequest.id
   if (highlightTimer) clearTimeout(highlightTimer)
   highlightTimer = setTimeout(() => {
@@ -1092,6 +1146,7 @@ const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
     if (signal.aborted) return
     // A proxy error or lost response can arrive after the server commits the upload.
     const records = await loadUploadHistory()
+    if (signal.aborted) return
     const recovered = records?.find(item => item.client_request_id === requestId)
     if (recovered) return recovered
     const reason = error instanceof Error ? error.message : '无法确认投稿结果'
@@ -1149,23 +1204,34 @@ const submitUpload = async () => {
   isSubmitting.value = true
   uploadProgress.value = 0
   uploadStage.value = 'uploading'
-  lastSubmittedRequest.value = null
+  lastSubmittedId.value = undefined
+  const { signal } = formOwner
   try {
     const submitted = await submitOrRecoverUpload(formData, clientRequestId)
-    if (!submitted) return
+    if (!submitted || signal.aborted) return
     uploadProgress.value = 100
     resetSelectedFiles()
     await completeSubmission(submitted)
-    await loadUploadConfig()
+    if (signal.aborted) return
     message.success(`投稿 #${submitted.id} 已提交，请等待管理员审核`)
+    await loadUploadConfig()
   } finally {
     isSubmitting.value = false
     uploadStage.value = 'idle'
   }
 }
 
+const checkEditConflict = async (id: number) => {
+  const original = editingRequest.value
+  const records = await loadUploadHistory()
+  if (original && editingRequest.value === original) {
+    editConflict.value = { latest: records?.find(record => record.id === id), failed: !records }
+  }
+}
+
 const saveEdit = async () => {
-  if (!editingRequest.value || editSubmitting.value || formOwner.signal.aborted) return
+  if (!editingRequest.value || editSubmitting.value || formOwner.signal.aborted || editConflict.value) return
+  if (!editChanged.value && editingRequest.value.status === 'pending') return
   editSubmitError.value = ''
   if (!editResultFileCount.value) {
     editSubmitError.value = '请至少保留或新上传一个文件'
@@ -1202,6 +1268,7 @@ const saveEdit = async () => {
     formData.append('relative_paths', item.relativePath)
   })
 
+  const { signal } = formOwner
   editSubmitting.value = true
   editUploadProgress.value = 0
   editUploadStage.value = 'uploading'
@@ -1217,18 +1284,10 @@ const saveEdit = async () => {
         }
       },
     })
+    if (signal.aborted) return
     if (response.status !== 200) {
       if (response.status === 409) {
-        await loadUploadHistory()
-        const latestRecord = uploadHistory.value.find((record) => record.id === requestId)
-        if (latestRecord?.can_edit) {
-          await openEditDialog(latestRecord)
-          editSubmitError.value = '投稿内容已更新，已重新载入最新版本；请确认后再次保存。'
-        }
-        else {
-          resetEditDialog()
-          message.warning('投稿已进入发布流程或文件已清理，无法继续编辑。')
-        }
+        await checkEditConflict(requestId)
         return
       }
       editSubmitError.value = getErrorMessage(response.errors, '保存失败，请检查文件和目录后重试')
@@ -1236,14 +1295,12 @@ const saveEdit = async () => {
     }
 
     editUploadProgress.value = 100
-    uploadHistory.value = uploadHistory.value.map((record) =>
-      record.id === requestId ? response.content.upload_request : record,
-    )
-    await loadUploadConfig()
-    editSubmitting.value = false
+    recordSubmission(response.content.upload_request)
     resetEditDialog()
     message.success(`投稿 #${requestId} 已更新${response.content.upload_request.status === 'pending' ? '，当前为待审核状态' : ''}`)
+    await loadUploadConfig()
   } catch (error) {
+    if (signal.aborted) return
     editSubmitError.value = error instanceof Error
       ? `保存未完成：${error.message}`
       : '保存未完成，请稍后重试'

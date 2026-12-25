@@ -1,10 +1,11 @@
 <template>
-  <div ref="menuRoot" class="md:hidden" @keydown.esc.stop.prevent="closeMenu(true)" @focusout="handleFocusOut">
-    <button ref="menuTrigger" type="button" aria-label="打开导航菜单" aria-haspopup="menu"
+  <div ref="menuRoot" class="lg:hidden" @keydown.esc.stop.prevent="closeMenu(true)" @focusout="handleFocusOut">
+    <button ref="menuTrigger" type="button" :aria-label="isLoggedIn && unread ? `打开导航菜单，${unread} 条未读消息` : '打开导航菜单'" aria-haspopup="menu"
       :aria-expanded="isMenuOpen" :aria-controls="menuId"
-      class="inline-flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2"
+      class="relative inline-flex h-10 w-10 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2"
       @click="toggleMenu" @keydown.down.stop.prevent="openMenu()" @keydown.up.stop.prevent="openMenu(true)">
       <Menu class="h-5 w-5" aria-hidden="true" />
+      <span v-if="isLoggedIn && unread" aria-hidden="true" class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-red-600 ring-2 ring-white" />
     </button>
 
     <div v-if="isMenuOpen" :id="menuId" ref="menuPanel" role="menu" aria-label="移动导航"
@@ -46,6 +47,10 @@
         </RouterLink>
         <RouterLink to="/message/inbox" role="menuitem" tabindex="-1" :class="menuItemClass" @click="closeMenu()">
           <Mail class="h-4 w-4 shrink-0 text-zinc-500" aria-hidden="true" />消息
+          <span v-if="unread" class="ml-auto rounded-md bg-zinc-950 px-1.5 py-0.5 text-xs tabular-nums text-white">
+            <span aria-hidden="true">{{ unread > 99 ? '99+' : unread }}</span>
+            <span class="sr-only">{{ unread }} 条未读</span>
+          </span>
         </RouterLink>
         <button type="button" role="menuitem" tabindex="-1" :disabled="loggingOut" :class="menuItemClass" @click="handleLogout">
           <LogOut class="h-4 w-4 shrink-0 text-zinc-500" aria-hidden="true" />{{ loggingOut ? '正在退出…' : '退出登录' }}
@@ -72,7 +77,7 @@ interface MenuItem {
   onclick?: () => void
   children?: { key: string; text: string; path: string }[]
 }
-defineProps<{ menuItems: MenuItem[]; isLoggedIn: boolean }>()
+defineProps<{ menuItems: MenuItem[]; isLoggedIn: boolean; unread?: number }>()
 const emit = defineEmits<{
   (e: 'showLoginModal'): void
   (e: 'logout'): void

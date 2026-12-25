@@ -5,6 +5,7 @@ import { MethodMap } from '../base'
 // POST
 // 新建回复
 const APIPostReplyQuery = z.object({
+  submission_id: z.string().uuid().optional(),
   review_id: z.number(),
   content: z.string().max(2_000),
   parent_id: z.number().int().min(0),

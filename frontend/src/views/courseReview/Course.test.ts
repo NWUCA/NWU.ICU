@@ -15,7 +15,8 @@ vi.mock('@/components/courseReview/course/CourseTeachers.vue', () => ({ default:
 vi.mock('@/components/courseReview/course/CourseAlike.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/components/courseReview/course/CourseSkeleton.vue', () => ({ default: { render: () => h('div', 'course loading') } }))
 vi.mock('@/components/courseReview/course/courseReviews/CourseReviewItem.vue', () => ({ default: defineComponent({
-  props: ['review'], setup: props => () => h('p', { 'data-review': props.review.id }, props.review.content),
+  props: ['review'], emits: ['reviewDeleted'],
+  setup: (props, { emit }) => () => h('p', { 'data-review': props.review.id, onClick: () => emit('reviewDeleted') }, props.review.content),
 }) }))
 vi.mock('@/components/courseReview/course/courseReviews/ReviewEditorModal.vue', () => ({ default: defineComponent({
   props: ['initContent', 'conflict'], emits: ['submit', 'reload'],
@@ -163,6 +164,30 @@ afterEach(() => {
 })
 
 describe('course review query state', () => {
+  it('keeps the active filters and refreshes both labels after deletion', async () => {
+    const router = await mount('/review/course/42?semester=7&rating=5&page=1')
+    expectControls('最多点赞', '2026 秋 (10)', '5 星 (10)')
+    const next = response()
+    next.content.reviews.facets.semesters[0].count = 9
+    next.content.reviews.facets.ratings[0].count = 9
+    mocks.get.mockResolvedValueOnce(next)
+    container.querySelector<HTMLElement>('[data-review]')!.click()
+    await flush()
+    expect(router.currentRoute.value.query).toMatchObject({ semester: '7', rating: '5' })
+    expectControls('最多点赞', '2026 秋 (9)', '5 星 (9)')
+  })
+
+  it('displays an expired term and lets readers clear the filter', async () => {
+    const next = response()
+    next.content.reviews.results = []
+    mocks.get.mockResolvedValueOnce(next)
+    const router = await mount('/review/course/42?semester=99')
+    expect(filterTrigger('学期').textContent).toContain('学期 #99 (0)')
+    ;[...container.querySelectorAll('button')].find(b => b.textContent?.trim() === '清除筛选')!.click()
+    await flush()
+    expect(router.currentRoute.value.query.semester).toBeUndefined()
+  })
+
   it('keeps the original identity and draft on conflict even when the course refreshes in the editor', async () => {
     mocks.get.mockResolvedValueOnce(editable()).mockResolvedValue(editable(10, 'v2'))
     const router = await mount()

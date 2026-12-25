@@ -1,5 +1,5 @@
 <template>
-  <article class="flex items-center gap-3 px-4 py-4 transition-colors hover:bg-zinc-50">
+  <article class="relative flex items-center gap-3 px-4 py-4 transition-colors hover:bg-zinc-50">
     <div class="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border border-zinc-200 bg-zinc-100 text-sm font-medium text-zinc-600" aria-hidden="true">
       <img
         v-if="teacher.avatar_uuid && !failedAvatars.has(teacher.avatar_uuid)"
@@ -14,7 +14,7 @@
     <div class="min-w-0 flex-1">
       <RouterLink
         :to="`/review/teacher/${teacher.id}`"
-        class="rounded-sm text-sm font-medium leading-5 text-zinc-950 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2"
+        class="after:absolute after:inset-0 rounded-sm text-sm font-medium leading-5 text-zinc-950 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2"
         @click="handleClick"
       >
         <SearchHighlight :text="teacher.name" :highlight-ranges="teacher.name_highlight_ranges" />

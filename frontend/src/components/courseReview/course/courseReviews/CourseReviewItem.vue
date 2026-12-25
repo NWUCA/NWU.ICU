@@ -1,6 +1,6 @@
 <template>
   <article class="min-w-0 rounded-xl border border-zinc-200 bg-white p-4 shadow-sm sm:p-5">
-    <div ref="courseReviewItem">
+    <div :id="`review-${review.id}`" ref="courseReviewItem" class="scroll-mt-20" @refocus-review="focusReview">
       <div v-if="review.is_deleted" class="mb-4 flex items-center gap-3 text-zinc-500">
         <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-zinc-200 bg-zinc-100" aria-hidden="true">×</div>
         <span class="font-medium">内容已被删除</span>
@@ -18,6 +18,7 @@
         :reply-expanded="repliesExpanded"
         @toggle-replies="toggleReplies"
         @review-edit="handleEdit"
+        @reload="emit('reload')"
         @review-delete="handleDeleteReview"
       />
     </div>
@@ -40,7 +41,7 @@ import { useShadcnToast } from '@/lib/useShadcnToast'
 import { useShadcnDialog } from '@/lib/useShadcnDialog'
 import { useUser } from '@/lib/useUser'
 import { api } from '@/lib/requests'
-import { focusCourseReviewTarget } from '@/lib/focusCourseReviewTarget'
+import { scrollToReviewTarget } from '@/lib/focusCourseReviewTarget'
 import ReviewHeader from './reviewItem/ReviewHeader.vue'
 import ReviewContent from './reviewItem/ReviewContent.vue'
 import ReviewBottom from './reviewItem/ReviewBottom.vue'
@@ -54,6 +55,7 @@ const { review, reviewVersion } = defineProps<{
 const emit = defineEmits<{
   (e: 'reviewDeleted', id: number): void
   (e: 'reviewConflict'): void
+  (e: 'reload'): void
   (e: 'reviewEdit'): void
   (e: 'replyDeleted', reviewId: number, replyId: number): void
 }>()
@@ -89,7 +91,7 @@ const focusReview = () => {
   if (!element) return
 
   stopFocusAnimation?.()
-  stopFocusAnimation = focusCourseReviewTarget(element)
+  stopFocusAnimation = scrollToReviewTarget(element)
 }
 
 // Scroll if has hash
@@ -97,10 +99,7 @@ onMounted(async () => {
   const hash = route.hash
   if (hash === `#review-${review.id}`) {
     await nextTick()
-    if (courseReviewItem.value) {
-      courseReviewItem.value.scrollIntoView({ behavior: 'smooth', block: 'center' })
-      focusReview()
-    }
+    focusReview()
   }
 })
 

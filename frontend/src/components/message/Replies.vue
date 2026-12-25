@@ -8,16 +8,19 @@
           </div>
           <div class="min-w-0">
             <h1 class="text-lg font-semibold tracking-tight text-zinc-900">回复我的</h1>
-            <p class="mt-1 text-xs text-zinc-500">与你发布内容相关的新讨论</p>
+            <p class="mt-1 truncate text-xs text-zinc-500">与你发布内容相关的新讨论</p>
           </div>
         </div>
-        <button type="button" aria-label="刷新回复" @click="refreshReplies" :disabled="loading" class="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50">
-          <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': loading }" />
-          <span class="hidden sm:inline">刷新</span>
-        </button>
+        <div class="flex shrink-0 items-center gap-2">
+          <button v-if="replies.some(item => item.unread)" type="button" aria-label="将本页通知标为已读" class="rounded-md px-1 py-2 text-xs text-zinc-600 hover:bg-zinc-100 focus-visible:ring-2" :disabled="loading" @click="markPageRead">本页已读</button>
+          <button type="button" aria-label="刷新回复" @click="refreshReplies" :disabled="loading" class="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50">
+            <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': loading }" />
+            <span class="hidden sm:inline">刷新</span>
+          </button>
+        </div>
       </header>
 
-      <div class="min-h-0 flex-1 overflow-y-auto bg-white p-3 sm:p-5">
+      <div ref="noticeList" class="min-h-0 flex-1 overflow-y-auto bg-white p-3 sm:p-5" @scroll.passive="schedule" @click.capture="openNotice">
         <LoadingSkeleton v-if="loading && !replies.length" label="正在加载回复" :rows="4" />
 
         <div v-if="!loading && loadError" role="alert" class="mx-auto mb-4 flex max-w-4xl items-center gap-3 rounded-lg border border-red-200 bg-red-50/50 p-4 text-sm text-red-700">
@@ -27,7 +30,8 @@
         </div>
 
         <div v-if="replies.length" :aria-busy="loading" class="mx-auto max-w-4xl space-y-3">
-          <article v-for="reply in replies" :key="reply.id" class="overflow-hidden rounded-xl border border-zinc-200 bg-white p-4 transition-colors hover:border-zinc-300 sm:p-5">
+          <article v-for="reply in replies" :key="reply.id" :data-notice-id="reply.id" class="relative overflow-hidden rounded-xl border border-zinc-200 bg-white p-4 transition-colors hover:border-zinc-300 sm:p-5">
+            <span v-if="reply.unread" class="absolute left-1.5 top-2 h-1.5 w-1.5 rounded-full bg-blue-600"><span class="sr-only">未读</span></span>
             <div class="flex min-w-0 items-center gap-3">
               <UserAvatar :avatar="reply.created_by.avatar" :uuid="reply.created_by.uuid" :has-avatar="reply.created_by.has_avatar" :alt="reply.created_by.nickname" class="h-10 w-10 shrink-0 rounded-full ring-1 ring-zinc-200" />
               <div class="min-w-0 flex-1">
@@ -84,8 +88,8 @@
 
 <script setup lang="ts">
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
-import { computed, nextTick, ref, watch, onUnmounted } from 'vue'
-import { useUser } from '@/lib/useUser'
+import { computed, ref, watch, onUnmounted } from 'vue'
+import { useNotificationReading } from '@/lib/useNotificationReading'
 import { useRoute, useRouter } from 'vue-router'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { api } from '@/lib/requests'
@@ -97,7 +101,6 @@ import { AlertCircle, ChevronRight, RefreshCw, MessageSquare } from 'lucide-vue-
 import UserAvatar from '@/components/common/UserAvatar.vue'
 
 const message = useShadcnToast()
-const { fetchUnreadCount } = useUser(false)
 const loading = ref(true)
 const loadError = ref('')
 const replies = ref<APINotificationList['response']['results']>([])
@@ -110,6 +113,7 @@ const currentPage = computed(() => {
 const totalCount = ref(0)
 const maxPage = ref(0)
 
+const { schedule, openNotice, markPageRead } = useNotificationReading(replies, loading, '回复')
 let requestVersion = 0
 let loadedPage = 0
 
@@ -133,19 +137,6 @@ const fetchReplies = async (page: number) => {
     loadedPage = page
     totalCount.value = response.content.count
     maxPage.value = response.content.max_page
-    if (replies.value.length) {
-      await nextTick()
-      if (version !== requestVersion) return
-      try {
-        const receipt = await api.post({
-          url: '/api/message/notifications/read/',
-          query: { ids: replies.value.map(item => item.id) },
-        })
-        if (receipt.status === 200) void fetchUnreadCount()
-      } catch (error) {
-        console.error('Error marking reply notifications read:', error)
-      }
-    }
   } catch {
     if (version === requestVersion) {
       loadError.value = '获取回复列表失败，请稍后重试'
@@ -162,7 +153,6 @@ const refreshReplies = () => {
 
 const handlePageChange = (page: number) => {
   void router.push({ query: { ...route.query, page: String(page) } })
-  window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 watch(currentPage, page => { void fetchReplies(page) }, { immediate: true })

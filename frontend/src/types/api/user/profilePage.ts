@@ -252,7 +252,10 @@ export const APIUpdateProfileBody = z.object({
 export type APIUpdateProfile = {
   endpoint: '/api/user/profile/'
   method: MethodMap.POST
-  query: z.infer<typeof APIUpdateProfileBody>
+  query: z.infer<typeof APIUpdateProfileBody> & {
+    expected_nickname?: string
+    expected_bio?: string
+  }
   response: {
     id: number
     nickname: string
@@ -286,8 +289,10 @@ export type APIUpdatePrivate = {
   endpoint: '/api/user/private/'
   method: MethodMap.POST
   query: {
-    private_review: number
-    private_reply: number
+    private_review?: number
+    private_reply?: number
+    expected_private_review?: number
+    expected_private_reply?: number
   }
   response: APIPrivate['response']
   errors: ErrorFactory<ErrorNotLogin>[]

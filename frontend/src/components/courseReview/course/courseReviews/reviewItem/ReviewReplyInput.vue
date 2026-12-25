@@ -78,13 +78,16 @@ const emit = defineEmits<{
 }>()
 
 const loadingRef = ref(false)
-const { content: replyContent, saveState, persist, clear, markPublished } = useCourseReviewReplyDraft(props.userId, props.review.id, props.replyTo)
+const { content: replyContent, submissionId, saveState, prepareSubmission, clear, markPublished } = useCourseReviewReplyDraft(props.userId, props.review.id, props.replyTo)
 const clearConfirmation = ref(false)
 const textareaRef = useTemplateRef('textarea')
 
 const submitReply = async () => {
   if (loadingRef.value || !replyContent.value.trim()) return
-  persist()
+  if (!prepareSubmission()) {
+    message.error('无法确认草稿是否已发布，请复制内容并重新打开回复框核对。')
+    return
+  }
   const submittedContent = replyContent.value
   loadingRef.value = true
   try {
@@ -92,6 +95,7 @@ const submitReply = async () => {
       url: '/api/assessment/reply/',
       query: {
         content: replyContent.value,
+        submission_id: submissionId.value,
         review_id: props.review.id,
         parent_id: props.replyTo,
       },

@@ -26,7 +26,7 @@ const flush = async () => {
     await nextTick()
   }
 }
-const mount = async (component: Component) => {
+const mount = async (component: Component, unread?: number) => {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: ['/', '/review/timeline', '/review/course', '/user/me', '/user/settings/profile', '/message/inbox']
@@ -35,7 +35,7 @@ const mount = async (component: Component) => {
   await router.push('/')
   await router.isReady()
   app = createApp({ render: () => h(component, {
-    menuItems, isLoggedIn: true, isLoading: false, userInfo: null,
+    menuItems, isLoggedIn: true, isLoading: false, userInfo: null, unread,
     onLogout: logout, onShowMessage: showMessage, onShowLoginModal: showLoginModal,
   }) }).use(router)
   app.mount(container)
@@ -57,6 +57,16 @@ afterEach(() => {
   app?.unmount()
   app = undefined
   container.remove()
+})
+
+it('shows mobile unread counts before and after opening the menu', async () => {
+  await mount(MobileMenu, 105)
+  expect(trigger().getAttribute('aria-label')).toContain('105 条未读消息')
+  trigger().click()
+  await flush()
+  const inbox = container.querySelector('a[href="/message/inbox"]')!
+  expect(inbox.textContent).toContain('99+')
+  expect(inbox.querySelector('.sr-only')?.textContent).toContain('105 条未读')
 })
 
 describe.each([

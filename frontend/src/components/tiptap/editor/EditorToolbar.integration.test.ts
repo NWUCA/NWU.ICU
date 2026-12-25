@@ -5,6 +5,7 @@ import StarterKit from '@tiptap/starter-kit'
 import TextAlign from '@tiptap/extension-text-align'
 import { TableKit } from '@tiptap/extension-table'
 import EditorToolbar from './EditorToolbar.vue'
+import ReviewEditor from './Editor.vue'
 import ShadcnFormDialog from '@/components/common/ShadcnFormDialog.vue'
 
 let app: App | undefined
@@ -61,6 +62,58 @@ afterEach(() => {
   vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals()
 })
 describe('EditorToolbar real editor and popup interactions', () => {
+  const mountReview = async (initial: string) => {
+    const value = ref(initial)
+    app = createApp({ render: () => h(ReviewEditor, {
+      showToolbar: false, modelValue: value.value, 'onUpdate:modelValue': (html: string) => { value.value = html },
+    }) })
+    app.mount(host)
+    await settle()
+    const current = host.querySelector<HTMLElement & { editor: Editor }>('.ProseMirror')!.editor
+    return { current, value }
+  }
+
+  it('filters pasted external images before insertion and keeps local images, links and formatting', async () => {
+    vi.stubGlobal('ClipboardEvent', Event)
+    const { current, value } = await mountReview('')
+    const path = '/api/download/5d547d29-8f9b-4d49-8662-a4bcf77c1bc3/'
+    current.view.pasteHTML([
+      '<p><strong>重点</strong>和<em>补充</em>，<a href="/disk">课程资料</a></p>',
+      '<img src="https://external.example/preview.png">',
+      `<img src="${window.location.origin}${path}" alt="示意图">`,
+    ].join(''))
+    await settle()
+    for (const html of [current.getHTML(), value.value]) {
+      expect(html).not.toContain('external.example')
+      expect(html).toContain('[外部图片已移除]')
+      expect(html).toContain(`src="${path}"`)
+      expect(html).toContain('alt="示意图"')
+      expect(html).toContain('<strong>重点</strong>')
+      expect(html).toContain('<em>补充</em>')
+      expect(html).toContain('href="/disk"')
+    }
+    expect(host.querySelectorAll('.ProseMirror img')).toHaveLength(1)
+  })
+
+  it('leaves the caret before a trailing link across consecutive v-model updates and undo', async () => {
+    const { current, value } = await mountReview('<p>作品参考见<a href="/disk">课程资料</a></p>')
+    current.commands.setTextSelection(1)
+    current.commands.insertContent('上课')
+    await settle()
+    expect(current.state.selection.from).toBe(3)
+    current.commands.insertContent('前，')
+    await settle()
+    expect(current.getText()).toBe('上课前，作品参考见课程资料')
+    expect(host.querySelector('a')?.textContent).toBe('课程资料')
+    expect(value.value).toContain('rel="noopener noreferrer"')
+    current.commands.undo()
+    await settle()
+    expect(current.getText()).toBe('作品参考见课程资料')
+    value.value = '<p>重新加载</p>'
+    await settle()
+    expect(current.getText()).toBe('重新加载')
+  })
+
   it('keeps formatting and font commands working without submitting the parent form', async () => {
     const { parentSubmit } = await mount()
     editor!.commands.selectAll()

@@ -8,7 +8,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/requests', () => ({ api: { post: mocks.post } }))
 vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ success: mocks.success, error: mocks.error }) }))
 vi.mock('@/lib/useUser', () => ({ useUser: () => ({ logout: mocks.logout }) }))
-vi.mock('vue-router', () => ({ useRouter: () => ({ push: mocks.push }) }))
+vi.mock('vue-router', async importOriginal => ({
+  ...await importOriginal<typeof import('vue-router')>(),
+  useRouter: () => ({ push: mocks.push }),
+}))
 
 type PasswordField = 'old_password' | 'new_password' | 'confirm_password'
 const validPasswords = { old_password: 'OldPass123', new_password: 'NewPass123', confirm_password: 'NewPass123' }
@@ -89,6 +92,8 @@ describe('password settings', () => {
     await setPasswords({ ...validPasswords, [field]: '' })
     await submit()
     expectFieldError(field, message)
+    await setPasswords()
+    expect(input(field).getAttribute('aria-invalid')).toBe('false')
     expect(mocks.post).not.toHaveBeenCalled()
     expect(mocks.logout).not.toHaveBeenCalled()
     expect(mocks.push).not.toHaveBeenCalled()

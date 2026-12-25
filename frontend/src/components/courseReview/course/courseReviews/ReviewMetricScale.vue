@@ -13,7 +13,7 @@
           v-for="level in levels.length"
           :key="level"
           :type="readonly ? undefined : 'button'"
-          :disabled="readonly ? undefined : false"
+          :disabled="readonly ? undefined : disabled"
           :role="readonly ? undefined : 'radio'"
           :aria-label="readonly ? undefined : `${label}：${levels[level - 1]}`"
           :aria-checked="readonly ? undefined : modelValue === level"
@@ -44,6 +44,7 @@ const props = withDefaults(defineProps<{
   label: string
   levels: readonly string[]
   readonly?: boolean
+  disabled?: boolean
   preference?: 'lower' | 'higher'
 }>(), {
   readonly: false,
@@ -67,7 +68,7 @@ const emit = defineEmits<{
 }>()
 
 const select = (level: number) => {
-  if (!props.readonly) emit('update:modelValue', level)
+  if (!props.readonly && !props.disabled) emit('update:modelValue', level)
 }
 </script>
 

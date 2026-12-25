@@ -18,6 +18,12 @@ const mount = async (url: string) => {
 beforeEach(() => { vi.useFakeTimers(); host = document.createElement('div'); document.body.append(host) })
 afterEach(() => { app?.unmount(); app = undefined; host.remove(); vi.clearAllTimers(); vi.useRealTimers() })
 describe('LinkConfirmModal', () => {
+  it('offers a download for same-origin attachments only', async () => {
+    const { confirm } = await mount('/api/download/01234567-89ab-cdef-0123-456789abcdef/')
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).not.toContain('外部网站')
+    button('下载附件').click()
+    expect(confirm).toHaveBeenCalledOnce()
+  })
   it('emits confirmation for a safe URL and preserves its displayed address', async () => {
     const { confirm, cancel } = await mount('https://example.com/files?q=资料#readme')
     expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain('https://example.com/files?q=资料#readme')

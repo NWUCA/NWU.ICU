@@ -47,6 +47,7 @@ if (defaultContent) {
 }
 const message = useShadcnToast()
 let mounted = true
+let lastEmitted: string | undefined
 onBeforeUnmount(() => { mounted = false })
 
 const editor = useEditor({
@@ -95,6 +96,8 @@ const editor = useEditor({
     TableKit.configure({ table: { resizable: true } }),
   ],
   editorProps: {
+    // Keep pasted images in the document consistent with the saved HTML.
+    transformPastedHTML: sanitizeUserRichText,
     attributes: {
       class:
         'prose prose-sm sm:prose-base lg:prose-lg xl:prose-2xl m-5 focus:outline-none',
@@ -104,13 +107,19 @@ const editor = useEditor({
   injectCSS: true,
   content: sanitizeUserRichText(content.value || ''),
   onUpdate: ({ editor }) => {
-    emit('update:modelValue', sanitizeUserRichText(editor.getHTML()))
+    lastEmitted = sanitizeUserRichText(editor.getHTML())
+    emit('update:modelValue', lastEmitted)
   },
 })
 
 watch(
   () => content.value,
   (newContent) => {
+    // Replacing our own sanitized output resets ProseMirror's selection
+    // when link attributes differ from the editor's serialization.
+    const echoed = lastEmitted === newContent
+    lastEmitted = undefined
+    if (echoed) return
     if (
       editor.value &&
       newContent !== editor.value.getHTML() &&

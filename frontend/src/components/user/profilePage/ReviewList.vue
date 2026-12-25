@@ -107,6 +107,9 @@
         />
       </div>
     </div>
+    <LoadError v-else-if="missingPage" message="这一页不存在，请返回第一页" :retryable="false">
+      <button type="button" class="rounded-md border px-4 py-2 text-sm" @click="handlePageChange(1)">返回第一页</button>
+    </LoadError>
     <LoadError v-else-if="errorDetail" :message="errorDetail" @retry="retryKey++" />
     <div v-else-if="data && data.results.length === 0" class="rounded-xl border border-zinc-200 bg-white px-4 py-12 text-center">
       <p class="text-sm text-zinc-500">暂无评价</p>
@@ -119,7 +122,7 @@
 // Import necessary components and types
 import { api } from '@/lib/requests'
 import { APIUserActivitiesReview } from '@/types/api/user/profilePage'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ReviewMetricScale from '@/components/courseReview/course/courseReviews/ReviewMetricScale.vue'
 import { reviewMetrics } from '@/lib/reviewMetrics'
@@ -140,6 +143,7 @@ const props = defineProps<{
 const data = ref<APIUserActivitiesReview['response'] | null>(null)
 const errorDetail = ref<string>('')
 const retryKey = ref(0)
+const missingPage = ref(false)
 const route = useRoute()
 const router = useRouter()
 const currentPage = computed(() => {
@@ -154,6 +158,7 @@ const pageSize = computed(() => {
 // Fetch data function
 const fetchData = async (isCurrent: () => boolean) => {
   data.value = null
+  missingPage.value = false
   errorDetail.value = ''
   if (!props.id) {
     return
@@ -170,12 +175,22 @@ const fetchData = async (isCurrent: () => boolean) => {
       },
     })
     if (!isCurrent()) return
+    if (response.status === 404 && currentPage.value > 1) {
+      missingPage.value = true
+      return
+    }
     if (response.status !== 200) {
       console.error('API request failed:', response.status)
       errorDetail.value = response.errors?.[0]?.err_msg || '获取评价失败，请重试'
       return
     }
     data.value = response.data.contents
+    // Router restoration runs before the async list is tall enough to scroll.
+    const top = window.history.state?.scroll?.top
+    if (typeof top === 'number' && top > 0) {
+      await nextTick()
+      if (isCurrent()) window.scrollTo({ top, behavior: 'instant' })
+    }
   } catch (error) {
     if (!isCurrent()) return
     console.error('Failed to fetch reviews:', error)

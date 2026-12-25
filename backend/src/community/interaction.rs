@@ -1,5 +1,4 @@
 use super::*;
-use chrono::NaiveDateTime;
 
 struct Target {
     course_id: i32,
@@ -80,12 +79,16 @@ pub(super) async fn reply(
     let content = text(&data, "content", 2000)?;
     let review = id(&data, "review_id", false)?;
     let parent = id(&data, "parent_id", true)?;
+    let submission = submission::Submission::new(&data, user, "reply", review, parent, content)?;
     let mut tx = app.db.begin().await?;
+    if let Some(previous) = submission.previous(&mut tx).await? {
+        return Ok(created(previous, "成功创建课程评价回复"));
+    }
     let target = lock_target(&mut tx, review, parent, false).await?;
-    let (id, time): (i32, NaiveDateTime) = query_as(
+    let (id, time): (i32, chrono::DateTime<chrono::Utc>) = query_as(
         "INSERT INTO course_assessment_reviewreply
         (review_id,parent_id,created_by_id,content,create_time,is_deleted,like_count,dislike_count)
-        VALUES($1,nullif($2,0),$3,$4,now(),false,0,0) RETURNING id,create_time::timestamp",
+        VALUES($1,nullif($2,0),$3,$4,now(),false,0,0) RETURNING id,create_time",
     )
     .bind(review)
     .bind(parent)
@@ -112,6 +115,8 @@ pub(super) async fn reply(
         notice(&mut tx,&format!("reply:{id}:{}",target.owner),"reply",target.owner,Some(user),
             json!({"reply":{"id":id,"content":content},"created_by":person,"datetime":time,"course":target.course(),"raw_post":target.raw})).await?;
     }
+    let output = json!({"reply_id":id,"floor_number":floor,"created_time":time});
+    submission.save(&mut tx, &output).await?;
     tx.commit().await?;
     notify_ops(
         &app,
@@ -126,10 +131,7 @@ pub(super) async fn reply(
         &format!("/review/course/{}", target.course_id),
     )
     .await;
-    Ok(created(
-        json!({"reply_id":id,"floor_number":floor,"created_time":time}),
-        "成功创建课程评价回复",
-    ))
+    Ok(created(output, "成功创建课程评价回复"))
 }
 pub(super) async fn delete(
     State(app): State<App>,
@@ -189,6 +191,22 @@ fn parse_vote(data: &Value, key: &str) -> Result<i16> {
         _ => Err(err(400, key, "operation_error", "操作错误")),
     }
 }
+// New clients send the intended state, so a retry or a second open tab
+// cannot toggle a successful vote back off. Older clients still toggle.
+fn vote_choice(data: &Value, vote: i16, previous: i16) -> Result<i16> {
+    let select = if data.get("selected").is_some() {
+        boolean(data, "selected")?
+    } else {
+        previous != vote
+    };
+    Ok(if select {
+        vote
+    } else if previous == vote {
+        0
+    } else {
+        previous
+    })
+}
 pub(super) async fn vote_course(
     State(app): State<App>,
     Extension(a): Extension<Actor>,
@@ -207,9 +225,22 @@ pub(super) async fn vote_course(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| err(400, "course", "course_not_exist", "课程不存在"))?;
-    let removed=query(r#"DELETE FROM course_assessment_courselike WHERE course_id=$1 AND created_by_id=$2 AND "like"=$3"#)
-        .bind(course).bind(user).bind(vote).execute(&mut *tx).await?;
-    if removed.rows_affected() == 0 {
+    let previous: Option<i16> = query_scalar(
+        r#"SELECT coalesce("like",0::smallint) FROM course_assessment_courselike WHERE course_id=$1 AND created_by_id=$2"#,
+    )
+    .bind(course)
+    .bind(user)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let previous = previous.unwrap_or_default();
+    let choice = vote_choice(&data, vote, previous)?;
+    if previous != 0 && choice == 0 {
+        query("DELETE FROM course_assessment_courselike WHERE course_id=$1 AND created_by_id=$2")
+            .bind(course)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+    } else if choice != previous {
         query(r#"INSERT INTO course_assessment_courselike(course_id,created_by_id,"like",create_time)
             VALUES($1,$2,$3,now()) ON CONFLICT(course_id,created_by_id) DO UPDATE SET "like"=excluded."like""#)
             .bind(course).bind(user).bind(vote).execute(&mut *tx).await?;
@@ -219,7 +250,9 @@ pub(super) async fn vote_course(
         WHERE id=$1 RETURNING json_build_object('like',like_count,'dislike',dislike_count)"#)
         .bind(course).fetch_one(&mut *tx).await?;
     tx.commit().await?;
-    Ok(ok(json!({"id":course,"name":name,"like":counts})))
+    Ok(ok(
+        json!({"id":course,"name":name,"like":counts,"user_option":choice}),
+    ))
 }
 pub(super) async fn vote(
     State(app): State<App>,
@@ -238,31 +271,40 @@ pub(super) async fn vote(
     } else {
         ("reviewreply", "review_reply_id=$1", reply)
     };
-    let existing: Option<(i32, i16, NaiveDateTime)> = query_as(&format!(
-        r#"SELECT id,"like",create_time::timestamp FROM course_assessment_reviewandreplylike
+    let existing: Option<(i32, i16)> = query_as(&format!(
+        r#"SELECT id,"like" FROM course_assessment_reviewandreplylike
         WHERE {filter} AND created_by_id=$2 FOR UPDATE"#
     ))
     .bind(id)
     .bind(user)
     .fetch_optional(&mut *tx)
     .await?;
-    let time = if let Some((pk, prev, time)) = existing {
-        if prev == vote {
+    let previous = existing.map_or(0, |(_, previous)| previous);
+    let choice = vote_choice(&data, vote, previous)?;
+    let time: Option<chrono::DateTime<chrono::Utc>> = if choice == previous {
+        None
+    } else if let Some((pk, _)) = existing {
+        if choice == 0 {
             query("DELETE FROM course_assessment_reviewandreplylike WHERE id=$1")
                 .bind(pk)
                 .execute(&mut *tx)
                 .await?;
+            None
         } else {
-            query(r#"UPDATE course_assessment_reviewandreplylike SET "like"=$2 WHERE id=$1"#)
+            Some(
+                query_scalar(
+                    r#"UPDATE course_assessment_reviewandreplylike SET "like"=$2,create_time=now()
+                WHERE id=$1 RETURNING create_time"#,
+                )
                 .bind(pk)
                 .bind(vote)
-                .execute(&mut *tx)
-                .await?;
+                .fetch_one(&mut *tx)
+                .await?,
+            )
         }
-        time
     } else {
-        query_scalar(r#"INSERT INTO course_assessment_reviewandreplylike(review_id,review_reply_id,created_by_id,"like",create_time)
-            VALUES($1,nullif($2,0),$3,$4,now()) RETURNING create_time::timestamp"#).bind(review).bind(reply).bind(user).bind(vote).fetch_one(&mut *tx).await?
+        Some(query_scalar(r#"INSERT INTO course_assessment_reviewandreplylike(review_id,review_reply_id,created_by_id,"like",create_time)
+            VALUES($1,nullif($2,0),$3,$4,now()) RETURNING create_time"#).bind(review).bind(reply).bind(user).bind(vote).fetch_one(&mut *tx).await?)
     };
     let (counts, external):(Value,bool)=query_as(&format!(
         r#"WITH totals AS (
@@ -274,18 +316,17 @@ pub(super) async fn vote(
     )).bind(id).bind(target.owner).fetch_one(&mut *tx).await?;
     let kind = if reply == 0 { "review" } else { "reply" };
     let key = format!("like:{kind}:{id}:{}", target.owner);
-    let withdrawn = existing.is_some_and(|(_, previous, _)| previous == vote);
     if !external {
         query("DELETE FROM common_notification WHERE dedupe_key=$1")
             .bind(key)
             .execute(&mut *tx)
             .await?;
-    } else if withdrawn || target.owner == user {
+    } else if time.is_none() || target.owner == user {
         query("UPDATE common_notification SET payload=jsonb_set(payload,'{like}',$2) WHERE dedupe_key=$1")
             .bind(key).bind(&counts).execute(&mut *tx).await?;
     } else {
         notice(&mut tx,&key,"like",target.owner,None,json!({"raw_info":{"raw_post":target.raw,"course":target.course()},"like":counts,"datetime":time})).await?;
     }
     tx.commit().await?;
-    Ok(ok(json!({"like":counts})))
+    Ok(ok(json!({"like":counts,"user_option":choice})))
 }

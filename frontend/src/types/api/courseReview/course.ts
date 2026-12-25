@@ -7,6 +7,7 @@ import { MethodMap } from '../base'
 const APILikeNDislikeCourseQuery = z.object({
   course_id: z.number(),
   like: z.enum(['-1', '1']),
+  selected: z.boolean(),
 })
 export type APILikeNDislikeCourse = {
   endpoint: '/api/assessment/course/like/'
@@ -15,6 +16,7 @@ export type APILikeNDislikeCourse = {
   response: {
     name: string
     id: number
+    user_option: number
     like: {
       like: number
       dislike: number

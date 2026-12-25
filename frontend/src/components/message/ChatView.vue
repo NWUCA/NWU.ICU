@@ -29,6 +29,9 @@
           没有更多消息了～
         </div>
         <template v-else>
+          <button v-if="hasMoreMessages && !isLoadingMore" type="button"
+            class="mx-auto block rounded-md px-3 py-2 text-xs text-zinc-600 hover:bg-zinc-100 focus-visible:ring-2"
+            @click="fetchOldMessage">查看更早消息</button>
           <div v-if="isLoadingMore" role="status" class="flex items-center justify-center gap-2 py-2 text-xs text-zinc-500">
             <Loader2 class="h-4 w-4 animate-spin" />
             <span>加载更多消息...</span>
@@ -82,13 +85,16 @@
       </div>
     </div>
 
+    <button v-if="pendingMessages" type="button" class="mx-auto mb-2 shrink-0 rounded-full bg-zinc-950 px-4 py-2 text-xs text-white focus-visible:ring-2" @click="jumpToLatest">
+      <span role="status">下方有新消息，回到最新</span>
+    </button>
     <div class="shrink-0 border-t border-zinc-200 bg-white p-3 sm:p-4">
       <div class="max-w-2xl mx-auto">
         <div class="flex items-center gap-2">
           <input type="text" aria-label="消息内容" placeholder="发送消息..." maxlength="500"
-            :disabled="isSending"
+            :readonly="isSending"
             class="h-10 min-w-0 flex-1 rounded-md border border-zinc-200 bg-white px-3 text-sm shadow-sm transition-shadow placeholder:text-zinc-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-zinc-50 disabled:opacity-60"
-            v-model="newMessage" @keyup.enter="sendMessage" />
+            v-model="newMessage" @keydown.enter="onEnter" />
           <button type="button" @click="sendMessage" aria-label="发送消息" :aria-busy="isSending"
             class="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50"
             :disabled="!newMessage.trim() || isSending">
@@ -108,7 +114,7 @@
 <script setup lang="ts">
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
 import LoadError from '@/components/common/LoadError.vue'
-import { ref, reactive, watch, nextTick, useTemplateRef, computed, onUnmounted } from 'vue'
+import { ref, inject, watch, nextTick, useTemplateRef, computed, onUnmounted } from 'vue'
 import { useDebounceFn } from '@vueuse/core'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { api } from '@/lib/requests'
@@ -119,6 +125,7 @@ import { ArrowLeft, Send, Loader2, Clock, CalendarIcon, InboxIcon } from 'lucide
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import Time from '@/components/tinyComponents/Time.vue'
 import { drainAfterCursor, mergeByMessageId } from '@/lib/messageCursor'
+import { chatDraftsKey, createChatDrafts } from '@/lib/chatDrafts'
 
 // TODO: Using Cache(LRU) to cache messages while tab switching
 const message = useShadcnToast()
@@ -127,18 +134,20 @@ const { userInfo } = useUser()
 type Conversation = APIUserMessageList['response']['results'][number]
 const props = defineProps<{
   chatTarget: Conversation
-  syncSummary?: (conversation: Conversation) => void
+  syncSummary?: (conversation: Conversation, unreadDelta?: number) => void
 }>()
 const emit = defineEmits<{ read: [chatterId: number, throughMessageId: number]; close: [] }>()
 
 const messageList = ref<APIUserMessageDetail['response']['results']>([])
 const isLoading = ref(true)
 const loadError = ref('')
-const drafts = reactive(new Map<number, string>())
-const sending = reactive(new Set<number>())
+const { entries: drafts, sending } = inject(chatDraftsKey, createChatDrafts, true)
 const newMessage = computed({
-  get: () => drafts.get(props.chatTarget.chatter.id) ?? '',
-  set: (content: string) => drafts.set(props.chatTarget.chatter.id, content),
+  get: () => drafts.get(props.chatTarget.chatter.id)?.content ?? '',
+  set: (content: string) => {
+    const id = props.chatTarget.chatter.id
+    if (content !== drafts.get(id)?.content) drafts.set(id, { content })
+  },
 })
 const messageContainer = useTemplateRef('messageContainer')
 const isSending = computed(() => sending.has(props.chatTarget.chatter.id))
@@ -146,6 +155,9 @@ const isLoadingMore = ref(false)
 const hasMoreMessages = ref(true)
 const isFetchingNew = ref(false)
 const afterCursor = ref(0)
+const pendingMessages = ref(false)
+let readThrough = 0
+let readingThrough = 0
 let conversationGeneration = 0
 let active = true
 type ConversationContext = { id: number; generation: number }
@@ -162,26 +174,44 @@ const mergeMessages = (items: APIUserMessageDetail['response']['results']) => {
   messageList.value = mergeByMessageId(messageList.value, items)
 }
 
-const syncLatest = (items: APIUserMessageDetail['response']['results'], conversationId: number) => {
+const syncLatest = (items: APIUserMessageDetail['response']['results'], conversationId: number, readingHistory = false) => {
   const latest = items.at(-1)
-  if (!latest || latest.id <= (props.chatTarget.last_message.id ?? 0)) return
+  const previous = props.chatTarget.last_message.id ?? 0
+  if (!latest || latest.id <= previous) return
   const { id, content, datetime } = latest
-  props.syncSummary?.({ ...props.chatTarget, conversation_id: conversationId, last_message: { id, content, datetime } })
+  const summary = { ...props.chatTarget, conversation_id: conversationId, last_message: { id, content, datetime } }
+  if (readingHistory) {
+    const unseen = items.filter(item => item.id > previous && item.chatter.id === props.chatTarget.chatter.id)
+    props.syncSummary?.(summary, unseen.length)
+  } else {
+    props.syncSummary?.(summary)
+  }
 }
 
 const isMissingConversation = (response: { status: number; errors?: { err_code: string }[] }) =>
   response.status === 404 && response.errors?.some(error => error.err_code === 'chat_not_exist')
 
-const markRead = async (context: ConversationContext, throughMessageId: number) => {
-  if (!throughMessageId || !isCurrent(context)) return
-  const response = await api.post({
-    url: '/api/message/user/:id/read/',
-    params: { id: context.id },
-    query: { through_message_id: throughMessageId },
-  })
-  if (!isCurrent(context)) return
-  if (!response.status.toString().startsWith('2')) throw new Error('Failed to mark conversation read')
-  emit('read', context.id, throughMessageId)
+const markLatestRead = async (context: ConversationContext) => {
+  if (!isCurrent(context) || document.hidden || !isScrolledToBottom(2)) return
+  pendingMessages.value = false
+  const throughMessageId = afterCursor.value
+  if (throughMessageId <= Math.max(readThrough, readingThrough)) return
+  readingThrough = throughMessageId
+  try {
+    const response = await api.post({
+      url: '/api/message/user/:id/read/',
+      params: { id: context.id },
+      query: { through_message_id: throughMessageId },
+    })
+    if (!isCurrent(context) || throughMessageId <= readThrough) return
+    if (response.status !== 200) throw new Error('Failed to mark conversation read')
+    readThrough = throughMessageId
+    emit('read', context.id, throughMessageId)
+  } catch (error) {
+    if (isCurrent(context)) console.error('Error marking conversation read:', error)
+  } finally {
+    if (isCurrent(context) && readingThrough === throughMessageId) readingThrough = 0
+  }
 }
 
 const loadInitMessages = async (context: ConversationContext) => {
@@ -211,11 +241,7 @@ const loadInitMessages = async (context: ConversationContext) => {
       await nextTick()
       if (!isCurrent(context)) return
       scrollToBottom(context)
-      try {
-        await markRead(context, resp.content.snapshot_latest_message_id)
-      } catch (error) {
-        if (isCurrent(context)) console.error('Error marking conversation read:', error)
-      }
+      await markLatestRead(context)
     } else {
       throw new Error('Failed to fetch messages')
     }
@@ -261,8 +287,8 @@ const fetchOldMessage = async () => {
     } else {
       throw new Error('Failed to fetch old messages')
     }
-  } catch (e) {
-    if (isCurrent(context)) console.error('Error fetching old messages:', e)
+  } catch {
+    if (isCurrent(context)) message.error('更早消息加载失败，请重试')
   } finally {
     if (isCurrent(context)) isLoadingMore.value = false
   }
@@ -270,6 +296,7 @@ const fetchOldMessage = async () => {
 
 const loadOnScroll = useDebounceFn((context: ConversationContext) => {
   if (!isCurrent(context) || document.hidden || !messageContainer.value) return
+  void markLatestRead(context)
 
   // If scrolled to top (with a threshold), load older messages
   if (messageContainer.value.scrollTop < 100 && hasMoreMessages.value) {
@@ -283,7 +310,6 @@ const fetchNewMessages = async () => {
   const context = currentContext()
   try {
     isFetchingNew.value = true
-    const wasAtBottom = isScrolledToBottom()
     const initialCursor = afterCursor.value
     let incoming: APIUserMessageDetail['response']['results']
     let cursor: number
@@ -319,15 +345,17 @@ const fetchNewMessages = async () => {
     }
     // Keep the cursor unchanged so a background response is read on return.
     if (!isCurrent(context) || document.hidden) return
+    const wasAtBottom = isScrolledToBottom()
     mergeMessages(incoming)
-    syncLatest(incoming, conversationId)
+    syncLatest(incoming, conversationId, !wasAtBottom)
     afterCursor.value = cursor
     if (cursor > initialCursor) {
       await nextTick()
       if (!isCurrent(context)) return
       if (wasAtBottom) scrollToBottom(context)
-      await markRead(context, cursor)
+      else if (incoming.some(item => item.chatter.id === context.id)) pendingMessages.value = true
     }
+    await markLatestRead(context)
   } catch (e) {
     if (isCurrent(context) && !document.hidden) console.error('Error fetching new messages:', e)
   } finally {
@@ -335,16 +363,31 @@ const fetchNewMessages = async () => {
   }
 }
 
-const isScrolledToBottom = () => {
-  if (!messageContainer.value) return true
+const isScrolledToBottom = (threshold = 50) => {
+  if (!messageContainer.value) return false
   const { scrollTop, scrollHeight, clientHeight } = messageContainer.value
-  return scrollHeight - scrollTop - clientHeight < 50
+  return scrollHeight - scrollTop - clientHeight < threshold
+}
+
+const jumpToLatest = () => {
+  const context = currentContext()
+  scrollToBottom(context)
+  void markLatestRead(context)
+}
+
+const onEnter = (event: KeyboardEvent) => {
+  // A candidate-selection Enter can finish composition before keyup.
+  if (event.isComposing || event.keyCode === 229 || event.repeat) return
+  event.preventDefault()
+  void sendMessage()
 }
 
 const sendMessage = async () => {
   if (!newMessage.value.trim() || isSending.value) return
   const context = currentContext()
-  const content = newMessage.value
+  const draft = drafts.get(context.id)
+  if (!draft) return
+  const { content } = draft
   const sender = userInfo.value
   const { chatTarget, syncSummary } = props
   if (!sender) {
@@ -354,11 +397,13 @@ const sendMessage = async () => {
   sending.add(context.id)
 
   try {
+    draft.submissionId ??= crypto.randomUUID()
     const resp = await api.post({
       url: '/api/message/',
       query: {
         receiver: context.id,
         content,
+        submission_id: draft.submissionId,
       }
     })
     if (resp.status.toString().startsWith('2')) {
@@ -370,9 +415,8 @@ const sendMessage = async () => {
         conversation_id: resp.content.conversation_id,
         last_message: { id: resp.content.message, content: content.trim(), datetime: resp.content.datetime },
       })
-      if (!active) return
       // Complete the original draft even when another conversation is now open.
-      if (drafts.get(context.id) === content) drafts.delete(context.id)
+      if (drafts.get(context.id) === draft) drafts.delete(context.id)
       if (!isCurrent(context)) return
       mergeMessages([{
         id: resp.content.message,
@@ -397,7 +441,7 @@ const sendMessage = async () => {
       console.error('Error sending message:', e)
     }
   } finally {
-    if (active) sending.delete(context.id)
+    sending.delete(context.id)
   }
 }
 
@@ -434,6 +478,9 @@ watch(
     isLoadingMore.value = false
     isFetchingNew.value = false
     afterCursor.value = 0
+    readThrough = 0
+    readingThrough = 0
+    pendingMessages.value = false
     if (!document.hidden) void loadInitMessages(currentContext())
   },
   { flush: 'sync' },

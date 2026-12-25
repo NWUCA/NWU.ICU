@@ -21,6 +21,7 @@ mod messages;
 mod phonetic;
 mod reviews;
 mod search;
+mod submission;
 mod timeline;
 pub use board::delete_entry;
 pub(crate) use catalog::ensure_semesters_in;
@@ -251,7 +252,7 @@ async fn about(State(app): State<App>) -> Result {
 }
 async fn bulletins(State(app): State<App>) -> Result {
     let stmt = as_json(&format!(
-        "SELECT b.title,b.content,b.create_time::timestamp,b.update_time::timestamp,{AUTHOR} publisher FROM common_bulletin b JOIN user_user u ON u.id=b.publisher_id WHERE b.enabled ORDER BY b.update_time DESC,b.id DESC"
+        "SELECT b.title,b.content,b.create_time,b.update_time,{AUTHOR} publisher FROM common_bulletin b JOIN user_user u ON u.id=b.publisher_id WHERE b.enabled ORDER BY b.update_time DESC,b.id DESC"
     ));
     let mut list: Vec<Value> = query_scalar(&stmt).fetch_all(&app.db).await?;
     for row in &mut list {
@@ -272,7 +273,7 @@ async fn fetch_blogs(db: &PgPool, q: &Params, id: Option<i32>) -> Result {
         .fetch_one(db)
         .await?;
     let p = Page::from(q, count)?;
-    let rows:Vec<Value>=query_scalar(&as_json(&format!("SELECT id,title,content,create_time::timestamp,update_time::timestamp AS modify_time {from} ORDER BY weight,update_time DESC,id LIMIT $2 OFFSET $3"))).bind(id).bind(p.size).bind(p.offset()).fetch_all(db).await?;
+    let rows:Vec<Value>=query_scalar(&as_json(&format!("SELECT id,title,content,create_time,update_time AS modify_time {from} ORDER BY weight,update_time DESC,id LIMIT $2 OFFSET $3"))).bind(id).bind(p.size).bind(p.offset()).fetch_all(db).await?;
     Ok(ok(p.contents(json!({"blogs":rows}))))
 }
 

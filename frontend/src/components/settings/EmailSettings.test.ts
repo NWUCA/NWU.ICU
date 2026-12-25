@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, nextTick, ref, type App, type Ref } from 'vue'
+import { createApp, h, nextTick, ref, type App, type Ref } from 'vue'
 import type { APIUserProfile } from '@/types/api/user/profilePage'
 import type { APIUnreadMessageCount } from '@/types/api/messages/messages'
 import EmailSettings from './EmailSettings.vue'
@@ -80,6 +80,28 @@ afterEach(() => {
 })
 
 describe('email settings', () => {
+  it('updates the address and verification together without replacing an in-progress edit', async () => {
+    const info = ref({ ...profile, verified: true })
+    mocks.sharedUser = ref({ ...profile, unread })
+    app = createApp({ render: () => h(EmailSettings, { userInfo: info.value }) })
+    app.mount(host)
+    info.value = { ...profile, college_email: newEmail, verified: false }
+    await flush()
+    expect(emailInput().value).toBe(newEmail)
+    expect(host.textContent).toContain('待验证')
+    await edit('invalid')
+    await save()
+    expect(emailInput().getAttribute('aria-invalid')).toBe('true')
+    await setDraft('local@stumail.nwu.edu.cn')
+    expect(emailInput().getAttribute('aria-invalid')).toBe('false')
+    info.value = { ...profile, verified: true }
+    await flush()
+    expect(emailInput().value).toBe('local@stumail.nwu.edu.cn')
+    button('取消').click()
+    await flush()
+    expect(emailInput().value).toBe(profile.college_email)
+    expect(host.textContent).toContain('已验证')
+  })
   it('initially binds a normalized address, marks it pending and synchronizes the current user without a refresh request', async () => {
     await mount({ ...profile, college_email: '', verified: false })
     expect(host.textContent).toContain('未绑定')
@@ -246,12 +268,13 @@ describe('email settings', () => {
     expect(mocks.post).not.toHaveBeenCalled()
   })
 
-  it('does not replace another signed-in user when synchronizing a saved binding', async () => {
+  it('does not send an old binding form under another account', async () => {
     await mount()
     mocks.sharedUser!.value = { ...profile, id: 99, unread: { unread: { user: 7, system: 0, like: 0, reply: 0 }, total: 7 } }
     await edit()
     await save()
     expect(emailInput().value).toBe(newEmail)
+    expect(mocks.post).not.toHaveBeenCalled()
     expect(mocks.login).not.toHaveBeenCalled()
   })
 })

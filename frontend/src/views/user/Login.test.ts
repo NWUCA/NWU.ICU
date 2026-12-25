@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/lib/logins', () => ({ checkLoginStatus: mocks.checkLoginStatus }))
-vi.mock('@/lib/useUser', () => ({ useUser: () => ({ fetchUserInfo: mocks.fetchUserInfo }) }))
+vi.mock('@/lib/useUser', () => ({ useUser: () => ({ fetchUserInfo: mocks.fetchUserInfo, isLoggedIn: { value: false } }) }))
 vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ success: mocks.success }) }))
 vi.mock('@/components/user/loginNRegister/LoginForm.vue', () => ({
   default: defineComponent({
@@ -100,7 +100,7 @@ describe('standalone login navigation', () => {
     await flush()
     expect(router.currentRoute.value.fullPath).toBe('/upload')
     expect(host.textContent).toContain('资料投稿页面')
-    expect(mocks.success).toHaveBeenCalledWith('登录成功，正在继续投稿')
+    expect(mocks.success).toHaveBeenCalledWith('登录成功', { duration: 1800 })
     await back(router)
     expect(router.currentRoute.value.path).toBe('/before')
   })
@@ -111,6 +111,19 @@ describe('standalone login navigation', () => {
     await flush()
     expect(router.currentRoute.value.fullPath).toBe('/upload?source=course#draft')
     expect(mocks.fetchUserInfo).toHaveBeenCalledOnce()
+  })
+
+  it('does not fall back to home when a stale session check completes on the destination', async () => {
+    let finish!: (signedIn: boolean) => void
+    mocks.checkLoginStatus.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve }))
+    const router = await mount('/upload?source=course#draft')
+    const replace = vi.spyOn(router, 'replace')
+    loginButton().click()
+    await flush()
+    finish(true)
+    await flush()
+    expect(router.currentRoute.value.fullPath).toBe('/upload?source=course#draft')
+    expect(replace).toHaveBeenCalledOnce()
   })
 
   it('sends an already authenticated visitor to the destination without showing the login form', async () => {
@@ -130,6 +143,6 @@ describe('standalone login navigation', () => {
     await flush()
     expect(router.currentRoute.value.fullPath).toBe('/')
     expect(host.textContent).toContain('首页')
-    expect(mocks.success).toHaveBeenCalledWith('登录成功')
+    expect(mocks.success).toHaveBeenCalledWith('登录成功', { duration: 1800 })
   })
 })

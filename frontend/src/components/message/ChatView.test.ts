@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref, type App, type Ref } from 'vue'
 import ChatView from './ChatView.vue'
+import { chatDraftsKey, createChatDrafts } from '@/lib/chatDrafts'
 import * as messageCursor from '@/lib/messageCursor'
 import type { APIUserMessageDetail, APIUserMessageList } from '@/types/api/messages/inbox'
 
@@ -56,7 +57,7 @@ const draft = async (content: string) => {
   await flush()
 }
 const send = async () => {
-  input().dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
+  input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
   await flush()
 }
 const loadOlder = async () => {
@@ -184,7 +185,7 @@ describe('conversation identity and asynchronous requests', () => {
 
     await draft('hello')
     await send()
-    expect(mocks.post).toHaveBeenCalledWith({ url: '/api/message/', query: { receiver: 2, content: 'hello' } })
+    expect(mocks.post).toHaveBeenCalledWith({ url: '/api/message/', query: { receiver: 2, content: 'hello', submission_id: expect.any(String) } })
     expect(container.textContent).toContain('hello')
     await vi.advanceTimersByTimeAsync(5000)
     expect(container.textContent?.match(/hello/g)).toHaveLength(1)
@@ -204,6 +205,59 @@ describe('conversation identity and asynchronous requests', () => {
     expect(container.textContent).toContain('message 10')
     expect(input().value).toBe('unfinished')
     expect(scroller().scrollTop).toBe(175)
+  })
+
+  it('holds a private draft across mobile close and reopen only inside the same inbox', async () => {
+    const opened = ref(true)
+    app = createApp({ render: () => opened.value ? h(ChatView, { chatTarget: target(2) }) : null })
+    app.provide(chatDraftsKey, createChatDrafts())
+    app.mount(container)
+    await flush()
+    await draft('待确认时间')
+    opened.value = false
+    await flush()
+    opened.value = true
+    await flush()
+    expect(input().value).toBe('待确认时间')
+    app.unmount()
+    await mount()
+    expect(input().value).toBe('')
+  })
+
+  it('ignores IME confirmation, preserves keyboard focus and only retries with the same token', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    await mount()
+    input().focus()
+    await draft('稍等，我在查')
+    input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }))
+    input().dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
+    input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true }))
+    await flush()
+    expect(mocks.post).toHaveBeenCalledTimes(1)
+    mocks.post.mockRejectedValueOnce(new Error('lost response')).mockResolvedValue({
+      status: 201, content: { message: 14, conversation_id: 1, datetime: '2026-09-21T00:00:14Z' },
+    })
+    await send()
+    await send()
+    expect(document.activeElement).toBe(input())
+    expect(input().value).toBe('')
+    await draft('稍等，我在查')
+    await send()
+    const tokens = mocks.post.mock.calls.slice(1).map(([req]) => req.query.submission_id)
+    expect(tokens).toHaveLength(3)
+    expect(tokens[0]).toEqual(expect.any(String))
+    expect(tokens[1]).toBe(tokens[0])
+    expect(tokens[2]).not.toBe(tokens[0])
+  })
+
+  it('loads older messages from the button when there is no scrollbar', async () => {
+    mocks.get.mockResolvedValueOnce(detail([item(10)], true)).mockResolvedValueOnce(detail([item(5)]))
+    await mount()
+    scroller().querySelector('button')!.click()
+    await flush()
+    expect(mocks.get).toHaveBeenLastCalledWith({ url: '/api/message/user/:id', params: { id: 2 }, query: { before_id: 10 } })
+    expect(container.textContent).toContain('message 5')
+    expect(container.textContent).not.toContain('查看更早消息')
   })
 
   it('wraps long unbroken message content inside its bubble', async () => {
@@ -300,6 +354,32 @@ describe('conversation identity and asynchronous requests', () => {
     expect(container.textContent).toContain('message 12')
     expect(scroller().scrollTop).toBe(123)
     expect(mocks.get).toHaveBeenNthCalledWith(3, { url: '/api/message/user/:id', params: { id: 2 }, query: { after_id: 11 } })
+    expect(read).toHaveBeenCalledExactlyOnceWith(2, 10)
+    expect(syncSummary).toHaveBeenLastCalledWith(expect.objectContaining({ last_message: expect.objectContaining({ id: 12 }) }), 2)
+    const latest = [...container.querySelectorAll('button')].find(button => button.textContent?.includes('回到最新'))
+    expect(latest).toBeDefined()
+    latest!.click()
+    await flush()
+    expect(read).toHaveBeenLastCalledWith(2, 12)
+    expect(container.textContent).not.toContain('回到最新')
+  })
+
+  it('uses the scroll position at delivery when a reader moves during a slow poll', async () => {
+    const poll = deferred<ReturnType<typeof detail>>()
+    mocks.get.mockResolvedValueOnce(detail()).mockReturnValueOnce(poll.promise)
+    await mount()
+    Object.defineProperties(scroller(), { scrollHeight: { value: 1000 }, clientHeight: { value: 100 } })
+    scroller().scrollTop = 900
+    await vi.advanceTimersByTimeAsync(5000)
+    scroller().scrollTop = 125
+    poll.resolve(detail([item(11)]))
+    await flush()
+    expect(scroller().scrollTop).toBe(125)
+    expect(read).toHaveBeenCalledExactlyOnceWith(2, 10)
+    scroller().scrollTop = 900
+    scroller().dispatchEvent(new Event('scroll'))
+    await vi.advanceTimersByTimeAsync(200)
+    expect(read).toHaveBeenLastCalledWith(2, 11)
   })
 
   it('does not emit an old read acknowledgment for the newly selected conversation', async () => {
@@ -382,7 +462,7 @@ describe('conversation identity and asynchronous requests', () => {
     sendA.resolve({ status: 201, content: { message: 11, datetime: '2026-09-21T00:00:11Z' } })
     await flush()
     expect(input().value).toBe('B draft')
-    expect(input().disabled).toBe(true)
+    expect(input().readOnly).toBe(true)
     expect(container.textContent).not.toContain('A draft')
     sendB.resolve({ status: 201, content: { message: 12, datetime: '2026-09-21T00:00:12Z' } })
     await flush()

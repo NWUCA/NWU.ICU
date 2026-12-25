@@ -5,6 +5,12 @@ import RootApp from '@/App.vue'
 import Settings from './Settings.vue'
 import PasswordSettings from '@/components/settings/PasswordSettings.vue'
 import ProfileSettings from '@/components/settings/ProfileSettings.vue'
+import PrivateSettings from '@/components/settings/PrivateSettings.vue'
+import ForgetPassword from './ForgetPassword.vue'
+import Login from './Login.vue'
+import { requestIdentity } from '@/lib/requestIdentity'
+import { clearActionToken, rememberActionToken } from '@/lib/actionTokens'
+import { checkLoginStatus } from '@/lib/logins'
 import ResourceUpload from '@/views/upload/ResourceUpload.vue'
 import { api } from '@/lib/requests'
 import { useUser } from '@/lib/useUser'
@@ -12,6 +18,7 @@ import { useUser } from '@/lib/useUser'
 vi.mock('@/components/NavBar.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/components/common/CaptchaChallenge.vue', () => ({ default: { render: () => null } }))
 vi.mock('@/lib/requests', () => ({ api: { get: vi.fn(), post: vi.fn() } }))
+vi.mock('@/lib/logins', () => ({ checkLoginStatus: vi.fn() }))
 
 const profile = {
   id: 1,
@@ -53,6 +60,7 @@ beforeEach(() => {
 
 afterEach(() => {
   app?.unmount()
+  clearActionToken('password-reset')
   app = undefined
   host.remove()
   useUser(false).logout()
@@ -65,13 +73,16 @@ describe('settings notifications', () => {
       history: createMemoryHistory(),
       routes: [
         { path: '/', component: { render: () => h('p', '已返回主页') } },
+        { path: '/login', name: 'login', component: Login },
+        { path: '/guestbook/:id', name: 'guestbook', component: { render: () => h('p', '原留言') } },
+        { path: '/user/forget-password', name: 'forgetPassword', component: ForgetPassword },
         { path: '/user/me', component: { render: () => null } },
         { path: '/upload', name: 'resourceUpload', component: ResourceUpload },
         { path: '/user/settings', component: Settings, children: [
           { path: 'password', name: 'passwordSettings', component: PasswordSettings },
           { path: 'profile', name: 'profileSettings', component: ProfileSettings },
           { path: 'email', name: 'emailSettings', component: { render: () => null } },
-          { path: 'private', name: 'privateSettings', component: { render: () => null } },
+          { path: 'private', name: 'privateSettings', component: PrivateSettings },
         ] },
       ],
     })
@@ -82,6 +93,88 @@ describe('settings notifications', () => {
     await flush()
     return router
   }
+
+  it.each(['profile', 'private'])('asks before discarding unsaved %s settings when switching tabs', async tab => {
+    vi.mocked(api.get).mockImplementation(async ({ url }) => ({
+      status: 200,
+      content: url === '/api/user/profile/' ? profile : url === '/api/user/private/'
+        ? { review: { setting: 0 }, reply: { setting: 0 } } : profile.unread,
+    }) as never)
+    const router = await mountPage(`/user/settings/${tab}`)
+    if (tab === 'private') host.querySelector<HTMLInputElement>('input[name="privacy-review"][value="2"]')!.click()
+    else {
+      const field = host.querySelector<HTMLInputElement>('#profile-nickname')!
+      field.value = '草稿'
+      field.dispatchEvent(new Event('input'))
+    }
+    await flush()
+    const choose = async (label: string) => {
+      const nav = router.push('/user/settings/email')
+      await flush()
+      const button = [...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find(b => b.textContent === label)
+      expect(button).toBeDefined()
+      button!.click()
+      await nav
+      await flush()
+    }
+    await choose('继续编辑')
+    expect(router.currentRoute.value.path).toBe(`/user/settings/${tab}`)
+    expect(host.textContent).toContain('有未保存的更改')
+    await choose('放弃并离开')
+    expect(router.currentRoute.value.path).toBe('/user/settings/email')
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it('syncs a signed-in reset before the first login and ignores the remounted login check on the target page', async () => {
+    rememberActionToken('password-reset', 'valid-link')
+    let signedIn = true
+    vi.mocked(api.get).mockImplementation(async ({ url }) => ({
+      status: url === '/api/user/profile/' && !signedIn ? 401 : 200,
+      content: url === '/api/user/profile/' ? profile : url === '/api/captcha/'
+        ? { key: 'one', image_url: '/image.png' } : profile.unread,
+    }) as never)
+    let identityOnLogin: number | undefined
+    vi.mocked(api.post).mockImplementation(async ({ url }) => {
+      if (url === '/api/user/mail-reset/') signedIn = false
+      if (url === '/api/user/login/') {
+        identityOnLogin = requestIdentity().userId
+        signedIn = true
+      }
+      return { status: 200, content: {} } as never
+    })
+    const router = await mountPage('/user/forget-password')
+    const fill = (id: string, value: string) => {
+      const input = host.querySelector<HTMLInputElement>(`#${id}`)!
+      input.value = value
+      input.dispatchEvent(new Event('input'))
+    }
+    fill('new-password', 'NewPass123')
+    fill('confirm-password', 'NewPass123')
+    fill('reset-captcha', 'AB12')
+    host.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flush()
+    expect(requestIdentity().userId).toBe(0)
+    window.dispatchEvent(new Event('focus'))
+    await flush()
+    expect(host.textContent).toContain('密码重置成功')
+    expect(host.querySelector('a[href="/login"]')).not.toBeNull()
+    let finish!: (signedIn: boolean) => void
+    vi.mocked(checkLoginStatus).mockResolvedValueOnce(false)
+      .mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve }))
+    await router.push({ name: 'login', query: { redirect: '/guestbook/15?reply=1#add' } })
+    await flush()
+    fill('login-username', profile.username)
+    fill('login-password', 'NewPass123')
+    host.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flush()
+    expect(identityOnLogin).toBe(0)
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/guestbook/15?reply=1#add'))
+    finish(true)
+    await flush()
+    expect(host.textContent).toContain('原留言')
+    expect(router.currentRoute.value.fullPath).toBe('/guestbook/15?reply=1#add')
+    expect(requestIdentity().userId).toBe(profile.id)
+  })
 
   it('preserves same-user edits on focus but drops the draft after a different account logs in', async () => {
     await mountPage('/user/settings/profile')
@@ -146,6 +239,29 @@ describe('settings notifications', () => {
     expect(host.textContent).not.toContain('pending.pdf')
     expect(host.textContent?.includes('draft.pdf')).toBe(mode === 'login')
     expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it('ignores a stale password change response after another account takes over the page', async () => {
+    const router = await mountPage('/user/settings/password')
+    let finish!: (value: never) => void
+    vi.mocked(api.post).mockReturnValueOnce(new Promise<never>(resolve => { finish = resolve }))
+    const form = host.querySelector('form')!
+    for (const field of form.querySelectorAll('input')) {
+      field.value = field.name === 'old_password' ? 'OldPassword1' : 'NewPassword2'
+      field.dispatchEvent(new Event('input'))
+    }
+    form.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flush()
+    useUser(false).login({ ...profile, id: 2 })
+    await flush()
+    finish({ status: 200, content: {} } as never)
+    await flush()
+    form.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flush()
+    expect(api.post).toHaveBeenCalledOnce()
+    expect(requestIdentity().userId).toBe(2)
+    expect(router.currentRoute.value.path).toBe('/user/settings/password')
+    expect(document.body.textContent).not.toContain('密码修改成功，请重新登录')
   })
 
   it('keeps the password success toast visible after signing out and leaving settings', async () => {

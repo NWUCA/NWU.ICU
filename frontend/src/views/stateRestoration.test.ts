@@ -152,6 +152,17 @@ for (const [name, component] of [['review', ReviewList], ['reply', ReplyList]] a
       expect(container.textContent).not.toContain('用户2')
     })
 
+    it('lets readers return to page one when the last activity page disappears', async () => {
+      mocks.get.mockResolvedValueOnce({ status: 404 }).mockResolvedValueOnce(activity(name, 1))
+      const router = await mount('/user/1?page=3&pageSize=20', component, '/user/:id', true)
+      const first = [...container.querySelectorAll('button')].find(el => el.textContent?.trim() === '返回第一页')
+      expect(first).toBeDefined()
+      first!.click()
+      await flush()
+      expect(router.currentRoute.value.query).toEqual({ page: '1', pageSize: '20' })
+      expect(container.textContent).toContain('用户1')
+    })
+
     it('preserves page and size on return and fetches only once for a page change', async () => {
       mocks.get.mockResolvedValue(activity(name, 1))
       const router = await mount('/user/1?tab=comments', component, '/user/:id', true)

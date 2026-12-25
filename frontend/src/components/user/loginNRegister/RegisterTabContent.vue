@@ -47,7 +47,7 @@
 
     <button type="submit"
       class="inline-flex h-10 w-full items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-50"
-      :disabled="loading">
+      :disabled="loading || isLoadingCaptcha">
       <LoaderCircle v-if="loading" class="h-4 w-4 animate-spin" aria-hidden="true" />
       {{ loading ? '注册中…' : '创建账号' }}
     </button>
@@ -61,12 +61,13 @@
 </template>
 
 <script lang="ts" setup>
-import { ref, reactive, onMounted, computed } from 'vue';
+import { ref, reactive, onMounted, onBeforeUnmount, computed, watch } from 'vue';
 import { Check, X, CircleAlert, LoaderCircle } from 'lucide-vue-next';
 import { debounce } from 'lodash-es';
 import CustomInput from './CustomInput.vue';
 import CaptchaInput from './CaptchaInput.vue';
 import { api } from '@/lib/requests';
+import { isRegistrationEmailBlocked } from '@/lib/siteConfig';
 import { usernameSchema, basePasswordSchema } from '@/types/common/userBasicInfo';
 import { z } from 'zod';
 
@@ -110,6 +111,7 @@ const captchaInfo = ref({
 const updateCaptcha = async () => {
   if (isLoadingCaptcha.value) return;
   isLoadingCaptcha.value = true;
+  formData.captcha = '';
   if (errors.captcha === '验证码加载失败，请重试') errors.captcha = '';
   captchaInfo.value = {
     key: '',
@@ -121,6 +123,7 @@ const updateCaptcha = async () => {
     });
 
     if (status === 200) {
+      if (errors.general === '获取验证码失败，请刷新页面重试') errors.general = '';
       captchaInfo.value = {
         key: content.key,
         imageUrl: content.image_url
@@ -164,19 +167,22 @@ const checkUsernameAvailability = debounce(async () => {
   }
 
   checkingUsername.value = true;
+  const username = formData.username;
 
   try {
     const { status } = await api.post({
       url: '/api/user/username/',
-      query: { username: formData.username }
+      query: { username }
     });
 
+    if (username !== formData.username || submitting.value) return;
     if (status === 200) {
       errors.username = ''
     } else {
       errors.username = '用户名已存在';
     }
   } catch (error) {
+    if (username !== formData.username || submitting.value) return;
     console.error('Failed to check username:', error);
     errors.general = '检查用户名失败，请稍后重试';
   } finally {
@@ -190,6 +196,9 @@ const validateEmail = (email: string): boolean => {
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   return emailRegex.test(email);
 };
+watch(() => formData.email, () => { errors.email = ''; });
+watch(() => formData.password, checkPasswordsMatch);
+watch(() => formData.captcha, value => { if (value.trim()) errors.captcha = ''; });
 
 const validateForm = (): boolean => {
   let isValid = true;
@@ -216,6 +225,9 @@ const validateForm = (): boolean => {
   } else if (!validateEmail(formData.email)) {
     errors.email = '请输入有效的邮箱地址';
     isValid = false;
+  } else if (isRegistrationEmailBlocked(formData.email)) {
+    errors.email = '请使用校外邮箱注册';
+    isValid = false;
   }
 
   // Password validation using basePasswordSchema
@@ -238,7 +250,10 @@ const validateForm = (): boolean => {
   }
 
   // Captcha validation
-  if (!formData.captcha.trim()) {
+  if (!captchaInfo.value.key) {
+    errors.captcha = '请先获取验证码，再提交';
+    isValid = false;
+  } else if (!formData.captcha.trim()) {
     errors.captcha = '请输入验证码';
     isValid = false;
   }
@@ -247,8 +262,10 @@ const validateForm = (): boolean => {
 };
 
 const handleSignUp = async () => {
-  if (props.loading || submitting.value) return;
+  if (props.loading || submitting.value || isLoadingCaptcha.value) return;
   if (!validateForm()) return;
+  checkUsernameAvailability.cancel();
+  checkPasswordAvailability.cancel();
   submitting.value = true;
   emit('update:loading', true);
 
@@ -266,7 +283,7 @@ const handleSignUp = async () => {
     });
 
     if (!status.toString().startsWith('2')) {
-      if (apiErrors) {
+      if (apiErrors?.length) {
         for (const error of apiErrors) {
           if (error.field === 'username') {
             errors.username = error.err_msg;
@@ -276,8 +293,6 @@ const handleSignUp = async () => {
             errors.password = error.err_msg;
           } else if (error.field === 'captcha') {
             errors.captcha = error.err_msg;
-            // Refresh captcha if invalid
-            await updateCaptcha();
           } else {
             errors.general = error.err_msg;
           }
@@ -285,6 +300,8 @@ const handleSignUp = async () => {
       } else {
         errors.general = '注册失败，请稍后重试';
       }
+      // The server consumes the challenge before validating the account.
+      await updateCaptcha();
     } else {
       emit('register-success', content);
     }
@@ -293,6 +310,7 @@ const handleSignUp = async () => {
       errors.general = '网络错误，请重试或联系管理员\n' + e.message;
     }
     console.error(e);
+    await updateCaptcha();
   } finally {
     submitting.value = false;
     emit('update:loading', false);
@@ -376,5 +394,9 @@ const passwordStrengthTextClass = computed(() => {
 
 onMounted(async () => {
   await updateCaptcha();
+});
+onBeforeUnmount(() => {
+  checkUsernameAvailability.cancel();
+  checkPasswordAvailability.cancel();
 });
 </script>

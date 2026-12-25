@@ -104,7 +104,7 @@
             <div class="min-w-0">
               <div class="flex items-center gap-1.5 text-sm">
                 <Star class="h-4 w-4 fill-amber-400 text-amber-400" aria-hidden="true" />
-                <strong class="font-semibold text-zinc-900">{{ course.average_rating.toFixed(1) }}</strong>
+                <strong class="font-semibold text-zinc-900">{{ formatCourseRating(course.average_rating) }}</strong>
                 <span class="text-xs text-zinc-500">{{ course.review_count }} 条评价</span>
               </div>
               <p class="mt-1 truncate text-xs text-zinc-500">{{ course.semester || '学期待补充' }}</p>
@@ -129,6 +129,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatCourseRating } from '@/lib/reviewMetrics'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import LoadError from '@/components/common/LoadError.vue'

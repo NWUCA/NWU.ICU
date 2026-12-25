@@ -347,7 +347,7 @@ describe('course review reply conversations', () => {
     await flush()
     button('button', '发表回复').click()
     await flush()
-    expect(api.post).toHaveBeenCalledWith({ url: '/api/assessment/reply/', query: { content: '新的楼中楼回复', review_id: 119, parent_id: 2 } })
+    expect(api.post).toHaveBeenCalledWith({ url: '/api/assessment/reply/', query: { content: '新的楼中楼回复', review_id: 119, parent_id: 2, submission_id: expect.any(String) } })
     expect(branch(2).contains(branch(5))).toBe(true)
     expect(review.reply_count).toBe(5)
     expect(container.querySelector('textarea')).toBeNull()
@@ -388,6 +388,49 @@ describe('course review reply conversations', () => {
     expect(review.reply_count).toBe(8)
     expect(visibleReplyIds()).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
     expect(container.querySelector('textarea')).toBeNull()
+  })
+
+  it('does not submit a legacy reply that disappeared in another editor', async () => {
+    saveCourseReviewReplyDraft(2, 119, 0, { content: '旧回复', updatedAt: '' })
+    await mount()
+    await expandReplies()
+    button('button', '回复评价').click()
+    await flush()
+    localStorage.clear()
+    button('button', '发表回复').click()
+    await flush()
+    expect(api.post).not.toHaveBeenCalled()
+    expect(container.querySelector('textarea')?.value).toBe('旧回复')
+    expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('核对'))
+  })
+
+  it('reuses a response-lost submission after closing and reopening the reply editor', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.mocked(api.post).mockRejectedValueOnce(new Error('lost response'))
+    submitResult(5, 5)
+    await mount()
+    await expandReplies()
+    button('button', '回复评价').click()
+    await flush()
+    const input = container.querySelector('textarea')!
+    input.value = '请再确认一下'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    button('button', '发表回复').click()
+    await flush()
+    button('button', '取消').click()
+    await flush()
+    button('button', '回复评价').click()
+    await flush()
+    expect(container.querySelector('textarea')!.value).toBe('请再确认一下')
+    button('button', '发表回复').click()
+    await flush()
+    const requests = vi.mocked(api.post).mock.calls
+    expect(requests).toHaveLength(2)
+    expect(requests[0][0].query).toMatchObject({ submission_id: expect.any(String) })
+    expect(requests[1][0]).toEqual(requests[0][0])
+    expect(loadCourseReviewReplyDraft(2, 119, 0)).toBeNull()
+    errors.mockRestore()
   })
 
   it('preserves a draft when its branch is collapsed and keeps descendants after deleting the parent', async () => {

@@ -25,7 +25,7 @@
 
       <div class="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <div class="min-w-0 lg:col-span-2">
-          <CourseMeta :course-data="courseData" :loading="courseLoading" />
+          <CourseMeta :course-data="courseData" :loading="courseLoading" @reloadData="loadData" />
           <CourseReviews
             :course-data="courseData"
             :loading="courseLoading"

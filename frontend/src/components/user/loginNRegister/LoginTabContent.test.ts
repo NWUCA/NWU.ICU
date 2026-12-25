@@ -24,6 +24,7 @@ beforeEach(() => {
 
 afterEach(() => {
   app?.unmount()
+  vi.useRealTimers()
   app = undefined
   container.remove()
 })
@@ -60,6 +61,23 @@ const mountLoadingForm = async () => {
 }
 
 describe('LoginTabContent', () => {
+  it('clears resolved required errors without another submission', async () => {
+    const { username, password, form } = await mountLoadingForm()
+    for (const field of [username, password]) {
+      field.value = ''
+      field.dispatchEvent(new Event('input'))
+    }
+    form.dispatchEvent(new Event('submit', { cancelable: true }))
+    await flush()
+    for (const field of [username, password]) {
+      expect(field.getAttribute('aria-invalid')).toBe('true')
+      field.value = 'filled'
+      field.dispatchEvent(new Event('input'))
+    }
+    await flush()
+    expect(container.querySelector('input[aria-invalid="true"]')).toBeNull()
+    expect(api.post).not.toHaveBeenCalled()
+  })
   const inactiveLogin = async () => {
     vi.mocked(api.post).mockResolvedValueOnce({
       status: 403, errors: [{ field: 'user', err_code: 'not_active', err_msg: '用户尚未激活' }],
@@ -73,8 +91,9 @@ describe('LoginTabContent', () => {
   it.each([
     [200, '激活邮件已发送'],
     [204, '账号已激活'],
-    [429, '30 秒后重试'],
+    [429, '发送过于频繁'],
   ] as const)('handles activation resend status %i without logging in', async (status, message) => {
+    vi.useFakeTimers()
     const { loginSuccess } = await inactiveLogin()
     expect(api.post).toHaveBeenCalledOnce()
     vi.mocked(api.post).mockResolvedValueOnce({ status, retryAfter: 30 } as never)
@@ -89,6 +108,13 @@ describe('LoginTabContent', () => {
     expect(container.querySelector('[role="status"]')?.textContent).toContain(message)
     expect(container.textContent?.includes('重新发送')).toBe(status === 429)
     expect(loginSuccess).not.toHaveBeenCalled()
+    if (status === 429) {
+      expect(button.disabled).toBe(true)
+      expect(button.textContent).toContain('30 秒后可重新发送')
+      await vi.advanceTimersByTimeAsync(30000)
+      expect(button.disabled).toBe(false)
+      expect(container.textContent).not.toContain('发送过于频繁')
+    }
   })
 
   it('clears the resend action as soon as the credentials change', async () => {

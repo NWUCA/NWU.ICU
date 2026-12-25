@@ -9,6 +9,7 @@
         @click="close"><X class="h-4 w-4" aria-hidden="true" /></button>
     </div>
     <form @submit.prevent="submit">
+      <p class="mb-2 break-words text-xs leading-5 text-zinc-600">将以{{ userInfo?.nickname ? `「${userInfo.nickname}」` : '当前账号的昵称' }}公开回复。</p>
       <GuestbookEditor ref="editor" v-model="content" :disabled="busy" appearance="shadcn" placeholder="写下你的回复…" />
       <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500">
         <span :class="{ 'text-red-600': textLength > 500 }">{{ textLength }} / 500</span>
@@ -40,6 +41,7 @@ import { useShadcnToast } from '@/lib/useShadcnToast'
 import { useShadcnDialog } from '@/lib/useShadcnDialog'
 import GuestbookEditor from './GuestbookEditor.vue'
 import { useGuestbookDraft } from '@/lib/useGuestbookDraft'
+import { useUser } from '@/lib/useUser'
 import { api } from '@/lib/requests'
 import type { DiscussionBoard, GuestbookEntry } from '@/types/api/guestbook'
 
@@ -49,6 +51,7 @@ const emit = defineEmits<{
   (event: 'created', entry: GuestbookEntry): void
 }>()
 const message = useShadcnToast()
+const { userInfo } = useUser(false)
 const dialog = useShadcnDialog()
 const router = useRouter()
 const editor = useTemplateRef<InstanceType<typeof GuestbookEditor>>('editor')
@@ -56,7 +59,7 @@ const titleId = `guestbook-reply-${useId()}`
 const ownerId = props.userId
 const composerBoard = props.board
 const parentId = props.parent.id
-const { content, submissionId, textLength, saveState, persist, clear, markPublished } = useGuestbookDraft(props.userId, props.parent.id, props.board)
+const { content, submissionId, textLength, saveState, persist, prepareSubmission, clear, markPublished } = useGuestbookDraft(props.userId, props.parent.id, props.board)
 const submitting = ref(false)
 const confirmingLeave = ref(false)
 const busy = computed(() => submitting.value || confirmingLeave.value)
@@ -108,7 +111,10 @@ const unregisterGuard = router.beforeEach(canLeave)
 
 const submit = async () => {
   if (!isCurrentComposer() || busy.value || !textLength.value || textLength.value > 500) return
-  persist()
+  if (!prepareSubmission()) {
+    message.error('无法确认草稿是否已发布，请复制内容并重新打开回复框核对。')
+    return
+  }
   submitting.value = true
   try {
     const request = { params: { id: props.parent.id }, query: { content: content.value, submission_id: submissionId.value } }

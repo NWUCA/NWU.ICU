@@ -3,6 +3,7 @@ import { createApp, h, nextTick, type App } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import Likes from './Likes.vue'
 import Replies from './Replies.vue'
+import { mockNoticeLayout } from './noticeTestLayout'
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), error: vi.fn(), unread: vi.fn() }))
 vi.mock('@/lib/useUser', () => ({ useUser: () => ({ fetchUnreadCount: mocks.unread }) }))
@@ -22,20 +23,22 @@ const deferred = () => {
   return { promise, resolve, reject }
 }
 const flush = async () => {
-  await new Promise(resolve => setTimeout(resolve, 0))
+  await vi.advanceTimersByTimeAsync(650)
   for (let i = 0; i < 10; i++) { await Promise.resolve(); await nextTick() }
 }
 let app: App | undefined
 let container: HTMLDivElement
 beforeEach(() => {
+  mockNoticeLayout()
+  window.history.replaceState({}, '')
   mocks.get.mockReset().mockResolvedValue(response(1))
-  mocks.post.mockReset().mockResolvedValue({ status: 200 })
+  mocks.post.mockReset().mockImplementation(async ({ query }) => ({ status: 200, content: { updated: query.ids.length } }))
   mocks.error.mockClear()
   mocks.unread.mockClear()
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
   container = document.createElement('div'); document.body.append(container)
 })
-afterEach(() => { app?.unmount(); app = undefined; container.remove(); vi.restoreAllMocks() })
+afterEach(() => { app?.unmount(); app = undefined; container.remove(); vi.restoreAllMocks(); vi.useRealTimers() })
 
 for (const [name, component] of [['likes', Likes], ['replies', Replies]] as const) {
   describe(`${name} notification navigation`, () => {
@@ -53,6 +56,66 @@ for (const [name, component] of [['likes', Likes], ['replies', Replies]] as cons
       app.mount(container); await flush()
       return router
     }
+
+    if (name === 'likes') {
+      it.each([0, 1])('reloads once after only %i of two like versions were read, without acknowledging replacements', async updated => {
+        const original = response(1)
+        original.content.results = [1, 2].map(id => ({ ...response(id).content.results[0], unread: true }))
+        const latest = response(1)
+        latest.content.results = original.content.results.map((item, i) => ({
+          ...item, unread: i >= updated, version: String(2000 + item.id),
+        }))
+        mocks.get.mockResolvedValueOnce(original).mockResolvedValueOnce(latest)
+        mocks.post.mockResolvedValueOnce({ status: 200, content: { updated } })
+        await mount()
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(mocks.get).toHaveBeenCalledTimes(2)
+        expect(mocks.post).toHaveBeenCalledOnce()
+        expect(mocks.unread).toHaveBeenCalledOnce()
+        expect(container.querySelectorAll('article .sr-only')).toHaveLength(2 - updated)
+        expect(container.querySelector('article[data-notice-id="2"] .sr-only')?.textContent).toBe('未读')
+        container.querySelector<HTMLButtonElement>('button[aria-label="将本页通知标为已读"]')!.click()
+        await flush()
+        expect(mocks.post).toHaveBeenLastCalledWith(expect.objectContaining({
+          query: updated
+            ? { ids: [2], versions: { 2: '2002' } }
+            : { ids: [1, 2], versions: { 1: '2001', 2: '2002' } },
+        }))
+        expect(container.querySelectorAll('article .sr-only')).toHaveLength(0)
+      })
+    }
+
+    it('acknowledges only cards that stayed in view, pauses in background, and restores the link position', async () => {
+      const page = response(1)
+      page.content.results = Array.from({ length: 10 }, (_, i) => ({ ...response(i + 1).content.results[0], unread: true }))
+      mocks.get.mockImplementation(async () => structuredClone(page))
+      const router = await mount()
+      const initial = name === 'likes'
+        ? { ids: [1, 2, 3], versions: { 1: '1001', 2: '1002', 3: '1003' } }
+        : { ids: [1, 2, 3] }
+      expect(mocks.post).toHaveBeenCalledExactlyOnceWith({ url: '/api/message/notifications/read/', query: initial })
+      const pane = () => container.querySelector<HTMLElement>('.overflow-y-auto')!
+      pane().scrollTop = 540
+      pane().dispatchEvent(new Event('scroll'))
+      await vi.advanceTimersByTimeAsync(300)
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flush()
+      expect(mocks.post).toHaveBeenCalledOnce()
+      pane().scrollTop = 1250
+      hidden.mockReturnValue(false)
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(200)
+      const target = container.querySelector<HTMLElement>('article[data-notice-id="9"]')!
+      target.querySelector<HTMLAnchorElement>('a[href^="/review/course/"]')!.click()
+      await flush()
+      expect(mocks.post).toHaveBeenCalledTimes(2)
+      expect(mocks.post).toHaveBeenLastCalledWith(expect.objectContaining({ query: receipt(9) }))
+      await new Promise<void>(resolve => { const stop = router.afterEach(() => { stop(); resolve() }); router.back() })
+      await flush()
+      expect(pane().scrollTop).toBe(1250)
+      expect(mocks.post.mock.calls.at(-1)?.[0].query.ids).toEqual([8, 9, 10])
+    })
 
     it('shows a retryable load error instead of the empty state', async () => {
       mocks.get.mockRejectedValueOnce(new Error('network unavailable'))

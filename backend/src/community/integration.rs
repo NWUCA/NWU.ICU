@@ -102,6 +102,18 @@ async fn course_search_history_and_tombstones() -> Result<()> {
         )
         .await?;
     assert_eq!(course_like["like"]["like"], 1);
+    assert_eq!(course_like["user_option"], 1);
+    for (selected, expected) in [(true, 1), (false, 0), (false, 0)] {
+        let result = me
+            .post(
+                "assessment/course/like/",
+                json!({"course_id":course,"like":"1","selected":selected}),
+                200,
+            )
+            .await?;
+        assert_eq!(result["user_option"], expected);
+        assert_eq!(result["like"]["like"], expected);
+    }
     let imported: i32 = query_scalar("INSERT INTO course_assessment_course_semester(course_id,semeseter_id)
         SELECT $1,id FROM course_assessment_semeseter WHERE id<>$2 ORDER BY id LIMIT 1 RETURNING id")
         .bind(int(&course).context("missing course id")?).bind(term).fetch_one(&app.db).await?;
@@ -121,6 +133,23 @@ async fn course_search_history_and_tombstones() -> Result<()> {
             .bind(course_id)
     };
     assert_eq!(cached().fetch_one(&app.db).await?, 1);
+    query("UPDATE course_assessment_course SET course_code=$1 WHERE id=$2")
+        .bind(format!("QA{tag}"))
+        .bind(course_id)
+        .execute(&app.db)
+        .await?;
+    let by_code = peer
+        .post(
+            "search/",
+            json!({"type":"course","keyword":format!("qa{tag}")}),
+            200,
+        )
+        .await?;
+    assert_eq!(by_code["search_result"][0]["id"], course);
+    assert_eq!(
+        by_code["search_result"][0]["course_code"],
+        format!("QA{tag}")
+    );
     let details = format!("assessment/course/{course}/");
     me.call(
         "GET",
@@ -147,6 +176,7 @@ async fn course_search_history_and_tombstones() -> Result<()> {
         ("teacher", "jia"),
         ("course", "chongqing银行"),
         ("course", "重Qing银行"),
+        ("course", "重庆 银行"),
     ] {
         let search = peer
             .post(
@@ -208,6 +238,7 @@ async fn course_search_history_and_tombstones() -> Result<()> {
             )
             .await?;
         assert_eq!(counts["like"]["like"], expected);
+        assert_eq!(counts["user_option"], vote);
     }
     let third = Client::new(&app, false).await?;
     let path = "assessment/review/like/";
@@ -215,6 +246,15 @@ async fn course_search_history_and_tombstones() -> Result<()> {
     third.post(path, ballot.clone(), 200).await?;
     let key = format!("like:review:{review}:{}", me.user);
     let before:i64=sqlx::query_scalar("UPDATE common_notification SET read_at=now() WHERE dedupe_key=$1 RETURNING (extract(epoch FROM updated_at)*1000000)::bigint").bind(&key).fetch_one(&app.db).await?;
+    let repeated = third
+        .post(
+            path,
+            json!({"review_id":review,"reply_id":0,"like_or_dislike":1,"selected":true}),
+            200,
+        )
+        .await?;
+    assert_eq!(repeated["user_option"], 1);
+    assert_eq!(repeated["like"]["like"], 1);
     me.post(path, ballot.clone(), 200).await?;
     third.post(path, ballot, 200).await?;
     let snapshot:(bool,i64,Value)=sqlx::query_as("SELECT read_at IS NOT NULL,(extract(epoch FROM updated_at)*1000000)::bigint,payload->'like' FROM common_notification WHERE dedupe_key=$1").bind(&key).fetch_one(&app.db).await?;
@@ -347,6 +387,10 @@ async fn board_concurrent_retries_and_moderation() -> Result<()> {
     assert_eq!(resolved["report_ids"], json!(reports));
     staff.post(&path, decision, 409).await?;
     assert_eq!(
+        peer.get("message/system/").await?["results"][0]["title"],
+        format!("留言板举报处理结果 #{} · 已移除内容", reports[0])
+    );
+    assert_eq!(
         peer.get("message/system/").await?["results"][0]["content"],
         "已处理"
     );
@@ -380,7 +424,12 @@ async fn announcements_visibility_and_notification_hydration() -> Result<()> {
     assert_eq!(staff.post(base, form.clone(), 200).await?["created"], false);
     assert_eq!(peer.get("message/system/").await?["count"], 1);
     form["content"] = json!("第二版");
-    staff.call("PUT", &edit, form, 200).await?;
+    staff.call("PUT", &edit, form.clone(), 409).await?;
+    form["expected_updated_at"] = result["entry"]["updated_at"].clone();
+    staff.call("PUT", &edit, form.clone(), 200).await?;
+    form["priority"] = json!(10);
+    form["content"] = json!("第一版");
+    staff.call("PUT", &edit, form, 409).await?;
     assert_eq!(
         peer.get("message/system/").await?["results"][0]["content"],
         "第二版"
@@ -405,10 +454,25 @@ async fn announcements_visibility_and_notification_hydration() -> Result<()> {
         .await?;
     staff.call("DELETE", &edit, json!({}), 200).await?;
     assert_eq!(peer.get("message/system/").await?["count"], 0);
-    staff
-        .call("PUT", "management/about/", json!({"content":"介绍"}), 200)
+    let about = "management/about/";
+    let stamp = staff.get(about).await?["about"]["update_time"].clone();
+    let saved = staff
+        .call(
+            "PUT",
+            about,
+            json!({"content":"介绍","expected_update_time":stamp}),
+            200,
+        )
         .await?;
-    staff.get("management/about/").await?;
+    staff
+        .call(
+            "PUT",
+            about,
+            json!({"content":"过期草稿","expected_update_time":stamp}),
+            409,
+        )
+        .await?;
+    assert_eq!(staff.get(about).await?["about"], saved["about"]);
     for path in ["about/", "bulletins/", "blogs/", "blogs/1"] {
         peer.get(path).await?;
     }

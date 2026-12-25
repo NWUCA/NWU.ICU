@@ -6,7 +6,7 @@ const FACULTY:&str="coalesce((SELECT json_agg(json_build_object('id',teacher.id,
     FROM course_assessment_course_teachers ct JOIN course_assessment_teacher teacher ON teacher.id=ct.teacher_id WHERE ct.course_id=c.id),'[]'::json) teachers";
 const VOTES: &str = r#"json_build_object('like',v.like_count,'dislike',v.dislike_count,'user_option',
     coalesce((SELECT l."like" FROM course_assessment_reviewandreplylike l WHERE l.review_id=v.id AND l.review_reply_id IS NULL AND l.created_by_id=$1),0)) AS "like""#;
-const REPLY: &str = r#"b.id,b.create_time::timestamp AS created_time,b.is_deleted,
+const REPLY: &str = r#"b.id,b.create_time AS created_time,b.is_deleted,
     CASE WHEN b.is_deleted THEN '内容已删除' ELSE b.content END AS content,
     coalesce(b.parent_id,0) AS parent,
     json_build_object('like',b.like_count,'dislike',b.dislike_count,'user_option',
@@ -76,7 +76,7 @@ pub(super) async fn latest(
         .await?;
     let p = Page::from(&q, count)?;
     let statement = as_json(&format!(
-        "SELECT v.id,{},v.modify_time::timestamp AS datetime,v.content,v.edited,
+        "SELECT v.id,{},v.modify_time AS datetime,v.content,v.edited,
         json_build_object('id',c.id,'name',{NAME},'semester',{TERM}) course,{FACULTY},{VOTES}
         FROM course_assessment_review v JOIN user_user u ON u.id=v.created_by_id {JOINS}
         WHERE NOT v.is_deleted ORDER BY v.modify_time {},v.id LIMIT $2 OFFSET $3",
@@ -135,7 +135,7 @@ pub(super) async fn activities(
             "FROM course_assessment_reviewreply b JOIN course_assessment_review v ON v.id=b.review_id JOIN user_user u ON u.id=v.created_by_id",
             "WHERE b.created_by_id=$1 AND NOT b.is_deleted",
             format!(
-                r#"b.id,b.create_time::timestamp AS datetime,json_build_object('id',b.id,'content',b.content) reply,
+                r#"b.id,b.create_time AS datetime,json_build_object('id',b.id,'content',b.content) reply,
          json_build_object('like',b.like_count,'dislike',b.dislike_count) AS "like",v.is_deleted,
          CASE WHEN v.is_deleted THEN '内容已被删除' ELSE v.content END AS content,{}"#,
                 identity()
@@ -156,7 +156,7 @@ pub(super) async fn activities(
                 "WHERE NOT v.is_deleted AND v.created_by_id=$1 AND NOT v.anonymous"
             },
             format!(
-                r#"v.id,v.modify_time::timestamp AS datetime,v.content,{TERM} semester,{FACULTY},
+                r#"v.id,v.modify_time AS datetime,v.content,{TERM} semester,{FACULTY},
           json_build_object('like',v.like_count,'dislike',v.dislike_count) AS "like",
           json_build_object('rating',v.rating,'difficulty',v.difficulty,'grade',v.grade,'homework',v.homework,'reward',v.reward) rating{extra}"#
             ),
@@ -229,7 +229,8 @@ pub(super) async fn course(
     catalog::label(&mut result);
     result["category"] = extract(&mut result, "classification");
     for field in ["rating_avg", "normalized_rating_avg"] {
-        result[field] = json!(format!("{:.1}", result[field].as_f64().unwrap_or_default()))
+        let value = result[field].as_f64().unwrap_or_default();
+        result[field] = json!(format!("{:.1}", (value * 10.0).round() / 10.0))
     }
     result["request_user_review_id"] = result["request_user_review"]["id"].clone();
     let name = result["name"].as_str().unwrap_or_default();
@@ -311,7 +312,7 @@ async fn discussion(
         pages,
     };
     let stmt=as_json(&format!("SELECT v.id,v.is_deleted,CASE WHEN v.is_deleted THEN '内容已被删除' ELSE v.content END content,
-        v.rating,v.modify_time::timestamp modified_time,v.create_time::timestamp created_time,v.edited,v.difficulty,v.grade,v.homework,v.reward,
+        v.rating,v.modify_time modified_time,v.create_time created_time,v.edited,v.difficulty,v.grade,v.homework,v.reward,
         {TERM} semester,{}, {VOTES}
         FROM course_assessment_review v JOIN user_user u ON u.id=v.created_by_id JOIN course_assessment_semeseter t ON t.id=v.semester_id
         {FILTER} ORDER BY {order} LIMIT $5 OFFSET $6",identity()));

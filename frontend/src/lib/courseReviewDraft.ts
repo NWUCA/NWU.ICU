@@ -9,10 +9,12 @@ export type CourseReviewDraft = Omit<ReviewDataBase, 'course' | 'semester'> & {
 export type CourseReviewReplyDraft = {
   content: string
   updatedAt: string
+  submissionId?: string
 }
 
+const reviewPrefix = (userId: number, courseId: number) => `course-review:draft:v1:${userId}:${courseId}:`
 const reviewKey = (userId: number, courseId: number, reviewId: number | null) =>
-  `course-review:draft:v1:${userId}:${courseId}:${reviewId ?? 'new'}`
+  reviewPrefix(userId, courseId) + (reviewId ?? 'new')
 
 const replyKey = (userId: number, reviewId: number, parentId: number) =>
   `course-review-reply:draft:v1:${userId}:${reviewId}:${parentId}`
@@ -40,6 +42,27 @@ export const loadCourseReviewDraft = (userId: number, courseId: number, reviewId
   } catch {
     return null
   }
+}
+
+// A review can be deleted and re-created in a different tab. Expose its old
+// drafts separately, never as defaults for the replacement review.
+export const otherReviewDrafts = (userId: number, courseId: number, current: number | null) => {
+  const drafts: { reviewId: number | null; draft: CourseReviewDraft }[] = []
+  const prefix = reviewPrefix(userId, courseId)
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (!key?.startsWith(prefix)) continue
+      const suffix = key.slice(prefix.length)
+      const reviewId = suffix === 'new' ? null : Number(suffix)
+      if (current === reviewId || (reviewId !== null && (!Number.isSafeInteger(reviewId) || reviewId < 1))) continue
+      const draft = loadCourseReviewDraft(userId, courseId, reviewId)
+      if (draft) drafts.push({ reviewId, draft })
+    }
+  } catch {
+    // Browser storage can be unavailable in private browsing.
+  }
+  return drafts
 }
 
 export const saveCourseReviewDraft = (
@@ -76,7 +99,11 @@ export const loadCourseReviewReplyDraft = (userId: number, reviewId: number, par
     if (!value || typeof value !== 'object'
       || !('content' in value) || typeof value.content !== 'string'
       || !('updatedAt' in value) || typeof value.updatedAt !== 'string') return null
-    return value as CourseReviewReplyDraft
+    const draft = value as CourseReviewReplyDraft
+    if (typeof draft.submissionId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(draft.submissionId)) {
+      delete draft.submissionId
+    }
+    return draft
   } catch {
     return null
   }

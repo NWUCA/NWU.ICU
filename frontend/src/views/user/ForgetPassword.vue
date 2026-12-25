@@ -40,12 +40,18 @@
         <button v-if="canRetryToken" type="button" :class="primaryButton" :disabled="isLoading || isVerifyingToken" @click="verifyToken">重新验证链接</button>
         <button type="button" :class="canRetryToken ? secondaryButton : primaryButton" :disabled="isLoading || isVerifyingToken" @click="resetToRequest">重新申请重置链接</button>
       </div>
+      <p v-else-if="resetSucceeded && isLoading" role="status" class="text-sm text-zinc-500">正在更新登录状态…</p>
       <RouterLink v-else-if="resetSucceeded" :to="{ name: 'login' }" :class="primaryButton">前往登录</RouterLink>
-      <button v-else-if="linkSent" type="button" :class="secondaryButton" :disabled="isLoading || isLoadingCaptcha" @click="resetRequestForm">重新发送</button>
-      <button v-else type="submit" :form="formId" :class="primaryButton" :disabled="isLoading || isLoadingCaptcha">
-        <LoaderCircle v-if="isLoading" class="h-4 w-4 animate-spin" aria-hidden="true" />
-        {{ isLoading ? hasToken ? '正在重置…' : '发送中…' : hasToken ? '设置新密码' : '发送重置链接' }}
+      <button v-else-if="linkSent" type="button" :class="secondaryButton" :disabled="isLoading || isLoadingCaptcha || cooldown > 0" @click="resetRequestForm">
+        {{ cooldown ? `${cooldown} 秒后可重发` : '重新发送' }}
       </button>
+      <button v-else type="submit" :form="formId" :class="primaryButton" :disabled="isLoading || isLoadingCaptcha || (!hasToken && cooldown > 0)">
+        <LoaderCircle v-if="isLoading" class="h-4 w-4 animate-spin" aria-hidden="true" />
+        {{ isLoading ? hasToken ? '正在重置…' : '发送中…' : hasToken ? '设置新密码' : cooldown ? `${cooldown} 秒后可重发` : '发送重置链接' }}
+      </button>
+      <p v-if="!hasToken && !resetSucceeded && (linkSent || throttled)" class="mt-2 text-center text-xs text-zinc-500" role="status">
+        {{ cooldown ? (throttled ? '发送过于频繁，请稍后填写新验证码再试。' : '重新发送时需填写新的验证码。') : '现在可以重新发送，请填写验证码。' }}
+      </p>
     </template>
   </EmailActionLayout>
 </template>
@@ -57,7 +63,10 @@ import { useRoute, useRouter } from 'vue-router'
 import { z } from 'zod'
 import { CheckCircle2, CircleAlert, KeyRound, LoaderCircle, MailCheck, RefreshCw, TriangleAlert } from 'lucide-vue-next'
 import { api } from '@/lib/requests'
-import { clearActionToken, getActionToken, rememberActionToken } from '@/lib/actionTokens'
+import { useUser } from '@/lib/useUser'
+import { identityRevision } from '@/lib/requestIdentity'
+import { useResendCooldown } from '@/lib/useResendCooldown'
+import { clearActionToken, getActionToken, rememberActionToken, removeRouteToken, routeActionToken } from '@/lib/actionTokens'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { basePasswordSchema } from '@/types/common/userBasicInfo'
 import CaptchaImage from '@/components/common/CaptchaImage.vue'
@@ -101,12 +110,14 @@ const CaptchaField = defineComponent({
 const route = useRoute()
 const router = useRouter()
 const message = useShadcnToast()
+const user = useUser(false)
+const { remaining: cooldown, start: startCooldown, clear: clearCooldown } = useResendCooldown()
+const throttled = ref(false)
 const formId = `password-reset-form-${useId()}`
 const primaryButton = 'inline-flex h-10 w-full items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-50'
 const secondaryButton = 'inline-flex h-10 w-full items-center justify-center rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-950 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-50'
 const alertClass = 'grid grid-cols-[1rem_minmax(0,1fr)] items-start gap-3 rounded-lg border border-red-200 bg-white p-4 text-sm text-red-700'
-const routeToken = () => new URLSearchParams(route.hash.slice(1)).get('token')
-  || (typeof route.query.token === 'string' ? route.query.token : '')
+const routeToken = () => routeActionToken(route)
 const token = ref(getActionToken('password-reset', routeToken()))
 const hasToken = computed(() => Boolean(token.value))
 const tokenVerified = ref(false)
@@ -126,6 +137,16 @@ const captchaValue = ref('')
 const isLoadingCaptcha = ref(false)
 const errorMessage = ref('')
 const fieldErrors = ref({ email: '', newPassword: '', confirmPassword: '', captcha: '' })
+watch(email, value => {
+  if (z.string().email().safeParse(value.trim()).success) fieldErrors.value.email = ''
+})
+watch([newPassword, confirmPassword], ([next, confirmation]) => {
+  if (basePasswordSchema.safeParse(next).success) fieldErrors.value.newPassword = ''
+  if (next === confirmation) fieldErrors.value.confirmPassword = ''
+})
+watch(captchaValue, value => {
+  if (value.trim() && captchaKey.value) fieldErrors.value.captcha = ''
+})
 const isChecking = computed(() => isVerifyingToken.value || (hasToken.value && !tokenVerified.value && !tokenError.value && !resetSucceeded.value))
 let captchaVersion = 0
 let tokenVersion = 0
@@ -172,6 +193,7 @@ async function getCaptcha() {
     if (response.status === 200) {
       captchaImageUrl.value = response.content.image_url
       captchaKey.value = response.content.key
+      if (['获取验证码失败，请重试', '获取验证码时发生错误，请重试'].includes(errorMessage.value)) errorMessage.value = ''
     } else errorMessage.value = '获取验证码失败，请重试'
   } catch {
     if (version === captchaVersion) errorMessage.value = '获取验证码时发生错误，请重试'
@@ -208,19 +230,11 @@ async function verifyToken() {
   }
 }
 
-async function clearTokenFromUrl() {
-  const query = { ...route.query }
-  const hadQueryToken = Object.prototype.hasOwnProperty.call(query, 'token')
-  delete query.token
-  const hashParams = new URLSearchParams(route.hash.replace(/^#/, ''))
-  const hadHashToken = hashParams.has('token')
-  if (hadHashToken) hashParams.delete('token')
-  const hash = hadHashToken ? hashParams.toString() ? `#${hashParams.toString()}` : '' : route.hash
-  if (hadQueryToken || hadHashToken) await router.replace({ path: route.path, query, hash })
-}
+const clearTokenFromUrl = () => removeRouteToken(route, router)
 
 async function handleResetRequest() {
-  if (isLoading.value || isLoadingCaptcha.value || hasToken.value || linkSent.value || resetSucceeded.value) return
+  if (isLoading.value || isLoadingCaptcha.value || hasToken.value || linkSent.value || resetSucceeded.value || cooldown.value) return
+  throttled.value = false
   clearErrors()
   const requestEmail = email.value.trim()
   if (!z.string().email().safeParse(requestEmail).success) {
@@ -237,7 +251,12 @@ async function handleResetRequest() {
     if (response.status === 200) {
       sentEmail.value = requestEmail
       linkSent.value = true
+      startCooldown(response.retryAfter)
       message.success('重置链接已发送')
+    } else if (response.status === 429) {
+      throttled.value = true
+      startCooldown(response.retryAfter)
+      await getCaptcha()
     } else {
       errorMessage.value = getErrorText(response.errors, '发送失败，请稍后重试')
       message.error(errorMessage.value)
@@ -281,8 +300,12 @@ async function handlePasswordReset() {
       newPassword.value = ''
       confirmPassword.value = ''
       captchaValue.value = ''
+      sentEmail.value = email.value = ''
       message.success('密码重置成功')
       await clearTokenFromUrl()
+      // The link may belong to another user. Only a fresh profile can tell
+      // whether this browser's session was ended by the password change.
+      if (user.isLoggedIn.value || user.isLoading.value) await user.fetchUserInfo(true)
     } else if (response.status === 401) {
       tokenError.value = response.errors?.some(error => error.err_code === 'invalid_token') ? invalidTokenText : getErrorText(response.errors, invalidTokenText)
       canRetryToken.value = false
@@ -303,7 +326,7 @@ async function handlePasswordReset() {
 }
 
 async function resetRequestForm() {
-  if (isLoading.value || isLoadingCaptcha.value) return
+  if (isLoading.value || isLoadingCaptcha.value || cooldown.value) return
   linkSent.value = false
   clearErrors()
   await getCaptcha()
@@ -328,8 +351,19 @@ async function resetToRequest() {
 
 // Opening an email link in the same tab can update only the fragment. The
 // page stays mounted and responses for an earlier form may still be pending.
-watch(routeToken, next => {
-  if (!next || route.name !== 'forgetPassword') return
+watch([routeToken, identityRevision], ([next, revision], [previousToken, previous]) => {
+  if (route.name !== 'forgetPassword') return
+  const incoming = next && next !== previousToken
+  if (!incoming && (revision === previous || resetSucceeded.value)) return
+  if (revision !== previous) {
+    // A reset link authorizes a password change independently of the session.
+    // Never carry that permission across an account change.
+    clearActionToken('password-reset')
+    token.value = tokenError.value = sentEmail.value = email.value = ''
+    tokenVerified.value = canRetryToken.value = false
+  }
+  clearCooldown()
+  throttled.value = false
   captchaVersion += 1
   tokenVersion += 1
   actionVersion += 1
@@ -337,11 +371,25 @@ watch(routeToken, next => {
   resetSucceeded.value = linkSent.value = false
   newPassword.value = confirmPassword.value = captchaValue.value = ''
   clearErrors()
-  rememberActionToken('password-reset', next)
-  token.value = next
-  void clearTokenFromUrl()
-  void verifyToken()
+  if (incoming) {
+    rememberActionToken('password-reset', next)
+    token.value = next
+  }
+  if (next) void clearTokenFromUrl()
+  if (token.value) void verifyToken()
+  else void getCaptcha()
 })
-onMounted(async () => { if (hasToken.value) await verifyToken(); else await getCaptcha() })
-onBeforeUnmount(() => { captchaVersion += 1; tokenVersion += 1; actionVersion += 1 })
+onMounted(async () => {
+  // Client-side entry can bypass the initial document's URL cleanup.
+  if (routeToken()) void clearTokenFromUrl()
+  if (hasToken.value) await verifyToken()
+  else await getCaptcha()
+})
+onBeforeUnmount(() => {
+  captchaVersion += 1
+  tokenVersion += 1
+  actionVersion += 1
+  clearActionToken('password-reset')
+  token.value = ''
+})
 </script>

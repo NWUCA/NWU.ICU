@@ -72,6 +72,7 @@
           @compositionend="endNicknameComposition"
         />
         <p v-if="errors.nickname" id="profile-nickname-error" class="text-sm text-red-600">{{ errors.nickname }}</p>
+        <SettingsConflict v-if="conflicts.has('nickname') && changed('nickname')" label="昵称" :current="saved.nickname" @resolve="resolve('nickname', $event)" />
       </div>
 
       <div class="space-y-2">
@@ -92,6 +93,7 @@
           <p v-if="errors.bio" id="profile-bio-error" class="text-sm text-red-600">{{ errors.bio }}</p>
           <p id="profile-bio-count" class="ml-auto shrink-0 text-xs tabular-nums leading-5 text-zinc-500">{{ formData.bio.length }} / 255</p>
         </div>
+        <SettingsConflict v-if="conflicts.has('bio') && changed('bio')" label="个人简介" :current="saved.bio" @resolve="resolve('bio', $event)" />
       </div>
 
       <div v-if="generalError" role="alert" class="grid grid-cols-[1rem_1fr] items-start gap-x-3 gap-y-1 rounded-lg border border-red-200 bg-white p-4 text-sm text-red-700">
@@ -101,11 +103,12 @@
       </div>
     </div>
 
-    <footer class="flex justify-end border-t border-zinc-100 px-5 py-4 sm:px-6">
+    <footer class="flex flex-col gap-3 border-t border-zinc-100 px-5 py-4 sm:flex-row sm:items-center sm:justify-end sm:px-6">
+      <p v-if="dirty" class="mr-auto text-xs leading-5 text-zinc-500">有未保存的更改</p>
       <button
         type="submit"
         class="inline-flex h-10 w-full items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-50 sm:w-auto"
-        :disabled="isSubmitting"
+        :disabled="isSubmitting || !dirty || hasConflict"
       >
         <LoaderCircle v-if="isSaving" class="h-4 w-4 animate-spin" aria-hidden="true" />
         {{ isSaving ? '保存中…' : '保存更改' }}
@@ -128,6 +131,8 @@ import { useShadcnToast } from '@/lib/useShadcnToast'
 import AvatarUpload from './AvatarUpload.vue'
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import FieldHelpTooltip from '@/components/common/FieldHelpTooltip.vue'
+import { useSettingsDraft } from './useSettingsDraft'
+import SettingsConflict from './SettingsConflict.vue'
 
 const { userInfo } = defineProps<{ userInfo: APIUserProfile['response'] }>()
 const message = useShadcnToast()
@@ -137,7 +142,6 @@ const profileSchema = APIUpdateProfileBody.pick({ nickname: true, bio: true })
 const nicknameSymbols = '! @ # $ % ^ & * ( ) _ + ~ - = { }'
 const nicknameHint = `2–30 个字符，可使用中文、英文字母、数字及这些半角符号：${nicknameSymbols}。不支持空格或其他字符。`
 const nicknameFormatError = `昵称只能使用中文、英文字母、数字和这些半角符号：${nicknameSymbols}`
-const formData = ref({ nickname: userInfo.nickname, bio: userInfo.bio ?? '' })
 const displayedAvatar = ref(userInfo.avatar)
 const displayedHasAvatar = ref(userInfo.has_avatar)
 const errors = ref({ nickname: '', avatar_uuid: '', bio: '' })
@@ -146,6 +150,14 @@ const showImageUpload = ref(false)
 const isSaving = ref(false)
 const isAvatarBinding = ref(false)
 const isSubmitting = computed(() => isSaving.value || isAvatarBinding.value)
+const { draft: formData, saved, changed, dirty, conflicts, hasConflict, sync, resolve } =
+  useSettingsDraft({ nickname: userInfo.nickname, bio: userInfo.bio ?? '' }, isSubmitting)
+watch([() => userInfo.nickname, () => userInfo.bio, () => userInfo.avatar, () => userInfo.has_avatar], () => {
+  if (owner.signal.aborted) return
+  sync({ nickname: userInfo.nickname, bio: userInfo.bio ?? '' })
+  displayedAvatar.value = userInfo.avatar
+  displayedHasAvatar.value = userInfo.has_avatar
+})
 let isNicknameComposing = false
 let nicknameToast: MessageReactive | undefined
 let generalApiErrors: { field: string; err_msg: string }[] = []
@@ -189,9 +201,14 @@ const clearNicknameApiError = () => {
   generalError.value = generalApiErrors.map(error => error.err_msg).filter(Boolean).join('；')
 }
 
-watch(() => formData.value.nickname, value => {
+watch(() => formData.nickname, value => {
   if (isNicknameComposing || isSubmitting.value) return
   clearNicknameApiError()
+  if (!changed('nickname')) {
+    errors.value.nickname = ''
+    closeNicknameToast()
+    return
+  }
   showNicknameValidation(value)
 })
 
@@ -241,7 +258,7 @@ const handleImageUpload = async (url: string) => {
     }
     displayedAvatar.value = resp.content.avatar
     displayedHasAvatar.value = resp.content.has_avatar
-    await fetchUserInfo()
+    await fetchUserInfo(true)
     if (owner.signal.aborted) return
     showImageUpload.value = false
     message.success('头像更新成功')
@@ -256,12 +273,19 @@ const validateForm = () => {
   errors.value = { nickname: '', avatar_uuid: '', bio: '' }
   generalError.value = ''
   generalApiErrors = []
-  const result = profileSchema.safeParse({ ...formData.value, bio: formData.value.bio.trim() || null })
-  showNicknameValidation(formData.value.nickname)
-  if (result.success) return result.data
+  const result = profileSchema.safeParse({
+    ...(changed('nickname') && { nickname: formData.nickname }),
+    ...(changed('bio') && { bio: formData.bio.trim() || null }),
+  })
+  if (changed('nickname')) showNicknameValidation(formData.nickname)
+  if (result.success) return {
+    ...result.data,
+    ...(changed('nickname') && { expected_nickname: saved.nickname }),
+    ...(changed('bio') && { expected_bio: saved.bio }),
+  }
   for (const error of result.error.issues) {
     if (error.path[0] === 'nickname') {
-      errors.value.nickname = nicknameError(formData.value.nickname)
+      errors.value.nickname = nicknameError(formData.nickname)
     } else if (error.path[0] === 'bio') {
       errors.value.bio = '个人简介不能超过 255 个字符'
     }
@@ -272,20 +296,26 @@ const validateForm = () => {
 }
 
 const handleSubmit = async () => {
-  if (isSubmitting.value || isNicknameComposing || owner.signal.aborted) return
+  if (isSubmitting.value || isNicknameComposing || owner.signal.aborted || !dirty.value || hasConflict.value) return
   const payload = validateForm()
   if (!payload) return
   isSaving.value = true
   try {
     const resp = await api.post({ url: '/api/user/profile/', query: payload })
     if (owner.signal.aborted) return
+    if (resp.status === 409 && resp.errors?.some(error => error.err_code === 'settings_changed')) {
+      await fetchUserInfo(true)
+      if (!hasConflict.value && dirty.value) generalError.value = '其他页面已修改资料，请核对后再保存。'
+      return
+    }
     if (resp.status !== 200) {
       showApiErrors(resp.errors, '更新个人资料失败，请稍后重试')
       return
     }
     displayedAvatar.value = resp.content.avatar
     displayedHasAvatar.value = resp.content.has_avatar
-    await fetchUserInfo()
+    sync({ nickname: resp.content.nickname, bio: resp.content.bio ?? '' }, true)
+    await fetchUserInfo(true)
     if (!owner.signal.aborted) message.success('个人资料更新成功')
   } catch {
     if (!owner.signal.aborted) showApiErrors(undefined, '更新个人资料失败，请稍后重试')

@@ -124,12 +124,17 @@ import { Check, LoaderCircle, RotateCw, X } from 'lucide-vue-next'
 import { api } from '@/lib/requests'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { useUser } from '@/lib/useUser'
+import { requestIdentity } from '@/lib/requestIdentity'
+import { useResendCooldown } from '@/lib/useResendCooldown'
+import { warnUnsavedSettings } from './useSettingsDraft'
 import FieldHelpTooltip from '@/components/common/FieldHelpTooltip.vue'
 import { APIBindScholarEmailQuery, type APIUserProfile } from '@/types/api/user/profilePage'
 
 const props = defineProps<{ userInfo: APIUserProfile['response'] }>()
 const message = useShadcnToast()
 const { userInfo: sharedUserInfo, login } = useUser(false)
+const owner = requestIdentity()
+const ownsForm = () => !owner.signal.aborted && sharedUserInfo.value?.id === props.userInfo.id
 const instanceId = useId()
 const mainEmailId = `main-email-${instanceId}`
 const mainEmailHintId = `main-email-hint-${instanceId}`
@@ -149,36 +154,22 @@ const isEditing = ref(false)
 const isSaving = ref(false)
 const isResending = ref(false)
 const isBusy = computed(() => isSaving.value || isResending.value)
+warnUnsavedSettings(computed(() => isEditing.value && draftEmail.value !== committedEmail.value), isBusy)
 const nwuEmailError = ref('')
 const resendError = ref('')
 const verificationOpen = ref(false)
-const resendCooldown = ref(0)
+const { remaining: resendCooldown, clear: clearResendCooldown, start: startResendCooldown } = useResendCooldown()
 const nwuEmailAddressInput = useTemplateRef<HTMLInputElement>('nwuEmailAddressInput')
-let cooldownTimer: ReturnType<typeof setInterval> | undefined
-let cooldownDeadline = 0
 let requestVersion = 0
 
 const resendButtonText = computed(() => isResending.value ? '正在发送…' : resendCooldown.value > 0 ? `${resendCooldown.value}s 后可重新发送` : '重新发送验证邮件')
-const isCurrentRequest = (version: number, userId: number) => version === requestVersion && userId === props.userInfo.id
+const isCurrentRequest = (version: number, userId: number) => ownsForm() && version === requestVersion && userId === props.userInfo.id
 const errorMessage = (errors: { err_msg: string }[] | undefined, fallback: string) => errors?.map(error => error.err_msg).filter(Boolean).join('；') || fallback
 
-function clearResendCooldown() {
-  if (cooldownTimer !== undefined) clearInterval(cooldownTimer)
-  cooldownTimer = undefined
-  cooldownDeadline = 0
-  resendCooldown.value = 0
-}
-
-function startResendCooldown(seconds = 60) {
-  clearResendCooldown()
-  const duration = Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : 60
-  cooldownDeadline = Date.now() + duration * 1000
-  resendCooldown.value = duration
-  cooldownTimer = setInterval(() => {
-    resendCooldown.value = Math.max(0, Math.ceil((cooldownDeadline - Date.now()) / 1000))
-    if (resendCooldown.value === 0) clearResendCooldown()
-  }, 1000)
-}
+watch(draftEmail, () => { nwuEmailError.value = '' })
+watch(resendCooldown, seconds => {
+  if (seconds === 0) nwuEmailError.value = resendError.value = ''
+})
 
 async function beginEditing() {
   if (isBusy.value) return
@@ -216,7 +207,7 @@ function syncCommittedProfile(email: string) {
 }
 
 async function saveNwuEmail() {
-  if (!isEditing.value || isBusy.value || resendCooldown.value > 0) return
+  if (!ownsForm() || !isEditing.value || isBusy.value || resendCooldown.value > 0) return
   nwuEmailError.value = ''
   const validation = APIBindScholarEmailQuery.safeParse({ college_email: draftEmail.value.trim().toLowerCase() })
   if (!validation.success) {
@@ -264,7 +255,7 @@ async function saveNwuEmail() {
 }
 
 async function resendVerificationEmail() {
-  if (isBusy.value || resendCooldown.value > 0 || !committedEmail.value || isNWUEmailVerified.value) return
+  if (!ownsForm() || isBusy.value || resendCooldown.value > 0 || !committedEmail.value || isNWUEmailVerified.value) return
   const email = committedEmail.value
   const userId = props.userInfo.id
   const version = ++requestVersion
@@ -308,10 +299,17 @@ watch(() => props.userInfo.id, () => {
   nwuEmailError.value = ''
   resendError.value = ''
 })
-watch(() => props.userInfo.verified, verified => {
-  if (isBusy.value || (props.userInfo.college_email || '') !== committedEmail.value) return
+watch([() => props.userInfo.college_email || '', () => props.userInfo.verified], ([email, verified]) => {
+  if (isBusy.value) return
+  if (email !== committedEmail.value) {
+    committedEmail.value = email
+    if (!isEditing.value) draftEmail.value = email
+    verificationOpen.value = false
+    resendError.value = ''
+    clearResendCooldown()
+  }
   isNWUEmailVerified.value = verified
   if (verified) verificationOpen.value = false
 })
-onBeforeUnmount(() => { requestVersion += 1; clearResendCooldown() })
+onBeforeUnmount(() => { requestVersion += 1 })
 </script>

@@ -1,7 +1,8 @@
 <template>
-  <ComboboxRoot v-if="filterable" :model-value="encodedValue" :disabled="disabled || loading" :open="open" open-on-click @update:open="open = $event" @update:model-value="selectValue">
+  <ComboboxRoot v-if="filterable" :model-value="encodedValue" :disabled="disabled || loading" :open="open" open-on-click open-on-focus @update:open="setOpen" @update:model-value="selectValue">
     <ComboboxAnchor class="relative flex h-10 w-full items-center rounded-md border bg-white shadow-sm" :class="status === 'error' ? 'border-red-300' : 'border-zinc-200'">
-      <ComboboxInput v-bind="$attrs" :display-value="displayValue" :placeholder="placeholder" :disabled="disabled || loading"
+      <ComboboxInput v-bind="$attrs" :model-value="open ? filterText : selectedLabel" :placeholder="selectedLabel || placeholder" :disabled="disabled || loading"
+        @input="filterText = ($event.target as HTMLInputElement).value"
         class="h-full w-full min-w-0 rounded-md bg-transparent py-2 pl-3 pr-9 text-sm text-zinc-950 placeholder:text-zinc-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50" />
       <ComboboxTrigger class="absolute inset-y-0 right-0 flex w-9 items-center justify-center text-zinc-500 disabled:opacity-50" aria-label="展开选项">
         <LoaderCircle v-if="loading" class="h-4 w-4 animate-spin" aria-hidden="true" /><ChevronDown v-else class="h-4 w-4" aria-hidden="true" />
@@ -21,7 +22,7 @@
   </ComboboxRoot>
   <SelectRoot v-else :model-value="encodedValue" :disabled="disabled || loading" @update:model-value="selectValue">
     <SelectTrigger v-bind="$attrs" class="flex h-10 w-full items-center justify-between gap-2 rounded-md border bg-white px-3 py-2 text-sm text-zinc-950 shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 data-[placeholder]:text-zinc-400" :class="status === 'error' ? 'border-red-300' : 'border-zinc-200'">
-      <SelectValue :placeholder="placeholder" />
+      <SelectValue :placeholder="placeholder">{{ selectedLabel || placeholder }}</SelectValue>
       <LoaderCircle v-if="loading" class="h-4 w-4 shrink-0 animate-spin text-zinc-500" aria-hidden="true" /><ChevronDown v-else class="h-4 w-4 shrink-0 text-zinc-500" aria-hidden="true" />
     </SelectTrigger>
     <SelectPortal>
@@ -57,6 +58,11 @@ const props = withDefaults(defineProps<{
 }>(), { labelField: 'label', valueField: 'value', filterable: false, disabled: false, loading: false, placeholder: '请选择' })
 const emit = defineEmits<{ (event: 'update:value', value: string | number | null): void }>()
 const open = ref(false)
+const filterText = ref('')
+const setOpen = (value: boolean) => {
+  open.value = value
+  if (!value) filterText.value = ''
+}
 const field = (option: object, key: string) => (option as Record<string, unknown>)[key]
 // Reka reserves an empty string for clearing. Encode all values to preserve empty-string
 // options such as “全部学院”, and distinguish numeric IDs from string values.
@@ -65,10 +71,10 @@ const encodedValue = computed(() => props.value == null ? undefined : encodeValu
 const optionValue = (option: object) => encodeValue(field(option, props.valueField))
 const optionLabel = (option: object) => String(field(option, props.labelField) ?? '')
 const optionDisabled = (option: object) => Boolean(field(option, 'disabled'))
-const displayValue = (value: unknown) => {
-  const selected = props.options.find(option => optionValue(option) === value)
+const selectedLabel = computed(() => {
+  const selected = props.options.find(option => optionValue(option) === encodedValue.value)
   return selected ? optionLabel(selected) : ''
-}
+})
 const selectValue = (value: unknown) => {
   if (typeof value !== 'string') return
   const [, decoded] = JSON.parse(value) as [string, unknown]

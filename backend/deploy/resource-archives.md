@@ -2,6 +2,8 @@
 
 资料页在点击“批量下载”时读取 `GET /api/resources/archives/config/`。响应中的 `max_files` 和 `max_bytes` 控制选择上限，默认 20 个文件、200 MiB。文件夹不递归，跨页保留选择，切换目录或搜索条件后清空。单文件下载另走单文件流程。
 
+刷新完整目录时按路径、大小和修改时间核对勾选。搜索结果分页返回，仅核对当前页中出现的文件。若传输期间发现版本变化，页面指出具体路径，请刷新并重新勾选该文件。普通网络失败仍可重试。打包完成后请保存 ZIP，确认放弃后会清除浏览器中的临时文件。
+
 1. [页面控制器](../../frontend/src/lib/useResourceArchives.ts)启动独立 Worker。页面保管 Cookie、CSRF 和交互验证码，Worker 收到文件描述和短期授权。
 2. Worker 即将读取某个文件时，页面才请求 `POST /api/resources/file/transfer/`。Rust 每次复核路径、访问规则和下载配额。直连、版本校验、Range 和网络切换见[浏览器下载和批量打包](recovery.md#浏览器下载和批量打包)。
 3. [下载逻辑](../../frontend/src/lib/resourceDownload.ts)按选择顺序生成 ZIP，使用 stored 模式，保留从资料根开始的相对路径，拒绝不安全的条目名称。每个浏览器单独生成自己的文件，服务端没有 ZIP 创建、查询、领取、复用或下载接口。

@@ -369,7 +369,16 @@ pub async fn change(
                 return Err(conflict());
             }
             let dst = match action {
-                "rename" => destination(&app.db, parent(p), text(&data["name"])).await?,
+                "rename" => {
+                    let next = text(&data["name"]);
+                    if name(p) != next && fold(name(p)) == fold(next) {
+                        return Err(file_error(
+                            409,
+                            "新旧文件名仅大小写或字符形式不同，请先改为其他临时名称，再改为目标名称。",
+                        ));
+                    }
+                    destination(&app.db, parent(p), next).await?
+                }
                 "move" => destination(&app.db, text(&data["destination"]), name(p)).await?,
                 _ => {
                     if let Err(error) = stat(&app.db, TRASH).await {

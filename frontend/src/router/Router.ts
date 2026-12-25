@@ -304,6 +304,8 @@ const Router = createRouter({
   scrollBehavior: (to, from, savedPosition) => {
     if (savedPosition) {
       return savedPosition
+    } else if (to.name === 'courseReviewItem' && to.path === from.path) {
+      return false
     } else if (to.name === 'disk' && (to.path === from.path || from === START_LOCATION)) {
       return false
     } else {

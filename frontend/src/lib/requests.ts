@@ -72,7 +72,7 @@ async function request<T extends APIBase>({
   const bound = writing ? !url.startsWith('/api/resources/') && ![
     '/api/search/', '/api/captcha/', '/api/user/reset/', '/api/user/mail-reset/',
     '/api/user/mail-reset/verify/', '/api/user/register/activate/', '/api/user/username/',
-  ].includes(url) : /^\/api\/(management|upload|message|user\/private)\//.test(url)
+  ].includes(url) : /^\/api\/(management|upload|message|user\/private|user\/profile\/\d+|assessment\/course\/\d+|assessment\/user\/activities)\//.test(url)
   const signal = !bound ? options?.signal : options?.signal
     ? AbortSignal.any([options.signal, identity.signal])
     : identity.signal

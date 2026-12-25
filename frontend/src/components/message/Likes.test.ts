@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick, type App } from 'vue'
 import Likes from './Likes.vue'
+import { mockNoticeLayout } from './noticeTestLayout'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), error: vi.fn() }))
@@ -19,6 +20,7 @@ const flush = async () => {
 }
 
 beforeEach(() => {
+  mockNoticeLayout()
   vi.clearAllMocks()
   mocks.get.mockResolvedValue({
     status: 200,
@@ -59,15 +61,34 @@ afterEach(() => {
   app?.unmount()
   app = undefined
   container.remove()
+  vi.restoreAllMocks()
+  vi.useRealTimers()
 })
 
 describe('like notification targets', () => {
+  it('offers a live course link with no stale anchor after deletion', async () => {
+    mocks.get.mockResolvedValueOnce({ status: 200, content: { page: 1, max_page: 1, count: 1, results: [{
+      id: 1, version: '1', unread: false, datetime: '', target_deleted: true, like: { like: 2, dislike: 0 },
+      raw_info: { course: { id: 7, name: '课程' }, raw_post: { id: 1, classify: 'review', content: '内容已被删除' } },
+    }] } })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/message/likes', component: Likes }] })
+    await router.push('/message/likes')
+    app = createApp(Likes).use(router)
+    app.mount(container)
+    await flush()
+    expect(container.textContent).toContain('查看课程')
+    expect([...container.querySelectorAll('article a')].map(link => link.getAttribute('href'))).toEqual(['/review/course/7', '/review/course/7'])
+    await vi.advanceTimersByTimeAsync(650)
+    expect(mocks.post).not.toHaveBeenCalled()
+  })
+
   it('links course likes to the exact review or reply', async () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/message/likes', component: Likes }] })
     await router.push('/message/likes')
     app = createApp(Likes).use(router)
     app.mount(container)
     await flush()
+    await vi.advanceTimersByTimeAsync(650)
 
     expect(mocks.post).toHaveBeenCalledWith({
       url: '/api/message/notifications/read/',

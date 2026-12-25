@@ -3,6 +3,38 @@ use super::*;
 const READ: &str = "message/notifications/read/";
 
 #[tokio::test]
+async fn concurrent_message_retries_replay_only_the_same_submission() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let sender = Client::new(&app, false).await?;
+    let peer = Client::new(&app, false).await?;
+    let other = Client::new(&app, false).await?;
+    let token = Uuid::new_v4();
+    let form = json!({"receiver":peer.user,"content":"你好","submission_id":token});
+    let (first, retry) = tokio::try_join!(
+        sender.post("message/", form.clone(), 201),
+        sender.post("message/", form.clone(), 201)
+    )?;
+    assert_eq!(first, retry);
+    assert_eq!(peer.get("message/unread/").await?["unread"]["user"], 1);
+    for (key, value, status) in [
+        ("content", json!("另一条"), 409),
+        ("receiver", json!(other.user), 409),
+        ("submission_id", json!("bad"), 400),
+        ("submission_id", json!(Uuid::new_v4()), 201),
+    ] {
+        let mut changed = form.clone();
+        changed[key] = value;
+        sender.post("message/", changed, status).await?;
+    }
+    other.post("message/", form, 201).await?;
+    assert_eq!(peer.get("message/unread/").await?["unread"]["user"], 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_post_and_reply_retries_only_accept_equivalent_submissions() -> Result<()> {
     if std::env::var_os("NWU_INTEGRATION").is_none() {
         return Ok(());
@@ -166,13 +198,17 @@ async fn focused_reply_floors_and_redaction_preserve_notification_order() -> Res
     query("INSERT INTO course_assessment_reviewreply(review_id,created_by_id,content,create_time,is_deleted,like_count,dislike_count)
         SELECT $1,$2,'讨论',now(),false,0,0 FROM generate_series(1,24)")
         .bind(review).bind(peer.user).execute(&app.db).await?;
-    let result = peer
-        .post(
-            path,
-            json!({"review_id":review,"parent_id":0,"content":"第 29 楼"}),
-            201,
-        )
-        .await?;
+    let mut form = json!({"review_id":review,"parent_id":0,"content":"第 29 楼","submission_id":Uuid::new_v4()});
+    let (result, retry) = tokio::try_join!(
+        peer.post(path, form.clone(), 201),
+        peer.post(path, form.clone(), 201)
+    )?;
+    assert_eq!(result, retry);
+    form["parent_id"] = parents[1].clone();
+    peer.post(path, form.clone(), 409).await?;
+    form["parent_id"] = json!(0);
+    form["content"] = json!("新内容");
+    peer.post(path, form, 409).await?;
     assert_eq!(result["floor_number"], 29);
     let id = &result["reply_id"];
     assert_eq!(
@@ -194,5 +230,29 @@ async fn focused_reply_floors_and_redaction_preserve_notification_order() -> Res
         .get(&format!("assessment/reply/{review}/?target={id}"))
         .await?;
     assert_eq!(details["results"][0]["floor_number"], 29);
+    owner
+        .post(
+            "assessment/reply/like/",
+            json!({"review_id":review,"reply_id":id,"like_or_dislike":1}),
+            200,
+        )
+        .await?;
+    let notice = peer.get("message/like/").await?["results"][0].clone();
+    assert!(notice.get("target_deleted").is_none());
+    assert_eq!(notice["unread"], true);
+    chrono::DateTime::parse_from_rfc3339(
+        notice["datetime"].as_str().context("notification time")?,
+    )?;
+    peer.post(READ, receipt(&notice), 200).await?;
+    peer.call(
+        "DELETE",
+        path,
+        json!({"review_id":review,"reply_id":id}),
+        200,
+    )
+    .await?;
+    let deleted = peer.get("message/like/").await?["results"][0].clone();
+    assert_eq!(deleted["target_deleted"], true);
+    assert_eq!(deleted["unread"], false);
     Ok(())
 }

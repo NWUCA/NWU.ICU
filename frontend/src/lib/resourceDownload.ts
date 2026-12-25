@@ -13,7 +13,7 @@ export type WorkerReply =
   | TransferEvent
   | { type: 'progress'; data: Progress }
   | { type: 'ready'; blob: Blob; temporary?: string }
-  | { type: 'failed'; error: string }
+  | { type: 'failed'; error: string; changed?: boolean }
   | { type: 'cancelled' | 'native' }
 
 export const temporaryDirectory = 'resource-downloads'

@@ -255,12 +255,13 @@ async fn write(
         format!("UPDATE course_assessment_review SET visible_text=$1,pinyin=$2,content=$12,anonymous=$5,semester_id=$6,
             rating=$7,difficulty=$8,grade=$9,homework=$10,reward=$11,search_vector={VECTOR},edited=true,
             modify_time=greatest(statement_timestamp(),modify_time+interval '1 microsecond'),
-            search_indexed_at=greatest(statement_timestamp(),modify_time+interval '1 microsecond')
+            search_indexed_at=greatest(statement_timestamp(),modify_time+interval '1 microsecond'),
+            search_layout_at=greatest(statement_timestamp(),modify_time+interval '1 microsecond')
             WHERE id=$3 AND created_by_id=$4 AND NOT is_deleted RETURNING id,{VERSION}")
     } else {
-        format!("INSERT INTO course_assessment_review(content,visible_text,search_indexed_at,pinyin,course_id,created_by_id,anonymous,semester_id,
+        format!("INSERT INTO course_assessment_review(content,visible_text,search_indexed_at,search_layout_at,pinyin,course_id,created_by_id,anonymous,semester_id,
             rating,difficulty,grade,homework,reward,search_vector,create_time,modify_time,edited,like_count,dislike_count,source,is_deleted)
-            VALUES($12,$1,now(),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,{VECTOR},now(),now(),false,0,0,'user',false) RETURNING id,{VERSION}")
+            VALUES($12,$1,now(),now(),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,{VECTOR},now(),now(),false,0,0,'user',false) RETURNING id,{VERSION}")
     };
     let visible = html::search_text(&f.content);
     let (id, version) = query_as(&stmt)
@@ -321,7 +322,7 @@ pub async fn remove_review_in(
         _ => (),
     }
     query("WITH removed AS (
-        UPDATE course_assessment_review SET is_deleted=true,deleted_at=now(),modify_time=now(),search_indexed_at=now() WHERE id=$1
+        UPDATE course_assessment_review SET is_deleted=true,deleted_at=now(),modify_time=now(),search_indexed_at=now(),search_layout_at=now() WHERE id=$1
         ) UPDATE course_assessment_reviewhistory SET is_deleted=true,deleted_at=now() WHERE review_id=$1 AND NOT is_deleted")
         .bind(review_id).execute(&mut *tx).await?;
     interaction::redact(tx, owner, review_id, "review").await?;

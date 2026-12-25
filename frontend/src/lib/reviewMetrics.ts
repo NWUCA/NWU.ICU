@@ -1,3 +1,6 @@
+// Keep ties consistent with Rust's positive (value * 10).round() / 10.
+export const formatCourseRating = (value: number) => (Math.round(value * 10) / 10).toFixed(1)
+
 export const reviewMetrics = {
   difficulty: {
     key: 'difficulty', label: '课程难度', preference: 'lower',

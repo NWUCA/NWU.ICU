@@ -155,7 +155,7 @@ describe('resource browser page', () => {
     await vi.advanceTimersByTimeAsync(600); await flush()
     expect(new URL(fetchMock.mock.lastCall![0], 'http://localhost').searchParams.get('page')).toBe('2')
     host.querySelector<HTMLButtonElement>('[data-sort="name"]')!.click(); await flush()
-    await vi.advanceTimersByTimeAsync(600); await flush()
+    await vi.advanceTimersByTimeAsync(1); await flush()
     const params = new URL(fetchMock.mock.lastCall![0], 'http://localhost').searchParams
     expect(params.get('page')).toBe('1')
     expect(params.get('sort')).toBe('name')

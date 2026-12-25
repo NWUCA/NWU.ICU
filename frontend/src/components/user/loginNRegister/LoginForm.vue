@@ -5,7 +5,7 @@
         {{ activeMode === 'login' ? '登录账号' : '注册账号' }}
       </h2>
     </header>
-    <div ref="formContent">
+    <div v-if="!successMessage" ref="formContent">
       <LoginTabContent
         v-if="activeMode === 'login'"
         :loading="loading"

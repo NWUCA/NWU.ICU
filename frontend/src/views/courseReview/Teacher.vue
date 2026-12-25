@@ -70,7 +70,7 @@
                     <dt class="text-xs text-zinc-500">平均评分</dt>
                     <dd class="mt-1 flex items-center gap-1.5 text-base font-semibold tabular-nums">
                       <Star class="h-4 w-4 fill-amber-400 text-amber-400" aria-hidden="true" />
-                      {{ course.rating_avg.toFixed(1) }}
+                      {{ formatCourseRating(course.rating_avg) }}
                     </dd>
                   </div>
                   <div class="text-right">
@@ -98,6 +98,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatCourseRating } from '@/lib/reviewMetrics'
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ArrowLeft, BookOpen, ChevronRight, PlusCircle, Star, UsersRound } from 'lucide-vue-next'

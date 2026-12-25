@@ -185,6 +185,15 @@ fn nickname_rules(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn settings_changed() -> ApiError {
+    ApiError::new(
+        409,
+        "settings",
+        "settings_changed",
+        "其他页面已修改同一项设置，请核对后再保存。",
+    )
+}
+
 pub(super) async fn edit(
     State(app): State<App>,
     Extension(actor): Extension<Actor>,
@@ -192,6 +201,11 @@ pub(super) async fn edit(
 ) -> Result {
     let id = actor.login()?;
     let nickname = data.get("nickname").map(|_| field(&data, "nickname"));
+    let expected = |key: &str| {
+        data.get(key)
+            .map(|value| value.as_str().ok_or_else(|| ApiError::invalid(key)))
+            .transpose()
+    };
     if let Some(name) = nickname {
         nickname_rules(name)?
     }
@@ -223,12 +237,17 @@ pub(super) async fn edit(
     } else {
         None
     };
+    // New clients only compare the fields being edited. Keep legacy partial
+    // writes and perform the comparison under the UPDATE's row lock.
     let profile=sqlx::query_scalar("UPDATE user_user SET nickname=coalesce($2,nickname),
         avatar_uuid=coalesce($3,avatar_uuid),bio=CASE WHEN $4 THEN $5 ELSE bio END WHERE id=$1
+        AND ($7::text IS NULL OR nickname=$7)
+        AND ($8::text IS NULL OR coalesce(bio,'')=$8)
         RETURNING jsonb_build_object('id',id,'nickname',nickname,'bio',bio,'uuid',uuid,'avatar',avatar_uuid,
         'has_avatar',avatar_uuid<>$6)")
         .bind(id).bind(nickname).bind(avatar).bind(data.get("bio").is_some()).bind(bio).bind(app.default_avatar)
-        .fetch_one(&mut *tx).await?;
+        .bind(expected("expected_nickname")?).bind(expected("expected_bio")?)
+        .fetch_optional(&mut *tx).await?.ok_or_else(settings_changed)?;
     tx.commit().await?;
     Ok(ok(profile))
 }
@@ -271,10 +290,21 @@ pub(super) async fn edit_privacy(
             .ok_or_else(|| ApiError::new(400, key, &format!("{key}_error"), msg))?;
         Ok(Some(level as i32))
     };
-    let pair=sqlx::query_as("UPDATE user_user SET private_review=coalesce($2,private_review),
-        private_reply=coalesce($3,private_reply) WHERE id=$1 RETURNING private_review,private_reply")
-        .bind(id).bind(read("private_review","评价隐私错误")?).bind(read("private_reply","回复隐私错误")?)
-        .fetch_one(&app.db).await?;
+    let pair = sqlx::query_as(
+        "UPDATE user_user SET private_review=coalesce($2,private_review),
+        private_reply=coalesce($3,private_reply) WHERE id=$1
+        AND ($4::int IS NULL OR private_review=$4)
+        AND ($5::int IS NULL OR private_reply=$5)
+        RETURNING private_review,private_reply",
+    )
+    .bind(id)
+    .bind(read("private_review", "评价隐私错误")?)
+    .bind(read("private_reply", "回复隐私错误")?)
+    .bind(read("expected_private_review", "评价隐私错误")?)
+    .bind(read("expected_private_reply", "回复隐私错误")?)
+    .fetch_optional(&app.db)
+    .await?
+    .ok_or_else(settings_changed)?;
     Ok(success(privacy_result(pair), "设置成功"))
 }
 

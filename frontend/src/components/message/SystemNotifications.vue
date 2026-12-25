@@ -8,16 +8,19 @@
           </div>
           <div class="min-w-0">
             <h1 class="text-lg font-semibold tracking-tight text-zinc-900">系统通知</h1>
-            <p class="mt-1 text-xs text-zinc-500">账户动态与全站公告</p>
+            <p class="mt-1 truncate text-xs text-zinc-500">账户动态与全站公告</p>
           </div>
         </div>
-        <button type="button" aria-label="刷新系统通知" @click="refreshNotifications" :disabled="loading" class="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50">
-          <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': loading }" />
-          <span class="hidden sm:inline">刷新</span>
-        </button>
+        <div class="flex shrink-0 items-center gap-2">
+          <button v-if="notifications.some(item => item.unread)" type="button" aria-label="将本页通知标为已读" class="rounded-md px-1 py-2 text-xs text-zinc-600 hover:bg-zinc-100 focus-visible:ring-2" :disabled="loading" @click="markPageRead">本页已读</button>
+          <button type="button" aria-label="刷新系统通知" @click="refreshNotifications" :disabled="loading" class="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50">
+            <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': loading }" />
+            <span class="hidden sm:inline">刷新</span>
+          </button>
+        </div>
       </header>
 
-      <div class="min-h-0 flex-1 overflow-y-auto bg-white p-3 sm:p-5">
+      <div ref="noticeList" class="min-h-0 flex-1 overflow-y-auto bg-white p-3 sm:p-5" @scroll.passive="schedule" @click.capture="openNotice">
         <LoadingSkeleton v-if="loading && !notifications.length" label="正在加载通知" :rows="4" />
 
         <div v-if="!loading && loadError" role="alert" class="mx-auto mb-4 flex max-w-4xl items-center gap-3 rounded-lg border border-red-200 bg-red-50/50 p-4 text-sm text-red-700">
@@ -27,7 +30,8 @@
         </div>
 
         <div v-if="notifications.length" :aria-busy="loading" class="mx-auto max-w-4xl space-y-3">
-          <article v-for="notification in notifications" :key="notification.id" class="overflow-hidden rounded-xl border border-zinc-200 bg-white p-4 transition-colors hover:border-zinc-300 sm:p-5">
+          <article v-for="notification in notifications" :key="notification.id" :data-notice-id="notification.id" class="relative overflow-hidden rounded-xl border border-zinc-200 bg-white p-4 transition-colors hover:border-zinc-300 sm:p-5">
+            <span v-if="notification.unread" class="absolute left-1.5 top-2 h-1.5 w-1.5 rounded-full bg-blue-600"><span class="sr-only">未读</span></span>
             <div class="flex min-w-0 items-start gap-3">
               <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-zinc-100 text-zinc-600">
                 <Bell class="h-5 w-5" aria-hidden="true" />
@@ -66,19 +70,18 @@
 
 <script setup lang="ts">
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { api } from '@/lib/requests'
 import { sanitizeAnnouncementHtml } from '@/lib/guestbook'
-import { useUser } from '@/lib/useUser'
+import { useNotificationReading } from '@/lib/useNotificationReading'
 import type { APISystemNotificationList } from '@/types/api/messages/messages'
 import Time from '@/components/tinyComponents/Time.vue'
 import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import { AlertCircle, Bell, ChevronRight, RefreshCw } from 'lucide-vue-next'
 
 const message = useShadcnToast()
-const { fetchUnreadCount } = useUser(false)
 const route = useRoute()
 const router = useRouter()
 const currentPage = computed(() => {
@@ -91,26 +94,8 @@ const notifications = ref<APISystemNotificationList['response']['results']>([])
 const displayedPage = ref(currentPage.value)
 const totalCount = ref(0)
 const maxPage = ref(0)
+const { schedule, openNotice, markPageRead } = useNotificationReading(notifications, loading, '系统通知')
 let requestVersion = 0
-
-const markNotificationsRead = async (ids: number[], version: number) => {
-  try {
-    const response = await api.post({
-      url: '/api/message/notifications/read/',
-      query: { ids },
-    })
-    if (version !== requestVersion) return
-    if (response.status < 200 || response.status >= 300) throw new Error('Failed to mark system notifications read')
-  } catch {
-    if (version === requestVersion) message.error('标记系统通知已读失败，请刷新重试')
-    return
-  }
-  try {
-    await fetchUnreadCount()
-  } catch (error) {
-    console.error('Error refreshing unread notifications:', error)
-  }
-}
 
 const fetchSystemNotifications = async (page: number) => {
   const version = ++requestVersion
@@ -124,10 +109,6 @@ const fetchSystemNotifications = async (page: number) => {
     displayedPage.value = response.content.page
     totalCount.value = response.content.count
     maxPage.value = response.content.max_page
-    loading.value = false
-    await nextTick()
-    if (version !== requestVersion || !notifications.value.length) return
-    await markNotificationsRead(notifications.value.map(item => item.id), version)
   } catch {
     if (version === requestVersion) {
       loadError.value = '获取系统通知失败，请稍后重试'
@@ -145,7 +126,6 @@ const refreshNotifications = () => {
 const handlePageChange = (page: number) => {
   if (page === currentPage.value) void fetchSystemNotifications(page)
   else void router.push({ query: { ...route.query, page: String(page) } })
-  window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 onUnmounted(() => {

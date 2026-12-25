@@ -45,6 +45,40 @@ const directMessage = '请保持页面打开，关闭窗口将取消任务。'
 const relayMessage = '请保持页面打开，关闭窗口将取消任务~'
 
 describe('mobile archive flow', () => {
+  it('checks the whole refreshed directory but preserves selections outside a partial result', async () => {
+    mount()
+    await control.startSelection()
+    control.selectPage()
+    control.reconcile([{ ...file('a'), modified_at: '2026-12-25T08:00:00Z' }], false)
+    expect(control.state.selected.map(entry => entry.path)).toEqual(['/b'])
+    expect(mocks.warning).toHaveBeenCalledWith(expect.stringContaining('/a'))
+    control.reconcile([file('b', 7)], true)
+    expect(control.selectedBytes).toBe(0)
+    control.selectPage()
+    control.reconcile([file('a')], true)
+    expect(control.state.selected.map(entry => entry.path)).toEqual(['/a'])
+  })
+
+  it('identifies the outdated file and prevents restarting the stale job', async () => {
+    mount(true)
+    await control.startSelection()
+    control.selectPage()
+    control.submit()
+    const worker = TestWorker.current
+    worker.emit({ type: 'progress', data: { index: 1, received: 0, totalReceived: 10 } })
+    worker.emit({ type: 'failed', error: '变更', changed: true })
+    await flush()
+    const dialog = document.querySelector('[role="dialog"]')!
+    expect(control.state.selected.map(entry => entry.path)).toEqual(['/a'])
+    expect(dialog.textContent).toContain('/b 已更新')
+    expect(dialog.textContent).not.toContain('重试')
+    control.retry()
+    expect(TestWorker.current).toBe(worker)
+    ;[...dialog.querySelectorAll('button')].find(button => button.textContent === '刷新并重新选择')!.click()
+    await flush()
+    expect(control.state.panel).toBe(false)
+  })
+
   it('signs each file only when requested and never polls an archive queue', async () => {
     mount(true)
     await control.startSelection()

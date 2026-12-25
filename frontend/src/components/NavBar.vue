@@ -47,6 +47,7 @@
 
           <MobileMenu
             :class="{ 'review-nav-active': isReviewRoute }"
+            :unread="userInfo?.unread?.total"
             :menuItems="menuOptions"
             :isLoggedIn="isLoggedIn"
             @showLoginModal="showLoginPopup = true"

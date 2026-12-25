@@ -3,7 +3,7 @@
     <CircleAlert class="mt-1 h-4 w-4 shrink-0" aria-hidden="true" />
     <p>{{ control.state.error }}</p>
   </div>
-  <div v-if="control.state.selecting" class="fixed inset-x-0 bottom-0 z-30 border-t border-zinc-200 bg-white/95 px-4 pt-3 shadow-[0_-4px_16px_rgba(0,0,0,0.04)] backdrop-blur-sm" style="padding-bottom: max(12px, env(safe-area-inset-bottom))">
+  <div v-if="control.state.selecting && !hideSelection" class="fixed inset-x-0 bottom-0 z-30 border-t border-zinc-200 bg-white/95 px-4 pt-3 shadow-[0_-4px_16px_rgba(0,0,0,0.04)] backdrop-blur-sm" style="padding-bottom: max(12px, env(safe-area-inset-bottom))">
     <div class="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-sm text-zinc-950">
       <div class="flex items-center gap-3">
         <span class="inline-flex h-9 w-9 items-center justify-center rounded-md bg-zinc-100 text-zinc-600"><Files class="h-4 w-4" aria-hidden="true" /></span>
@@ -25,7 +25,7 @@
             <p :id="descriptionId" class="mt-1.5 text-sm leading-6 text-zinc-500">{{ state.busy ? busyDescription : state.filename }}</p>
             <p v-if="state.showIpNotice" role="note" class="mt-1 text-xs leading-4 text-zinc-500">下载时记录 IP 和网速，用于运营商线路分析。</p>
           </div>
-          <button type="button" :aria-label="state.zip ? '关闭打包窗口' : '关闭下载窗口'" class="-mr-1 -mt-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="control.state.panel = false"><X class="h-4 w-4" aria-hidden="true" /></button>
+          <button type="button" :aria-label="state.zip ? '关闭打包窗口' : '关闭下载窗口'" class="-mr-1 -mt-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="requestClose"><X class="h-4 w-4" aria-hidden="true" /></button>
         </header>
         <div class="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-5 sm:px-6">
           <div v-if="control.state.error" role="alert" class="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm leading-6 text-red-700">
@@ -59,8 +59,11 @@
             </div>
           </details>
         </div>
-        <footer class="flex shrink-0 justify-end px-5 pb-5 sm:px-6 sm:pb-6">
+        <p v-if="confirmDiscard && !state.saved" role="alert" class="px-5 pb-3 text-sm text-amber-800 sm:px-6">尚未保存，关闭后需要重新下载。</p>
+        <footer class="flex shrink-0 flex-wrap justify-end gap-2 px-5 pb-5 sm:px-6 sm:pb-6">
+          <button v-if="confirmDiscard && !state.saved" type="button" class="action" @click="state.panel = false">仍然关闭</button>
           <button v-if="state.busy" type="button" class="action" @click="state.panel = false">{{ state.zip ? '取消打包' : '取消下载' }}</button>
+          <button v-else-if="state.changedPath" type="button" class="action" @click="refresh">刷新并重新选择</button>
           <button v-else-if="state.error" type="button" class="action" @click="control.retry()"><RotateCcw class="h-4 w-4" aria-hidden="true" />重试</button>
           <button v-else-if="state.ready" type="button" class="action primary" @click="control.save()"><Download class="h-4 w-4" aria-hidden="true" />{{ state.saved ? '再次保存' : state.zip ? '保存 ZIP' : '保存文件' }}</button>
         </footer>
@@ -75,7 +78,18 @@ import { Archive, CircleAlert, CircleCheck, Download, Files, LoaderCircle, Rotat
 import type { ArchiveController } from '@/lib/useResourceArchives'
 import { formatResourceSize } from '@/lib/resourceBrowser'
 
-const props = defineProps<{ control: ArchiveController }>()
+const props = defineProps<{ control: ArchiveController; hideSelection?: boolean }>()
+const emit = defineEmits<{ refresh: [] }>()
+const confirmDiscard = ref(false)
+function requestClose() {
+  const { ready, saved } = props.control.state
+  if (ready && !saved) confirmDiscard.value = true
+  else props.control.state.panel = false
+}
+function refresh() {
+  props.control.state.panel = false
+  emit('refresh')
+}
 const state = computed(() => props.control.state)
 const busyDescription = computed(() => state.value.relayed
   ? '请保持页面打开，关闭窗口将取消任务~'
@@ -97,6 +111,7 @@ function restorePage() {
 }
 
 watch(() => props.control.state.panel, async (open) => {
+  confirmDiscard.value = false
   if (open) {
     previousFocus = document.activeElement as HTMLElement
     oldOverflow = document.body.style.overflow

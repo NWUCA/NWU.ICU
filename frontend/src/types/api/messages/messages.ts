@@ -14,6 +14,7 @@ export type APINotificationList = {
   response: {
     results: ({
       id: number
+      unread?: boolean
       reply: {
         id: number
         content: string
@@ -90,6 +91,7 @@ export type APISystemNotificationList = {
     count: number
     results: {
       id: number
+      unread?: boolean
       title: string
       content: string
       datetime: string

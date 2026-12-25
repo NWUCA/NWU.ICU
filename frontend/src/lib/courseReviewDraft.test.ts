@@ -47,6 +47,16 @@ describe('course review drafts', () => {
     expect(stored()).toBeNull()
   })
 
+  it('leaves a change made after submit available when the response arrives', () => {
+    const editor = openEditor()
+    editor.content.value = '提交的正文'
+    editor.preparePublish()
+    editor.content.value = '提交后补写'
+    expect(editor.markPublished()).toBe(false)
+    editor.close()
+    expect(stored()?.content).toBe('提交后补写')
+  })
+
   it.each(['clear', 'markPublished'] as const)('preserves a newer draft during %s even with the same timestamp', (action) => {
     const first = openEditor()
     first.rating.value = 4

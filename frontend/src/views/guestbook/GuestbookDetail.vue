@@ -33,7 +33,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowLeft, CircleAlert, RefreshCw } from 'lucide-vue-next'
 import { useShadcnToast } from '@/lib/useShadcnToast'
@@ -72,16 +72,22 @@ let focusVersion = 0
 const revealFocus = async () => {
   const id = focusId.value
   const version = ++focusVersion
-  if (!id || !root.value) return
+  if (!id || !root.value) return false
   try {
     const context = board.value === 'announcements'
       ? await api.get({ url: '/api/announcements/:id/context/', params: { id } })
       : await api.get({ url: '/api/guestbook/:id/context/', params: { id } })
-    if (version !== focusVersion || context.status !== 200 || context.content.root_id !== root.value) return
+    if (version !== focusVersion) return false
+    if (context.status !== 200 || context.content.root_id !== root.value) throw new Error('定位回复失败')
     thread.reveal(context.content.entries)
     await nextTick()
+    if (version !== focusVersion) return false
     document.getElementById(`guestbook-${id}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-  } catch { message.error('定位回复失败，请重试') }
+    return true
+  } catch {
+    if (version === focusVersion) message.error('定位回复失败，请重试')
+    return false
+  }
 }
 const startReply = (target: GuestbookEntry) => {
   if (target.is_deleted || !requireLogin(`/${board.value}/${target.root_id ?? target.id}?reply=${target.id}`)) return
@@ -104,11 +110,16 @@ const refresh = async () => {
     if (response.status !== 200) throw new Error(`${isAnnouncements.value ? '公告' : '留言'}不存在`)
     root.value = response.content.entry.id
     thread.reset(response.content.entry)
-    await thread.loadAll(response.content.entry.id)
-    if (version !== requestVersion) return
     loading.value = false
-    await revealFocus()
-    if (version === requestVersion) openLinkedReply()
+    // Render the root before any secondary request. A linked reply gets its
+    // own path first, without unrelated siblings pushing it out of view.
+    const focused = await revealFocus()
+    if (version !== requestVersion) return
+    openLinkedReply()
+    if (!focused || focusId.value === root.value) {
+      try { await thread.load(response.content.entry.id) }
+      catch { if (version === requestVersion) message.error('获取回复失败，请重试') }
+    }
   } catch (error) {
     if (version === requestVersion) {
       message.error(error instanceof Error ? error.message : '获取讨论失败')
@@ -124,4 +135,5 @@ const replyCreated = async (reply: GuestbookEntry) => {
 }
 watch([rootId, board, () => userInfo.value?.id], () => { void refresh() }, { immediate: true })
 watch(focusId, () => { if (!loading.value) void revealFocus().then(openLinkedReply) })
+onUnmounted(() => { requestVersion++; focusVersion++ })
 </script>

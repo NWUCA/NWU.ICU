@@ -44,6 +44,8 @@ const router = createRouter({
 describe('login redirect context', () => {
   it('rejects external and malformed redirects', () => {
     expect(getSafeLoginRedirect('//example.com')).toBe('/')
+    expect(getSafeLoginRedirect('/\\example.com')).toBe('/')
+    expect(getSafeLoginRedirect('/\t/example.com')).toBe('/')
     expect(getSafeLoginRedirect('https://example.com')).toBe('/')
     expect(getSafeLoginRedirect(['/upload'])).toBe('/')
   })

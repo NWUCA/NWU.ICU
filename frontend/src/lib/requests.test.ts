@@ -12,6 +12,16 @@ afterEach(() => {
 })
 
 describe('bounded requests', () => {
+  it('binds personalized review data without blocking initial session discovery', async () => {
+    setRequestIdentity(7)
+    const fetchMock = vi.fn().mockResolvedValue({ status: 200, text: async () => '{}' })
+    vi.stubGlobal('fetch', fetchMock)
+    await api.get({ url: '/api/assessment/course/:id/', params: { id: 42 }, query: {} })
+    await api.get({ url: '/api/user/profile/:id/', params: { id: 7 } })
+    await api.get({ url: '/api/user/profile/' })
+    expect(fetchMock.mock.calls.map(call => call[1].headers['X-Expected-User'])).toEqual(['7', '7', undefined])
+  })
+
   it('binds writes to the confirmed profile independently of the current cookie', async () => {
     setRequestIdentity(7)
     document.cookie = 'csrftoken=new-session; path=/'

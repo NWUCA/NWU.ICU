@@ -79,17 +79,20 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, ref, useTemplateRef } from 'vue'
+import { computed, nextTick, ref, useTemplateRef, watch } from 'vue'
 import { z } from 'zod'
 import { CircleAlert, Eye, EyeOff, LoaderCircle } from 'lucide-vue-next'
 import { api } from '@/lib/requests'
 import { APIUserResetPasswordQuery } from '@/types/api/user/resetPassword'
 import { useUser } from '@/lib/useUser'
+import { requestIdentity } from '@/lib/requestIdentity'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { useRouter } from 'vue-router'
+import { warnUnsavedSettings } from './useSettingsDraft'
 
 const message = useShadcnToast()
 const user = useUser()
+const owner = requestIdentity()
 const router = useRouter()
 type FormData = z.infer<typeof APIUserResetPasswordQuery>
 type FieldName = keyof FormData
@@ -106,10 +109,19 @@ const errors = ref(emptyPasswords())
 const generalError = ref('')
 const showPasswords = ref({ old_password: false, new_password: false, confirm_password: false })
 const isSubmitting = ref(false)
+warnUnsavedSettings(computed(() => Object.values(formData.value).some(Boolean)), isSubmitting)
 const errorAlert = useTemplateRef<HTMLElement>('errorAlert')
+watch(() => ({ ...formData.value }), (current, before) => {
+  for (const { name } of fields) {
+    if (current[name] !== before[name]) errors.value[name] = ''
+  }
+  if (current.new_password && current.new_password === current.confirm_password) errors.value.confirm_password = ''
+  if (current.old_password !== current.new_password && errors.value.new_password === '新密码不能与旧密码相同') errors.value.new_password = ''
+})
 
 const focusFirstError = async () => {
   await nextTick()
+  if (owner.signal.aborted) return
   const field = fields.find(field => errors.value[field.name])
   if (field) document.getElementById(`settings-${field.name}`)?.focus({ preventScroll: true })
   else if (generalError.value) errorAlert.value?.focus({ preventScroll: true })
@@ -155,7 +167,7 @@ const showApiErrors = (apiErrors: { field: string; err_code: string; err_msg: st
 }
 
 const handleSubmit = async () => {
-  if (isSubmitting.value) return
+  if (isSubmitting.value || owner.signal.aborted) return
   errors.value = emptyPasswords()
   generalError.value = ''
   const payload = validateForm()
@@ -167,6 +179,7 @@ const handleSubmit = async () => {
   isSubmitting.value = true
   try {
     const resp = await api.post({ url: '/api/user/reset-login/', query: payload })
+    if (owner.signal.aborted) return
     if (resp.status !== 200) {
       showApiErrors(resp.errors)
       return
@@ -177,7 +190,7 @@ const handleSubmit = async () => {
     showPasswords.value = { old_password: false, new_password: false, confirm_password: false }
     void router.push('/')
   } catch {
-    showApiErrors(undefined)
+    if (!owner.signal.aborted) showApiErrors(undefined)
   } finally {
     isSubmitting.value = false
     await focusFirstError()

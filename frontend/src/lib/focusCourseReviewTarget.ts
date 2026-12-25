@@ -32,3 +32,36 @@ export const focusCourseReviewTarget = (element: HTMLElement) => {
     element.classList.remove(...focusClasses)
   }
 }
+
+// Rich-text viewers and images above the target can finish laying out later.
+// Stop following layout changes as soon as the reader takes control.
+export const scrollToReviewTarget = (element: HTMLElement) => {
+  let release: (() => void) | undefined
+  const position = () => {
+    const block = element.offsetHeight > window.innerHeight - 100 ? 'start' : 'center'
+    element.scrollIntoView({ block, behavior: 'instant' })
+  }
+  const check = () => {
+    if (!element.isConnected) return
+    const { top, bottom } = element.getBoundingClientRect()
+    if (bottom > top && (top < 60 || top > window.innerHeight - 120 || bottom < 100)) position()
+    if (!release) release = focusCourseReviewTarget(element)
+  }
+  position()
+  const frame = window.requestAnimationFrame(check)
+  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(check)
+  observer?.observe(element.closest('main') ?? document.body)
+  const events = ['wheel', 'pointerdown', 'touchstart', 'keydown']
+  const stop = () => {
+    window.cancelAnimationFrame(frame)
+    observer?.disconnect()
+    events.forEach(event => window.removeEventListener(event, stop))
+  }
+  events.forEach(event => window.addEventListener(event, stop, { passive: true }))
+  const timeout = window.setTimeout(stop, 1600)
+  return () => {
+    window.clearTimeout(timeout)
+    stop()
+    release?.()
+  }
+}

@@ -59,12 +59,14 @@ const APIPostReplyLikeQuery = z.object({
   review_id: z.number(),
   reply_id: z.number(),
   like_or_dislike: z.enum(['-1', '1']),
+  selected: z.boolean(),
 })
 export type APIPostReplyLike = {
   endpoint: '/api/assessment/reply/like/'
   method: MethodMap.POST
   query: z.infer<typeof APIPostReplyLikeQuery>
   response: {
+    user_option: number
     like: {
       like: number
       dislike: number

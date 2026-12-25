@@ -1,3 +1,5 @@
+import type { RouteLocationNormalizedLoaded, Router } from 'vue-router'
+
 export type ActionTokenPurpose = 'password-reset' | 'account-activation' | 'college-email-bind'
 
 const actionTokens = new Map<ActionTokenPurpose, string>()
@@ -47,4 +49,19 @@ export const getActionToken = (
 
 export const clearActionToken = (purpose: ActionTokenPurpose): void => {
   actionTokens.delete(purpose)
+}
+
+export const routeActionToken = (route: RouteLocationNormalizedLoaded) =>
+  new URLSearchParams(route.hash.slice(1)).get('token')
+  || (typeof route.query.token === 'string' ? route.query.token : '')
+
+export async function removeRouteToken(route: RouteLocationNormalizedLoaded, router: Router) {
+  const query = { ...route.query }
+  const hadQueryToken = Object.prototype.hasOwnProperty.call(query, 'token')
+  delete query.token
+  const hashParams = new URLSearchParams(route.hash.replace(/^#/, ''))
+  const hadHashToken = hashParams.has('token')
+  if (hadHashToken) hashParams.delete('token')
+  const hash = hadHashToken ? hashParams.toString() ? `#${hashParams.toString()}` : '' : route.hash
+  if (hadQueryToken || hadHashToken) await router.replace({ path: route.path, query, hash })
 }

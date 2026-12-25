@@ -23,7 +23,7 @@ pub(super) async fn conversations(
             .await?;
     let p = Page::from(&q, count)?;
     let stmt=as_json(&format!("SELECT c.id conversation_id,{AUTHOR} chatter,
-        json_build_object('id',d.id,'content',coalesce(d.content,''),'datetime',d.created_at::timestamp) last_message,
+        json_build_object('id',d.id,'content',coalesce(d.content,''),'datetime',d.created_at) last_message,
         (SELECT count(*) FROM common_directmessage m WHERE m.conversation_id=c.id AND m.sender_id<>$1 AND m.id>p.last_read_message_id) unread_count
         FROM common_conversationparticipant p JOIN common_conversation c ON p.conversation_id=c.id
         JOIN user_user u ON u.id=CASE WHEN c.user_low_id=$1 THEN c.user_high_id ELSE c.user_low_id END
@@ -115,7 +115,7 @@ pub(super) async fn chat(
         "($3=0 OR m.id<$3) ORDER BY m.id DESC"
     };
     // Never leak messages committed after the reported high-water mark.
-    let stmt=as_json(&format!("SELECT m.id,m.content,m.created_at::timestamp AS datetime,{AUTHOR} chatter
+    let stmt=as_json(&format!("SELECT m.id,m.content,m.created_at AS datetime,{AUTHOR} chatter
         FROM common_directmessage m JOIN user_user u ON u.id=m.sender_id WHERE m.conversation_id=$1 AND m.id<=$2 AND {clause} LIMIT $4"));
     let mut rows: Vec<Value> = query_scalar(&stmt)
         .bind(id)
@@ -159,7 +159,11 @@ pub(super) async fn send(
         ));
     }
     let (low, high) = (user.min(receiver), user.max(receiver));
+    let submission = submission::Submission::new(&data, user, "message", receiver, 0, content)?;
     let mut tx = app.db.begin().await?;
+    if let Some(previous) = submission.previous(&mut tx).await? {
+        return Ok(created(previous, ""));
+    }
     // The unique pair is also the serialization point for message order.
     let conv:i32=query_scalar("INSERT INTO common_conversation(user_low_id,user_high_id)
         SELECT $1,$2 WHERE EXISTS(SELECT FROM user_user WHERE id=$3)
@@ -178,8 +182,9 @@ pub(super) async fn send(
         INSERT INTO common_directmessage(conversation_id,sender_id,content,created_at)
         VALUES($1,$2,$3,clock_timestamp()) RETURNING id,created_at)
         UPDATE common_conversation c SET last_message_id=sent.id FROM sent WHERE c.id=$1
-        RETURNING json_build_object('message',sent.id,'conversation_id',c.id,'datetime',sent.created_at::timestamp)")
+        RETURNING json_build_object('message',sent.id,'conversation_id',c.id,'datetime',sent.created_at)")
         .bind(conv).bind(user).bind(content).fetch_one(&mut *tx).await?;
+    submission.save(&mut tx, &output).await?;
     tx.commit().await?;
     Ok(created(output, ""))
 }
@@ -279,11 +284,17 @@ pub(super) async fn notices(
              THEN (n.payload#>>'{guestbook,root_id}')::bigint END
              LEFT JOIN common_bulletin b ON n.payload->>'source'='bulletin' AND b.id=CASE WHEN pg_input_is_valid(n.payload#>>'{bulletin,id}','integer')
              THEN (n.payload#>>'{bulletin,id}')::integer END"),
-        "like"=>(",(extract(epoch FROM n.updated_at)*1000000)::bigint::text AS version".to_owned(),""),
+        "like"=>(",(extract(epoch FROM n.updated_at)*1000000)::bigint::text AS version,
+            CASE n.payload#>>'{raw_info,raw_post,classify}'
+            WHEN 'review' THEN NOT EXISTS (SELECT FROM course_assessment_review WHERE id=t.id AND NOT is_deleted)
+            WHEN 'reply' THEN NOT EXISTS (SELECT FROM course_assessment_reviewreply WHERE id=t.id AND NOT is_deleted)
+            END target_deleted".to_owned(),
+            "CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(n.payload#>>'{raw_info,raw_post,id}','integer')
+             THEN (n.payload#>>'{raw_info,raw_post,id}')::integer END id) t"),
         _=>(String::new(),"")
     };
-    let stmt=as_json(&format!("SELECT n.id,n.payload,n.updated_at::timestamp {extra} FROM
-        (SELECT id,payload,updated_at FROM common_notification WHERE recipient_id=$1 AND kind=$2
+    let stmt=as_json(&format!("SELECT n.id,n.payload,n.updated_at,n.read_at IS NULL AS unread {extra} FROM
+        (SELECT id,payload,updated_at,read_at FROM common_notification WHERE recipient_id=$1 AND kind=$2
         ORDER BY updated_at DESC,id DESC LIMIT $3 OFFSET $4) n {join} ORDER BY n.updated_at DESC,n.id DESC"));
     let rows: Vec<Value> = query_scalar(&stmt)
         .bind(user)
@@ -304,10 +315,19 @@ fn hydrate(app: &App, kind: &str, mut row: Value) -> Value {
         item = json!({})
     }
     item["id"] = extract(&mut row, "id");
+    item["unread"] = extract(&mut row, "unread");
     if kind == "like" {
         item["version"] = extract(&mut row, "version");
+        if row["target_deleted"] == true {
+            item["target_deleted"] = json!(true);
+        }
     }
-    if item.get("datetime").is_none() {
+    // Older Shanghai-local wall times have no timezone. Use the underlying
+    // event timestamp for those records, keeping explicit offsets intact.
+    if item["datetime"]
+        .as_str()
+        .is_none_or(|s| chrono::DateTime::parse_from_rfc3339(s).is_err())
+    {
         item["datetime"] = extract(&mut row, "updated_at")
     }
     match (kind, item["source"].as_str()) {

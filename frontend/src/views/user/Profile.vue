@@ -32,6 +32,7 @@ import type { APIUserProfile, APIUserProfileGivenId } from '@/types/api/user/pro
 import UserInfo from '@/components/user/profilePage/UserInfo.vue'
 import History from '@/components/user/profilePage/History.vue'
 import { api } from '@/lib/requests'
+import { requestIdentity } from '@/lib/requestIdentity'
 
 const { id } = defineProps<{
   id: string
@@ -55,12 +56,13 @@ const fetchUserData = async (userId: string, isCurrent: () => boolean) => {
   notFound.value = false
   loginRequired.value = false
   try {
+    const { signal, userId: viewer } = requestIdentity()
     const resp = userId !== 'me'
       ? await api.get({
         url: '/api/user/profile/:id/',
         params: { id: Number(userId) },
       })
-      : await api.get({ url: '/api/user/profile/' })
+      : await api.get({ url: '/api/user/profile/', options: { signal, headers: { 'X-Expected-User': String(viewer) } } })
     if (!isCurrent()) return
     if (resp.status === 401) {
       loginRequired.value = true

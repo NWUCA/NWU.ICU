@@ -25,7 +25,7 @@ pub(super) async fn reports(
         .fetch_one(&app.db)
         .await?;
     let p = Page::from(&q, count)?;
-    let stmt=as_json(&format!("SELECT g.id,g.reason,g.detail,g.status,g.handling_note,g.created_at::timestamp,g.handled_at::timestamp,
+    let stmt=as_json(&format!("SELECT g.id,g.reason,g.detail,g.status,g.handling_note,g.created_at,g.handled_at,
         json_build_object('id',t.id,'username',t.username,'nickname',t.nickname) reporter,
         json_build_object('id',e.id,'board',e.board,'title',e.title,'is_deleted',e.is_deleted,'parent_id',e.parent_id,'root_id',e.root_id,
         'author',json_build_object('id',u.id,'username',u.username,'nickname',u.nickname),'content',e.content,'parent_content',p.content) entry
@@ -97,7 +97,8 @@ pub async fn resolve_report(
         ), notices AS (
         INSERT INTO common_notification(dedupe_key,kind,recipient_id,actor_id,payload,created_at,updated_at)
         SELECT 'guestbook:report:'||id,'system',reporter_id,handled_by_id,
-        jsonb_build_object('title',$6::text,'content',handling_note,'datetime',handled_at::timestamp),handled_at,handled_at FROM resolved
+        jsonb_build_object('title',$6::text||' #'||id||CASE WHEN $1='removed' THEN ' · 已移除内容' ELSE ' · 已驳回' END,
+            'content',handling_note,'datetime',handled_at),handled_at,handled_at FROM resolved
         ON CONFLICT(dedupe_key) DO UPDATE SET payload=excluded.payload,actor_id=excluded.actor_id,updated_at=excluded.updated_at,read_at=NULL
         ) SELECT id FROM resolved ORDER BY id")
         .bind(status).bind(note).bind(user).bind(id).bind(report_id).bind(title).fetch_all(&mut *conn).await?;
@@ -111,14 +112,14 @@ pub async fn resolve_report(
 }
 
 const ROOTS: &str = "e.board=$1 AND e.parent_id IS NULL AND e.root_id IS NULL AND NOT e.is_deleted";
-const ABOUT: &str = "SELECT id,content,update_time::timestamp FROM common_about WHERE type='about' ORDER BY update_time DESC,id DESC LIMIT 1";
+const ABOUT: &str = "SELECT id,content,update_time FROM common_about WHERE type='about' ORDER BY update_time DESC,id DESC LIMIT 1";
 pub(super) async fn about(State(app): State<App>, Extension(a): Extension<Actor>) -> Result {
     auth::require_admin(&app, &a, PUBLISH).await?;
-    load_about(&app, "").await
+    load_about(&mut *app.db.acquire().await?, "").await
 }
-async fn load_about(app: &App, msg: &str) -> Result {
+async fn load_about(conn: &mut PgConnection, msg: &str) -> Result {
     let mut row = query_scalar::<_, Value>(&as_json(ABOUT))
-        .fetch_optional(&app.db)
+        .fetch_optional(conn)
         .await?
         .unwrap_or_else(|| json!({"content":"","update_time":null}));
     extract(&mut row, "id");
@@ -134,15 +135,23 @@ pub(super) async fn edit_about(
     let content = html::clean(&data, true)?;
     let mut tx = app.db.begin().await?;
     files::lock_file_lifecycle(&mut tx).await?;
-    let previous: Option<(i32, String, chrono::NaiveDateTime)> =
-        query_as(&format!("{ABOUT} FOR UPDATE"))
-            .fetch_optional(&mut *tx)
-            .await?;
-    let before = previous.as_ref().map_or("", |row| row.1.as_str());
+    let previous = query_scalar::<_, Value>(&as_json(&format!("{ABOUT} FOR UPDATE")))
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(Value::Null);
+    if data.get("expected_update_time") != Some(&previous["update_time"]) {
+        return Err(err(
+            409,
+            "about",
+            "edit_conflict",
+            "关于本站已被其他管理员修改，请核对最新内容后再保存。",
+        ));
+    }
+    let before = previous["content"].as_str().unwrap_or_default();
     if before != content {
         files::check_references(&mut tx, &content, before, Some(a.user)).await?;
-        if let Some((id, _, _)) = previous {
-            query("UPDATE common_about SET content=$1,update_time=now() WHERE id=$2")
+        if let Some(id) = previous["id"].as_i64() {
+            query("UPDATE common_about SET content=$1,update_time=greatest(clock_timestamp(),update_time+interval '1 microsecond') WHERE id=$2")
                 .bind(content)
                 .bind(id)
                 .execute(&mut *tx)
@@ -151,8 +160,9 @@ pub(super) async fn edit_about(
             query("INSERT INTO common_about(title,type,weight,content,create_time,update_time) VALUES('关于本站','about',0,$1,now(),now())").bind(content).execute(&mut *tx).await?;
         }
     }
+    let response = load_about(&mut tx, "关于本站已更新").await?;
     tx.commit().await?;
-    load_about(&app, "关于本站已更新").await
+    Ok(response)
 }
 pub(super) async fn list(
     State(app): State<App>,
@@ -230,7 +240,7 @@ pub(super) async fn publish(
         files::check_references(&mut tx, &content, "", Some(a.user)).await?;
         query("INSERT INTO common_notification(recipient_id,kind,dedupe_key,payload,created_at,updated_at)
             SELECT id,'system','announcement:publish:'||$1::bigint||':'||id,
-            jsonb_build_object('source','announcement','guestbook',jsonb_build_object('root_id',$1::bigint),'datetime',now()::timestamp),now(),now()
+            jsonb_build_object('source','announcement','guestbook',jsonb_build_object('root_id',$1::bigint),'datetime',now()),now(),now()
             FROM user_user ON CONFLICT DO NOTHING").bind(id).execute(&mut *tx).await?;
     }
     let entry = board::get_entry(&mut tx, &app, a.user, ANN, id).await?;
@@ -245,13 +255,14 @@ pub(super) async fn publish(
 
 #[derive(sqlx::FromRow)]
 struct Announcement {
+    updated_at: Value,
     title: String,
     content: String,
     is_visible: bool,
     priority: i16,
 }
 async fn lock(conn: &mut PgConnection, id: i64) -> Result<Announcement> {
-    query_as(&format!("SELECT title,content,is_visible,priority FROM guestbook_guestbookentry e WHERE {ROOTS} AND id=$2 FOR UPDATE"))
+    query_as(&format!("SELECT title,content,is_visible,priority,to_jsonb(updated_at) AS updated_at FROM guestbook_guestbookentry e WHERE {ROOTS} AND id=$2 FOR UPDATE"))
         .bind(ANN).bind(id).fetch_optional(conn).await?.ok_or_else(||err(404,"announcement","not_found","公告不存在"))
 }
 pub(super) async fn edit(
@@ -267,9 +278,17 @@ pub(super) async fn edit(
     let mut tx = app.db.begin().await?;
     files::lock_file_lifecycle(&mut tx).await?;
     let old = lock(&mut tx, id).await?;
+    if data.get("expected_updated_at") != Some(&old.updated_at) {
+        return Err(err(
+            409,
+            "announcement",
+            "edit_conflict",
+            "公告已被其他管理员修改，请保留草稿并核对最新公告。",
+        ));
+    }
     if old.title != title || old.content != content || old.priority != weight {
         files::check_references(&mut tx, &content, &old.content, Some(a.user)).await?;
-        query("UPDATE guestbook_guestbookentry SET title=$1,content=$2,priority=$3,updated_at=now() WHERE id=$4")
+        query("UPDATE guestbook_guestbookentry SET title=$1,content=$2,priority=$3,updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond') WHERE id=$4")
             .bind(title).bind(content).bind(weight).bind(id).execute(&mut *tx).await?;
     }
     let entry = board::get_entry(&mut tx, &app, a.user, ANN, id).await?;
@@ -286,7 +305,7 @@ pub(super) async fn visibility(
     let visible = boolean(&data, "visible")?;
     let mut tx = app.db.begin().await?;
     if lock(&mut tx, id).await?.is_visible != visible {
-        query("UPDATE guestbook_guestbookentry SET is_visible=$1,updated_at=now() WHERE id=$2")
+        query("UPDATE guestbook_guestbookentry SET is_visible=$1,updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond') WHERE id=$2")
             .bind(visible)
             .bind(id)
             .execute(&mut *tx)

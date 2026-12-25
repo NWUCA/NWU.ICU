@@ -58,7 +58,7 @@ const { review, isAuthor = false, replyExpanded = false } = defineProps<{
   replyExpanded?: boolean
 }>()
 const emit = defineEmits<{
-  (event: 'toggleReplies' | 'reviewEdit' | 'reviewDelete'): void
+  (event: 'toggleReplies' | 'reviewEdit' | 'reviewDelete' | 'reload'): void
 }>()
 const actionClass = 'inline-flex min-h-10 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50'
 const isLikeNDislikeButtonDisabled = ref(false)
@@ -76,14 +76,15 @@ const handleLikeNDislike = async (likeValue: LikeOption) => {
   try {
     const resp = await api.post({
       url: '/api/assessment/reply/like/',
-      query: { review_id: review.id, reply_id: 0, like_or_dislike: likeValue },
+      query: { review_id: review.id, reply_id: 0, like_or_dislike: likeValue, selected: review.like.user_option !== Number(likeValue) },
     })
     if (resp.status !== 200) throw new Error('评价投票失败')
     review.like.dislike = resp.content.like.dislike
     review.like.like = resp.content.like.like
-    review.like.user_option = review.like.user_option.toString() === likeValue ? 0 : Number(likeValue)
+    review.like.user_option = resp.content.user_option
   } catch {
     message.error(`${likeValue === '1' ? '认同' : '不认同'}失败，请稍后再试`)
+    emit('reload')
   } finally {
     isLikeNDislikeButtonDisabled.value = false
   }

@@ -6,6 +6,9 @@ export type Authorize = (index: number, resume?: string, trigger?: TransferTrigg
 export type TransferEvent = { type: 'relayed' } | { type: 'report'; data: TransferReport }
 
 export const changed = '资料已更新，请刷新页面后重新选择。'
+export class ResourceChanged extends Error {
+  constructor() { super(changed) }
+}
 const incomplete = '文件传输中断，请重试。'
 const stallMs = 3000
 const sampleMs = 5000
@@ -17,7 +20,7 @@ const parallelism = 3
 function checkGrant(file: DownloadFile, grant: TransferGrant) {
   if (file.path !== grant.path || file.name !== grant.name || file.size !== grant.size ||
     (file.modified_at && file.modified_at !== grant.modified_at) || !grant.version) {
-    throw new Error(changed)
+    throw new ResourceChanged()
   }
 }
 
@@ -63,7 +66,7 @@ async function* readSource(grant: TransferGrant, offset: number, node: boolean, 
   if (response.status !== (range ? 206 : 200) ||
       (range && response.headers.get('Content-Range') !== `bytes ${offset}-${end - 1}/${grant.size}`) ||
       (node && response.headers.get('ETag') !== `"${grant.version}"`)) {
-    throw new Error(response.status === 412 ? changed : incomplete)
+    throw response.status === 412 ? new ResourceChanged() : new Error(incomplete)
   }
   const length = end - offset
   yield* readBody(checkedBody(response, length), length, signal)
@@ -166,7 +169,7 @@ async function* readRanges(
     if (response.status !== 206 ||
         response.headers.get('Content-Range') !== `bytes ${start}-${end - 1}/${grant.size}` ||
         !tag || !/^"[^"]+"$/.test(tag)) {
-      throw new Error(response.status === 412 ? changed : incomplete)
+      throw response.status === 412 ? new ResourceChanged() : new Error(incomplete)
     }
     const length = end - start
     const body = checkedBody(response, length)
@@ -207,7 +210,7 @@ async function* readRanges(
         cursor = grant.size
       } else {
         ranges.etag ??= part.tag
-        if (ranges.etag !== part.tag) throw new Error(changed)
+        if (ranges.etag !== part.tag) throw new ResourceChanged()
       }
       yield* readBody(part.body, part.length, head.controller.signal)
       ranges.byEnd.delete(head.end)
@@ -243,7 +246,7 @@ export async function* fileBytes(
   const refresh = proof ? async () => {
     const next = await accelerate(proof, { refresh: true })
     checkGrant(grant, next)
-    if (next.version !== grant.version || next.route !== 'r2') throw new Error(changed)
+    if (next.version !== grant.version || next.route !== 'r2') throw new ResourceChanged()
     return next
   } : undefined
   const partSize = rangeBytes(grant)
@@ -283,7 +286,7 @@ export async function* fileBytes(
     }) : await accelerate(proof)
     node.signal.throwIfAborted()
     checkGrant(grant, next)
-    if (next.version !== grant.version) throw new Error(changed)
+    if (next.version !== grant.version) throw new ResourceChanged()
     statsToken ??= next.stats_token
     suffix = cachedSuffix(ranges, offset, grant.size)
     relayEnd = suffix[0]?.start ?? grant.size

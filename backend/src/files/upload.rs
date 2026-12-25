@@ -1060,8 +1060,17 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
             return Err(excess.reject(app, endpoint).await);
         }
         let id = if let Some(id) = editing {
-            sqlx::query("UPDATE common_resourceuploadrequest SET target_path=$2,creates_new_folder=$3,total_size=$4,status='pending',reviewed_at=NULL,reviewed_by_id=NULL,rejection_reason='',publish_error='',revision=revision+1,updated_at=now() WHERE id=$1")
-                .bind(id).bind(&target).bind(new).bind(b.total).execute(&mut *tx).await?;
+            // edit_delta has locked and checked the revision and status. Only a
+            // rejected submission can be resubmitted without changing anything.
+            let changed = sqlx::query("UPDATE common_resourceuploadrequest SET target_path=$2,creates_new_folder=$3,total_size=$4,status='pending',reviewed_at=NULL,reviewed_by_id=NULL,rejection_reason='',publish_error='',revision=revision+1,updated_at=now()
+                WHERE id=$1 AND ($5 OR status<>'pending' OR target_path<>$2 OR creates_new_folder<>$3)")
+                .bind(id).bind(&target).bind(new).bind(b.total)
+                .bind(!b.files.is_empty() || b.fields.contains_key("remove_file_ids"))
+                .execute(&mut *tx).await?;
+            if changed.rows_affected() == 0 {
+                tx.rollback().await?;
+                return Ok((id, false));
+            }
             id
         } else {
             let id:i32=sqlx::query_scalar("INSERT INTO common_resourceuploadrequest(uploaded_by_id,target_path,creates_new_folder,status,total_size,created_at,updated_at,revision,publish_error,rejection_reason) VALUES($1,$2,$3,'pending',$4,now(),now(),1,'','') RETURNING id")

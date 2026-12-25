@@ -23,20 +23,20 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeMount, ref } from 'vue'
+import { computed, onBeforeMount, onBeforeUnmount, ref } from 'vue'
 import LoadError from '@/components/common/LoadError.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { ArrowLeft } from 'lucide-vue-next'
 import LoginForm from '@/components/user/loginNRegister/LoginForm.vue'
 import { checkLoginStatus } from '@/lib/logins'
-import { resolveLoginContext } from '@/lib/loginRedirect'
+import { DEFAULT_LOGIN_SUCCESS_MESSAGE, resolveLoginContext } from '@/lib/loginRedirect'
 import { useUser } from '@/lib/useUser'
 
 const router = useRouter()
 const route = useRoute()
 const message = useShadcnToast()
-const { fetchUserInfo } = useUser(false)
+const { fetchUserInfo, isLoggedIn, logout } = useUser(false)
 const loginContext = computed(() => resolveLoginContext(
   router,
   route.query.redirect,
@@ -46,11 +46,18 @@ const reason = computed(() => loginContext.value.reason)
 
 const checkError = ref('')
 const checking = ref(false)
+let checkingAllowed = true
+onBeforeUnmount(() => { checkingAllowed = false })
 async function checkExistingSession() {
   if (checking.value) return
   checking.value = true
+  const page = router.currentRoute.value
+  const { redirect } = loginContext.value
   try {
-    if (await checkLoginStatus()) await router.replace(loginContext.value.redirect)
+    const signedIn = await checkLoginStatus()
+    if (!checkingAllowed || page !== router.currentRoute.value) return
+    if (signedIn) await router.replace(redirect)
+    else if (isLoggedIn.value) logout()
     checkError.value = ''
   } catch { checkError.value = '暂时无法确认登录状态，请重试' }
   finally { checking.value = false }
@@ -58,8 +65,13 @@ async function checkExistingSession() {
 onBeforeMount(checkExistingSession)
 
 const handleLoginSuccess = async () => {
+  // A successful profile refresh can recreate this view before we navigate.
+  // A replacement view's session check must never redirect after we've left.
+  const page = router.currentRoute.value
+  const { redirect } = loginContext.value
+  checkingAllowed = false
   await fetchUserInfo(true)
-  message.success(loginContext.value.successMessage)
-  await router.replace(loginContext.value.redirect)
+  if (page !== router.currentRoute.value) return
+  if (!await router.replace(redirect)) message.success(DEFAULT_LOGIN_SUCCESS_MESSAGE, { duration: 1800 })
 }
 </script>

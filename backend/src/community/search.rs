@@ -37,6 +37,16 @@ pub(super) async fn catalog(
     if kind == "resource" {
         return Ok(ok(files::search(&app, &a, keyword, page, size).await?));
     }
+    let normalized;
+    let keyword = if kind == "course" {
+        normalized = keyword
+            .replace('（', "(")
+            .replace('）', ")")
+            .replace([' ', '　'], "");
+        normalized.as_str()
+    } else {
+        keyword
+    };
     let py = pinyin(keyword);
     let (table, alias, column, filter, columns, joins) = match kind {
         "teacher" => (
@@ -53,10 +63,10 @@ pub(super) async fn catalog(
             "name",
             "",
             format!(
-                r#"c.id,c.name,c.classification,{TEACHERS} teacher,array_to_string({TERMS},' ') semester,
+                r#"c.id,{NAME} name,c.course_code,c.classification,{TEACHERS} teacher,array_to_string({TERMS},' ') semester,
             {SCHOOL} school,json_build_object('average_rating',coalesce(c.average_rating,0),'normalized_rating',coalesce(c.normalized_rating,0)) rating,
             json_build_object('like',c.like_count,'dislike',c.dislike_count) AS "like",c.review_count,
-            (SELECT max(modify_time)::timestamp FROM course_assessment_review WHERE course_id=c.id AND NOT is_deleted) latest_review_time"#
+            (SELECT max(modify_time) FROM course_assessment_review WHERE course_id=c.id AND NOT is_deleted) latest_review_time"#
             ),
             "JOIN course_assessment_school s ON s.id=c.school_id",
         ),
@@ -66,7 +76,7 @@ pub(super) async fn catalog(
             "visible_text",
             "NOT v.is_deleted AND ",
             format!(
-                r#"v.id,v.content,v.visible_text,v.rating,v.modify_time::timestamp,{},
+                r#"v.id,v.content,v.visible_text,v.rating,v.modify_time,{},
             json_build_object('id',c.id,'name',{NAME}) course,{TERM} semester,json_build_object('like',v.like_count,'dislike',v.dislike_count) AS "like""#,
                 timeline::identity()
             ),
@@ -78,6 +88,11 @@ pub(super) async fn catalog(
     // stored for a phrase. Only then do we need contextual matches in
     // addition to the regular indexed hits. Keep the normal path at one SQL.
     let anchors = phonetic::mixed_anchors(keyword);
+    let by_course = if kind == "course" {
+        " OR upper(course_code)=upper($1) OR upper(translate(name,'（） 　','()')) LIKE upper($3) ESCAPE '!'"
+    } else {
+        ""
+    };
     let extra = if anchors.is_some() {
         " OR id=ANY($7::int[])"
     } else {
@@ -87,7 +102,7 @@ pub(super) async fn catalog(
         SELECT id,similarity({column},$1)+similarity(pinyin,$2) AS score
         FROM course_assessment_{table} v WHERE {filter}
         (search_vector @@ (plainto_tsquery($1) || plainto_tsquery($2))
-         OR upper({column}) LIKE upper($3) ESCAPE '!' OR upper(pinyin) LIKE upper($4) ESCAPE '!'{extra})),
+         OR upper({column}) LIKE upper($3) ESCAPE '!' OR upper(pinyin) LIKE upper($4) ESCAPE '!'{by_course}{extra})),
         totals AS (SELECT count(*) n FROM hits),
         page AS (SELECT id,score FROM hits ORDER BY score DESC,id LIMIT $5 OFFSET (SELECT least($6,(n-1)/$5)*$5 FROM totals))
         SELECT n,(SELECT row_to_json(card) FROM LATERAL (SELECT {columns}) card)
@@ -148,8 +163,22 @@ pub(super) async fn catalog(
             if kind == "course" {
                 catalog::label(&mut row)
             }
-            row["name_highlight_ranges"] =
-                json!(highlighter.ranges(row["name"].as_str().unwrap_or_default()));
+            let name = row["name"].as_str().unwrap_or_default();
+            let ranges = if kind == "course" && name.contains([' ', '　']) {
+                let offsets: Vec<_> = name
+                    .chars()
+                    .enumerate()
+                    .filter_map(|(i, ch)| (!matches!(ch, ' ' | '　')).then_some(i))
+                    .collect();
+                highlighter
+                    .ranges(&name.replace([' ', '　'], ""))
+                    .into_iter()
+                    .map(|(a, b)| (offsets[a], offsets[b - 1] + 1))
+                    .collect()
+            } else {
+                highlighter.ranges(name)
+            };
+            row["name_highlight_ranges"] = json!(ranges);
         }
         hits.push(row);
     }
@@ -205,7 +234,7 @@ async fn index_batch(
     if preserve_original {
         // Django adoption checks every original column before running reindex.
         query(
-            "UPDATE course_assessment_review d SET visible_text=src.body,search_indexed_at=d.modify_time
+            "UPDATE course_assessment_review d SET visible_text=src.body,search_indexed_at=d.modify_time,search_layout_at=d.modify_time
             FROM unnest($1::int[],$2::text[]) AS src(id,body) WHERE d.id=src.id",
         )
         .bind(ids)
@@ -215,7 +244,7 @@ async fn index_batch(
         return Ok(());
     }
     let plain = if table == "review" {
-        "visible_text=src.body,search_indexed_at=d.modify_time,"
+        "visible_text=src.body,search_indexed_at=d.modify_time,search_layout_at=d.modify_time,"
     } else {
         ""
     };
@@ -239,7 +268,7 @@ pub(crate) async fn backfill_reviews(db: &mut PgConnection, adopting: bool) -> R
     loop {
         let rows = query_as::<_, (i32, String)>(
             "SELECT id,content FROM course_assessment_review WHERE id>$1
-            AND (visible_text IS NULL OR search_indexed_at IS DISTINCT FROM modify_time)
+            AND (visible_text IS NULL OR search_layout_at IS DISTINCT FROM modify_time)
             ORDER BY id LIMIT 128",
         )
         .bind(last)

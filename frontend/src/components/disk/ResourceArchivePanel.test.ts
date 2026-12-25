@@ -47,6 +47,11 @@ describe('ResourceArchivePanel keyboard and page state', () => {
     expect(document.activeElement).toBe(document.querySelector('[role="dialog"]'))
     document.querySelector<HTMLButtonElement>('[aria-label="关闭打包窗口"]')!.click()
     await flush()
+    const dialog = document.querySelector('[role="dialog"]')!
+    expect(dialog.textContent).toContain('尚未保存')
+    expect(dialog.textContent).toContain('保存 ZIP')
+    ;[...dialog.querySelectorAll('button')].find(button => button.textContent === '仍然关闭')!.click()
+    await flush()
     expect(document.querySelector('[role="dialog"]')).toBeNull()
     expect(document.body.style.overflow).toBe('clip')
     expect(document.activeElement).toBe(trigger)

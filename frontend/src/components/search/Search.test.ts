@@ -109,6 +109,47 @@ const scrollToEnd = async () => {
 }
 
 describe('global search interactions', () => {
+  it('restores the search and refreshes results after returning to its source', async () => {
+    vi.mocked(api.post).mockResolvedValueOnce(searchResponse([course]) as never)
+      .mockResolvedValueOnce(searchResponse([{ ...course, name: '更新后的标题' }]) as never)
+    await mount('/')
+    await submit('数学')
+    const field = host.querySelector<HTMLInputElement>('input')!
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    expect(document.activeElement).toBe(host.querySelector('a'))
+    host.querySelector('a')!.click()
+    await flush()
+    app.unmount()
+    await router.push('/')
+    app = createApp(SearchComponent).use(router)
+    app.mount(host)
+    await flush()
+    expect(host.querySelector('input')?.value).toBe('数学')
+    expect(host.textContent).toContain('更新后的标题')
+  })
+
+  it('refocuses an already open review after a second search', async () => {
+    const target = document.createElement('div')
+    target.id = 'review-71'
+    const focus = vi.fn()
+    target.addEventListener('refocus-review', focus)
+    document.body.append(target)
+    try {
+      vi.mocked(api.post).mockResolvedValueOnce(searchResponse([{
+        id: 71, course: { id: 42, name: '数学分析' }, content: '讲解清楚', rating: 5,
+        created_by: { nickname: '同学' }, like: { like: 2, dislike: 0 }, modify_time: '2025-01-01T00:00:00Z',
+      }]) as never)
+      await mount('/review/course/42#review-71')
+      button('课程评价').click()
+      await submit('讲解')
+      host.querySelector('a')!.click()
+      await flush()
+      expect(focus).toHaveBeenCalledOnce()
+    } finally {
+      target.remove()
+    }
+  })
+
   it.each([
     { category: '课程', result: course, link: '/review/course/42' },
     { category: '教师', result: { id: 9, name: '李老师', school: '数学学院' }, link: '/review/teacher/9' },
@@ -136,7 +177,7 @@ describe('global search interactions', () => {
     vi.mocked(api.post).mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
     await mount('/')
     await input('  数学  ')
-    await vi.advanceTimersByTimeAsync(599)
+    await vi.advanceTimersByTimeAsync(279)
     expect(api.post).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
     await flush()
@@ -162,17 +203,17 @@ describe('global search interactions', () => {
     vi.mocked(api.get).mockResolvedValue({ status: 200, content: { entries: [], page: 1, page_size: 100, total_count: 0 } } as never)
     await mount(path)
     await input('  数学分析  ')
-    await vi.advanceTimersByTimeAsync(400)
+    await vi.advanceTimersByTimeAsync(200)
     expect(api.post).not.toHaveBeenCalled()
     expect(api.get).not.toHaveBeenCalled()
 
     await input('  数学分  ')
-    await vi.advanceTimersByTimeAsync(400)
+    await vi.advanceTimersByTimeAsync(200)
     expect(api.post).not.toHaveBeenCalled()
     expect(api.get).not.toHaveBeenCalled()
 
     await input('  数学  ')
-    await vi.advanceTimersByTimeAsync(599)
+    await vi.advanceTimersByTimeAsync(279)
     expect(api.post).not.toHaveBeenCalled()
     expect(api.get).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
@@ -215,6 +256,21 @@ describe('global search interactions', () => {
     expect(api.post).toHaveBeenCalledTimes(2)
     expect(host.querySelector('[role="alert"]')).toBeNull()
     expect(host.querySelector('a[href="/review/course/42"]')).not.toBeNull()
+  })
+
+  it('replaces a clamped page and removes duplicate ids when appending', async () => {
+    const other = { ...course, id: 43 }
+    vi.mocked(api.post).mockResolvedValueOnce(searchResponse([course], 3) as never)
+      .mockResolvedValueOnce(searchResponse([course, other], 3, 2) as never)
+      .mockResolvedValueOnce(searchResponse([other]) as never)
+    await mount('/')
+    await submit('数学')
+    await scrollToEnd()
+    expect(host.querySelectorAll('a')).toHaveLength(2)
+    await scrollToEnd()
+    expect(host.querySelectorAll('a')).toHaveLength(1)
+    expect(host.querySelector('a')?.getAttribute('href')).toBe('/review/course/43')
+    expect(host.textContent).toContain('共 1 条结果')
   })
 
   it('preserves results on a failed next page, retries that page, and blocks duplicate scroll requests', async () => {

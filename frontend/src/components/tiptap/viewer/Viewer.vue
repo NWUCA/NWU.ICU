@@ -35,6 +35,7 @@
     <LinkConfirmModal
       :show="showModal"
       :url="currentUrl"
+      :label="currentLabel"
       @confirm="handleConfirm"
       @cancel="handleCancel"
     />
@@ -104,7 +105,7 @@ const editor = useEditor({
         event.preventDefault()
         const href = link.getAttribute('href')
         const safeUrl = href ? toSafeExternalUrl(href) : null
-        if (safeUrl) showLinkConfirm(safeUrl)
+        if (safeUrl) showLinkConfirm(safeUrl, link.textContent?.trim() ?? '')
         return true
       }
       return false
@@ -171,9 +172,11 @@ const handleToggleExpand = () => {
 
 const showModal = ref(false)
 const currentUrl = ref('')
+const currentLabel = ref('')
 
-const showLinkConfirm = (url: string) => {
+const showLinkConfirm = (url: string, label: string) => {
   currentUrl.value = url
+  currentLabel.value = label
   showModal.value = true
 }
 

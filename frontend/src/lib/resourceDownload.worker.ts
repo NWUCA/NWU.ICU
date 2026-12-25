@@ -2,6 +2,7 @@
 /// <reference lib="webworker.asynciterable" />
 import { downloadBytes, temporaryDirectory, type DownloadJob, type Progress, type WorkerReply, type WorkerRequest } from './resourceDownload'
 import type { TransferGrant, TransferTrigger } from '@/types/api/resourceAccess'
+import { ResourceChanged } from './resourceTransfer'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const send = (message: WorkerReply) => worker.postMessage(message)
@@ -97,6 +98,7 @@ worker.onmessage = ({ data }: MessageEvent<WorkerRequest>) => {
     run(data.job).catch(error => {
       if (signal.aborted) return send({ type: 'cancelled' })
       controller.abort()
+      if (error instanceof ResourceChanged) return send({ type: 'failed', error: error.message, changed: true })
       const message = error instanceof Error && error.constructor === Error
         ? error.message : '下载中断，请检查网络和剩余存储空间后重试。'
       send({ type: 'failed', error: message })

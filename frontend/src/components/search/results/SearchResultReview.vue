@@ -1,5 +1,5 @@
 <template>
-  <article class="flex gap-3 px-4 py-4 transition-colors hover:bg-zinc-50">
+  <article class="relative flex gap-3 px-4 py-4 transition-colors hover:bg-zinc-50">
     <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-100 text-zinc-500" aria-hidden="true">
       <MessageSquare class="h-4 w-4" />
     </div>
@@ -12,7 +12,7 @@
             params: { id: review.course.id },
             hash: `#review-${review.id}`,
           }"
-          class="rounded-sm text-sm font-medium leading-5 text-zinc-950 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2"
+          class="after:absolute after:inset-0 rounded-sm text-sm font-medium leading-5 text-zinc-950 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2"
           @click="handleClick"
         >
           {{ review.course.name }}
@@ -48,16 +48,22 @@
 </template>
 
 <script setup lang="ts">
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRoute } from 'vue-router'
+import { nextTick } from 'vue'
 import { MessageSquare, Star, ThumbsDown, ThumbsUp } from 'lucide-vue-next'
 import ReviewPlainText from '@/components/tinyComponents/ReviewPlainText.vue'
 import Time from '@/components/tinyComponents/Time.vue'
 import type { ReviewSearchResult } from '@/types/api/search/search'
 
-defineProps<{ review: ReviewSearchResult }>()
+const props = defineProps<{ review: ReviewSearchResult }>()
+const route = useRoute()
 const emit = defineEmits<{ (event: 'close'): void }>()
 
 function handleClick(event: MouseEvent) {
-  if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) emit('close')
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+  const target = 'review-' + props.review.id
+  const repeat = route.fullPath === (event.currentTarget as HTMLAnchorElement).getAttribute('href')
+  emit('close')
+  if (repeat) void nextTick(() => document.getElementById(target)?.dispatchEvent(new Event('refocus-review')))
 }
 </script>

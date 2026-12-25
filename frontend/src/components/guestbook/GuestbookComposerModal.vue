@@ -59,7 +59,7 @@ const composerBoard = props.board
 const parentId = props.parentId ?? null
 const isReply = parentId !== null
 const itemLabel = props.board === 'announcements' ? '公告' : '留言'
-const { title, content, anonymous, submissionId, textLength, saveState, persist, clear, markPublished } = useGuestbookDraft(props.userId, parentId, props.board)
+const { title, content, anonymous, submissionId, textLength, saveState, persist, prepareSubmission, clear, markPublished } = useGuestbookDraft(props.userId, parentId, props.board)
 const submitting = ref(false)
 const confirmingLeave = ref(false)
 const busy = computed(() => submitting.value || confirmingLeave.value)
@@ -118,7 +118,10 @@ const unregisterGuard = router.beforeEach(canLeave)
 const submit = async () => {
   if (!isCurrentComposer() || busy.value || !textLength.value || textLength.value > 500
     || (!isReply && props.board === 'announcements' && !title.value.trim())) return
-  persist()
+  if (!prepareSubmission()) {
+    message.error('无法确认草稿是否已发布，请复制内容并重新打开编辑窗口核对。')
+    return
+  }
   submitting.value = true
   try {
     const query = { content: content.value, submission_id: submissionId.value }

@@ -2,9 +2,9 @@
   <TooltipProvider :delay-duration="250">
     <slot />
     <Teleport to="body">
-      <div class="pointer-events-none fixed bottom-4 right-4 z-[300] flex max-w-[calc(100vw-2rem)] flex-col gap-3" aria-label="通知">
-        <div v-for="message in state.messages" :key="message.id" class="pointer-events-auto"
-          @mouseenter="setInteraction(message, 'hovered', true)" @mouseleave="setInteraction(message, 'hovered', false)"
+      <div class="pointer-events-none fixed right-4 top-[max(1rem,env(safe-area-inset-top))] z-[300] flex max-w-[calc(100vw-2rem)] flex-col gap-3 sm:bottom-4 sm:top-auto" aria-label="通知">
+        <div v-for="message in state.messages" :key="message.id" class="toast-wrapper"
+          @pointerenter="$event.pointerType === 'mouse' && setInteraction(message, 'hovered', true)" @pointerleave="setInteraction(message, 'hovered', false)"
           @focusin="setInteraction(message, 'focused', true)" @focusout="resumeAfterBlur($event, message)">
           <ShadcnToast :content="message.content" :type="message.type" :closable="message.closable" :icon="message.icon"
             @close="state.removeMessage(message, true)" />
@@ -38,3 +38,12 @@ const resumeAfterBlur = (event: FocusEvent, message: MessageReactive) => {
   if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) setInteraction(message, 'focused', false)
 }
 </script>
+
+<style scoped>
+.toast-wrapper :deep(:is(button, a, [role="button"])) {
+  pointer-events: auto;
+}
+@media (hover: hover) and (pointer: fine) {
+  .toast-wrapper { pointer-events: auto; }
+}
+</style>

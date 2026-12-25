@@ -89,13 +89,14 @@
           <template v-else>
             <div v-if="aboutError" class="mt-4 rounded-lg border border-red-200 bg-white p-4 text-sm text-red-700" role="alert">
               {{ aboutError }}
-              <button type="button" class="ml-2 font-medium underline" @click="loadAbout">重试</button>
+              <button type="button" class="ml-2 font-medium underline" @click="loadAbout(aboutConflict)">重试</button>
             </div>
             <label class="mt-5 block text-sm font-medium text-zinc-700">正文</label>
             <div class="mt-2"><GuestbookEditor v-model="aboutContent" appearance="shadcn" :disabled="aboutBusy || aboutLoading || Boolean(aboutError)" allow-images placeholder="输入关于本站的内容…" /></div>
             <div class="mt-5 flex flex-wrap items-center justify-end gap-3">
               <p v-if="aboutMessage" :role="aboutSucceeded ? 'status' : 'alert'" class="mr-auto flex w-full items-start gap-2 rounded-lg border bg-white p-3 text-sm" :class="aboutSucceeded ? 'border-zinc-200 text-zinc-700' : 'border-red-200 text-red-700'"><component :is="aboutSucceeded ? CheckCircle2 : CircleAlert" class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />{{ aboutMessage }}</p>
-              <button :disabled="aboutBusy || aboutLoading || Boolean(aboutError)" class="btn-primary px-5" @click="saveAbout">{{ aboutBusy ? '正在保存…' : '保存内容' }}</button>
+              <button v-if="aboutConflict" :disabled="aboutLoading" class="btn-secondary" @click="loadAbout(true)">放弃草稿并载入最新版</button>
+              <button :disabled="aboutBusy || aboutLoading || aboutConflict || Boolean(aboutError)" class="btn-primary px-5" @click="saveAbout">{{ aboutBusy ? '正在保存…' : '保存内容' }}</button>
             </div>
           </template>
         </section>
@@ -480,6 +481,9 @@ const authenticatePasskey = async () => {
 }
 
 const aboutContent = ref('')
+const aboutConflict = ref(false)
+let aboutVersion: string | null = null
+let savedAbout = ''
 const aboutLoading = ref(false)
 const aboutBusy = ref(false)
 const aboutError = ref('')
@@ -487,7 +491,12 @@ const aboutMessage = ref('')
 const aboutSucceeded = ref(false)
 let aboutRequestVersion = 0
 
-const loadAbout = async () => {
+watch(aboutContent, content => {
+  if (aboutSucceeded.value && content !== savedAbout) aboutMessage.value = ''
+})
+
+const loadAbout = async (discard = false) => {
+  if (aboutBusy.value || (!discard && aboutLoaded.value && savedAbout !== aboutContent.value)) return
   const requestVersion = ++aboutRequestVersion
   aboutLoading.value = true
   aboutError.value = ''
@@ -497,7 +506,11 @@ const loadAbout = async () => {
     if (requestVersion !== aboutRequestVersion) return
     if (response.status === 403) { await loadSession(); return }
     if (response.status !== 200) throw new Error(errorMessage(response.errors, '关于本站加载失败。'))
-    aboutContent.value = response.content.about.content
+    aboutVersion = response.content.about.update_time
+    savedAbout = response.content.about.content
+    aboutContent.value = savedAbout
+    aboutConflict.value = false
+    aboutMessage.value = ''
     aboutLoaded.value = true
   } catch (error) {
     if (requestVersion !== aboutRequestVersion) return
@@ -508,17 +521,20 @@ const loadAbout = async () => {
 }
 
 const saveAbout = async () => {
-  if (aboutBusy.value || aboutError.value) return
+  if (aboutBusy.value || aboutError.value || aboutLoading.value || aboutConflict.value || !aboutLoaded.value) return
   aboutBusy.value = true
   aboutMessage.value = ''
   aboutSucceeded.value = false
   try {
-    const response = await api.put({ url: '/api/management/about/', query: { content: aboutContent.value } })
+    const response = await api.put({ url: '/api/management/about/', query: { content: aboutContent.value, expected_update_time: aboutVersion } })
     if (response.status === 403) { await loadSession(); return }
+    aboutConflict.value = response.status === 409
     if (response.status !== 200) throw new Error(errorMessage(response.errors, '关于本站保存失败。'))
+    aboutVersion = response.content.about.update_time
+    savedAbout = response.content.about.content
+    aboutContent.value = savedAbout
     aboutSucceeded.value = true
     aboutMessage.value = '内容已保存。'
-    if (tab.value === 'about') await loadAbout()
   } catch (error) {
     aboutMessage.value = error instanceof Error ? error.message : '关于本站保存失败。'
   } finally { aboutBusy.value = false }
@@ -575,6 +591,11 @@ const resolveReport = async (id: number, decision: 'dismiss' | 'remove') => {
   if (decision === 'remove' && !(await dialog.confirm({ title: '移除举报内容', description: '确定移除该内容并处理它的全部待处理举报吗？', confirmText: '移除内容', destructive: true }))) return
   const response = await api.post({ url: '/api/management/reports/:id/resolve/', params: { id }, query: { decision, note } })
   if (response.status === 403) { await loadSession(); return }
+  if (response.status === 409 && tab.value === 'reports') {
+    await Promise.allSettled([loadReports(reportPage.value), refreshPendingIndicators(['reports'])])
+    if (tab.value === 'reports') message.info('该举报已被处理，列表已刷新。')
+    return
+  }
   if (response.status !== 200) { sectionError.value = errorMessage(response.errors, '处理举报失败。'); return }
   await Promise.allSettled([loadReports(reportPage.value), refreshPendingIndicators(['reports'])])
 }
@@ -583,6 +604,7 @@ const announcementTitle = ref('')
 const announcementContent = ref('')
 const announcementPriority = ref(0)
 const editingAnnouncementId = ref<number | null>(null)
+let announcementVersion = ''
 const announcementBusy = ref(false)
 const announcementMessage = ref('')
 const announcementSucceeded = ref(false)
@@ -603,6 +625,7 @@ let announcementKey = ''
 let announcementRetryPage = 1
 
 const resetAnnouncementEditor = () => {
+  announcementVersion = ''
   editingAnnouncementId.value = null
   announcementTitle.value = ''
   announcementContent.value = ''
@@ -639,6 +662,7 @@ const loadAnnouncements = async (page = 1) => {
 }
 
 const editAnnouncement = (announcement: GuestbookEntry) => {
+  announcementVersion = announcement.updated_at
   editingAnnouncementId.value = announcement.id
   announcementTitle.value = announcement.title || ''
   announcementContent.value = announcement.content
@@ -671,9 +695,10 @@ const saveAnnouncement = async () => {
       : await api.put({
           url: '/api/management/announcements/:id/',
           params: { id: operation.editingId },
-          query: { title: operation.title, content: operation.content, priority: operation.priority },
+          query: { title: operation.title, content: operation.content, priority: operation.priority, expected_updated_at: announcementVersion },
         })
     if (response.status === 403) { await loadSession(); return }
+    if (response.status === 409 && operation.editingId !== null && tab.value === 'announcements') await loadAnnouncements(announcementPage.value)
     if (response.status !== 200 && response.status !== 201) throw new Error(errorMessage(response.errors, '公告发布失败。'))
     announcementSucceeded.value = true
     announcementMessage.value = operation.editingId === null
@@ -855,7 +880,10 @@ const retrySection = () => {
 watch(tab, value => {
   if (value !== 'reports') reportRequestVersion += 1
   if (value !== 'uploads') uploadRequestVersion += 1
-  if (value !== 'about') aboutRequestVersion += 1
+  if (value !== 'about') {
+    aboutRequestVersion += 1
+    aboutLoading.value = false
+  }
   if (value !== 'announcements') announcementRequestVersion += 1
   if (!session.value?.elevated) return
   if (value === 'about') void loadAbout()

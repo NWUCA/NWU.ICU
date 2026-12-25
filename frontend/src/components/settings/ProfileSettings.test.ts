@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, defineComponent, h, nextTick, type App } from 'vue'
+import { createApp, defineComponent, h, nextTick, ref, type App } from 'vue'
 import ProfileSettings from './ProfileSettings.vue'
 import type { APIUserProfile } from '@/types/api/user/profilePage'
 
@@ -145,7 +145,10 @@ describe('ProfileSettings', () => {
     await setField('profile-bio', value ?? '')
     await submit()
     expect(mocks.post).toHaveBeenCalledExactlyOnceWith({
-      url: '/api/user/profile/', query: { nickname: '更新昵称', bio: null },
+      url: '/api/user/profile/', query: {
+        nickname: '更新昵称', expected_nickname: profile.nickname,
+        ...(bio && { bio: null, expected_bio: bio }),
+      },
     })
     expect(mocks.success).toHaveBeenCalledWith('个人资料更新成功')
   })
@@ -161,7 +164,7 @@ describe('ProfileSettings', () => {
 
     expect(mocks.post).toHaveBeenCalledExactlyOnceWith({
       url: '/api/user/profile/',
-      query: { nickname: '新的昵称', bio: '更新后的简介' },
+      query: { nickname: '新的昵称', expected_nickname: profile.nickname, bio: '更新后的简介', expected_bio: profile.bio },
     })
     expect(mocks.fetchUserInfo).toHaveBeenCalledOnce()
     expect(mocks.success).toHaveBeenCalledWith('个人资料更新成功')
@@ -274,7 +277,7 @@ describe('ProfileSettings', () => {
     expect(mocks.post).not.toHaveBeenCalled()
     await submit()
     expect(mocks.post).toHaveBeenCalledExactlyOnceWith({
-      url: '/api/user/profile/', query: { nickname, bio: profile.bio },
+      url: '/api/user/profile/', query: { nickname, expected_nickname: profile.nickname },
     })
     expect(mocks.error).not.toHaveBeenCalled()
   })
@@ -289,11 +292,49 @@ describe('ProfileSettings', () => {
     },
   )
 
+  it('merges other edits from a refreshed profile without overwriting local text or sending a stale nickname', async () => {
+    const user = ref({ ...profile })
+    app = createApp({ render: () => h(ProfileSettings, { userInfo: user.value }) })
+    app.mount(container)
+    await submit()
+    expect(mocks.post).not.toHaveBeenCalled()
+    await setField('profile-bio', '本地简介')
+    user.value = { ...profile, nickname: '新版昵称' }
+    await flush()
+    expect(container.querySelector<HTMLInputElement>('#profile-nickname')!.value).toBe('新版昵称')
+    expect(container.querySelector<HTMLTextAreaElement>('#profile-bio')!.value).toBe('本地简介')
+    await submit()
+    expect(mocks.post).toHaveBeenCalledExactlyOnceWith({
+      url: '/api/user/profile/', query: { bio: '本地简介', expected_bio: profile.bio },
+    })
+  })
+
+  it('preserves the draft on a conflicting save and can adopt the latest value', async () => {
+    const user = ref({ ...profile })
+    app = createApp({ render: () => h(ProfileSettings, { userInfo: user.value }) })
+    app.mount(container)
+    await setField('profile-nickname', '本地昵称')
+    mocks.post.mockResolvedValueOnce({ status: 409, errors: [{ err_code: 'settings_changed' }] })
+    mocks.fetchUserInfo.mockImplementationOnce(async () => { user.value = { ...profile, nickname: '新版昵称' } })
+    await submit()
+    expect(mocks.fetchUserInfo).toHaveBeenCalledWith(true)
+    expect(container.querySelector<HTMLInputElement>('#profile-nickname')!.value).toBe('本地昵称')
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('新版昵称')
+    await submit()
+    expect(mocks.post).toHaveBeenCalledOnce()
+    button('使用已保存的值').click()
+    await flush()
+    expect(container.querySelector<HTMLInputElement>('#profile-nickname')!.value).toBe('新版昵称')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.textContent).not.toContain('有未保存的更改')
+  })
+
   it('clears a rejected server nickname error after a valid edit without another request', async () => {
     mocks.post.mockResolvedValue({ status: 400, errors: [
       { field: 'nickname', err_code: 'duplicate', err_msg: '昵称已被使用' },
     ] })
     mount()
+    await setField('profile-nickname', '重复昵称')
     await submit()
     expect(container.querySelector('#profile-nickname-error')?.textContent).toBe('昵称已被使用')
     expect(container.textContent).toContain('昵称已被使用')
@@ -322,6 +363,8 @@ describe('ProfileSettings', () => {
       { field: 'bio', err_code: 'invalid', err_msg: '个人简介内容不符合要求' },
     ] })
     mount()
+    await setField('profile-nickname', '重复昵称')
+    await setField('profile-bio', '简介')
     await submit()
 
     expect(container.querySelector('#profile-nickname-error')?.textContent).toBe('昵称已被使用')
@@ -347,6 +390,7 @@ describe('ProfileSettings', () => {
     mocks.post.mockReturnValueOnce(save.promise)
     mocks.fetchUserInfo.mockReturnValueOnce(refresh.promise)
     mount()
+    await setField('profile-nickname', '更新昵称')
     await submit()
     await submit()
 
@@ -361,7 +405,7 @@ describe('ProfileSettings', () => {
 
     refresh.resolve(undefined)
     await flush()
-    expect(button('保存更改').disabled).toBe(false)
+    expect(button('保存更改').disabled).toBe(true)
     expect(mocks.success).toHaveBeenCalledWith('个人资料更新成功')
   })
 
@@ -411,7 +455,7 @@ describe('ProfileSettings', () => {
     await flush()
     expect(avatarDialog()).toBeNull()
     expect(avatarValue()).toBe(mocks.avatarUuid)
-    expect(button('保存更改').disabled).toBe(false)
+    expect(button('保存更改').disabled).toBe(true)
     expect(mocks.success).toHaveBeenCalledWith('头像更新成功')
   })
 

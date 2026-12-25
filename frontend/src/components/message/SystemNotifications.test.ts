@@ -3,6 +3,7 @@ import { createApp, h, nextTick, type App } from 'vue'
 import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
 import type { APISystemNotificationList } from '@/types/api/messages/messages'
 import SystemNotifications from './SystemNotifications.vue'
+import { mockNoticeLayout } from './noticeTestLayout'
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), error: vi.fn(), fetchUnreadCount: vi.fn() }))
 vi.mock('@/lib/requests', () => ({ api: { get: mocks.get, post: mocks.post } }))
@@ -25,13 +26,14 @@ const deferred = () => {
   return { promise, resolve, reject }
 }
 const flush = async () => {
-  await new Promise(resolve => setTimeout(resolve, 0))
+  await vi.advanceTimersByTimeAsync(650)
   for (let i = 0; i < 10; i++) { await Promise.resolve(); await nextTick() }
 }
 
 let app: App | undefined
 let container: HTMLDivElement
 beforeEach(() => {
+  mockNoticeLayout()
   mocks.get.mockReset().mockImplementation(({ query }) => Promise.resolve(response(query.page)))
   mocks.post.mockReset().mockResolvedValue({ status: 200, content: { updated: 1 } })
   mocks.error.mockReset()
@@ -45,6 +47,7 @@ afterEach(() => {
   app = undefined
   container.remove()
   vi.restoreAllMocks()
+  vi.useRealTimers()
 })
 
 const mount = async (path = '/message/system') => {
@@ -75,6 +78,16 @@ const goBack = async (router: Router) => {
 }
 
 describe('unified system notifications', () => {
+  it('marks the rest of the current page only upon explicit request', async () => {
+    mocks.get.mockResolvedValue(response(1, Array.from({ length: 7 }, (_, i) => ({ ...notice(i + 1), unread: true }))))
+    await mount()
+    expect(mocks.post).toHaveBeenCalledExactlyOnceWith({ url: '/api/message/notifications/read/', query: { ids: [1, 2, 3] } })
+    const button = [...container.querySelectorAll('button')].find(item => item.textContent?.includes('本页已读'))!
+    button.click()
+    await flush()
+    expect(mocks.post).toHaveBeenLastCalledWith({ url: '/api/message/notifications/read/', query: { ids: [4, 5, 6, 7] } })
+    expect(container.textContent).not.toContain('本页已读')
+  })
   it('keeps the existing notices visible during refresh and after a failed refresh', async () => {
     await mount()
     const pending = deferred()

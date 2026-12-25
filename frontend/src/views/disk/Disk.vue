@@ -55,10 +55,11 @@
         <div v-show="!readmeCollapsed" id="resource-readme-content" ref="readmeContent" class="resource-readme prose prose-sm prose-zinc mt-4 max-w-none prose-headings:font-semibold prose-a:text-zinc-900 prose-a:underline-offset-4" v-html="readmeHtml" @click="followReadmeLink" @error.capture="readmeImageUnavailable" />
       </section>
       <p v-if="contents.readme_warning" role="status" class="mb-4 rounded-md border border-amber-200 bg-amber-50/50 px-4 py-3 text-sm text-amber-700">{{ contents.readme_warning }}</p>
-      <section v-if="contents.type === 'directory'" aria-label="文件列表" class="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm">
+      <section v-if="contents.type === 'directory'" ref="listing" aria-label="文件列表" class="scroll-mt-20 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm">
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 p-4 sm:px-5">
           <div class="flex flex-wrap items-center gap-3 text-sm">
-            <span class="text-zinc-500">{{ directoryCount }} 个文件夹 · {{ fileCount }} 个文件</span>
+            <span v-if="searching" class="text-zinc-500">{{ searchLoading ? '正在搜索…' : `共 ${searchTotal} 条搜索结果` }}</span>
+            <span v-else class="text-zinc-500">{{ directoryCount }} 个文件夹 · {{ fileCount }} 个文件</span>
             <template v-if="archives.state.selecting">
               <button type="button" :disabled="archives.state.busy" class="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-md border border-zinc-200 bg-white px-3 text-sm font-medium text-zinc-700 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50" @click="archives.state.selecting = false; archives.state.selected = []"><X aria-hidden="true" class="h-4 w-4 shrink-0" />取消选择</button>
             </template>
@@ -90,7 +91,7 @@
               <input type="checkbox" class="h-4 w-4 shrink-0 rounded border-zinc-300 accent-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" :aria-label="`选择 ${entry.name}`" :checked="archives.state.selected.some(item => item.path === entry.path)" :disabled="archives.state.busy" @change="toggleArchiveFile($event, entry)" />
               <span class="min-w-0 break-all">{{ entry.name }}<span v-if="searching" class="mt-1 block text-xs text-zinc-500">{{ entryParent(entry.path) }}</span></span>
             </label>
-            <RouterLink v-else :to="resourcePageUrl(entry.path)" class="resource-entry-name flex min-h-9 min-w-0 items-center gap-3 rounded-sm text-sm text-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">
+            <RouterLink v-else :to="resourcePageUrl(entry.path)" :data-entry="entry.path" @click="rememberEntry(entry.path, $event)" class="resource-entry-name flex min-h-9 min-w-0 items-center gap-3 rounded-sm text-sm text-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">
               <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-100"><component :is="entry.type === 'directory' ? Folder : FileText" class="h-4 w-4 text-zinc-500" aria-hidden="true" /></span>
               <span class="min-w-0 break-all">{{ entry.name }}<span v-if="searching" class="mt-1 block text-xs text-zinc-500">{{ entryParent(entry.path) === currentPath ? '当前目录' : entryParent(entry.path) }}</span></span>
             </RouterLink>
@@ -111,7 +112,7 @@
       </section>
       <div v-if="contents.type === 'directory' && pageCount > 1" class="mt-8 flex justify-center"><ReviewPagination :page="page" :page-count="pageCount" @update:page="changePage" /></div>
     </template>
-    <ResourceArchivePanel :control="archives" />
+    <ResourceArchivePanel :control="archives" :hide-selection="contents?.type !== 'directory'" @refresh="loadContents" />
   </AppPageLayout>
 </template>
 
@@ -144,7 +145,23 @@ const breadcrumbs = computed(() => {
   const parts = currentPath.value.split('/').filter(Boolean)
   return parts.map((name, index) => ({ name, path: '/' + parts.slice(0, index + 1).join('/') }))
 })
+const listing = ref<HTMLElement>()
 const contents = ref<ResourceContents | null>(null)
+let returnTarget: { location: string; path: string } | undefined
+function rememberEntry(path: string, event: MouseEvent) {
+  if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+  returnTarget = { location: route.fullPath, path }
+}
+async function restoreEntry() {
+  if (!returnTarget || returnTarget.location !== route.fullPath) return
+  const { location, path } = returnTarget
+  returnTarget = undefined
+  await nextTick()
+  if (route.fullPath !== location) return
+  const row = [...(listing.value?.querySelectorAll<HTMLElement>('[data-entry]') ?? [])].find(node => node.dataset.entry === path)
+  row?.focus({ preventScroll: true })
+  row?.scrollIntoView?.({ block: 'center' })
+}
 const readmeHtml = ref('')
 const readmeContent = ref<HTMLElement>()
 const initialDocument = inject(resourceDocumentKey, undefined)
@@ -189,6 +206,7 @@ function updateFilter(event: Event) {
 function changePage(value: number) {
   page.value = value
   saveListingLocation()
+  listing.value?.scrollIntoView?.({ block: 'start' })
 }
 const previewError = ref('')
 const imagePreviewUrl = ref('')
@@ -207,9 +225,11 @@ function searchParams() {
   return { q: filter.value.trim(), path: currentPath.value, page: String(page.value), sort: sort.value, direction: sortDirection.value }
 }
 function showSearchResults(data: ResourceSearchPage) {
+  archives.reconcile(data.entries, false)
   searchEntries.value = data.entries
   searchTotal.value = data.total_count
   searchLoading.value = false
+  void restoreEntry()
 }
 function resetSearch() {
   clearTimeout(searchTimer)
@@ -269,6 +289,10 @@ async function loadContents() {
     const html = await renderResourceReadme(data.readme || '', data.type === 'directory' ? data.path : parentPath.value, data.download_gate_enabled)
     if (signal.aborted) return
     contents.value = data
+    if (data.type === 'directory' && !searching.value) {
+      if (data.entries) archives.reconcile(data.entries, true)
+      void restoreEntry()
+    }
     setPageMetadata(resourceMetadata(data))
     readmeHtml.value = html
     const search = takeResourceSearchBootstrap(searchParams())
@@ -327,7 +351,7 @@ const pagedEntries = computed(() => {
   const start = (Math.min(page.value, pageCount.value) - 1) * pageSize.value
   return filteredEntries.value.slice(start, start + pageSize.value)
 })
-const archives = useResourceArchives(pagedEntries, computed(() => `${currentPath.value}\n${filter.value}`))
+const archives = useResourceArchives(pagedEntries, computed(() => `${currentPath.value}\n${filter.value.trim()}`))
 function toggleArchivePage(event: Event) {
   archives.selectPage()
   const checkbox = event.target as HTMLInputElement
@@ -341,9 +365,10 @@ function toggleArchiveFile(event: Event, entry: ResourceEntry) {
 }
 const canPreview = computed(() => /\.(pdf|png|jpe?g|gif|webp|txt)$/i.test(contents.value?.name || ''))
 const isImage = computed(() => isResourceImage(contents.value?.name || ''))
+const resourceDate = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: 'Asia/Shanghai' })
 function formatDate(date: string | null) {
   if (!date || Number.isNaN(Date.parse(date))) return '—'
-  return new Date(date).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+  return resourceDate.format(new Date(date))
 }
 
 async function authorizedResourceUrl(path: string, inline: boolean, signal?: AbortSignal) {
@@ -430,7 +455,11 @@ watch(() => route.fullPath, (_fullPath, previous) => {
   if (previous === undefined || router.resolve(previous).path !== route.path) {
     void loadContents()
   } else {
-    queueSearch(queryText('page') ? 0 : 600)
+    const prior = router.resolve(previous).query
+    const keywordChanged = filter.value.trim() !== String(prior.q ?? '').trim()
+    if (keywordChanged || ['sort', 'direction', 'page'].some(key => prior[key] !== route.query[key])) {
+      queueSearch(keywordChanged ? 600 : 0)
+    }
   }
 }, { immediate: true })
 onBeforeUnmount(() => { controller?.abort(); searchVersion++; searchController?.abort(); clearTimeout(searchTimer) })

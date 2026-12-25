@@ -1,5 +1,5 @@
 <template>
-  <div class="flex max-h-[min(36rem,calc(100dvh-2rem))] min-h-[min(22rem,calc(100dvh-2rem))] flex-col overflow-hidden rounded-xl bg-white text-zinc-950">
+  <div class="flex h-[min(36rem,calc(100dvh-2rem))] flex-col overflow-hidden rounded-xl bg-white text-zinc-950">
     <header class="shrink-0 border-b border-zinc-200 px-4 py-3 sm:px-5">
       <h2 class="sr-only">全局搜索</h2>
       <div class="flex items-center gap-3">
@@ -16,6 +16,9 @@
             autocomplete="off"
             :disabled="showAddCourseModal || checkingLogin"
             @input="scheduleSearch"
+            @compositionstart="cancelScheduledSearch"
+            @keydown.down="focusResult($event, 1)"
+            @keydown.up="focusResult($event, -1)"
             @keydown.enter="handleSearchKeydown"
           />
         </form>
@@ -47,18 +50,19 @@
     <div :id="`${searchId}-results`" role="tabpanel" :aria-labelledby="`${searchId}-tab-${activeTab}`" :aria-busy="searchLoading || scrollLoading"
       class="flex min-h-0 flex-1 flex-col">
       <div v-if="!searchLoading && searchResults?.search_result.length" ref="scrollContainer" role="region" aria-label="搜索结果"
-        class="min-h-0 flex-1 divide-y divide-zinc-100 overflow-y-auto overscroll-contain" @scroll="handleScroll">
+        class="min-h-0 flex-1 divide-y divide-zinc-100 overflow-y-auto overscroll-contain" @scroll="handleScroll"
+        @keydown.down="focusResult($event, 1)" @keydown.up="focusResult($event, -1)">
         <template v-if="activeTab === searchEnums.review">
-          <SearchResultReview v-for="result in searchResults.search_result" :key="result.id" :review="result as ReviewSearchResult" @close="closeSearch" />
+          <SearchResultReview v-for="result in searchResults.search_result" :key="result.id" :review="result as ReviewSearchResult" @close="openResult" />
         </template>
         <template v-if="activeTab === searchEnums.course">
-          <SearchResultCourse v-for="result in searchResults.search_result" :key="result.id" :course="result as CourseSearchResult" @close="closeSearch" />
+          <SearchResultCourse v-for="result in searchResults.search_result" :key="result.id" :course="result as CourseSearchResult" @close="openResult" />
         </template>
         <template v-if="activeTab === searchEnums.teacher">
-          <SearchResultTeacher v-for="result in searchResults.search_result" :key="result.id" :teacher="result as TeacherSearchResult" @close="closeSearch" />
+          <SearchResultTeacher v-for="result in searchResults.search_result" :key="result.id" :teacher="result as TeacherSearchResult" @close="openResult" />
         </template>
         <template v-if="activeTab === searchEnums.resource">
-          <SearchResultResource v-for="result in searchResults.search_result" :key="`${(result as ResourceSearchResult).path}/${(result as ResourceSearchResult).name}`" :resource="result as ResourceSearchResult" @close="closeSearch" />
+          <SearchResultResource v-for="result in searchResults.search_result" :key="`${(result as ResourceSearchResult).path}/${(result as ResourceSearchResult).name}`" :resource="result as ResourceSearchResult" @close="openResult" />
         </template>
         <div v-if="scrollLoading" class="flex items-center justify-center gap-2 px-4 py-4 text-xs text-zinc-500" role="status">
           <LoaderCircle class="h-4 w-4 animate-spin" aria-hidden="true" />加载更多…
@@ -109,11 +113,21 @@
   <AddCourseModal v-model="showAddCourseModal" />
 </template>
 
+<script lang="ts">
+// Retain only navigation context in this tab. AbortSignal changes on every
+// account transition. Fetch results afresh when returning to the source page.
+const previousSearch = new WeakMap<AbortSignal, {
+  router: Router
+  source: string; keyword: string; tab: SearchType; kind: 'file' | 'directory'; top: number; page: number
+}>()
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, useId, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter, type Router } from 'vue-router'
 import { CircleAlert, LoaderCircle, Search, Plus, X } from 'lucide-vue-next'
 import { api } from '@/lib/requests'
+import { requestIdentity } from '@/lib/requestIdentity'
 import { useCreationLogin } from '@/lib/useCreationLogin'
 import { searchEnums, searchTabs, type SearchType, searchTypeTooltip } from './enums'
 import type { APISearch, CourseSearchResult, ReviewSearchResult, TeacherSearchResult, ResourceSearchResult } from '@/types/api/search/search'
@@ -128,6 +142,7 @@ const searchId = `global-search-${useId()}`
 const searchQuery = ref('')
 const searchInput = ref<HTMLInputElement | null>(null)
 const route = useRoute()
+const router = useRouter()
 const resourceContextPath = computed(() => {
   if (route.name !== 'disk') return '/'
   const parts = route.params.path
@@ -163,6 +178,24 @@ const cancelScheduledSearch = () => {
     clearTimeout(searchDebounceTimer)
     searchDebounceTimer = undefined
   }
+}
+const focusResult = (event: KeyboardEvent, step: number) => {
+  if (event.isComposing || !scrollContainer.value) return
+  const links = [...scrollContainer.value.querySelectorAll('a')]
+  if (!links.length) return
+  event.preventDefault()
+  const index = links.indexOf(event.target as HTMLAnchorElement)
+  const next = index < 0 && step < 0 ? links.length - 1 : index + step
+  if (next < 0) searchInput.value?.focus()
+  else links[Math.min(next, links.length - 1)].focus()
+}
+const identity = requestIdentity().signal
+const openResult = () => {
+  previousSearch.set(identity, {
+    router, source: route.fullPath, keyword: searchQuery.value, tab: activeTab.value, kind: resourceKind.value,
+    top: scrollContainer.value?.scrollTop ?? 0, page: currentPage.value,
+  })
+  closeSearch()
 }
 const closeSearch = () => {
   if (closed || showAddCourseModal.value || checkingLogin.value) return
@@ -217,9 +250,16 @@ const handleSearch = async (loadMore = false) => {
       content = response.content
     }
     if (!isCurrent()) return
-    searchResults.value = loadMore && searchResults.value
-      ? { ...content, search_result: [...searchResults.value.search_result, ...content.search_result] }
-      : content
+    if (loadMore && content.current_page !== page && content.current_page !== 1) {
+      await handleSearch()
+      return
+    }
+    if (loadMore && searchResults.value && content.current_page === page) {
+      const rows = [...searchResults.value.search_result, ...content.search_result]
+      const unique = new Map(rows.map(row => ['path' in row ? row.path + '/' + row.name : row.id, row]))
+      content = { ...content, search_result: [...unique.values()] }
+    }
+    searchResults.value = content
     currentPage.value = content.current_page || page
     totalPage.value = content.total_pages
   } catch (error) {
@@ -231,7 +271,8 @@ const handleSearch = async (loadMore = false) => {
     }
   }
 }
-const scheduleSearch = () => {
+const scheduleSearch = (event: Event) => {
+  if ((event as InputEvent).isComposing || (event.target as HTMLInputElement & { composing?: boolean }).composing) return
   searchRequestId++
   searchLoading.value = false
   scrollLoading.value = false
@@ -246,7 +287,7 @@ const scheduleSearch = () => {
   searchDebounceTimer = setTimeout(() => {
     searchDebounceTimer = undefined
     void handleSearch()
-  }, 600)
+  }, 280)
 }
 const handleSearchKeydown = (event: KeyboardEvent) => {
   if (event.isComposing) return
@@ -287,7 +328,23 @@ const handleScroll = () => {
   const { scrollTop, scrollHeight, clientHeight } = scrollContainer.value
   if (scrollTop + clientHeight >= scrollHeight - 20 && currentPage.value < totalPage.value) void handleSearch(true)
 }
-onMounted(() => { void nextTick(() => searchInput.value?.focus()) })
+onMounted(async () => {
+  void nextTick(() => searchInput.value?.focus())
+  const saved = previousSearch.get(identity)
+  previousSearch.delete(identity)
+  if (!saved || saved.router !== router || saved.source !== route.fullPath) return
+  searchQuery.value = saved.keyword
+  activeTab.value = saved.tab
+  resourceKind.value = saved.kind
+  let expected = searchRequestId
+  for (let page = 1; page <= saved.page; page++) {
+    await handleSearch(page > 1)
+    if (!active || closed || searchRequestId !== ++expected || searchError.value) return
+    if (currentPage.value !== page || currentPage.value >= totalPage.value) break
+  }
+  await nextTick()
+  if (scrollContainer.value) scrollContainer.value.scrollTop = saved.top
+})
 onUnmounted(() => {
   active = false
   searchRequestId++

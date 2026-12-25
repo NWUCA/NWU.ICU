@@ -45,10 +45,10 @@
         v-if="canResend"
         type="button"
         class="rounded-sm font-medium text-zinc-950 underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50"
-        :disabled="loading"
+        :disabled="loading || cooldown > 0"
         @click="resendActivation"
       >
-        {{ resending ? '正在发送…' : '重新发送激活邮件' }}
+        {{ resending ? '正在发送…' : cooldown ? `${cooldown} 秒后可重新发送` : '重新发送激活邮件' }}
       </button>
     </div>
 
@@ -80,6 +80,7 @@ import { useRouter } from 'vue-router';
 import CustomInput from './CustomInput.vue';
 import { CircleAlert, LoaderCircle } from 'lucide-vue-next'
 import { api } from '@/lib/requests';
+import { useResendCooldown } from '@/lib/useResendCooldown'
 
 const props = withDefaults(defineProps<{
   loading: boolean
@@ -105,15 +106,26 @@ const errors = reactive({
 const activationMessage = ref('');
 const canResend = ref(false);
 const resending = ref(false);
+const { remaining: cooldown, start: startCooldown, clear: clearCooldown } = useResendCooldown()
+watch(cooldown, seconds => {
+  if (seconds === 0 && canResend.value) activationMessage.value = '现在可以重新发送激活邮件。'
+})
 
 const clearActivation = () => {
   activationMessage.value = '';
   canResend.value = false;
+  clearCooldown()
 };
 watch(formData, clearActivation);
+watch(() => formData.username, value => {
+  if (value.trim() && errors.username === '请输入用户名') errors.username = '';
+});
+watch(() => formData.password, value => {
+  if (value && errors.password === '请输入密码') errors.password = '';
+});
 
 const resendActivation = async () => {
-  if (!canResend.value || props.loading || resending.value || submitting.value) return;
+  if (!canResend.value || props.loading || resending.value || submitting.value || cooldown.value) return;
   resending.value = true;
   emit('update:loading', true);
   try {
@@ -127,9 +139,8 @@ const resendActivation = async () => {
         ? '账号已激活，可以直接登录。'
         : '激活邮件已发送，请查收并点击邮件中的链接。';
     } else if (status === 429) {
-      activationMessage.value = retryAfter
-        ? `发送过于频繁，请在 ${retryAfter} 秒后重试。`
-        : '发送过于频繁，请稍后重试。';
+      activationMessage.value = '发送过于频繁，请稍后重试。';
+      startCooldown(retryAfter)
     } else {
       if (status === 401) canResend.value = false;
       activationMessage.value = apiErrors?.[0]?.err_msg || '邮件发送失败，请稍后重试。';

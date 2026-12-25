@@ -60,6 +60,18 @@ afterEach(() => {
 })
 
 describe('inbox conversation refresh', () => {
+  it('refreshes unread totals with the list and when returning from a chat', async () => {
+    await mount()
+    container.querySelector<HTMLButtonElement>('button[aria-label="刷新会话"]')!.click()
+    await flush()
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+    expect(mocks.unread).toHaveBeenCalledOnce()
+    rows()[0].click()
+    await flush()
+    container.querySelector<HTMLButtonElement>('[data-close]')!.click()
+    await flush()
+    expect(mocks.unread).toHaveBeenCalledTimes(2)
+  })
   it('polls every 15 seconds while visible, resumes once and cleans up on unmount', async () => {
     const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
     await mount()

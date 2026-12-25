@@ -6,7 +6,7 @@
     </header>
 
     <div class="space-y-6 px-5 py-6 sm:px-6">
-    <LoadingSkeleton v-if="isLoading || (!savedSettings && !loadError)" label="正在加载隐私设置" variant="form" />
+      <LoadingSkeleton v-if="isLoading || (!loaded && !loadError)" label="正在加载隐私设置" variant="form" />
       <div v-else-if="loadError" class="space-y-4">
         <div role="alert" class="grid grid-cols-[1rem_1fr] items-start gap-x-3 gap-y-1 rounded-lg border border-red-200 bg-white p-4 text-sm text-red-700">
           <CircleAlert class="mt-0.5 h-4 w-4" aria-hidden="true" />
@@ -17,7 +17,7 @@
           重新加载
         </button>
       </div>
-      <template v-else-if="savedSettings">
+      <template v-else-if="loaded">
         <fieldset v-for="group in groups" :key="group.key" :disabled="isSubmitting" class="min-w-0">
           <legend class="mb-3 text-sm font-medium text-zinc-950">{{ group.label }}</legend>
           <div class="grid grid-cols-1 gap-2 lg:grid-cols-3">
@@ -37,6 +37,11 @@
               </span>
             </label>
           </div>
+          <SettingsConflict
+            v-if="conflicts.has(group.key) && changed(group.key)"
+            :label="group.label" :current="levels[saved[group.key]].label"
+            @resolve="resolve(group.key, $event)"
+          />
         </fieldset>
         <div v-if="saveError" role="alert" class="grid grid-cols-[1rem_1fr] items-start gap-x-3 gap-y-1 rounded-lg border border-red-200 bg-white p-4 text-sm text-red-700">
           <CircleAlert class="mt-0.5 h-4 w-4" aria-hidden="true" />
@@ -47,10 +52,10 @@
     </div>
 
     <footer class="flex flex-col gap-3 border-t border-zinc-100 px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-6">
-      <p v-if="savedSettings" class="text-xs leading-5 text-zinc-500">{{ hasChanges ? '有未保存的更改' : '所有更改已保存' }}</p>
+      <p v-if="loaded" class="text-xs leading-5 text-zinc-500">{{ dirty ? '有未保存的更改' : '所有更改已保存' }}</p>
       <button
         type="submit"
-        :disabled="isLoading || isSubmitting || !savedSettings || !hasChanges"
+        :disabled="isLoading || isSubmitting || !loaded || !dirty || hasConflict"
         class="inline-flex h-10 w-full items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 sm:ml-auto sm:w-auto"
       >
         <LoaderCircle v-if="isSubmitting" class="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -62,11 +67,13 @@
 
 <script setup lang="ts">
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { CircleAlert, LoaderCircle } from 'lucide-vue-next'
 import { api } from '@/lib/requests'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import type { APIPrivate } from '@/types/api/user/profilePage'
+import { useSettingsDraft } from './useSettingsDraft'
+import SettingsConflict from './SettingsConflict.vue'
 
 type PrivacyLevel = 0 | 1 | 2
 type PrivacySettings = { review: PrivacyLevel; reply: PrivacyLevel }
@@ -81,15 +88,15 @@ const levels = [
 ] as const
 
 const message = useShadcnToast()
-const draft = ref<PrivacySettings>({ review: 0, reply: 0 })
-const savedSettings = ref<PrivacySettings | null>(null)
+const loaded = ref(false)
 const isLoading = ref(false)
 const isSubmitting = ref(false)
 const loadError = ref('')
 const saveError = ref('')
-const hasChanges = computed(() => savedSettings.value !== null
-  && (draft.value.review !== savedSettings.value.review || draft.value.reply !== savedSettings.value.reply))
+const { draft, saved, dirty, changed, conflicts, hasConflict, sync, resolve } =
+  useSettingsDraft<PrivacySettings>({ review: 0, reply: 0 }, isSubmitting)
 let active = true
+let refreshVersion = 0
 
 const errorMessage = (errors: unknown, fallback: string) => {
   if (Array.isArray(errors)) {
@@ -107,39 +114,48 @@ const parseSettings = (content: APIPrivate['response']): PrivacySettings => {
 }
 
 const fetchPrivateSettings = async () => {
-  if (isLoading.value || isSubmitting.value) return
-  isLoading.value = true
+  if (isLoading.value || isSubmitting.value || !active) return
+  const version = ++refreshVersion
+  isLoading.value = !loaded.value
   loadError.value = ''
   try {
     const response = await api.get({ url: '/api/user/private/' })
-    if (!active) return
+    if (!active || version !== refreshVersion) return
     if (response.status !== 200) throw new Error(errorMessage(response.errors, '获取隐私设置失败，请重试'))
-    const settings = parseSettings(response.content)
-    draft.value = { ...settings }
-    savedSettings.value = settings
+    sync(parseSettings(response.content))
+    loaded.value = true
     saveError.value = ''
   } catch (error) {
-    if (!active) return
+    if (!active || version !== refreshVersion || loaded.value) return
     loadError.value = error instanceof Error ? error.message : '获取隐私设置失败，请重试'
   } finally {
-    if (active) isLoading.value = false
+    if (active && version === refreshVersion) isLoading.value = false
   }
 }
 
 const handleSubmit = async () => {
-  if (isLoading.value || isSubmitting.value || !savedSettings.value || !hasChanges.value) return
+  if (!active || isLoading.value || isSubmitting.value || !loaded.value || !dirty.value || hasConflict.value) return
+  refreshVersion += 1
   isSubmitting.value = true
   saveError.value = ''
   try {
     const response = await api.post({
       url: '/api/user/private/',
-      query: { private_review: draft.value.review, private_reply: draft.value.reply },
+      query: {
+        ...(changed('review') && { private_review: draft.review, expected_private_review: saved.review }),
+        ...(changed('reply') && { private_reply: draft.reply, expected_private_reply: saved.reply }),
+      },
     })
     if (!active) return
+    if (response.status === 409 && response.errors?.some(error => error.err_code === 'settings_changed')) {
+      const latest = await api.get({ url: '/api/user/private/' })
+      if (!active) return
+      if (latest.status !== 200) throw new Error('其他页面已修改设置，暂时无法读取最新值，请重试。')
+      sync(parseSettings(latest.content))
+      return
+    }
     if (response.status !== 200) throw new Error(errorMessage(response.errors, '更新隐私设置失败，请重试'))
-    const settings = parseSettings(response.content)
-    draft.value = { ...settings }
-    savedSettings.value = settings
+    sync(parseSettings(response.content), true)
     message.success('隐私设置已保存')
   } catch (error) {
     if (!active) return
@@ -149,6 +165,12 @@ const handleSubmit = async () => {
   }
 }
 
-onMounted(fetchPrivateSettings)
-onBeforeUnmount(() => { active = false })
+onMounted(() => {
+  void fetchPrivateSettings()
+  window.addEventListener('focus', fetchPrivateSettings)
+})
+onBeforeUnmount(() => {
+  active = false
+  window.removeEventListener('focus', fetchPrivateSettings)
+})
 </script>

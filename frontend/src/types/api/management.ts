@@ -202,7 +202,7 @@ export type APIManagementAnnouncementUpdate = {
   endpoint: '/api/management/announcements/:id/'
   method: MethodMap.PUT
   params: { id: number }
-  query: { title: string; content: string; priority: number }
+  query: { title: string; content: string; priority: number; expected_updated_at: string }
   response: { entry: GuestbookEntry }
   errors: ManagementErrors
 }
@@ -236,7 +236,7 @@ export type APIManagementAbout = {
 export type APIManagementAboutUpdate = {
   endpoint: '/api/management/about/'
   method: MethodMap.PUT
-  query: { content: string }
+  query: { content: string; expected_update_time: string | null }
   response: { about: ManagementAbout }
   errors: ManagementErrors
 }

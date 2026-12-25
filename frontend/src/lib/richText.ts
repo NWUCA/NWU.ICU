@@ -2,6 +2,16 @@ import createDOMPurify from 'dompurify'
 import { marked } from 'marked'
 
 const purifier = createDOMPurify(window)
+const richTextPurifier = createDOMPurify(window)
+richTextPurifier.addHook('uponSanitizeAttribute', (node, attr) => {
+  if (attr.attrName !== 'style') return
+  const alignment = /^text-align:\s*(left|right|center|justify)\s*;?$/i.exec(attr.attrValue.trim())
+  if (/^(P|H[1-6])$/.test(node.nodeName) && alignment) {
+    attr.attrValue = 'text-align: ' + alignment[1].toLowerCase() + ';'
+  } else {
+    attr.keepAttr = false
+  }
+})
 
 export const sanitizeMarkdown = async (markdown: string): Promise<string> => {
   const html = await marked.parse(markdown || '')
@@ -13,10 +23,10 @@ export const sanitizeMarkdown = async (markdown: string): Promise<string> => {
 }
 
 export const sanitizeUserRichText = (html: string): string => {
-  const sanitized = purifier.sanitize(html || '', {
+  const sanitized = richTextPurifier.sanitize(html || '', {
     USE_PROFILES: { html: true },
     FORBID_TAGS: ['audio', 'embed', 'form', 'iframe', 'input', 'object', 'source', 'style', 'template', 'track', 'video'],
-    FORBID_ATTR: ['style', 'srcset', 'poster', 'background'],
+    FORBID_ATTR: ['srcset', 'poster', 'background'],
   })
   const documentNode = new DOMParser().parseFromString(sanitized, 'text/html')
 

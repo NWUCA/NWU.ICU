@@ -119,7 +119,7 @@ def _projection(db, user, name):
         if table in {"course_assessment_teacher", "course_assessment_course", "course_assessment_review"}:
             columns = [col for col in columns if col not in {"search_vector", "pinyin"}]
         if table == "course_assessment_review":
-            columns = [col for col in columns if col not in {"visible_text", "search_indexed_at"}]
+            columns = [col for col in columns if col not in {"visible_text", "search_indexed_at", "search_layout_at"}]
         fields = ",".join('"' + pg.identifier(col) + '"' for col in columns)
         statements.append(f"""SELECT '{pg.identifier(table)}';
             SELECT encode(sha256(convert_to(row_to_json(r)::text,'UTF8')), 'hex')
@@ -153,7 +153,7 @@ def restore(db_container, data_root, source, manifest_sha256, *, mode, run_app, 
     before = _digest(db_container, user, name, projection)
     plan = run_app(["migrate", "--plan"], None).strip()
     pg.require(plan == b"[ ] 001 adopt business tables" or
-               re.fullmatch(rb"\[X\] 001(?:\n\[ \] download metrics)?(?:\n\[ \] review search)?", plan),
+               re.fullmatch(rb"\[X\] 001(?:\n\[ \] download metrics)?(?:\n\[ \] review search)?(?:\n\[ \] submission receipts)?", plan),
                "Unsupported migration plan")
     run_app(["migrate"], None)
     run_app(["migrate", "--check"], None)

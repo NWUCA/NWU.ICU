@@ -75,23 +75,33 @@ describe('compact review actions', () => {
   })
 
   it('updates vote counts and clears the option when the same vote is toggled again', async () => {
-    mocks.post.mockResolvedValueOnce({ status: 200, content: { like: { like: 1, dislike: 0 } } })
-      .mockResolvedValueOnce({ status: 200, content: { like: { like: 0, dislike: 0 } } })
+    mocks.post.mockResolvedValueOnce({ status: 200, content: { user_option: 1, like: { like: 1, dislike: 0 } } })
+      .mockResolvedValueOnce({ status: 200, content: { user_option: 0, like: { like: 0, dislike: 0 } } })
     await mount()
     button('认同评价').click(); await settle()
     expect(mocks.post).toHaveBeenCalledWith({
-      url: '/api/assessment/reply/like/', query: { review_id: 119, reply_id: 0, like_or_dislike: '1' },
+      url: '/api/assessment/reply/like/', query: { review_id: 119, reply_id: 0, like_or_dislike: '1', selected: true },
     })
     expect(review.like).toEqual({ like: 1, dislike: 0, user_option: 1 })
     expect(button('认同评价').getAttribute('aria-pressed')).toBe('true')
     button('认同评价').click(); await settle()
     expect(review.like).toEqual({ like: 0, dislike: 0, user_option: 0 })
+    expect(mocks.post).toHaveBeenLastCalledWith(expect.objectContaining({
+      query: expect.objectContaining({ selected: false }),
+    }))
     expect(button('认同评价').getAttribute('aria-pressed')).toBe('false')
+  })
+
+  it('uses the server choice even if a different tab changed the vote first', async () => {
+    mocks.post.mockResolvedValueOnce({ status: 200, content: { user_option: 0, like: { like: 3, dislike: 0 } } })
+    await mount()
+    button('认同评价').click(); await settle()
+    expect(review.like).toEqual({ like: 3, dislike: 0, user_option: 0 })
   })
 
   it('restores the voting controls after a failed request and allows retry', async () => {
     mocks.post.mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ status: 200, content: { like: { like: 0, dislike: 1 } } })
+      .mockResolvedValueOnce({ status: 200, content: { user_option: -1, like: { like: 0, dislike: 1 } } })
     await mount()
     button('不认同评价').click(); await settle()
     expect(mocks.error).toHaveBeenCalledWith('不认同失败，请稍后再试')

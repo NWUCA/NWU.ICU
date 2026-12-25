@@ -53,6 +53,7 @@ export type ReviewSearchResult = {
 export type CourseSearchResult = {
   id: number
   name: string
+  course_code?: string | null
   name_highlight_ranges?: [number, number][]
   teacher: string
   classification: string

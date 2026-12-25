@@ -38,12 +38,15 @@ const route = useRoute()
 const { profileError, fetchUserInfo } = useUser()
 const isMessagePage = computed(() => /^\/message(?:\/|$)/.test(route.path))
 const isManagement = computed(() => Boolean(route.meta.isManagement))
-// These routes have their own session/config endpoints and can otherwise
-// start editing before the shared profile has confirmed the page's owner.
-const needsIdentity = computed(() => isManagement.value || route.name === 'resourceUpload' || route.name === 'bindCollegeMail')
+// Course details and profile activity may reveal the owner's anonymous posts.
+// Wait for the same identity that will own their editor and drafts.
+const needsIdentity = computed(() => isManagement.value ||
+  ['resourceUpload', 'bindCollegeMail', 'courseReviewItem', 'userProfile'].includes(String(route.name)))
 // Keep public downloads running. Upload handles the explicit guest-login
 // handoff itself, but must always remount when leaving a signed-in account.
-const pageKey = computed(() => route.name === 'disk' ? 'disk'
+// Password recovery clears editable fields itself on account changes, so the
+// non-sensitive success screen survives the reset invalidating this session.
+const pageKey = computed(() => route.name === 'disk' || route.name === 'forgetPassword' ? route.name
   : route.name === 'resourceUpload' ? signedOutRevision.value : identityRevision.value)
 const previousTheme = document.documentElement.getAttribute('data-ui-theme')
 watch(isManagement, (management) => {

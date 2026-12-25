@@ -55,10 +55,10 @@ describe('useShadcnToast', () => {
     await flush()
     const target = notification('交互中的通知')!
     const wrapper = target.parentElement!
-    wrapper.dispatchEvent(new MouseEvent('mouseenter'))
+    wrapper.dispatchEvent(Object.assign(new Event('pointerenter'), { pointerType: 'mouse' }))
     const close = target.querySelector<HTMLButtonElement>('button')!
     close.focus()
-    wrapper.dispatchEvent(new MouseEvent('mouseleave'))
+    wrapper.dispatchEvent(Object.assign(new Event('pointerleave'), { pointerType: 'mouse' }))
     await vi.advanceTimersByTimeAsync(1500)
     await flush()
     expect(notification('交互中的通知')).toBeDefined()
@@ -66,6 +66,14 @@ describe('useShadcnToast', () => {
     await vi.advanceTimersByTimeAsync(1100)
     await flush()
     expect(notification('交互中的通知')).toBeUndefined()
+  })
+  it('does not pause on a touch-generated hover', async () => {
+    const toast = await mountProvider()
+    toast.success('登录消息', { duration: 1000 })
+    await flush()
+    notification('登录消息')!.parentElement!.dispatchEvent(Object.assign(new Event('pointerenter'), { pointerType: 'touch' }))
+    await vi.advanceTimersByTimeAsync(1100)
+    expect(notification('登录消息')).toBeUndefined()
   })
   it('closes only the chosen toast through the provider lifecycle and keeps remaining messages usable', async () => {
     const toast = await mountProvider()

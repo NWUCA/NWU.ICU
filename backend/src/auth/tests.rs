@@ -213,6 +213,55 @@ async fn account_lifecycle() -> Result<()> {
         .call("user/profile/", json!({"nickname":"新昵称"}), 200)
         .await?;
     assert_eq!(saved["bio"], "test");
+    let saved = form
+        .call(
+            "user/profile/",
+            json!({"bio":null,"expected_bio":"test"}),
+            200,
+        )
+        .await?;
+    assert_eq!(saved["nickname"], "新昵称");
+    form.call(
+        "user/profile/",
+        json!({"nickname":"改回旧名","expected_nickname":"新名字","bio":"draft","expected_bio":""}),
+        409,
+    )
+    .await?;
+    let saved = form
+        .call(
+            "user/profile/",
+            json!({"bio":"test","expected_bio":""}),
+            200,
+        )
+        .await?;
+    assert_eq!(saved["nickname"], "新昵称");
+    let path = "user/private/";
+    form.call(
+        path,
+        json!({"private_review":2,"expected_private_review":0}),
+        200,
+    )
+    .await?;
+    let merged = browser
+        .call(
+            path,
+            json!({"private_reply":1,"expected_private_reply":0}),
+            200,
+        )
+        .await?;
+    assert_eq!(merged["review"]["setting"], 2);
+    assert_eq!(merged["reply"]["setting"], 1);
+    let (status, body) = browser.send(path, Some(json!({"private_review":1,"expected_private_review":0,"private_reply":0,"expected_private_reply":1}))).await?;
+    assert_eq!(status, 409);
+    assert_eq!(body["errors"][0]["err_code"], "settings_changed");
+    assert_eq!(browser.call(path, None, 200).await?, merged);
+    browser
+        .call(
+            path,
+            json!({"private_reply":2,"expected_private_reply":3}),
+            400,
+        )
+        .await?;
     browser
         .call(
             "user/private/",

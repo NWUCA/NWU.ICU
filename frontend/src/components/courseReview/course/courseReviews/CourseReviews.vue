@@ -22,7 +22,7 @@
         编辑评价
       </button>
     </header>
-    <div class="flex flex-wrap items-center gap-2" role="group" aria-label="评价筛选与排序">
+    <div ref="filters" class="flex scroll-mt-24 flex-wrap items-center gap-2" role="group" aria-label="评价筛选与排序">
       <div class="grid w-full min-w-0 grid-cols-2 gap-2 sm:flex sm:w-auto">
         <div class="min-w-0 sm:w-40">
           <ShadcnSelect
@@ -88,12 +88,14 @@
           :review-version="review.id === courseData.request_user_review?.id ? courseData.request_user_review.version : undefined"
           @reviewDeleted="handleReviewDeleted"
           @review-conflict="handleReviewDeleted"
+          @reload="emit('reloadData')"
           @reply-deleted="handleReplyDeleted"
           @review-edit="openEditor"
         />
       </div>
       <div v-if="reviewsDisplayed.length === 0" class="rounded-xl border border-dashed border-zinc-200 bg-white px-4 py-12 text-center text-sm text-zinc-500">
         暂时没有符合筛选条件的评价。
+        <button v-if="reviewQuery.semester || reviewQuery.rating" type="button" class="underline" @click="updateFilter({ semester: undefined, rating: undefined })">清除筛选</button>
       </div>
     </div>
     <div v-if="courseData.reviews.max_page > 1" class="mt-6 flex justify-center">
@@ -207,6 +209,9 @@ const semesterSelectorOptions = computed(() => [
       label: `${it.semester__name} (${it.count})`,
       value: String(it.semester_id),
     })),
+  ...(props.reviewQuery.semester && !props.courseData.reviews.facets.semesters.some(
+    it => it.semester_id === props.reviewQuery.semester && it.semester__name?.trim(),
+  ) ? [{ label: `学期 #${props.reviewQuery.semester} (0)`, value: String(props.reviewQuery.semester) }] : []),
 ])
 const updateSemester = (value: string | number | null) => {
   if (typeof value === 'string') semesterSelectorValue.value = value
@@ -264,14 +269,16 @@ const reviewResultsGeneration = ref(0)
 // Reply cursors and notification targets belong to the server's current result snapshot.
 watch(() => props.courseData.reviews, () => { reviewResultsGeneration.value += 1 })
 
+const filters = ref<HTMLElement>()
+const showFilters = () => filters.value?.scrollIntoView({ block: 'start' })
 const updateFilter = (filter: Partial<APICourseInfo['query']>) => {
   const query: LocationQueryRaw = { ...route.query, page: '1' }
   for (const [key, value] of Object.entries(filter)) {
     query[key] = value === undefined ? undefined : String(value)
   }
-  void router.push({ query })
+  void router.push({ query }).then(showFilters)
 }
-const handlePageChange = (page: number) => router.push({ query: { ...route.query, page: String(page) } })
+const handlePageChange = (page: number) => router.push({ query: { ...route.query, page: String(page) } }).then(showFilters)
 
 const showEditor = ref(false)
 const isSubmittingReview = ref(false)
@@ -293,7 +300,7 @@ const openEditor = () => {
 const refreshReviews = (content?: ReviewDataBase, reviewId?: number) => {
   const query: LocationQueryRaw = { ...route.query, page: '1' }
   for (const field of ['semester', 'rating'] as const) {
-    if (props.reviewQuery[field] !== undefined && props.reviewQuery[field] !== content?.[field]) {
+    if (content && props.reviewQuery[field] !== undefined && props.reviewQuery[field] !== content[field]) {
       delete query[field]
     }
   }

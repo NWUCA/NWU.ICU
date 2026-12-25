@@ -144,22 +144,23 @@ async fn review_search(c: &mut PgConnection, args: &[String], adopting: bool) ->
     let (columns, indexes): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM information_schema.columns WHERE table_schema='public'
          AND table_name='course_assessment_review' AND (column_name,data_type) IN
-            (('visible_text','text'),('search_indexed_at','timestamp with time zone'))),
+            (('visible_text','text'),('search_indexed_at','timestamp with time zone'),
+             ('search_layout_at','timestamp with time zone'))),
          (SELECT count(*) FROM pg_index WHERE indexrelid IN
             (to_regclass('public.review_visible_substrings'),to_regclass('public.review_stale_search'))
          AND indrelid='public.course_assessment_review'::regclass AND indisvalid)",
     ).fetch_one(&mut *c).await?;
-    let installed = match (columns, indexes) {
-        (0, 0) => false,
-        (2, 2) => true,
+    match (columns, indexes) {
+        (0, 0) | (2, 2) | (3, 2) => {}
         _ => anyhow::bail!("incomplete review search schema"),
     };
-    // A rollback keeps the new columns but v1 writers only advance modify_time.
+    // Older writers advance modify_time and possibly search_indexed_at,
+    // but never search_layout_at (paragraph-aware visible text).
     // The partial index stays empty during normal operation.
-    if installed
+    if columns == 3
         && !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT FROM course_assessment_review
-         WHERE visible_text IS NULL OR search_indexed_at IS DISTINCT FROM modify_time)",
+         WHERE visible_text IS NULL OR search_layout_at IS DISTINCT FROM modify_time)",
         )
         .fetch_one(&mut *c)
         .await?
@@ -171,25 +172,57 @@ async fn review_search(c: &mut PgConnection, args: &[String], adopting: bool) ->
         return Ok(());
     }
     ensure!(args.is_empty(), "review search migration required");
-    if installed {
+    if columns == 3 {
         c.execute("LOCK TABLE public.course_assessment_review IN SHARE ROW EXCLUSIVE MODE")
             .await?;
         community::backfill_reviews(c, false).await?;
         return Ok(());
     }
+    if columns == 0 {
+        c.execute(
+            "ALTER TABLE public.course_assessment_review ADD COLUMN visible_text text,
+            ADD COLUMN search_indexed_at timestamptz",
+        )
+        .await?;
+    } else {
+        c.execute("DROP INDEX public.review_stale_search").await?;
+    }
     c.execute(
-        "ALTER TABLE public.course_assessment_review ADD COLUMN visible_text text,
-        ADD COLUMN search_indexed_at timestamptz",
+        "ALTER TABLE public.course_assessment_review ADD COLUMN search_layout_at timestamptz",
     )
     .await?;
     community::backfill_reviews(c, adopting).await?;
+    if columns == 0 {
+        c.execute(
+            "CREATE INDEX review_visible_substrings ON public.course_assessment_review
+            USING gin (upper(visible_text) gin_trgm_ops) WHERE NOT is_deleted",
+        )
+        .await?;
+    }
     c.execute(
-        "CREATE INDEX review_visible_substrings ON public.course_assessment_review
-        USING gin (upper(visible_text) gin_trgm_ops) WHERE NOT is_deleted;
-        CREATE INDEX review_stale_search ON public.course_assessment_review (id)
-        WHERE visible_text IS NULL OR search_indexed_at IS DISTINCT FROM modify_time",
+        "CREATE INDEX review_stale_search ON public.course_assessment_review (id)
+        WHERE visible_text IS NULL OR search_layout_at IS DISTINCT FROM modify_time",
     )
     .await?;
+    Ok(())
+}
+
+async fn submission_receipts(c: &mut PgConnection, args: &[String]) -> Result<()> {
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT to_regclass('public.nwu_submission_receipts') IS NOT NULL",
+    )
+    .fetch_one(&mut *c)
+    .await?
+    {
+        if args == ["--plan"] {
+            println!("[ ] submission receipts");
+            return Ok(());
+        }
+        ensure!(args.is_empty(), "submission receipts migration required");
+        c.execute(include_str!("../migrations/submission_receipts.ddl"))
+            .await?;
+    }
+    c.execute("SELECT user_id,kind,submission_id,target_id,parent_id,content_hash,result FROM public.nwu_submission_receipts LIMIT 0").await?;
     Ok(())
 }
 
@@ -233,6 +266,7 @@ pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
         println!("[X] 001");
         download_metrics(&mut tx, args).await?;
         review_search(&mut tx, args, false).await?;
+        submission_receipts(&mut tx, args).await?;
         tx.commit().await?;
         return Ok(());
     }
@@ -272,6 +306,7 @@ async fn install(tx: &mut PgConnection, existing: bool) -> Result<()> {
     validate(tx).await?;
     download_metrics(tx, &[]).await?;
     review_search(tx, &[], existing).await?;
+    submission_receipts(tx, &[]).await?;
     tx.execute("CREATE TABLE nwu_rust_schema(version integer PRIMARY KEY,digest text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())").await?;
     sqlx::query("INSERT INTO nwu_rust_schema(version,digest) VALUES(1,$1)")
         .bind(fingerprint())
@@ -482,7 +517,7 @@ mod tests {
         tx.execute(
             "CREATE TEMP TABLE course_assessment_review(
             id int PRIMARY KEY,content text,visible_text text,pinyin text,search_vector tsvector,
-            modify_time timestamptz DEFAULT now(),search_indexed_at timestamptz);
+            modify_time timestamptz DEFAULT now(),search_indexed_at timestamptz,search_layout_at timestamptz);
             INSERT INTO course_assessment_review(id,content,pinyin)
             SELECT i,'重<strong>庆</strong>银行','old' FROM generate_series(1,130) i",
         )
@@ -498,7 +533,8 @@ mod tests {
         // Simulate v1 updates and a v1 insert after a rollback. Plan/check
         // must detect them even though both indexes already exist.
         tx.execute(
-            "UPDATE course_assessment_review SET modify_time=now()+interval '1 second'
+            "UPDATE course_assessment_review SET modify_time=now()+interval '1 second',
+            search_indexed_at=now()+interval '1 second'
             WHERE id>1;
             INSERT INTO course_assessment_review(id,content,pinyin)
             VALUES(131,'重<strong>庆</strong>银行','old')",

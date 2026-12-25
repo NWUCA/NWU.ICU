@@ -3,6 +3,7 @@ import { createApp, h, nextTick, type App } from 'vue'
 import { createMemoryHistory, createRouter, createWebHistory, RouterView, type Router } from 'vue-router'
 import ForgetPassword from './ForgetPassword.vue'
 import { api } from '@/lib/requests'
+import { setRequestIdentity } from '@/lib/requestIdentity'
 import { captureActionTokenFromUrl, clearActionToken, getActionToken } from '@/lib/actionTokens'
 
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
@@ -25,6 +26,8 @@ beforeEach(() => {
 
 afterEach(() => {
   app?.unmount()
+  setRequestIdentity(0)
+  vi.useRealTimers()
   app = undefined
   container.remove()
   for (const purpose of ['password-reset', 'account-activation', 'college-email-bind'] as const) {
@@ -234,6 +237,7 @@ describe('ForgetPassword captcha refresh', () => {
 
 describe('ForgetPassword email request', () => {
   it('posts the registered email and captcha, then opens a fresh form when requesting another email', async () => {
+    vi.useFakeTimers()
     vi.mocked(api.get)
       .mockResolvedValueOnce(captchaResponse('initial') as never)
       .mockResolvedValueOnce(captchaResponse('resend') as never)
@@ -250,6 +254,12 @@ describe('ForgetPassword email request', () => {
     })
     expect(container.querySelector('h1')?.textContent).toContain('检查你的邮箱')
     expect(container.querySelector('form')).toBeNull()
+    expect(button('60 秒后可重发').disabled).toBe(true)
+    button('60 秒后可重发').click()
+    await vi.advanceTimersByTimeAsync(59000)
+    expect(button('1 秒后可重发').disabled).toBe(true)
+    expect(api.get).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1000)
     button('重新发送').click()
     await flush()
     expect(input('email').value).toBe('student@example.com')
@@ -264,6 +274,29 @@ describe('ForgetPassword email request', () => {
       query: { email: 'student@example.com', captcha_key: 'resend', captcha_value: 'CD34' },
     })
     expect(api.post).toHaveBeenCalledTimes(2)
+  })
+
+  it('honors Retry-After, clears previous local errors and requires a fresh captcha', async () => {
+    vi.useFakeTimers()
+    vi.mocked(api.get).mockResolvedValueOnce(captchaResponse('first') as never)
+      .mockResolvedValueOnce(captchaResponse('next') as never)
+    vi.mocked(api.post).mockResolvedValueOnce({ status: 429, retryAfter: 9, errors: [{ err_msg: '请求过多' }] } as never)
+    await mountPage()
+    await submitForm()
+    expectInlineError('email', '请输入有效的注册邮箱')
+    await setInput('email', 'student@example.com')
+    expect(input('email').getAttribute('aria-invalid')).toBe('false')
+    await setInput('reset-captcha', 'AB12')
+    await submitForm()
+    expect(button('9 秒后可重发').disabled).toBe(true)
+    expect(input('reset-captcha').value).toBe('')
+    await submitForm()
+    await vi.advanceTimersByTimeAsync(9000)
+    expect(button('发送重置链接').disabled).toBe(false)
+    expect(container.textContent).not.toContain('请求过多')
+    await submitForm()
+    expectInlineError('reset-captcha', '请输入验证码')
+    expect(api.post).toHaveBeenCalledOnce()
   })
 
   it('allows only one request and disables editing while the email is being sent', async () => {
@@ -289,6 +322,55 @@ describe('ForgetPassword email request', () => {
 })
 
 describe('ForgetPassword email link', () => {
+  it('forgets the previous account’s reset link and accepts a new email in the same tab', async () => {
+    setRequestIdentity(7)
+    rememberToken()
+    vi.mocked(api.post).mockResolvedValue({ status: 200, content: {} } as never)
+    vi.mocked(api.get).mockResolvedValue(captchaResponse('fresh') as never)
+    const router = await mountPage()
+    await fillReset()
+    setRequestIdentity(8)
+    await flush()
+    expect(getActionToken('password-reset')).toBe('')
+    expect(container.querySelector('#new-password')).toBeNull()
+    expect(input('email').value).toBe('')
+    expect(api.post).toHaveBeenCalledOnce()
+    await router.push('/user/forget-password#token=next-account')
+    await flush()
+    expect(api.post).toHaveBeenLastCalledWith({
+      url: '/api/user/mail-reset/verify/', query: { token: 'next-account' },
+    })
+    expect(input('new-password').value).toBe('')
+    expect(input('confirm-password').value).toBe('')
+    expect(input('reset-captcha').value).toBe('')
+  })
+
+  it('drops pending verification on sign-out and clears the reset permission on leaving', async () => {
+    setRequestIdentity(7)
+    rememberToken()
+    const pending = deferredResponse()
+    vi.mocked(api.post).mockReturnValueOnce(pending.promise).mockResolvedValue({ status: 200 } as never)
+    vi.mocked(api.get).mockResolvedValue(captchaResponse('fresh') as never)
+    const router = await mountPage()
+    setRequestIdentity(0)
+    await flush()
+    pending.resolve({ status: 200 } as never)
+    await flush()
+    expect(api.post).toHaveBeenCalledOnce()
+    expect(getActionToken('password-reset')).toBe('')
+    expect(input('email').value).toBe('')
+    await router.push('/user/forget-password#token=new-link')
+    await flush()
+    expect(getActionToken('password-reset')).toBe('new-link')
+    await router.push('/')
+    await flush()
+    expect(getActionToken('password-reset')).toBe('')
+    await router.push('/user/forget-password')
+    await flush()
+    expect(input('email').value).toBe('')
+    expect(api.post).toHaveBeenCalledTimes(2)
+  })
+
   it('opens a same-tab fragment link from the sent page and immediately removes only the token', async () => {
     vi.mocked(api.get).mockResolvedValueOnce(captchaResponse('request') as never)
       .mockResolvedValueOnce(captchaResponse('password') as never)
@@ -458,7 +540,9 @@ describe('ForgetPassword email link', () => {
 
     expect(getActionToken('password-reset')).toBe('reset-secret')
     expect(api.get).not.toHaveBeenCalled()
-    await navigateFromAction(router, () => button('重新申请重置链接').click())
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/user/forget-password?source=email#section=help'))
+    button('重新申请重置链接').click()
+    await flush()
     expect(getActionToken('password-reset')).toBe('')
     expect(getActionToken('account-activation')).toBe('activation-secret')
     expect(getActionToken('college-email-bind')).toBe('binding-secret')

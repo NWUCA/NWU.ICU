@@ -144,7 +144,7 @@ python3 -B "$TOOLS/site.py" --root "$ROOT" run storage verify --verify-staging
 
 ## 日常升级与回滚
 
-若预检显示 `[ ] review search`，先按[评价搜索升级](../rust-migration.md#评价搜索升级)核对停写时间和磁盘空间。本次升级加 `--migrate` 回填评价显示文字并重建检索数据。
+若预检显示 `[ ] review search` 或 `[ ] submission receipts`，先按[评价搜索升级](../rust-migration.md#评价搜索升级)核对停写时间和磁盘空间。本次升级加 `--migrate` 回填评价显示文字并创建提交回执表。
 
 在候选提交的干净检出中，按上节准备 `REV`、配套制品、配置和 `TOOLS`。核对制品来源、主机空闲内存、可用磁盘与 inode、Caddy 片段差异、运行队列和业务兼容性。不要同时切换域名、回环端口、密钥身份、数据库卷、桶或权威端。新版本沿用原数据库镜像。先确认异地可用恢复点，并在隔离环境演练候选迁移。确认维护窗口，暂停外部写入和手动操作。
 

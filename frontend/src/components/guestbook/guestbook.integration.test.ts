@@ -69,6 +69,7 @@ describe.each(['guestbook', 'announcements'] as const)('%s reply safeguards', bo
     dialogs.confirm.mockResolvedValue(false)
     const nativeConfirm = vi.spyOn(window, 'confirm')
     const { closed } = await mountReply()
+    expect(container.textContent).toContain('公开回复')
     closeButton().click()
     await flush()
     expect(dialogs.confirm).toHaveBeenCalledWith(expect.objectContaining({
@@ -116,6 +117,9 @@ describe.each(['guestbook', 'announcements'] as const)('%s reply safeguards', bo
   it('synchronously stops logout and keeps native refresh protection when saving a reply fails', async () => {
     saveReply()
     await mountReply()
+    const input = container.querySelector('textarea')!
+    input.value += '新内容'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota') })
     const logout = new Event('guestbook:before-logout', { cancelable: true })
     expect(window.dispatchEvent(logout)).toBe(false)
@@ -203,6 +207,34 @@ beforeEach(() => {
 afterEach(() => { app?.unmount(); app = undefined; container.remove(); vi.restoreAllMocks() })
 
 describe('guestbook rendered flows', () => {
+  it('shows the main post while its replies load and keeps it on a failed page', async () => {
+    let reject!: (error: Error) => void
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 200, content: { entry: entry(1, null, 11) } } as never)
+      .mockReturnValueOnce(new Promise((_, fail) => { reject = fail }) as never)
+      .mockResolvedValueOnce({ status: 200, content: { results: [entry(2, 1, 1)], max_page: 2 } } as never)
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/guestbook/:id', component: GuestbookDetail },
+      { path: '/guestbook', component: { render: () => null } },
+      { path: '/user/:id', component: { render: () => null } },
+      { path: '/login', name: 'login', component: { render: () => null } },
+    ] })
+    await router.push('/guestbook/1')
+    app = createApp(RouterView).use(router)
+    app.mount(container)
+    await flush()
+    expect(container.querySelector('#guestbook-1')?.textContent).toContain('content 1')
+    expect(container.textContent).toContain('加载回复中')
+    reject(new Error('offline'))
+    await flush()
+    expect(container.textContent).toContain('content 1')
+    const load = [...container.querySelectorAll('button')].find(item => item.textContent?.trim() === '加载回复')
+    load!.click()
+    await flush()
+    expect(container.querySelector('#guestbook-2')?.textContent).toContain('content 2')
+    expect(container.textContent).toContain('加载更多回复')
+    expect(api.get).toHaveBeenCalledTimes(3)
+  })
+
   it('renders the complete discussion tree on the board without detail links', async () => {
     const root = { ...entry(1, null, 1), reply_count: 2 }
     const child = entry(2, 1, 1)
@@ -271,6 +303,9 @@ describe('guestbook rendered flows', () => {
     app.mount(container)
     const dialog = container.querySelector('[role="dialog"]')
     expect(document.getElementById(dialog!.getAttribute('aria-labelledby')!)?.textContent).toBe('添加留言')
+    const input = container.querySelector('textarea')!
+    input.value += '新内容'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota') })
     const nativeConfirm = vi.spyOn(window, 'confirm')
     dialogs.confirm.mockResolvedValue(false)

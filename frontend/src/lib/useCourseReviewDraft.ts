@@ -1,4 +1,5 @@
 import { computed, onScopeDispose, ref, watch } from 'vue'
+import { reviewPlainText } from './reviewPlainText'
 import {
   clearCourseReviewDraft,
   loadCourseReviewDraft,
@@ -32,6 +33,7 @@ export function useCourseReviewDraft(
   const saveState = ref<'empty' | 'pending' | 'saved' | 'failed'>(saved ? 'saved' : 'empty')
   let timer: ReturnType<typeof setTimeout> | undefined
   let completed = false
+  let submitted: CourseReviewDraft | null | undefined
   let initializing = false
 
   const isDirty = computed(() => content.value !== base.content
@@ -60,11 +62,11 @@ export function useCourseReviewDraft(
     return ok
   }
 
-  const hasContent = () => content.value.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim().length > 0
+  const hasDraftContent = computed(() => !!reviewPlainText(content.value).trim())
   const persist = () => {
     clearTimeout(timer)
     if (completed || saveState.value === 'empty' || saveState.value === 'saved') return true
-    if (!isDirty.value || !hasContent()) return clearStored()
+    if (!isDirty.value || !hasDraftContent.value) return clearStored()
     const next = {
       content: content.value,
       anonymous: anonymous.value,
@@ -103,7 +105,15 @@ export function useCourseReviewDraft(
     return clearStored()
   }
 
+  const preparePublish = () => {
+    persist()
+    submitted = stored
+  }
   const markPublished = () => {
+    if (submitted !== undefined && (stored !== submitted || saveState.value === 'pending')) {
+      persist()
+      return false
+    }
     completed = true
     return clearStored()
   }
@@ -111,6 +121,6 @@ export function useCourseReviewDraft(
   onScopeDispose(persist)
   return {
     content, anonymous, rating, semester, difficulty, grade, homework, reward,
-    saveState, staleDraft, isDirty, initializeSemester, persist, clear, markPublished,
+    saveState, staleDraft, isDirty, hasDraftContent, initializeSemester, persist, clear, preparePublish, markPublished,
   }
 }

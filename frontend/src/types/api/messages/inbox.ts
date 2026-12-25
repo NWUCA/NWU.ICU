@@ -78,6 +78,7 @@ export type APIUserMessageDetail = {
 // POST
 // 发送消息
 export const APISendMessageQuery = z.object({
+  submission_id: z.string().uuid().optional(),
   receiver: z.number(),
   content: z.string().min(1).max(500),
 })

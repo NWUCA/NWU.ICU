@@ -39,6 +39,15 @@ afterEach(() => {
   vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals()
 })
 describe('ShadcnSelect real primitives', () => {
+  it('refreshes the selected label after an asynchronous options request', async () => {
+    const options = ref<{ label: string; value: number }[]>([])
+    app = createApp({ render: () => h(ShadcnSelect, { value: 7, filterable: true, options: options.value }) })
+    app.mount(host)
+    await settle()
+    options.value = [{ label: '数学学院', value: 7 }]
+    await settle()
+    expect((combobox() as HTMLInputElement).value).toBe('数学学院')
+  })
   it('supports empty-string options, filtering and keyboard selection while preserving numeric IDs', async () => {
     const { value, update } = await mount(true)
     const field = combobox() as HTMLInputElement
@@ -46,9 +55,10 @@ describe('ShadcnSelect real primitives', () => {
     expect(field.id).toBe('college')
     expect(field.getAttribute('aria-describedby')).toBe('college-help')
     field.click(); await settle()
+    expect(field.value).toBe('')
     expect(menu()).toBeDefined()
     expect(host.contains(menu())).toBe(false)
-    field.value = '物理'
+    field.value += '物理'
     field.dispatchEvent(new Event('input', { bubbles: true }))
     await settle()
     expect([...menu().querySelectorAll('[role="option"]')].map(option => option.textContent?.trim())).toEqual(['物理学院'])

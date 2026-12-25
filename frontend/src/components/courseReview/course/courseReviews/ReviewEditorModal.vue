@@ -30,6 +30,7 @@
             type="button"
             class="ml-4 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
             aria-label="关闭评价编辑器"
+            :disabled="submitting"
             @click="closeModal"
           >
             <X class="h-5 w-5" />
@@ -39,6 +40,18 @@
         <LoadingSkeleton v-if="loading" class="min-h-72" label="正在加载评价编辑器" variant="form" />
 
         <main v-else class="min-h-0 flex-1 overflow-y-auto bg-zinc-50">
+          <details v-for="entry in olderDrafts" :key="entry.reviewId ?? 'new'" class="mx-4 mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950 sm:mx-6"
+            @toggle="toggleDraft(entry.reviewId, $event)">
+            <summary class="cursor-pointer font-medium">查看旧草稿（{{ entry.reviewId ? '原评价 #' + entry.reviewId : '未发布' }}）</summary>
+            <p class="my-2">仅供查看和复制，不会替换当前评价或更改匿名设置。</p>
+            <Viewer v-if="expandedDrafts.has(entry.reviewId)" :value="entry.draft.content" :need-expand="false"
+              class="max-h-72 overflow-auto rounded-md border bg-white p-2 text-zinc-900 [overflow-wrap:anywhere]" />
+            <div class="mt-2 flex gap-4">
+              <button type="button" class="underline" @click="copyDraft(entry)">复制正文</button>
+              <button type="button" class="underline" @click="discardOlderDraft(entry)">舍弃旧草稿</button>
+            </div>
+            <p role="status">{{ copyStatus.get(entry.reviewId) }}</p>
+          </details>
           <section v-if="step === 1" class="p-4 sm:p-6">
             <p class="mb-4 text-sm leading-6 text-zinc-500">
               先写下你的真实学习体验；评分与发布信息将在下一步补充。
@@ -54,7 +67,7 @@
             </p>
           </section>
 
-          <section v-else class="p-4 sm:p-6">
+          <section v-else :inert="submitting" class="p-4 sm:p-6">
             <div class="rounded-lg border border-zinc-200 bg-zinc-50 px-4 py-3">
               <div class="flex items-center justify-between gap-3">
                 <h4 class="text-sm font-semibold text-zinc-800">你的评价内容</h4>
@@ -62,6 +75,7 @@
                   type="button"
                   class="shrink-0 text-sm font-medium text-zinc-950 hover:text-zinc-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                   @click="step = 1"
+                  :disabled="submitting"
                 >
                   返回修改
                 </button>
@@ -104,7 +118,7 @@
                 <div v-for="metric in metrics" :key="metric.key" class="py-3.5">
                   <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                     <p class="text-sm font-medium text-zinc-700">{{ metric.label }}</p>
-                    <ReviewMetricScale v-model="metric.value.value" :label="metric.label" :levels="metric.levels" :preference="metric.preference" />
+                    <ReviewMetricScale v-model="metric.value.value" :disabled="submitting" :label="metric.label" :levels="metric.levels" :preference="metric.preference" />
                   </div>
                 </div>
               </div>
@@ -114,6 +128,7 @@
                   授课学期
                   <ShadcnSelect
                     v-model:value="selectedSemester"
+                    :disabled="submitting"
                     :options="semesterOptions"
                     placeholder="选择学期"
                     class="mt-2"
@@ -122,6 +137,7 @@
                 <label class="flex cursor-pointer items-start gap-3 rounded-lg bg-zinc-50 px-3 py-3 text-sm text-zinc-700">
                   <input
                     id="anonymous"
+                    :disabled="submitting"
                     v-model="isAnonymous"
                     type="checkbox"
                     class="mt-0.5 h-4 w-4 rounded border-zinc-300 accent-zinc-950 focus:ring-zinc-400"
@@ -195,9 +211,13 @@ import { api } from '@/lib/requests'
 import type { CourseData, ReviewDataBase } from '@/types/courseReview'
 import { APISemesterList } from '@/types/api/courseReview/course'
 import Editor from '@/components/tiptap/editor/Editor.vue'
+import Viewer from '@/components/tiptap/viewer/Viewer.vue'
 import ReviewMetricScale from './ReviewMetricScale.vue'
 import { reviewMetrics } from '@/lib/reviewMetrics'
 import { useCourseReviewDraft } from '@/lib/useCourseReviewDraft'
+import { clearCourseReviewDraft, otherReviewDrafts } from '@/lib/courseReviewDraft'
+import { reviewPlainText } from '@/lib/reviewPlainText'
+import { sanitizeUserRichText } from '@/lib/richText'
 import ShadcnSelect from '@/components/common/ShadcnSelect.vue'
 import ShadcnRating from '@/components/common/ShadcnRating.vue'
 import { useShadcnDialog } from '@/lib/useShadcnDialog'
@@ -223,6 +243,48 @@ const step = ref<1 | 2>(1)
 const ratingDescriptionId = `review-rating-description-${useId()}`
 const ratingDescriptions = ['很不推荐', '不太推荐', '一般', '推荐', '强烈推荐']
 const dialog = useShadcnDialog()
+const readOlderDrafts = () => otherReviewDrafts(props.userId, props.courseData.id, props.reviewId)
+const olderDrafts = ref(readOlderDrafts())
+type OlderDraft = ReturnType<typeof readOlderDrafts>[number]
+const expandedDrafts = ref(new Set<number | null>())
+const copyStatus = ref(new Map<number | null, string>())
+const toggleDraft = (id: number | null, event: Event) => {
+  if ((event.target as HTMLDetailsElement).open) expandedDrafts.value.add(id)
+  else expandedDrafts.value.delete(id)
+}
+const copyDraft = async ({ reviewId, draft }: OlderDraft) => {
+  const text = reviewPlainText(draft.content)
+  if (typeof ClipboardItem !== 'undefined' && typeof navigator.clipboard?.write === 'function') {
+    try {
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/plain': new Blob([text], { type: 'text/plain' }),
+        'text/html': new Blob([sanitizeUserRichText(draft.content)], { type: 'text/html' }),
+      })])
+      copyStatus.value.set(reviewId, '已复制正文。')
+      return
+    } catch {
+      // Some browsers allow plain-text clipboard access only.
+    }
+  }
+  try {
+    await navigator.clipboard.writeText(text)
+    copyStatus.value.set(reviewId, '仅复制了文字。图片和附件请从上方旧稿中单独保存。')
+  } catch {
+    copyStatus.value.set(reviewId, '请选中上方正文手动复制。')
+  }
+}
+const discardOlderDraft = async (entry: OlderDraft) => {
+  if (!await dialog.confirm({
+    title: '舍弃旧草稿',
+    description: '删除后无法恢复，当前评价不受影响。',
+    confirmText: '确认舍弃',
+    destructive: true,
+  })) return
+  clearCourseReviewDraft(props.userId, props.courseData.id, entry.reviewId, entry.draft)
+  olderDrafts.value = readOlderDrafts()
+  copyStatus.value.delete(entry.reviewId)
+  expandedDrafts.value.delete(entry.reviewId)
+}
 const confirmingClose = ref(false)
 const initialDraft = {
   content: props.initContent?.content || '',
@@ -246,9 +308,11 @@ const {
   saveState,
   staleDraft,
   isDirty,
+  hasDraftContent,
   initializeSemester,
   persist,
   clear,
+  preparePublish,
   markPublished,
 } = useCourseReviewDraft(props.userId, props.courseData.id, props.reviewId, initialDraft, props.reviewVersion)
 const clearConfirmation = ref(false)
@@ -287,10 +351,10 @@ watch(semesterOptions, (options) => {
 })
 
 const isContentValid = computed(() => {
-  const plainText = content.value.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim()
+  const plainText = reviewPlainText(content.value, false).trim()
   return plainText.length > 0 && content.value.length <= 10_000
 })
-const contentPreview = computed(() => content.value.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim())
+const contentPreview = computed(() => reviewPlainText(content.value).replace(/\s+/g, ' ').trim())
 const isFormValid = computed(() => isContentValid.value && rating.value > 0 && difficulty.value > 0 && homework.value > 0 && grade.value > 0 && reward.value > 0 && selectedSemester.value !== null)
 
 const semesterListRequest = api.get({ url: '/api/assessment/semester/' })
@@ -305,6 +369,7 @@ onMounted(async () => {
 
 const submitReview = () => {
   if (props.conflict || staleDraft.value || props.submitting) return
+  preparePublish()
   emit('submit', {
     course: props.courseData.id,
     content: content.value,
@@ -323,7 +388,7 @@ const closeModal = async () => {
   confirmingClose.value = true
   try {
     const saved = persist()
-    if (isContentValid.value && isDirty.value) {
+    if (hasDraftContent.value && isDirty.value) {
       if (!(await dialog.confirm({
         title: '关闭评价编辑器',
         description: saved ? '草稿已自动保存。确定要关闭评价编辑器吗？' : '草稿保存失败，关闭可能丢失内容。确定关闭吗？',
@@ -345,13 +410,13 @@ const reloadReview = async () => {
     cancelText: '保留草稿',
     destructive: true,
   })) return
-  markPublished()
+  clear()
   emit('reload')
 }
 
 const handleBeforeUnload = (event: BeforeUnloadEvent) => {
   persist()
-  if (isContentValid.value && isDirty.value) event.preventDefault()
+  if (hasDraftContent.value && isDirty.value) event.preventDefault()
 }
 
 const clearDraft = () => {

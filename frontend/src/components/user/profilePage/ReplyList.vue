@@ -57,6 +57,9 @@
         />
       </div>
     </div>
+    <LoadError v-else-if="missingPage" message="这一页不存在，请返回第一页" :retryable="false">
+      <button type="button" class="rounded-md border px-4 py-2 text-sm" @click="handlePageChange(1)">返回第一页</button>
+    </LoadError>
     <LoadError v-else-if="errorDetail" :message="errorDetail" @retry="retryKey++" />
     <div v-else-if="data && data.results.length === 0" class="rounded-xl border border-zinc-200 bg-white px-4 py-12 text-center">
       <p class="text-sm text-zinc-500">暂无评论</p>
@@ -69,7 +72,7 @@
 // Import necessary components and types
 import { api } from '@/lib/requests'
 import { APIUserActivitiesReply } from '@/types/api/user/profilePage'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import LoadError from '@/components/common/LoadError.vue'
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
@@ -97,6 +100,7 @@ const pageSize = computed(() => {
 })
 const errorDetail = ref<string | null>(null)
 const retryKey = ref(0)
+const missingPage = ref(false)
 
 const getReplyRoute = (courseId: number, replyId: number) => ({
   name: 'courseReviewItem',
@@ -107,6 +111,7 @@ const getReplyRoute = (courseId: number, replyId: number) => ({
 // Fetch data function
 const fetchData = async (isCurrent: () => boolean) => {
   data.value = null
+  missingPage.value = false
   errorDetail.value = null
   if (!props.id) {
     return
@@ -123,12 +128,22 @@ const fetchData = async (isCurrent: () => boolean) => {
       },
     })
     if (!isCurrent()) return
+    if (response.status === 404 && currentPage.value > 1) {
+      missingPage.value = true
+      return
+    }
     if (response.status !== 200) {
       console.error('API request failed:', response.status)
       errorDetail.value = response.errors?.[0]?.err_msg || '获取评论失败，请重试'
       return
     }
     data.value = response.content
+    // Router restoration runs before the async list is tall enough to scroll.
+    const top = window.history.state?.scroll?.top
+    if (typeof top === 'number' && top > 0) {
+      await nextTick()
+      if (isCurrent()) window.scrollTo({ top, behavior: 'instant' })
+    }
   } catch (error) {
     if (!isCurrent()) return
     console.error('Failed to fetch replies:', error)

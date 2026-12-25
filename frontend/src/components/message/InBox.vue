@@ -5,14 +5,14 @@
       <section class="h-full w-full shrink-0 flex-col border-r border-zinc-200 bg-white sm:w-64 lg:w-72" :class="selectedMessage ? 'hidden sm:flex' : 'flex'" aria-label="会话列表">
         <header class="flex h-16 shrink-0 items-center justify-between gap-3 border-b border-zinc-200 px-4">
           <div class="min-w-0"><h1 class="truncate text-lg font-semibold tracking-tight">我的消息</h1><p class="mt-0.5 text-xs text-zinc-500">站内私信</p></div>
-          <button type="button" aria-label="刷新会话" :disabled="isFetchingMessages" class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50" @click="fetchMessages(currentPage)">
+          <button type="button" aria-label="刷新会话" :disabled="isFetchingMessages" class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:cursor-not-allowed disabled:opacity-50" @click="refreshConversations">
             <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': isFetchingMessages }" aria-hidden="true" />
           </button>
         </header>
         <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain">
           <div v-if="loadError" class="m-3 rounded-md border border-red-200 bg-red-50/50 p-3 text-sm" role="alert">
             <p class="text-red-600">{{ loadError }}</p>
-            <button type="button" :disabled="isFetchingMessages" class="mt-2 inline-flex h-8 items-center rounded-md border border-zinc-200 bg-white px-3 text-xs font-medium shadow-sm hover:bg-zinc-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50" @click="fetchMessages(currentPage)">{{ finalMessages.length ? '重试' : '重新加载' }}</button>
+            <button type="button" :disabled="isFetchingMessages" class="mt-2 inline-flex h-8 items-center rounded-md border border-zinc-200 bg-white px-3 text-xs font-medium shadow-sm hover:bg-zinc-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50" @click="refreshConversations">{{ finalMessages.length ? '重试' : '重新加载' }}</button>
           </div>
           <button v-for="item in finalMessages" :key="item.chatter.id" type="button" :aria-label="`与${item.chatter.nickname}的对话`" :aria-pressed="selectedMessage?.chatter.id === item.chatter.id"
             class="block w-full border-b border-zinc-100 px-4 py-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-zinc-400" :class="selectedMessage?.chatter.id === item.chatter.id ? 'bg-zinc-100' : 'bg-white hover:bg-zinc-50'" @click="selectMessage(item)">
@@ -51,7 +51,8 @@
 </template>
 <script setup lang="ts">
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
-import { ref, watch, computed, onUnmounted } from 'vue'
+import { ref, watch, computed, onMounted, onUnmounted, provide } from 'vue'
+import { chatDraftsKey, createChatDrafts } from '@/lib/chatDrafts'
 import ChatView from './ChatView.vue'
 import { api } from '@/lib/requests'
 import { useShadcnToast } from '@/lib/useShadcnToast'
@@ -68,6 +69,7 @@ const route = useRoute()
 const router = useRouter()
 const message = useShadcnToast()
 const { fetchUnreadCount } = useUser(false)
+provide(chatDraftsKey, createChatDrafts())
 const loadError = ref('')
 const loading = ref(true)
 const messages = ref<APIUserMessageList['response']['results'] | null>(null)
@@ -83,13 +85,17 @@ type Conversation = APIUserMessageList['response']['results'][number]
 const changesDuringFetch = new Map<number, Conversation>()
 const byLatest = (a: Conversation, b: Conversation) => (b.last_message.id ?? 0) - (a.last_message.id ?? 0)
 
-const syncSummary = (summary: Conversation) => {
+const syncSummary = (summary: Conversation, unreadDelta = 0) => {
   if (!active) return
   const id = summary.chatter.id
   const list = messages.value ?? []
   const existing = list.find(item => item.chatter.id === id)
   if (existing && byLatest(existing, summary) <= 0) return
   const updated = { ...(existing ?? summary), conversation_id: summary.conversation_id, last_message: summary.last_message }
+  if (unreadDelta) {
+    updated.unread_count += unreadDelta
+    void fetchUnreadCount()
+  }
   messages.value = [...list.filter(item => item.chatter.id !== id), updated].sort(byLatest)
   if (selectedMessage.value?.chatter.id === id) selectedMessage.value = updated
   if (isFetchingMessages.value) changesDuringFetch.set(id, updated)
@@ -198,7 +204,10 @@ watch(() => route.query.talkTo, async (target, _oldTarget, onCleanup) => {
   onCleanup(() => { current = false })
   selectedMessage.value = null
   newMessage.value = undefined
-  if (target === undefined) return
+  if (target === undefined) {
+    if (_oldTarget !== undefined) void fetchUnreadCount()
+    return
+  }
   const userId = Number(target)
   if (typeof target !== 'string' || !Number.isSafeInteger(userId) || userId <= 0) {
     message.error('无效的对话对象')
@@ -223,6 +232,19 @@ watch(() => route.query.talkTo, async (target, _oldTarget, onCleanup) => {
   }
 }, { immediate: true })
 
-useVisiblePolling(() => fetchMessages(currentPage.value), 15_000)
-onUnmounted(() => { active = false })
+let lastListRequest = -Infinity
+const refreshList = () => {
+  lastListRequest = performance.now()
+  void fetchMessages(currentPage.value)
+}
+const refreshConversations = () => {
+  refreshList()
+  void fetchUnreadCount()
+}
+const onFocus = () => {
+  if (!document.hidden && performance.now() - lastListRequest > 1000) refreshList()
+}
+useVisiblePolling(refreshList, 15_000)
+onMounted(() => window.addEventListener('focus', onFocus))
+onUnmounted(() => { active = false; window.removeEventListener('focus', onFocus) })
 </script>

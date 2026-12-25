@@ -926,6 +926,13 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
     let count =
         || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pending_cleanup").fetch_one(&app.db);
     let before = count().await?;
+    let unchanged = request(&link).method(Method::PUT)
+        .header("content-type", "multipart/form-data; boundary=test-boundary")
+        .body(Body::from(format!("--test-boundary\r\nContent-Disposition: form-data; name=\"expected_revision\"\r\n\r\n1\r\n--test-boundary\r\nContent-Disposition: form-data; name=\"target_path\"\r\n\r\n{target}\r\n--test-boundary--\r\n")))?;
+    assert_eq!(
+        call(&r, unchanged, 200).await?["upload_request"]["revision"],
+        1
+    );
     call(&r, packet(&link, Method::PUT, "第二.pdf", 2)?, 409).await?;
     assert_eq!(count().await?, before);
     let changed = call(&r, packet(&link, Method::PUT, "第二.pdf", 1)?, 200).await?;

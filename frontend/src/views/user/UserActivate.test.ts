@@ -121,6 +121,27 @@ afterEach(() => {
 })
 
 describe.each(flows)('$name confirmation flow', flow => {
+  it('uses the latest same-tab fragment after resend and ignores an earlier pending confirmation', async () => {
+    seedTokens()
+    const old = deferredResponse()
+    mocks.post.mockReturnValueOnce(old.promise)
+    const router = await mount(flow.path)
+    button(flow.button).click()
+    await flush()
+    await router.push(`${flow.path}?source=email#token=fresh&section=help`)
+    await flush()
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe(`${flow.path}?source=email#section=help`))
+    expect(getActionToken(flow.purpose)).toBe('fresh')
+    old.resolve(successResponse())
+    await flush()
+    expect(mocks.success).not.toHaveBeenCalled()
+    expect(mocks.post).toHaveBeenCalledOnce()
+    button(flow.button).click()
+    await flush()
+    expect(mocks.post).toHaveBeenLastCalledWith({ url: flow.endpoint, query: { token: 'fresh' } })
+    expect(container.querySelector('h1')?.textContent).toBe(flow.title)
+    expect(getActionToken(flow.purpose)).toBe('')
+  })
   it('waits for an explicit confirmation without consuming the captured token', async () => {
     seedTokens()
     await mount(flow.path)

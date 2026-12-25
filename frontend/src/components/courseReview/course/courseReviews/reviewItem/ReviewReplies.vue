@@ -36,7 +36,7 @@ import { useShadcnDialog } from '@/lib/useShadcnDialog'
 import { useUser } from '@/lib/useUser'
 import { api } from '@/lib/requests'
 import { buildReviewReplyThread } from '@/lib/reviewReplyThread'
-import { focusCourseReviewTarget } from '@/lib/focusCourseReviewTarget'
+import { scrollToReviewTarget } from '@/lib/focusCourseReviewTarget'
 import type { Review } from '@/types/courseReview'
 import type { APIPostReply, APIGetReply } from '@/types/api/courseReview/reply'
 import ReviewReplyInput from './ReviewReplyInput.vue'
@@ -206,9 +206,8 @@ watch([linkedReplyId, () => review.focus_reply_id, () => thread.value.byId.has(l
   if (canceled || linkedReplyId.value !== id) return
   const element = replySection.value?.querySelector<HTMLElement>(`[data-reply-card="${id}"]`)
   if (element) {
-    element.scrollIntoView({ behavior: 'smooth', block: 'center' })
     stopFocusAnimation?.()
-    stopFocusAnimation = focusCourseReviewTarget(element)
+    stopFocusAnimation = scrollToReviewTarget(element)
   }
 }, { immediate: true, flush: 'post' })
 onUnmounted(() => stopFocusAnimation?.())

@@ -163,11 +163,39 @@ pub(super) fn search_text(raw: &str) -> String {
     }
     let doc = Html::parse_fragment(raw);
     let mut result = String::new();
-    for node in doc.root_element().descendants() {
+    // Match reviewPlainText in the client. Block edges separate words, but
+    // inline marks do not. Walk iteratively even for deeply nested imports.
+    let mut pending = vec![Some(*doc.root_element())];
+    let mut boundary = false;
+    while let Some(item) = pending.pop() {
+        let Some(node) = item else {
+            boundary = true;
+            continue;
+        };
         if let Some(text) = node.value().as_text() {
-            result.push_str(text)
-        } else if node.value().as_element().is_some_and(|e| e.name() == "img") {
-            result.push_str("[图片]\n")
+            if boundary && !result.is_empty() && !result.ends_with('\n') {
+                result.push('\n')
+            }
+            boundary = false;
+            result.push_str(text);
+        } else if let Some(el) = node.value().as_element() {
+            match el.name() {
+                "style" | "script" | "template" | "iframe" | "object" | "svg" | "math" => continue,
+                "img" => {
+                    if boundary && !result.is_empty() && !result.ends_with('\n') {
+                        result.push('\n')
+                    }
+                    result.push_str("[图片]\n");
+                    boundary = false;
+                }
+                "br" | "hr" | "p" | "div" | "li" | "td" | "th" | "tr" | "h1" | "h2" | "h3"
+                | "h4" | "h5" | "h6" | "blockquote" | "pre" | "section" | "article" => {
+                    boundary = true;
+                    pending.push(None);
+                }
+                _ => {}
+            }
+            pending.extend(node.children().rev().map(Some));
         }
     }
     result
@@ -175,6 +203,15 @@ pub(super) fn search_text(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_preserves_visible_word_boundaries() {
+        let text = search_text(
+            "<p>乐队</p><p>长跑<br>偏高</p><ul><li>等数学</li><li>📖<strong>北斗</strong>七星</li></ul><table><tr><td>分</td><td>数</td></tr></table>",
+        );
+        assert_eq!(text, "乐队\n长跑\n偏高\n等数学\n📖北斗七星\n分\n数");
+        assert!(!pinyin(&text).contains("duichang"));
+        assert_eq!(highlight_ranges(&text, "北斗七星"), [(14, 18)]);
+    }
     #[test]
     fn fragments() {
         let data = json!({"content":r#"<p onclick="bad">甲<script>乙</script><a href="javascript:alert(1)">丙</a></p><p>丁</p>"#});
