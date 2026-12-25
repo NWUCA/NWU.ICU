@@ -99,6 +99,17 @@ async fn deliver(app: &App) -> Result<bool> {
     deliver_next(app, &mut conn).await
 }
 
+async fn mark_sent(conn: &mut PgConnection, ids: &[i32]) -> Result<()> {
+    let updated = sqlx::query("UPDATE common_resourcenotificationoutbox
+        SET status='sent',sent_at=now(),body=CASE WHEN event_key LIKE 'operator:%' THEN '' ELSE body END,
+        last_error='',locked_at=NULL,updated_at=now() WHERE id=ANY($1)")
+        .bind(ids).execute(conn).await?;
+    if updated.rows_affected() != ids.len() as u64 {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
 async fn deliver_next(app: &App, conn: &mut PgConnection) -> Result<bool> {
     let mut tx = conn.begin().await?;
     let Some((id,key,channel,recipient))=sqlx::query_as::<_,(i32,String,String,Option<i32>)>(&format!("SELECT id,aggregation_key,channel,recipient_id FROM common_resourcenotificationoutbox WHERE {READY} ORDER BY available_at,id LIMIT 1"))
@@ -139,16 +150,20 @@ async fn deliver_next(app: &App, conn: &mut PgConnection) -> Result<bool> {
             keys.sort_unstable();
             let dedupe = format!("resource-upload:result-batch:{}", digest(keys.join("\n")));
             let payload = json!({"title":subject,"content":body,"datetime":Utc::now()});
+            // Keep the claim locks outside the savepoint. If acknowledgement
+            // fails, roll back the notice and record backoff on the same rows.
             let mut sp = tx.begin().await?;
-            let sent=sqlx::query("INSERT INTO common_notification(kind,payload,dedupe_key,recipient_id,created_at,updated_at) VALUES('system',$1,$2,$3,now(),now()) ON CONFLICT(dedupe_key) DO NOTHING")
-                .bind(payload).bind(dedupe).bind(first.recipient_id).execute(&mut *sp).await;
+            let sent = async {
+                sqlx::query("INSERT INTO common_notification(kind,payload,dedupe_key,recipient_id,created_at,updated_at) VALUES('system',$1,$2,$3,now(),now()) ON CONFLICT(dedupe_key) DO NOTHING")
+                    .bind(payload).bind(dedupe).bind(first.recipient_id).execute(&mut *sp).await?;
+                mark_sent(&mut sp, &ids).await
+            }.await;
             if sent.is_ok() {
                 sp.commit().await?;
-                Ok(())
             } else {
                 sp.rollback().await?;
-                Err(unavailable())
             }
+            sent
         }
         "email" => {
             let address = sqlx::query_scalar::<_, String>(
@@ -167,13 +182,13 @@ async fn deliver_next(app: &App, conn: &mut PgConnection) -> Result<bool> {
         "telegram" => crate::send_telegram(app, body).await,
         _ => Err(unavailable()),
     };
-    let statement = if send.is_ok() {
-        "UPDATE common_resourcenotificationoutbox SET status='sent',sent_at=now(),body=CASE WHEN event_key LIKE 'operator:%' THEN '' ELSE body END,last_error='',locked_at=NULL,updated_at=now() WHERE id=ANY($1)"
-    } else {
-        "UPDATE common_resourcenotificationoutbox SET attempts=attempts+1,status=CASE WHEN attempts>=4 THEN 'failed' ELSE 'retry' END,last_error='通知发送失败',locked_at=NULL,
-        available_at=now()+((ARRAY[1,5,15,60,360])[least(attempts+1,5)])*interval '1 minute',updated_at=now() WHERE id=ANY($1)"
-    };
-    sqlx::query(statement).bind(ids).execute(&mut *tx).await?;
+    if send.is_err() {
+        sqlx::query("UPDATE common_resourcenotificationoutbox SET attempts=attempts+1,status=CASE WHEN attempts>=4 THEN 'failed' ELSE 'retry' END,last_error='通知发送失败',locked_at=NULL,
+            available_at=now()+((ARRAY[1,5,15,60,360])[least(attempts+1,5)])*interval '1 minute',updated_at=now() WHERE id=ANY($1)")
+            .bind(ids).execute(&mut *tx).await?;
+    } else if first.channel != "site_message" {
+        mark_sent(&mut tx, &ids).await?;
+    }
     tx.commit().await?;
     Ok(true)
 }
@@ -681,6 +696,9 @@ pub async fn cleanup(app: &App) -> Result<()> {
     }
     orphans(app).await
 }
+
+#[cfg(test)]
+mod delivery_tests;
 
 #[tokio::test]
 async fn result_delivery_keeps_events_scoped_and_retries_missing_recipient() -> anyhow::Result<()> {

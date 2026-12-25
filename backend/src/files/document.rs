@@ -96,28 +96,36 @@ pub async fn robots() -> Response {
     ([(header::CACHE_CONTROL,"public, max-age=300")],format!("User-agent: *\nAllow: /\nDisallow: /admin/\nDisallow: /manage\nSitemap: {}/sitemap.xml\n",origin())).into_response()
 }
 pub async fn sitemap(State(app): State<App>, Query(q): Query<Params>) -> Result {
-    use std::fmt::Write;
     let idx = browse::snapshot(&app, false).await?;
     let rules = Rules::load(&app, &Actor::default()).await?;
-    let mut rows = idx
-        .entries
+    let xml = sitemap_xml(&idx.entries, &rules, &q)?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        xml,
+    )
+        .into_response())
+}
+fn sitemap_xml(entries: &[Entry], rules: &Rules, q: &Params) -> Result<String> {
+    use std::fmt::Write;
+    const SIZE: usize = 10_000;
+    let mut rows = entries
         .iter()
         .filter(|e| rules.mode(&e.path) == Access::Public)
         .collect::<Vec<_>>();
-    let pages = rows.len().div_ceil(10000).max(1);
+    let pages = rows.len().div_ceil(SIZE).max(1);
     let site = origin()
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
     let mut xml = String::from(r#"<?xml version="1.0" encoding="utf-8"?>"#);
     if q.contains_key("page") {
-        let page = page_number(&q).map_err(|_| missing())? as usize;
+        let page = page_number(q).map_err(|_| missing())? as usize;
         if page > pages {
             return Err(missing());
         }
         rows.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         xml.push_str(r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#);
-        for item in rows.into_iter().skip((page - 1) * 10000).take(10000) {
+        for item in rows.into_iter().skip((page - 1) * SIZE).take(SIZE) {
             let _ = write!(
                 xml,
                 "<url><loc>{site}{}</loc><lastmod>{}</lastmod></url>",
@@ -136,11 +144,7 @@ pub async fn sitemap(State(app): State<App>, Query(q): Query<Params>) -> Result 
         }
         xml.push_str("</sitemapindex>");
     }
-    Ok((
-        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
-        xml,
-    )
-        .into_response())
+    Ok(xml)
 }
 static TEMPLATES: LazyLock<std::result::Result<minijinja::Environment<'static>, minijinja::Error>> =
     LazyLock::new(|| {
@@ -381,6 +385,42 @@ pub async fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sitemap_paginates_public_entries_only_in_path_order() -> Result<()> {
+        let entries: Vec<Entry> = (0..=10_000)
+            .rev()
+            .map(|i| Entry {
+                path: format!("/{i:05}.pdf"),
+                dir: false,
+                size: 1,
+                ns: 0,
+                hash: String::new(),
+            })
+            .collect();
+        let all = Rules::from_rows(Access::Public, vec![]);
+        let limited = Rules::from_rows(Access::Public, vec![("/00000.pdf".into(), "login".into())]);
+        let index = |rules| sitemap_xml(&entries, rules, &Params::new());
+        assert_eq!(index(&limited)?.matches("<sitemap>").count(), 1);
+        assert_eq!(index(&all)?.matches("<sitemap>").count(), 2);
+        let page = |rules, n: &str| {
+            sitemap_xml(&entries, rules, &Params::from([("page".into(), n.into())]))
+        };
+        let first = page(&all, "1")?;
+        let second = page(&all, "2")?;
+        assert_eq!(first.matches("<url>").count(), 10_000);
+        assert!(first.contains("/disk/09999.pdf</loc>"));
+        assert!(!first.contains("/disk/10000.pdf</loc>"));
+        assert_eq!(second.matches("<url>").count(), 1);
+        assert!(second.contains("/disk/10000.pdf</loc>"));
+        for invalid in ["0", "2", "-1", "bad"] {
+            assert_eq!(
+                page(&limited, invalid).unwrap_err().status,
+                StatusCode::NOT_FOUND
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn one_decode_and_no_credentials() -> Result<()> {
         assert!(

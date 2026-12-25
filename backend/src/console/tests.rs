@@ -134,6 +134,63 @@ fn uuid_token() -> String {
 }
 
 #[tokio::test]
+async fn elevation_slides_on_live_requests_but_never_after_expiry() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let admin = Client::new(&app, true).await?;
+    let session = "/api/management/session/";
+    let reports = "/api/management/reports/";
+    let remaining = |seconds: i32| {
+        query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "UPDATE nwu_sessions SET elevated_until=now()+$2*interval '1 second'
+         WHERE user_id=$1 RETURNING now()",
+        )
+        .bind(admin.user)
+        .bind(seconds)
+    };
+    let expiry = || {
+        query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "SELECT elevated_until FROM nwu_sessions WHERE user_id=$1",
+        )
+        .bind(admin.user)
+    };
+    // Advance to the last second of each lease without sleeping or changing
+    // the system clock. Compare expiry to database time on both sides.
+    for path in [session, reports, reports, "/admin/"] {
+        let start = remaining(1).fetch_one(&app.db).await?;
+        let text = admin.request("GET", path, None, 200).await?;
+        let until = expiry().fetch_one(&app.db).await?;
+        let end: chrono::DateTime<chrono::Utc> =
+            query_scalar("SELECT now()").fetch_one(&app.db).await?;
+        let duration = chrono::Duration::seconds(600);
+        assert!(
+            (start + duration..=end + duration).contains(&until),
+            "{path}"
+        );
+        if path == session {
+            let body: Value = serde_json::from_str(&text)?;
+            assert_eq!(body["contents"]["elevated"], true);
+            let seconds = body["contents"]["elevated_until"]
+                .as_f64()
+                .context("expiry")?;
+            assert_eq!((seconds * 1000.).round() as i64, until.timestamp_millis());
+        }
+    }
+    let expired = remaining(0).fetch_one(&app.db).await?;
+    let state = admin.api("GET", session, None).await?;
+    assert_eq!(state["elevated"], false);
+    assert_eq!(state["elevated_until"], Value::Null);
+    let denied: Value = serde_json::from_str(&admin.request("GET", reports, None, 403).await?)?;
+    assert_eq!(denied["errors"][0]["err_code"], "admin_passkey_required");
+    admin.call("", None, 302).await?;
+    admin.api("GET", "/api/user/profile/", None).await?;
+    assert_eq!(expiry().fetch_one(&app.db).await?, expired);
+    Ok(())
+}
+
+#[tokio::test]
 async fn content_edit_waits_for_media_before_locking_the_admin() -> Result<()> {
     if std::env::var_os("NWU_INTEGRATION").is_none() {
         return Ok(());

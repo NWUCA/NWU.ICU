@@ -102,6 +102,61 @@ fn username() -> String {
 }
 
 #[tokio::test]
+async fn password_change_failures_preserve_the_session_and_password() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = test_app().await?;
+    let mut browser = Browser::new(&app);
+    browser.call("user/csrf/", None, 200).await?;
+    let path = "user/reset-login/";
+    let old = "legacy_password";
+    let next = "FreshPassword9";
+    let change = |current, new, confirm| {
+        json!({
+            "old_password":current,"new_password":new,"confirm_password":confirm
+        })
+    };
+    let (status, body) = browser.send(path, Some(change(old, next, next))).await?;
+    assert_eq!(status, 401);
+    assert_eq!(body["errors"][0]["err_code"], "not_login");
+    let name = username();
+    let user:i32 = sqlx::query_scalar("INSERT INTO user_user(username,email,password,nickname,avatar_uuid,uuid,date_joined,
+        first_name,last_name,is_staff,is_active,is_superuser,college_email_verified,private_reply,private_review)
+        VALUES($1,$2,$3,'测试',$4,$5,now(),'','',false,true,false,false,0,0) RETURNING id")
+        .bind(&name).bind(format!("{name}@example.org")).bind(hash_password(old).await?)
+        .bind(app.default_avatar).bind(Uuid::new_v4()).fetch_one(&app.db).await?;
+    browser
+        .call("user/login/", json!({"username":name,"password":old}), 200)
+        .await?;
+    let session = browser.cookies["sessionid"].clone();
+    for (current, new, confirm, code) in [
+        ("wrong", next, next, "password_old_not_true"),
+        (old, old, old, "password_re_equal_old"),
+        (old, old, next, "password_re_not_consistent"),
+        (
+            old,
+            "missingdigits",
+            "missingdigits",
+            "password_invalid_char",
+        ),
+        (old, "Aa1", "Aa1", "password_not_match_length"),
+    ] {
+        let (status, body) = browser
+            .send(path, Some(change(current, new, confirm)))
+            .await?;
+        assert_eq!(status, 400, "{code}");
+        assert_eq!(body["errors"][0]["field"], "password");
+        assert_eq!(body["errors"][0]["err_code"], code);
+        assert_eq!(browser.cookies["sessionid"], session);
+        assert_eq!(browser.call("user/profile/", None, 200).await?["id"], user);
+    }
+    browser.call(path, change(old, next, next), 200).await?;
+    browser.call("user/profile/", None, 401).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn incomplete_requests_identify_all_missing_fields() -> Result<()> {
     if std::env::var_os("NWU_INTEGRATION").is_none() {
         return Ok(());

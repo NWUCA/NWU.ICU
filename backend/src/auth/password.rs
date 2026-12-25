@@ -94,7 +94,7 @@ pub(super) fn rules(password: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn new_password(data: &Value) -> Result<&str> {
+pub(super) fn new_password<'a>(data: &'a Value, old: Option<&str>) -> Result<&'a str> {
     let password = field(data, "new_password");
     if password != field(data, "confirm_password") {
         return Err(ApiError::new(
@@ -102,6 +102,15 @@ pub(super) fn new_password(data: &Value) -> Result<&str> {
             "password",
             "password_re_not_consistent",
             "两次输入的密码不一致",
+        ));
+    }
+    // Imported passwords may predate the current complexity policy.
+    if old == Some(password) {
+        return Err(ApiError::new(
+            400,
+            "password",
+            "password_re_equal_old",
+            "新老密码不可以一致",
         ));
     }
     rules(password)?;
@@ -241,15 +250,7 @@ pub(super) async fn change(
             "旧密码不正确",
         ));
     }
-    let next = new_password(&data)?;
-    if old == next {
-        return Err(ApiError::new(
-            400,
-            "password",
-            "password_re_equal_old",
-            "新老密码不可以一致",
-        ));
-    }
+    let next = new_password(&data, Some(old))?;
     let encoded = hash_password(next).await?;
     let mut tx = app.db.begin().await?;
     update(&mut tx, id, &current, &encoded).await?;

@@ -15,6 +15,34 @@ pub async fn app() -> anyhow::Result<App> {
     Ok(app)
 }
 
+/// Shadow selected tables on one connection, retaining real SQL, constraints
+/// and indexes without sharing earlier tests' counters or aggregate rows.
+pub async fn with_temp_tables(tables: &[&str]) -> anyhow::Result<App> {
+    let mut app = app().await?;
+    app.db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect_with(app.db.connect_options().as_ref().clone())
+        .await?;
+    let mut conn = app.db.acquire().await?;
+    sqlx::raw_sql("SET TIME ZONE 'Asia/Shanghai'; SET search_path=pg_temp,public")
+        .execute(&mut *conn)
+        .await?;
+    for name in tables {
+        anyhow::ensure!(
+            name.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        );
+        sqlx::query(&format!(
+            "CREATE TEMP TABLE {name} (LIKE public.{name} INCLUDING ALL)"
+        ))
+        .execute(&mut *conn)
+        .await?;
+    }
+    drop(conn);
+    Ok(app)
+}
+
 // Original client-facing paths, expanded for the supported message types.
 // OPTIONS asks the live router for its Allow header without mutating state.
 #[tokio::test]

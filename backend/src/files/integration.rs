@@ -5,6 +5,9 @@ use anyhow::Context;
 use axum::{body::to_bytes, http::Request};
 use tower::ServiceExt;
 
+mod avatars;
+mod reports;
+
 fn router(app: &App, actor: &Actor) -> Router {
     routes()
         .layer(Extension(actor.clone()))

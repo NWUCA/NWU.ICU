@@ -3,6 +3,65 @@ use super::*;
 const READ: &str = "message/notifications/read/";
 
 #[tokio::test]
+async fn consecutive_chat_pages_have_no_duplicates_or_gaps_in_either_direction() -> Result<()> {
+    if std::env::var_os("NWU_INTEGRATION").is_none() {
+        return Ok(());
+    }
+    let app = crate::testing::app().await?;
+    let sender = Client::new(&app, false).await?;
+    let peer = Client::new(&app, false).await?;
+    let mut ids = Vec::new();
+    for i in 0..26 {
+        let sent = sender
+            .post(
+                "message/",
+                json!({"receiver":peer.user,"content":format!("消息{i}")}),
+                201,
+            )
+            .await?;
+        ids.push(sent["message"].clone());
+    }
+    let path = format!("message/user/{}", sender.user);
+    for (key, mut cursor, expected) in [
+        ("after_id", Some(ids[0].clone()), &ids[1..]),
+        ("before_id", None, &ids[..]),
+    ] {
+        let mut received = Vec::new();
+        for n in 0..3 {
+            let suffix = cursor.map(|id| format!("&{key}={id}")).unwrap_or_default();
+            let page = peer.get(&format!("{path}?page_size=10{suffix}")).await?;
+            assert_eq!(page["has_more"], n < 2);
+            assert_eq!(page["snapshot_latest_message_id"], ids[25]);
+            let mut chunk = page["results"]
+                .as_array()
+                .context("chat results")?
+                .iter()
+                .map(|m| m["id"].clone())
+                .collect::<Vec<_>>();
+            assert_eq!(chunk.first(), Some(&page["before_id"]));
+            assert_eq!(chunk.last(), Some(&page["after_id"]));
+            cursor = Some(page[key].clone());
+            if key == "after_id" {
+                received.extend(chunk);
+            } else {
+                chunk.append(&mut received);
+                received = chunk;
+            }
+        }
+        assert_eq!(received, expected);
+    }
+    let drained = peer.get(&format!("{path}?after_id={}", ids[25])).await?;
+    assert_eq!(drained["results"], json!([]));
+    assert_eq!(drained["has_more"], false);
+    assert_eq!(drained["after_id"], Value::Null);
+    for bad in ["before_id=1&after_id=2", "page_size=101", "after_id=0"] {
+        peer.call("GET", &format!("{path}?{bad}"), Value::Null, 400)
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn concurrent_message_retries_replay_only_the_same_submission() -> Result<()> {
     if std::env::var_os("NWU_INTEGRATION").is_none() {
         return Ok(());

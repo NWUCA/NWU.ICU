@@ -326,25 +326,69 @@ pub async fn export(a: &App, items: &Index, target: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[derive(FromRow)]
+struct Usage {
+    period: String,
+    day: String,
+    writes: i64,
+    reads: i64,
+    node_reads: i64,
+}
+
+async fn totals(db: &sqlx::PgPool, today: chrono::NaiveDate, days: i32) -> Result<Vec<Usage>> {
+    Ok(sqlx::query_as(
+        "SELECT 'DAILY' AS period,day::text AS day,writes,reads+node_reads AS reads,node_reads
+         FROM common_r2dailyusage WHERE day > $1::date-$2::int AND day <= $1
+         UNION ALL SELECT 'MONTHLY',to_char(day,'YYYY-MM'),sum(writes)::bigint,
+            sum(reads+node_reads)::bigint,sum(node_reads)::bigint
+         FROM common_r2dailyusage
+         WHERE day >= date_trunc('month',$1::date-($2::int-1))::date AND day <= $1
+         GROUP BY 2 ORDER BY 1,2",
+    )
+    .bind(today)
+    .bind(days)
+    .fetch_all(db)
+    .await?)
+}
+
 pub async fn usage(a: &App, args: &[String]) -> Result<()> {
     let days = option(args, "--days").unwrap_or("7").parse::<i32>()?;
     ensure!((1..=366).contains(&days), "days out of range");
     let notify = args.iter().any(|s| s == "--notify");
-    let stats:Vec<(String,String,i64,i64,i64)>=sqlx::query_as(
-        "WITH limits AS (SELECT (now() AT TIME ZONE 'UTC')::date today)
-        SELECT 'DAILY',day::text,writes,reads+node_reads,node_reads FROM common_r2dailyusage,limits WHERE day>today-$1::int
-        UNION ALL SELECT 'MONTHLY',to_char(day,'YYYY-MM'),sum(writes)::bigint,sum(reads+node_reads)::bigint,sum(node_reads)::bigint FROM common_r2dailyusage,limits
-        WHERE day>=date_trunc('month',today-($1::int-1))::date GROUP BY 2 ORDER BY 1,2")
-        .bind(if notify{2}else{days}).fetch_all(&a.db).await?;
-    for (period, day, w, r, n) in stats {
-        if !notify {
+    let today = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date")
+        .fetch_one(&a.db)
+        .await?;
+    let stats = totals(&a.db, today, if notify { 2 } else { days }).await?;
+    if !notify {
+        for row in stats {
             println!(
                 "{}",
-                json!({"period":period,"date":day,"A":w,"B":r,"node_GET":n})
+                json!({"period":row.period,"date":row.day,"A":row.writes,
+                "B":row.reads,"node_GET":row.node_reads})
             );
-            continue;
         }
-        for (class, total, threshold) in [("A", w, 25000), ("B", r, 250000)] {
+        return Ok(());
+    }
+    let configured = !env("TELEGRAM_BOT_API_TOKEN", "").trim().is_empty()
+        && !env("TELEGRAM_CHAT_ID", "").trim().is_empty();
+    alert(&a.db, &stats, |message| async move {
+        if configured {
+            crate::send_telegram(a, &message).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn alert<F: Future<Output = Result<()>>>(
+    db: &sqlx::PgPool,
+    stats: &[Usage],
+    send: impl Fn(String) -> F,
+) -> Result<()> {
+    let mut failed = false;
+    for row in stats {
+        let (period, day) = (&row.period, &row.day);
+        for (class, total, threshold) in [("A", row.writes, 25000), ("B", row.reads, 250000)] {
             let limit = number(
                 &format!("R2_{period}_ALERT_{class}"),
                 if period == "DAILY" {
@@ -357,21 +401,30 @@ pub async fn usage(a: &App, args: &[String]) -> Result<()> {
                 continue;
             }
             let key = format!("{day}-{class}");
-            let inserted=sqlx::query("INSERT INTO common_r2usagealert(key,created_at) VALUES($1,now()) ON CONFLICT DO NOTHING").bind(&key).execute(&a.db).await?;
+            // The marker is durable only after delivery. An interrupted call
+            // must leave the period eligible for the next scheduler pass.
+            let mut tx = db.begin().await?;
+            let inserted=sqlx::query("INSERT INTO common_r2usagealert(key,created_at) VALUES($1,now()) ON CONFLICT DO NOTHING").bind(&key).execute(&mut *tx).await?;
             if inserted.rows_affected() == 0 {
+                tx.commit().await?;
                 continue;
             }
-            tracing::warn!(day, class, total, "R2 request threshold reached");
-            if crate::send_telegram(a, &format!("R2 {day} {class} 类请求估计已达 {total} 次。"))
+            if send(format!("R2 {day} {class} 类请求估计已达 {total} 次。"))
                 .await
                 .is_err()
             {
-                sqlx::query("DELETE FROM common_r2usagealert WHERE key=$1")
-                    .bind(key)
-                    .execute(&a.db)
-                    .await?;
+                tx.rollback().await?;
+                tracing::error!(day, class, total, "R2 threshold notification failed");
+                failed = true;
+            } else {
+                tx.commit().await?;
+                tracing::warn!(day, class, total, "R2 request threshold reached");
             }
         }
     }
+    ensure!(!failed, "R2 usage notification failed, will retry");
     Ok(())
 }
+
+#[cfg(test)]
+mod usage_tests;

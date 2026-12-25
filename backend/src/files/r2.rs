@@ -319,6 +319,57 @@ pub async fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn avatar_within_dimensions_is_resized_until_it_fits_the_byte_budget()
+    -> anyhow::Result<()> {
+        use rand::{RngCore, SeedableRng};
+
+        // The original fits the 512px limit but even its lossless WebP
+        // rendition is too large. A solid colour would pass on the first try.
+        let mut rgb = image::RgbImage::new(512, 512);
+        rand::rngs::StdRng::seed_from_u64(42).fill_bytes(rgb.as_mut());
+        let file = tempfile::NamedTempFile::new()?;
+        rgb.save_with_format(file.path(), ImageFormat::Png)?;
+        let mut full = Cursor::new(Vec::new());
+        rgb.write_to(&mut full, ImageFormat::WebP)?;
+        assert!(full.get_ref().len() > 66 * 1024);
+
+        let data = picture(file.path(), "avatar")
+            .await?
+            .expect("resized avatar");
+        assert!(data.len() <= 66 * 1024);
+        let result = image::load_from_memory_with_format(&data, ImageFormat::WebP)?;
+        assert!(result.width() < 512);
+        assert_eq!(result.width(), result.height());
+        Ok(())
+    }
+
+    #[test]
+    fn pixel_limit_is_checked_before_decoding_image_data() -> anyhow::Result<()> {
+        let mut data = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(2, 2).write_to(&mut data, ImageFormat::Png)?;
+        let bytes = data.into_inner();
+        let header = bytes
+            .windows(4)
+            .position(|s| s == b"IDAT")
+            .ok_or_else(|| anyhow::anyhow!("missing IDAT"))?
+            + 4;
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), &bytes[..header])?;
+        // A truncated pixel stream fails decoding, but an oversized header
+        // must return the dimension error before reading that stream.
+        assert_eq!(
+            decode(file.path(), 3).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_ne!(
+            decode(file.path(), 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        Ok(())
+    }
+
     #[test]
     fn stage_keys_and_original_only_formats() {
         assert!(pending(&format!("pending/v1/{}", random())));

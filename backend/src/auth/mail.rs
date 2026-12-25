@@ -273,7 +273,7 @@ pub(super) async fn reset(
 ) -> Result {
     captcha::check(&app, &data).await?;
     let value = field(&data, "token");
-    let next = password::new_password(&data)?;
+    let next = password::new_password(&data, None)?;
     let (id, current, recipient) = reset_target(&app, value)
         .await?
         .ok_or_else(|| Action::Reset.invalid())?;

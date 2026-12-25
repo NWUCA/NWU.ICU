@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 mod anonymous;
 mod messaging;
+mod query_counts;
+mod ratings;
 mod review_changes;
 
 #[tokio::test]

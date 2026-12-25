@@ -1,6 +1,7 @@
 services:
   db:
     restart: "no"
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
     volumes:
       - test-pgdata:/var/lib/postgresql/data
     ports:

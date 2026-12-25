@@ -96,6 +96,8 @@ bash scripts/test.sh
 
 可在 `backend/` 用 `bash scripts/test.sh community::` 筛选测试。使用同一锁文件运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked` 做本地检查。未传入隔离环境变量时数据库用例直接返回，必须再用完整脚本验证。历史数据与基准见[后端验证说明](../backend/README.md)。
 
+测试编排只在隔离库预加载 `pg_stat_statements`。[查询次数测试](../backend/src/community/integration/query_counts.rs)在同一请求前后读取计数差值，核对课程列表、搜索、最新评价、回复预览、未读数和会话列表的 SQL 次数上限。脚本串行运行测试，以免其他请求干扰计数。无需重置统计或调整开发库及生产库。
+
 ### 功能核对范围
 
 [接口清单](../backend/src/api_routes.txt)以历史客户端可用的路径和请求方法为基础，展开留言、公告和各类消息。隔离测试向真实路由发送 OPTIONS 并核对 Allow，额外检查旧管理入口的重定向和退役的 ZIP 路径。它不验证每一组请求参数、响应正文和权限。下列测试使用构造数据覆盖行为。
@@ -106,6 +108,10 @@ bash scripts/test.sh
 | 教师、课程、互动、私信 | [社区](../backend/src/community/integration.rs)覆盖检索、列表、软删除、并发重试、审核、公告可见性、未读状态与通知。[读音与高亮](../backend/src/community/phonetic.rs)覆盖词组与混输，前端另测字符区间。在线教务导入按[导入指南](../backend/deploy/course-import.md)验证。 |
 | 文件、票据和审核 | [投稿测试](../backend/src/files/integration.rs)覆盖匿名归属、配额、慢速接收、超时、幂等、版本、篡改、审核、发布回滚和人工重试。[通知测试](../backend/src/files/notice.rs)覆盖历史版本、顺序、邮件转义及无快照回退。[浏览器验收](../frontend/scripts/browser-resume/README.md)验证真实传输、过期、续传和本地 ZIP。另在实际移动设备检查临时容量、取消与保存。 |
 | 远端文件和灾备 | [对象存储替身](../backend/src/files/r2/fixture.rs)及[镜像和恢复测试](../backend/src/storage/tests.rs)覆盖条件写、范围读取、暂存、损坏修复和私有数据范围。按[历史迁移](../backend/deploy/rust-migration.md)核对原值与授权。实际桶的权限、时钟、预签名、浏览器跨域和故障切换需用独立测试桶验证。 |
+| 账号权限和头像 | [改密](../backend/src/auth/tests.rs)核对历史密码的错误码和失败后的登录状态。[管理会话](../backend/src/console/tests.rs)核对连续续期和过期失效。[头像](../backend/src/files/integration/avatars.rs)核对图片校验、压缩、文件归属和系统头像。 |
+| 资料目录与下载统计 | [Sitemap 和统计接口](../backend/src/files/integration/reports.rs)核对父目录权限即时生效、多条件筛选、历史缺失字段、用户改名与分页。[XML 分页](../backend/src/files/document.rs)检查公开条目达到和超过一万条的边界。 |
+| 评分与私信 | [课程评分](../backend/src/community/integration/ratings.rs)核对跨课程归一化、并发提交、回滚和重算。[私信](../backend/src/community/integration/messaging.rs)按两个方向连续翻页，逐条比对消息编号。 |
+| 通知与告警重试 | [站内通知](../backend/src/files/worker/delivery_tests.rs)注入数据库确认失败，检查回滚、退避和去重。[R2 告警](../backend/src/storage/objects/usage_tests.rs)核对 UTC 跨月阈值、未配置渠道、发送失败和中断恢复，使用模拟发送器。 |
 
 旧框架的调试页、自动生成的管理页面和历史服务端 ZIP 收据不纳入客户端合约。管理入口由新的控制台处理。客户端批量选择仍读取配置，后端只处理各文件的授权和传输。
 
