@@ -1,6 +1,7 @@
 use super::*;
-use std::sync::LazyLock;
-use tokio::sync::Mutex;
+mod index;
+pub use index::reindex;
+pub(super) use index::snapshot;
 
 pub async fn browse(
     State(app): State<App>,
@@ -36,7 +37,7 @@ fn search_keys(name: &str) -> (String, String) {
     let py = spelling(&literal);
     (literal, py)
 }
-fn order(entries: &mut [Entry]) {
+pub(super) fn order(entries: &mut [Entry]) {
     entries.sort_by_cached_key(|e| {
         let n = name(&e.path);
         (!e.dir, natural(&spelling(n)), fold(n), e.path.clone())
@@ -70,6 +71,7 @@ async fn folder_data(app: &App, a: &Actor, path: &str) -> Result<Folder> {
     let e = stat(&app.db, path).await?;
     let mut files = list(&app.db, if e.dir { path } else { parent(path) }).await?;
     let (readme, warning) = store::readme(&app.db, &files).await;
+    rules.verify(&app.db).await?;
     let mut v = e.file();
     v["readme"] = json!(readme);
     v["readme_warning"] = json!(warning);
@@ -86,79 +88,6 @@ async fn folder_data(app: &App, a: &Actor, path: &str) -> Result<Folder> {
     })
 }
 
-// One process-wide immutable snapshot. No per-user results or access rules
-// survive a request. A revision or a local root change invalidates the snapshot.
-pub struct Index {
-    pub entries: Vec<Entry>,
-    keys: Vec<(String, String)>,
-    pub updated: DateTime<Utc>,
-    revision: String,
-}
-impl Index {
-    pub fn summary(&self) -> Value {
-        let dirs = self.entries.iter().filter(|e| e.dir).count();
-        let size = self.entries.iter().map(|e| e.size).sum::<i64>();
-        json!({"updated_at":self.updated,"summary":{"directory_count":dirs,"file_count":self.entries.len()-dirs,"total_file_size":size,"total_file_size_display":display_size(size)}})
-    }
-}
-static INDEX: LazyLock<Mutex<Option<Arc<Index>>>> = LazyLock::new(|| Mutex::new(None));
-pub async fn reindex(app: &App) -> Result<()> {
-    snapshot(app, true).await.map(drop)
-}
-pub async fn invalidate() {
-    *INDEX.lock().await = None;
-}
-pub async fn snapshot(app: &App, force: bool) -> Result<Arc<Index>> {
-    let revision = if remote() {
-        sqlx::query_scalar::<_, String>(
-            "SELECT revision::text FROM common_storagestate WHERE id=1 AND authority='r2'",
-        )
-        .fetch_one(&app.db)
-        .await?
-    } else {
-        if force {
-            store::touch_index(&mut *app.db.acquire().await?).await?;
-        }
-        let revision =
-            sqlx::query_scalar::<_, Uuid>("SELECT revision FROM resource_index_revision WHERE id")
-                .fetch_optional(&app.db)
-                .await?
-                .unwrap_or_default();
-        let root = storage_root();
-        format!(
-            "{root:?}:{revision}:{}",
-            store::epoch_ns(
-                tokio::fs::metadata(&root)
-                    .await
-                    .map_err(|_| unavailable())?
-                    .modified()?
-            )
-        )
-    };
-    // The common cache hit only needs the lock for a single Arc clone. The
-    // miss path serializes scans so a cold start never fans out full walks.
-    let mut cached = INDEX.lock().await;
-    if !force
-        && let Some(data) = &*cached
-        && data.revision == revision
-    {
-        return Ok(data.clone());
-    }
-    let mut entries = store::all(&app.db).await?;
-    let idx = store::blocking(move || {
-        order(&mut entries);
-        let keys = entries.iter().map(|e| search_keys(name(&e.path))).collect();
-        Ok(Arc::new(Index {
-            entries,
-            keys,
-            updated: Utc::now(),
-            revision,
-        }))
-    })
-    .await?;
-    *cached = Some(idx.clone());
-    Ok(idx)
-}
 fn filename_matches(name: &str, spelling: &str, q: &str) -> bool {
     if name.contains(q) {
         return true;
@@ -168,20 +97,6 @@ fn filename_matches(name: &str, spelling: &str, q: &str) -> bool {
     }
     q.bytes().any(|b| b.is_ascii_alphabetic()) && crate::community::mixed_match(name, q)
 }
-fn matches<'i>(idx: &'i Index, rules: &Rules, keyword: &str, typ: &str) -> Vec<&'i Entry> {
-    let q = fold(keyword);
-    idx.entries
-        .iter()
-        .zip(&idx.keys)
-        .filter_map(|(e, (n, py))| {
-            (e.path != "/"
-                && (typ == "all" || (typ == "directory") == e.dir)
-                && filename_matches(n, py, &q)
-                && rules.level >= rules.mode(&e.path))
-            .then_some(e)
-        })
-        .collect()
-}
 pub async fn search(app: &App, a: &Actor, keyword: &str, page: i64, size: i64) -> Result<Value> {
     if page < 1 || !(1..=1000).contains(&size) {
         return Err(invalid("page"));
@@ -189,8 +104,10 @@ pub async fn search(app: &App, a: &Actor, keyword: &str, page: i64, size: i64) -
     let rules = Rules::load(app, a).await?;
     rules.require("/")?;
     let idx = snapshot(app, false).await?;
-    let mut hits = matches(&idx, &rules, keyword, "all");
-    hits.sort_by(|a, b| (!a.dir, parent(&a.path)).cmp(&(!b.dir, parent(&b.path))));
+    idx.verify(&rules)?;
+    let hits = idx.matches(&rules, keyword, "all", false, |a, b| {
+        (!a.dir, parent(&a.path)).cmp(&(!b.dir, parent(&b.path)))
+    });
     let count = hits.len() as i64;
     let found:Vec<_>=hits.into_iter().skip((page-1).saturating_mul(size) as usize).take(size as usize).map(|e|{
         json!({"name":name(&e.path),"size":e.size,"path":parent(&e.path),"type":if e.dir{"dir"}else{"file"},"url":"/disk"})
@@ -230,17 +147,10 @@ pub async fn results(app: &App, a: &Actor, q: &Params) -> Result<Value> {
     };
     let mut n = page_number(q)? as usize;
     let idx = snapshot(app, false).await?;
-    let current = idx
-        .entries
-        .iter()
-        .find(|e| e.path == path)
-        .ok_or_else(missing)?;
+    idx.verify(&rules)?;
+    let current = idx.get(path).ok_or_else(missing)?;
     let dir = if current.dir { path } else { parent(path) };
-    let mut hits = matches(&idx, &rules, key, typ);
-    if desc && by == "name" {
-        hits.reverse()
-    }
-    hits.sort_by(|a, b| {
+    let hits = idx.matches(&rules, key, typ, desc && by == "name", |a, b| {
         let primary = |e: &Entry| (parent(&e.path) != dir, !e.dir);
         primary(a).cmp(&primary(b)).then_with(|| {
             let cmp = match by {

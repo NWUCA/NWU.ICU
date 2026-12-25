@@ -1765,6 +1765,7 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "reqwest",
+ "rustix",
  "rusty-s3",
  "scraper",
  "serde",

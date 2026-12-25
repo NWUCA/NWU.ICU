@@ -274,6 +274,29 @@ async fn course_indexes(c: &mut PgConnection, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+async fn resource_index(c: &mut PgConnection, args: &[String]) -> Result<()> {
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT to_regclass('public.nwu_resource_index_change') IS NOT NULL",
+    )
+    .fetch_one(&mut *c)
+    .await?
+    {
+        if args == ["--plan"] {
+            println!("[ ] resource index changes");
+            return Ok(());
+        }
+        ensure!(args.is_empty(), "resource index migration required");
+        c.execute(include_str!("../migrations/resource_index.ddl"))
+            .await?;
+    }
+    c.execute("SELECT seq,previous,revision,path,destination FROM public.nwu_resource_index_change LIMIT 0").await?;
+    ensure!(
+        sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM public.resource_index_revision WHERE id AND directory_revision IS NOT NULL)").fetch_one(c).await?,
+        "missing resource index revision"
+    );
+    Ok(())
+}
+
 // Optional additive table, independent of the v1 business data fingerprint.
 // Previous releases can start against this database during rollback.
 async fn download_metrics(c: &mut PgConnection, args: &[String]) -> Result<()> {
@@ -317,6 +340,7 @@ pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
         submission_receipts(&mut tx, args).await?;
         course_classification(&mut tx, args).await?;
         course_indexes(&mut tx, args).await?;
+        resource_index(&mut tx, args).await?;
         tx.commit().await?;
         return Ok(());
     }
@@ -359,6 +383,7 @@ async fn install(tx: &mut PgConnection, existing: bool) -> Result<()> {
     submission_receipts(tx, &[]).await?;
     course_classification(tx, &[]).await?;
     course_indexes(tx, &[]).await?;
+    resource_index(tx, &[]).await?;
     tx.execute("CREATE TABLE nwu_rust_schema(version integer PRIMARY KEY,digest text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())").await?;
     sqlx::query("INSERT INTO nwu_rust_schema(version,digest) VALUES(1,$1)")
         .bind(fingerprint())
@@ -613,6 +638,32 @@ mod tests {
         .fetch_one(&mut *tx)
         .await?;
         assert_eq!(indexed, 130);
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resource_index_upgrade_preserves_existing_revision() -> anyhow::Result<()> {
+        if std::env::var_os("NWU_INTEGRATION").is_none() {
+            return Ok(());
+        }
+        let app = crate::testing::app().await?;
+        let mut tx = app.db.begin().await?;
+        let revision = "SELECT revision FROM public.resource_index_revision WHERE id";
+        let before: uuid::Uuid = sqlx::query_scalar(revision).fetch_one(&mut *tx).await?;
+        tx.execute(
+            "DROP TABLE public.nwu_resource_index_change;
+            ALTER TABLE public.resource_index_revision DROP COLUMN directory_revision",
+        )
+        .await?;
+        let check = ["--check".into()];
+        super::resource_index(&mut tx, &["--plan".into()]).await?;
+        assert!(super::resource_index(&mut tx, &check).await.is_err());
+        super::resource_index(&mut tx, &[]).await?;
+        super::resource_index(&mut tx, &[]).await?;
+        super::resource_index(&mut tx, &check).await?;
+        let after: uuid::Uuid = sqlx::query_scalar(revision).fetch_one(&mut *tx).await?;
+        assert_eq!(before, after);
         tx.rollback().await?;
         Ok(())
     }

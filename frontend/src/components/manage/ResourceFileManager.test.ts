@@ -386,6 +386,36 @@ describe('resource file management', () => {
     expect(api.post).toHaveBeenLastCalledWith({ url: '/api/management/resources/action/', query: { action: 'rename', path: '/readme.md', version: 'current-version', name: '说明.md' } })
   })
 
+  it('renames a directory without enabling move, delete or bulk selection', async () => {
+    await mount()
+    for (const action of ['移动', '删除', '选择']) {
+      expect(host.querySelector(`[aria-label="${action} 目标"]`)).toBeNull()
+    }
+    await click('重命名 目标')
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+    expect(dialog.textContent).toContain('重命名文件夹')
+    expect(dialog.textContent).toContain('原链接将失效')
+    const input = dialog.querySelector('input')!
+    expect(input.value).toBe('目标')
+    await click('保存新名称', dialog)
+    expect(api.post).not.toHaveBeenCalled()
+    input.value = '新目录'
+    input.dispatchEvent(new Event('input'))
+    await flush()
+    vi.mocked(api.post).mockResolvedValueOnce({ status: 409, errors: [{ err_msg: '名称冲突' }] } as never)
+    await click('保存新名称', dialog)
+    expect(dialog.textContent).toContain('名称冲突')
+    expect(input.value).toBe('新目录')
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 200, content: {
+      path: '/', entries: [{ ...folder, name: '新目录', path: '/新目录' }],
+    } } as never)
+    await click('保存新名称', dialog)
+    expect(api.post).toHaveBeenLastCalledWith({ url: '/api/management/resources/action/',
+      query: { action: 'rename', path: '/目标', version: 'folder-version', name: '新目录' } })
+    expect(host.textContent).toContain('文件夹已重命名')
+    expect(host.querySelector('[aria-label="重命名 新目录"]')).not.toBeNull()
+  })
+
   it('requires typed confirmation before purging the displayed trash snapshot', async () => {
     await mount(); await click('回收站'); await click('清空回收站')
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!

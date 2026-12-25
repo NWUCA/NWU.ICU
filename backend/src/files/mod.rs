@@ -270,14 +270,21 @@ enum Access {
 struct Rules {
     level: Access,
     permissions: HashMap<String, Access>,
+    directory_revision: Uuid,
 }
 impl Rules {
     async fn load(app: &App, a: &Actor) -> Result<Self> {
-        let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT path,mode FROM common_resourceaccessrule",
+        let records = sqlx::query_as::<_, (Uuid, Option<String>, Option<String>)>(
+            "SELECT r.directory_revision,a.path,a.mode FROM resource_index_revision r
+             LEFT JOIN common_resourceaccessrule a ON true WHERE r.id",
         )
         .fetch_all(&app.db)
         .await?;
+        let revision = records.first().ok_or_else(unavailable)?.0;
+        let rows: Vec<_> = records
+            .into_iter()
+            .filter_map(|(_, p, m)| p.zip(m))
+            .collect();
         let level = if a.user == 0 {
             Access::Public
         } else if a.staff && !rows.is_empty() && auth::has_perm(app, a, MANAGE).await? {
@@ -285,7 +292,29 @@ impl Rules {
         } else {
             Access::Login
         };
-        Ok(Self::from_rows(level, rows))
+        let mut rules = Self::from_rows(level, rows);
+        rules.directory_revision = revision;
+        Ok(rules)
+    }
+    fn check_revision(&self, revision: Uuid) -> Result<()> {
+        if self.directory_revision != revision {
+            return Err(directory_changed());
+        }
+        Ok(())
+    }
+    async fn verify<'e>(
+        &self,
+        db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    ) -> Result<()> {
+        // The short shared lock also detects an uncommitted local rename.
+        let revision = sqlx::query_scalar(
+            "SELECT directory_revision FROM resource_index_revision
+            WHERE id AND pg_try_advisory_xact_lock_shared(854733163)",
+        )
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(directory_changed)?;
+        self.check_revision(revision)
     }
     fn from_rows(level: Access, rows: Vec<(String, String)>) -> Self {
         let mut permissions = HashMap::new();
@@ -300,7 +329,11 @@ impl Rules {
             let slot = permissions.entry(path).or_insert(Access::Public);
             *slot = (*slot).max(mode);
         }
-        Self { level, permissions }
+        Self {
+            level,
+            permissions,
+            directory_revision: Uuid::nil(),
+        }
     }
     fn mode(&self, p: &str) -> Access {
         if self.permissions.is_empty() {
@@ -330,9 +363,13 @@ impl Rules {
         Err(missing())
     }
 }
-pub async fn check_access(app: &App, a: &Actor, path: &str) -> Result<()> {
-    check_path(path, false)?;
-    Rules::load(app, a).await?.require(path)
+fn directory_changed() -> ApiError {
+    ApiError::new(
+        409,
+        "path",
+        "resource_directory_changed",
+        "目录已变更，请刷新后重试。",
+    )
 }
 
 #[cfg(test)]
@@ -373,6 +410,7 @@ mod tests {
             assert!(check_path(p, false).is_err(), "{p}")
         }
         let rules = Rules {
+            directory_revision: Uuid::nil(),
             level: Access::Login,
             permissions: HashMap::from([
                 ("/a".into(), Access::Admin),

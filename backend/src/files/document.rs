@@ -98,18 +98,23 @@ pub async fn robots() -> Response {
 pub async fn sitemap(State(app): State<App>, Query(q): Query<Params>) -> Result {
     let idx = browse::snapshot(&app, false).await?;
     let rules = Rules::load(&app, &Actor::default()).await?;
-    let xml = sitemap_xml(&idx.entries, &rules, &q)?;
+    idx.verify(&rules)?;
+    let xml = sitemap_xml(idx.entries(), &rules, &q)?;
     Ok((
         [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
         xml,
     )
         .into_response())
 }
-fn sitemap_xml(entries: &[Entry], rules: &Rules, q: &Params) -> Result<String> {
+fn sitemap_xml<'a>(
+    entries: impl IntoIterator<Item = &'a Entry>,
+    rules: &Rules,
+    q: &Params,
+) -> Result<String> {
     use std::fmt::Write;
     const SIZE: usize = 10_000;
     let mut rows = entries
-        .iter()
+        .into_iter()
         .filter(|e| rules.mode(&e.path) == Access::Public)
         .collect::<Vec<_>>();
     let pages = rows.len().div_ceil(SIZE).max(1);

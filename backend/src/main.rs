@@ -131,7 +131,9 @@ async fn main() -> Result<()> {
                 storage::check_authority(&app).await?;
             }
             if command == "serve" && env("FILE_STORAGE_MODE", "local") != "r2" {
-                files::reindex(&app).await?;
+                // Fail early on an inaccessible mount without walking the tree.
+                let _ =
+                    tokio::fs::read_dir(env("RESOURCE_STORAGE_ROOT", "/resource-storage")).await?;
             }
             let cleanup = tokio::spawn(files::metrics::prune(app.clone()));
             let http = router(app.clone());

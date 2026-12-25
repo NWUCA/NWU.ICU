@@ -6,6 +6,7 @@ use axum::{body::to_bytes, http::Request};
 use tower::ServiceExt;
 
 mod avatars;
+mod directories;
 mod reports;
 
 fn router(app: &App, actor: &Actor) -> Router {
@@ -52,6 +53,8 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
          CREATE TEMP TABLE user_user (LIKE public.user_user);
          CREATE TEMP TABLE common_storageentry (LIKE public.common_storageentry INCLUDING ALL);
          CREATE TEMP TABLE common_resourceaccessrule (LIKE public.common_resourceaccessrule INCLUDING ALL);
+         CREATE TEMP TABLE resource_index_revision (LIKE public.resource_index_revision INCLUDING ALL);
+         INSERT INTO resource_index_revision DEFAULT VALUES;
          CREATE TEMP TABLE common_resourcedownloadevent (LIKE public.common_resourcedownloadevent INCLUDING ALL);
          CREATE TEMP TABLE common_r2downloadwindow (LIKE public.common_r2downloadwindow INCLUDING ALL);
          CREATE TEMP TABLE common_r2dailyusage (LIKE public.common_r2dailyusage INCLUDING ALL);
@@ -1297,6 +1300,7 @@ async fn check_collision(app: &App, id: i32, relative: &str) -> anyhow::Result<(
 async fn publication_conflicts(app: &App) -> anyhow::Result<()> {
     let reviewer = router(app, &admin(app).await?);
     let submitter = router(app, &admin(app).await?);
+    let before = browse::snapshot(app, true).await?;
     let folder = format!("/Paper-{}", random());
     let file = "É.pdf";
     let path = join(&folder, file);
@@ -1311,6 +1315,11 @@ async fn publication_conflicts(app: &App) -> anyhow::Result<()> {
     let approved:bool=sqlx::query_scalar("SELECT status='approved' AND files_deleted_at IS NOT NULL FROM common_resourceuploadrequest WHERE id=$1")
         .bind(id).fetch_one(&app.db).await?;
     assert!(approved);
+    let current = browse::snapshot(app, false).await?;
+    assert!(current.entries().any(|e| e.path == path));
+    if remote() {
+        assert!(before.shares_entry(&current, "/"));
+    }
     let other = folder.to_lowercase();
     for (target, leaf, data) in [
         (&folder, file, "original"),
@@ -1404,6 +1413,9 @@ async fn independent_submissions_cannot_reuse_existing_names() -> anyhow::Result
         .await?;
     sqlx::raw_sql("SET search_path=pg_temp,public;
         CREATE TEMP TABLE common_storagestate (LIKE public.common_storagestate INCLUDING ALL);
+        CREATE TEMP TABLE resource_index_revision (LIKE public.resource_index_revision INCLUDING ALL);
+        INSERT INTO resource_index_revision DEFAULT VALUES;
+        CREATE TEMP TABLE nwu_resource_index_change (LIKE public.nwu_resource_index_change INCLUDING ALL);
         CREATE TEMP TABLE common_storageentry (LIKE public.common_storageentry INCLUDING ALL);
         INSERT INTO common_storagestate(id,authority,mounts,epoch,revision) VALUES(1,'r2','{}',gen_random_uuid(),gen_random_uuid());")
         .execute(&app.db).await?;

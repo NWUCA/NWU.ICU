@@ -42,11 +42,11 @@
               <p v-else class="break-all text-sm font-medium leading-6">{{ item.name }} <span v-if="item.name.toLowerCase() === 'readme.md'" class="ml-1 inline-flex rounded-md border border-zinc-200 bg-zinc-50 px-1.5 text-xs font-normal text-zinc-500">目录说明</span></p>
               <p class="mt-1 text-xs leading-5 text-zinc-400">{{ formatResourceSize(item.size) }} · {{ new Date(item.modified_at).toLocaleString('zh-CN') }}</p>
             </div>
-            <div v-if="item.type === 'file'" class="flex w-full flex-wrap justify-end gap-2 sm:w-auto">
-              <button v-if="item.name.toLowerCase() === 'readme.md'" type="button" :disabled="busy" :class="secondaryButton" :aria-label="`编辑 ${item.name}`" @click="readmeEditor?.open()">编辑</button>
+            <div class="flex w-full flex-wrap justify-end gap-2 sm:w-auto">
+              <button v-if="item.type === 'file' && item.name.toLowerCase() === 'readme.md'" type="button" :disabled="busy" :class="secondaryButton" :aria-label="`编辑 ${item.name}`" @click="readmeEditor?.open()">编辑</button>
               <button type="button" :disabled="busy" :class="secondaryButton" :aria-label="`重命名 ${item.name}`" @click="openDialog({ ...item, action: 'rename' })">重命名</button>
-              <button type="button" :disabled="busy" :class="secondaryButton" :aria-label="`移动 ${item.name}`" @click="askMove(item)">移动</button>
-              <button type="button" :disabled="busy" :class="dangerButton" :aria-label="`删除 ${item.name}`" @click="askDelete(item)">删除</button>
+              <button v-if="item.type === 'file'" type="button" :disabled="busy" :class="secondaryButton" :aria-label="`移动 ${item.name}`" @click="askMove(item)">移动</button>
+              <button v-if="item.type === 'file'" type="button" :disabled="busy" :class="dangerButton" :aria-label="`删除 ${item.name}`" @click="askDelete(item)">删除</button>
             </div>
           </li>
         </ul>
@@ -55,14 +55,15 @@
       </template>
     </div>
 
-    <ShadcnModal :show="!!pending" :title="pending ? actionTitles[pending.action] : '文件操作'" :busy="busy" :auto-focus="false" @update:show="updateDialogVisibility" @after-enter="focusActionField">
+    <ShadcnModal :show="!!pending" :title="actionTitle" :busy="busy" :auto-focus="false" @update:show="updateDialogVisibility" @after-enter="focusActionField">
       <section ref="actionPanel" tabindex="-1" :aria-busy="busy" class="flex max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] max-w-lg flex-col rounded-xl border border-zinc-200 bg-white text-zinc-950 shadow-[0_20px_60px_-12px_rgba(0,0,0,0.25)] outline-none">
         <template v-if="pending">
-          <header class="flex shrink-0 items-start justify-between gap-4 px-5 pt-5 sm:px-6 sm:pt-6"><h3 class="text-lg font-semibold tracking-tight">{{ actionTitles[pending.action] }}</h3><button type="button" :disabled="busy" :aria-label="`关闭${actionTitles[pending.action]}窗口`" class="-mr-1 -mt-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:pointer-events-none disabled:opacity-50" @click="closeDialog"><X class="h-4 w-4" aria-hidden="true" /></button></header>
+          <header class="flex shrink-0 items-start justify-between gap-4 px-5 pt-5 sm:px-6 sm:pt-6"><h3 class="text-lg font-semibold tracking-tight">{{ actionTitle }}</h3><button type="button" :disabled="busy" :aria-label="`关闭${actionTitle}窗口`" class="-mr-1 -mt-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:pointer-events-none disabled:opacity-50" @click="closeDialog"><X class="h-4 w-4" aria-hidden="true" /></button></header>
           <div class="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-5 sm:px-6">
             <p v-if="pending.name" class="break-all text-sm leading-6 text-zinc-600">{{ pending.name }}</p>
             <ul v-if="pending.items" class="max-h-32 space-y-1 overflow-y-auto overscroll-contain rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs leading-5 text-zinc-500"><li v-for="item in pending.items" :key="item.path" class="break-all">{{ item.name }}</li></ul>
-            <label v-if="['rename', 'restore', 'mkdir'].includes(pending.action)" class="block text-sm font-medium">{{ pending.action === 'mkdir' ? '文件夹名称' : '新文件名' }}<input v-model="newName" :disabled="busy" maxlength="255" :class="inputClass" class="mt-2" /></label>
+            <label v-if="['rename', 'restore', 'mkdir'].includes(pending.action)" class="block text-sm font-medium">{{ pending.action === 'mkdir' ? '文件夹名称' : renamingFolder ? '新文件夹名称' : '新文件名' }}<input v-model="newName" :disabled="busy" maxlength="255" :class="inputClass" class="mt-2" /></label>
+            <p v-if="renamingFolder" class="text-sm leading-6 text-zinc-500">子目录和文件的路径会一起变更，原链接将失效。访问权限和投稿黑名单会随目录迁移。</p>
             <div v-if="pending.action === 'purge'" class="space-y-4 text-sm"><p class="rounded-lg border border-red-200 bg-red-50 p-3 leading-6 text-red-700">将永久删除 {{ pending.trash_ids?.length }} 个文件（{{ formatResourceSize(pending.size || 0) }}），此操作无法恢复。</p><label class="block font-medium">输入“永久删除”确认<input v-model="confirmation" :disabled="busy" autocomplete="off" :class="inputClass" class="mt-2" /></label></div>
             <p v-if="pending.action === 'delete'" class="text-sm leading-6 text-zinc-500">文件将从公开目录移入回收站，之后可以恢复。</p>
             <p v-if="pending.action === 'restore'" class="break-all text-sm leading-6 text-zinc-500">恢复到原目录 {{ parent(pending.path) }}。原文件名不合法或已被占用时，请修改文件名。</p>
@@ -74,7 +75,7 @@
             </fieldset>
             <p v-if="dialogError" role="alert" class="rounded-lg border border-red-200 bg-red-50 p-3 text-sm leading-6 text-red-700">{{ dialogError }}</p>
           </div>
-          <footer class="flex shrink-0 flex-col-reverse gap-2 px-5 pb-5 sm:flex-row sm:justify-end sm:px-6 sm:pb-6"><button type="button" :disabled="busy" :class="secondaryButton" @click="closeDialog">取消</button><button type="button" :disabled="busy || targetLoading || (pending.action === 'move' && (!targetReady || targetPath === parent(pending.path))) || (pending.action === 'purge' && confirmation !== '永久删除') || (['rename', 'restore', 'mkdir'].includes(pending.action) && !newName.trim())" :class="['delete', 'purge'].includes(pending.action) ? destructiveButton : primaryButton" @click="confirmAction"><LoaderCircle v-if="busy" class="h-4 w-4 animate-spin" aria-hidden="true" />{{ busy ? '处理中…' : actionButtons[pending.action] }}</button></footer>
+          <footer class="flex shrink-0 flex-col-reverse gap-2 px-5 pb-5 sm:flex-row sm:justify-end sm:px-6 sm:pb-6"><button type="button" :disabled="busy" :class="secondaryButton" @click="closeDialog">取消</button><button type="button" :disabled="busy || targetLoading || (pending.action === 'move' && (!targetReady || targetPath === parent(pending.path))) || (pending.action === 'purge' && confirmation !== '永久删除') || (['rename', 'restore', 'mkdir'].includes(pending.action) && !newName.trim()) || (pending.action === 'rename' && newName === pending.name)" :class="['delete', 'purge'].includes(pending.action) ? destructiveButton : primaryButton" @click="confirmAction"><LoaderCircle v-if="busy" class="h-4 w-4 animate-spin" aria-hidden="true" />{{ busy ? '处理中…' : actionButtons[pending.action] }}</button></footer>
         </template>
       </section>
     </ShadcnModal>
@@ -135,12 +136,14 @@ const loadedFilesPath = ref<string>()
 const directoryReady = computed(() => !busy.value && !loading.value && loadedFilesPath.value === currentPath.value)
 const readmeEditor = ref<InstanceType<typeof ResourceReadmeEditor>>()
 const actionPanel = ref<HTMLElement>()
-type Pending = { action: 'move' | 'delete' | 'restore' | 'rename' | 'mkdir' | 'purge'; name: string; path: string; version?: string; trash_id?: string; trash_ids?: string[]; items?: ManagedResourceFile[]; size?: number | null }
+type Pending = { action: 'move' | 'delete' | 'restore' | 'rename' | 'mkdir' | 'purge'; name: string; path: string; type?: ManagedResourceFile['type']; version?: string; trash_id?: string; trash_ids?: string[]; items?: ManagedResourceFile[]; size?: number | null }
 const actionTitles = { move: '移动文件', delete: '删除文件', restore: '恢复文件', rename: '重命名文件', mkdir: '新建文件夹', purge: '永久删除' }
 const actionButtons = { move: '移动到此目录', delete: '移入回收站', restore: '恢复文件', rename: '保存新名称', mkdir: '创建文件夹', purge: '确认永久删除' }
 const newName = ref(''), confirmation = ref('')
 const selectedRows = ref<string[]>([])
 const pending = ref<Pending | null>(null)
+const renamingFolder = computed(() => pending.value?.action === 'rename' && pending.value.type === 'directory')
+const actionTitle = computed(() => renamingFolder.value ? '重命名文件夹' : pending.value ? actionTitles[pending.value.action] : '文件操作')
 const dialogError = ref('')
 const targetPath = ref('/')
 const targetDirectories = ref<ManagedResourceFile[]>([])
@@ -298,7 +301,7 @@ async function confirmAction() {
         ? { action: 'restore', trash_id: action.trash_id!, ...(newName.value !== action.name ? { name: newName.value } : {}) }
         : { action: action.action, path: action.path, version: action.version!, ...(action.action === 'move' ? { destination: targetPath.value } : {}), ...(action.action === 'rename' ? { name: newName.value } : {}) }
       const result = await api.post({ url: '/api/management/resources/action/', query }); check(result)
-      message.value = action.action === 'delete' ? '文件已移入回收站。' : action.action === 'move' ? '文件已移动。' : action.action === 'rename' ? '文件已重命名。' : '文件已恢复。'
+      message.value = action.action === 'delete' ? '文件已移入回收站。' : action.action === 'move' ? '文件已移动。' : action.action === 'rename' ? (action.type === 'directory' ? '文件夹已重命名。' : '文件已重命名。') : '文件已恢复。'
     }
     clearDialog(); await refresh()
   } catch (cause) { dialogError.value = cause instanceof Error ? cause.message : '操作失败。' }

@@ -1,4 +1,5 @@
 use super::*;
+mod rename;
 use cap_std::fs::Dir;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -125,6 +126,9 @@ pub fn local_stat(path: &str) -> io::Result<Entry> {
     local(path, dir.symlink_metadata(relative(path))?)
 }
 pub fn local_list(path: &str) -> io::Result<Vec<Entry>> {
+    local_children(path, false)
+}
+fn local_children(path: &str, directories_only: bool) -> io::Result<Vec<Entry>> {
     let dir = root(&storage_root())?;
     check(&dir, path)?;
     let mut out = Vec::new();
@@ -134,7 +138,7 @@ pub fn local_list(path: &str) -> io::Result<Vec<Entry>> {
             continue;
         };
         let kind = item.file_type()?;
-        if kind.is_dir() || kind.is_file() {
+        if kind.is_dir() || (!directories_only && kind.is_file()) {
             out.push(local(&join(path, &n), item.metadata()?)?)
         }
     }
@@ -171,7 +175,10 @@ fn from_record(row: sqlx::postgres::PgRow) -> Result<Entry> {
     }
     Ok(e)
 }
-pub async fn stat(db: &PgPool, p: &str) -> Result<Entry> {
+pub async fn stat<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    p: &str,
+) -> Result<Entry> {
     if !remote() {
         let path = p.to_owned();
         return blocking(move || local_stat(&path)).await.map_err(|_| {
@@ -194,13 +201,31 @@ pub async fn list<'e>(
     db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     p: &str,
 ) -> Result<Vec<Entry>> {
+    children(db, p, false).await
+}
+pub(super) async fn directories(db: &PgPool, p: &str) -> Result<Vec<Entry>> {
+    if !stat(db, p).await?.dir {
+        return Err(missing());
+    }
+    children(db, p, true).await
+}
+async fn children<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    p: &str,
+    directories_only: bool,
+) -> Result<Vec<Entry>> {
     if !remote() {
         let path = p.to_owned();
-        return blocking(move || local_list(&path))
+        return blocking(move || local_children(&path, directories_only))
             .await
             .map_err(|_| unavailable());
     }
-    let rows = sqlx::query(&format!("{CATALOG} parent=$1"))
+    let filter = if directories_only {
+        " AND directory"
+    } else {
+        ""
+    };
+    let rows = sqlx::query(&format!("{CATALOG} parent=$1{filter}"))
         .bind(digest(key(p)))
         .fetch_all(db)
         .await?;
@@ -214,7 +239,7 @@ pub async fn list<'e>(
         })
         .collect()
 }
-pub async fn all(db: &PgPool) -> Result<Vec<Entry>> {
+pub async fn all(db: &mut PgConnection) -> Result<Vec<Entry>> {
     if !remote() {
         return Ok(blocking(|| {
             let mut entries = vec![local_stat("/")?];
@@ -257,6 +282,31 @@ pub async fn all(db: &PgPool) -> Result<Vec<Entry>> {
         return Err(unavailable());
     }
     Ok(entries)
+}
+// A missing entry is a deletion. Other I/O failures must not silently evict it.
+pub(super) async fn changed(db: &mut PgConnection, paths: HashSet<String>) -> Result<Vec<Entry>> {
+    if !remote() {
+        return Ok(blocking(move || {
+            let mut entries = Vec::new();
+            for path in paths {
+                match local_stat(&path) {
+                    Ok(e) => entries.push(e),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && path != "/" => (),
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(entries)
+        })
+        .await?);
+    }
+    let tokens: Vec<_> = paths.iter().map(|p| digest(key(p))).collect();
+    sqlx::query(&format!("{CATALOG} token=ANY($1::varchar[])"))
+        .bind(tokens)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .map(from_record)
+        .collect()
 }
 pub async fn read_page(db: &PgPool, e: &Entry, kind: &str) -> Result<Vec<u8>> {
     let bytes: Vec<u8> = if remote() {
@@ -315,10 +365,30 @@ pub async fn touch_index(c: &mut PgConnection) -> Result<()> {
         .execute(c).await?;
     Ok(())
 }
+// Serialize writers on the existing revision row. A transaction (including a
+// multi-file publication) makes both the new head and all its links visible.
+async fn record_change(c: &mut PgConnection, path: &str, destination: Option<&str>) -> Result<()> {
+    sqlx::query(
+        "WITH prior AS (SELECT revision FROM resource_index_revision WHERE id FOR UPDATE),
+         bumped AS (UPDATE resource_index_revision r SET revision=gen_random_uuid() FROM prior
+                    WHERE r.id RETURNING prior.revision AS previous,r.revision),
+         added AS (INSERT INTO nwu_resource_index_change(previous,revision,path,destination)
+                   SELECT previous,revision,$1,$2 FROM bumped RETURNING seq)
+         DELETE FROM nwu_resource_index_change WHERE seq <= (SELECT seq-4096 FROM added)",
+    )
+    .bind(path)
+    .bind(destination)
+    .execute(c)
+    .await?;
+    Ok(())
+}
 pub async fn mark(c: &mut PgConnection, k: &str) -> Result<()> {
-    if !remote() && k.starts_with("resources/") {
-        touch_index(c).await?;
+    if let Some(p) = k.strip_prefix("resources").filter(|p| p.starts_with('/')) {
+        record_change(c, p, None).await?;
     }
+    mark_storage(c, k).await
+}
+async fn mark_storage(c: &mut PgConnection, k: &str) -> Result<()> {
     if remote() {
         if sqlx::query("UPDATE common_storagestate SET revision=gen_random_uuid() WHERE id=1 AND authority='r2'").execute(c).await?.rows_affected()!=1{return Err(unavailable())}
     } else if env("FILE_STORAGE_MODE", "local") == "mirror" {
@@ -335,13 +405,24 @@ pub async fn catalog(
     ns: i64,
     local_only: bool,
 ) -> Result<()> {
+    insert_entry(c, k, hash, size, ns, local_only).await?;
+    mark(c, k).await
+}
+async fn insert_entry(
+    c: &mut PgConnection,
+    k: &str,
+    hash: &str,
+    size: i64,
+    ns: i64,
+    local_only: bool,
+) -> Result<()> {
     let n=sqlx::query("INSERT INTO common_storageentry(token,name,parent,directory,size,modified_ns,digest,source,local_only)
        SELECT $1,$2,$3::varchar,$4,$5,$6,$7,'',$8 WHERE EXISTS (SELECT 1 FROM common_storageentry WHERE token=$3::varchar AND directory) ON CONFLICT DO NOTHING")
         .bind(digest(k)).bind(k).bind(digest(parent(k))).bind(hash.is_empty()).bind(size).bind(ns).bind(hash).bind(local_only).execute(&mut *c).await?.rows_affected();
     if n != 1 {
         return Err(conflict());
     }
-    mark(c, k).await
+    Ok(())
 }
 fn conflict() -> ApiError {
     ApiError::new(
@@ -627,6 +708,7 @@ fn move_local(src: &str, dst: &str) -> io::Result<()> {
 enum Undo {
     Created(String),
     Moved(String, String),
+    RenamedDirectory(String, String),
     Directory(String),
 }
 /// Local filesystem compensation runs even if a client cancels mid-request.
@@ -642,6 +724,7 @@ impl Drop for Changes {
             let outcome = match op {
                 Undo::Created(p) => unlink(&storage_root(), p),
                 Undo::Moved(src, dst) => move_local(dst, src),
+                Undo::RenamedDirectory(src, dst) => rename::local(dst, src),
                 Undo::Directory(p) => root(&storage_root()).and_then(|d| d.remove_dir(relative(p))),
             };
             if let Err(error) = outcome {
@@ -752,14 +835,14 @@ impl Changes {
     ) -> Result<()> {
         let (src, dst) = (key(&e.path), key(dest));
         if remote() {
-            catalog(c, &dst, &e.hash, e.size, e.ns, false).await?;
+            insert_entry(c, &dst, &e.hash, e.size, e.ns, false).await?;
             move_page(c, app, e, dest).await?;
             if sqlx::query(
                 "DELETE FROM common_storageentry WHERE token=$1 AND digest=$2 AND NOT directory",
             )
             .bind(digest(&src))
             .bind(&e.hash)
-            .execute(c)
+            .execute(&mut *c)
             .await?
             .rows_affected()
                 != 1
@@ -784,10 +867,10 @@ impl Changes {
                 }
                 Err(err) => return Err(err.into()),
             }
-            mark(c, &src).await?;
-            mark(c, &dst).await?;
+            mark_storage(c, &src).await?;
         }
-        Ok(())
+        mark_storage(c, &dst).await?;
+        record_change(c, &e.path, Some(dest)).await
     }
 }
 #[cfg(test)]

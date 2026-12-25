@@ -1,5 +1,6 @@
 use super::*;
 use store::Changes;
+mod rename;
 
 fn file_error(status: u16, msg: &str) -> ApiError {
     ApiError::new(status, "files", "resource_file_operation", msg)
@@ -52,29 +53,41 @@ async fn audit(
     .await?;
     Ok(())
 }
-async fn children(db: &PgPool, p: &str) -> Result<Vec<Entry>> {
+async fn children(db: &mut PgConnection, p: &str) -> Result<Vec<Entry>> {
     check_path(p, false)?;
     list_directory(db, p).await
 }
-async fn list_directory(db: &PgPool, p: &str) -> Result<Vec<Entry>> {
-    if !stat(db, p).await?.dir {
+async fn list_directory(db: &mut PgConnection, p: &str) -> Result<Vec<Entry>> {
+    if !stat(&mut *db, p).await?.dir {
         return Err(file_error(400, "请选择文件夹。"));
     }
     list(db, p).await
 }
-async fn destination(db: &PgPool, dir: &str, n: &str, rename_from: Option<&str>) -> Result<String> {
+async fn destination(
+    db: &mut PgConnection,
+    dir: &str,
+    n: &str,
+    rename_from: Option<&Entry>,
+) -> Result<String> {
     filename(n)?;
     let dest = join(dir, n);
     let key = fold(n);
     // Only the exact, version-checked source can be exempt from collision
     // detection. Another equivalent name in a legacy directory still blocks it.
-    if rename_from == Some(dest.as_str())
-        || children(db, dir)
-            .await?
-            .iter()
-            .any(|e| Some(e.path.as_str()) != rename_from && fold(name(&e.path)) == key)
-    {
+    if rename_from.is_some_and(|e| e.path == dest) {
         return Err(conflict());
+    }
+    let old_folder = rename_from.filter(|e| e.dir).map(|e| fold(name(&e.path)));
+    for e in children(db, dir).await? {
+        if rename_from.is_some_and(|old| old.path == e.path) {
+            continue;
+        }
+        let other = fold(name(&e.path));
+        // A legacy sibling can share the original folded ACL. Moving the
+        // rule to just one of them would silently relax the other's access.
+        if other == key || (e.dir && old_folder.as_ref() == Some(&other)) {
+            return Err(conflict());
+        }
     }
     Ok(dest)
 }
@@ -87,7 +100,7 @@ pub async fn directory(
     let dir = param(&q, "path", "/");
     // Legacy README.md directories may be inspected and emptied, never used as destinations.
     check_path(dir, true)?;
-    let mut items = list_directory(&app.db, dir).await?;
+    let mut items = list_directory(&mut *app.db.acquire().await?, dir).await?;
     items.retain(|e| check_path(&e.path, true).is_ok());
     items.sort_by_cached_key(|e| (!e.dir, fold(&e.path)));
     let entries: Vec<_> = items
@@ -134,11 +147,11 @@ pub async fn access_change(
     auth::require_admin(&app, &a, MANAGE).await?;
     let p = text(&data["path"]);
     check_path(p, true)?;
-    if p.chars().count() > 2048 || !stat(&app.db, p).await?.dir {
+    let mut tx = edit_tx(&app.db).await?;
+    if p.chars().count() > 2048 || !stat(&mut *tx, p).await?.dir {
         return Err(invalid("path"));
     }
     let mode = text(&data["mode"]);
-    let mut tx = app.db.begin().await?;
     match mode {
         "public" => {
             sqlx::query("DELETE FROM common_resourceaccessrule WHERE path=$1")
@@ -177,7 +190,7 @@ pub async fn index(
     }
     Ok(ok(idx.summary()))
 }
-async fn current(db: &PgPool, dir: &str) -> Result<Vec<Entry>> {
+async fn current(db: &mut PgConnection, dir: &str) -> Result<Vec<Entry>> {
     let mut files = children(db, dir).await?;
     files.retain(|f| name(&f.path).eq_ignore_ascii_case("readme.md"));
     if files.len() > 1 || files.iter().any(|e| e.dir) {
@@ -186,7 +199,7 @@ async fn current(db: &PgPool, dir: &str) -> Result<Vec<Entry>> {
     Ok(files)
 }
 async fn show_readme(db: &PgPool, dir: &str) -> Result {
-    let rows = current(db, dir).await?;
+    let rows = current(&mut *db.acquire().await?, dir).await?;
     let version = rows.first().map(Entry::version).unwrap_or_default();
     let (content, warning) = store::readme(db, &rows).await;
     Ok(ok(
@@ -233,7 +246,7 @@ pub async fn trash(State(app): State<App>, Extension(a): Extension<Actor>) -> Re
     items.sort_by(|a, b| text(&b["deleted_at"]).cmp(text(&a["deleted_at"])));
     Ok(ok(json!({"entries":items})))
 }
-async fn edit_tx(db: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+pub(super) async fn edit_tx(db: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
     let mut tx = db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(854733162)")
         .execute(&mut *tx)
@@ -321,7 +334,7 @@ pub async fn change(
                 .as_str()
                 .filter(|v| !v.contains('\0') && v.len() <= 1 << 20)
                 .ok_or_else(|| invalid("content"))?;
-            let old = current(&app.db, p).await?.pop();
+            let old = current(&mut tx, p).await?.pop();
             if data["version"] != old.as_ref().map(Entry::version).unwrap_or_default() {
                 return Err(conflict());
             }
@@ -345,7 +358,7 @@ pub async fn change(
             if n.eq_ignore_ascii_case("readme.md") {
                 return Err(invalid("name"));
             }
-            let dst = destination(&app.db, p, n, None).await?;
+            let dst = destination(&mut tx, p, n, None).await?;
             changes.mkdir(&mut tx, &dst).await?;
             audit(&mut tx, &a, action, &dst, "", json!({})).await?;
         }
@@ -359,7 +372,7 @@ pub async fn change(
                 Some(n) => n.as_str().ok_or_else(|| invalid("name"))?,
                 None => name(path),
             };
-            let dst = destination(&app.db, parent(path), restored_name, None).await?;
+            let dst = destination(&mut tx, parent(path), restored_name, None).await?;
             let key = join(TRASH, &id.to_string());
             let e = stat(&app.db, &format!("{key}.data")).await?;
             changes.move_entry(&mut tx, &app, &e, &dst).await?;
@@ -368,18 +381,27 @@ pub async fn change(
         }
         "rename" | "move" | "delete" => {
             check_path(p, true)?;
-            let e = stat(&app.db, p).await?;
-            if e.dir {
+            let e = stat(&mut *tx, p).await?;
+            if p == "/" {
+                return Err(file_error(400, "不能修改根目录。"));
+            }
+            if e.dir && action != "rename" {
                 return Err(file_error(400, "此操作仅支持文件。"));
             }
             if data["version"] != e.version() {
                 return Err(conflict());
             }
+            if e.dir {
+                check_path(p, false)?;
+                if text(&data["name"]).eq_ignore_ascii_case("readme.md") {
+                    return Err(file_error(400, "文件夹不能命名为 README.md。"));
+                }
+            }
             let dst = match action {
-                "rename" => destination(&app.db, parent(p), text(&data["name"]), Some(p)).await?,
-                "move" => destination(&app.db, text(&data["destination"]), name(p), None).await?,
+                "rename" => destination(&mut tx, parent(p), text(&data["name"]), Some(&e)).await?,
+                "move" => destination(&mut tx, text(&data["destination"]), name(p), None).await?,
                 _ => {
-                    if let Err(error) = stat(&app.db, TRASH).await {
+                    if let Err(error) = stat(&mut *tx, TRASH).await {
                         if error.status != StatusCode::NOT_FOUND {
                             return Err(error);
                         }
@@ -398,7 +420,15 @@ pub async fn change(
                     format!("{key}.data")
                 }
             };
-            changes.move_entry(&mut tx, &app, &e, &dst).await?;
+            if e.dir {
+                if check_path(&dst, false).is_err() {
+                    return Err(invalid("name"));
+                }
+                rename::references(&mut tx, p, &dst).await?;
+                changes.rename_directory(&mut tx, p, &dst).await?;
+            } else {
+                changes.move_entry(&mut tx, &app, &e, &dst).await?;
+            }
             audit(
                 &mut tx,
                 &a,
@@ -413,7 +443,6 @@ pub async fn change(
     }
     tx.commit().await?;
     changes.commit();
-    browse::invalidate().await;
     match action {
         "readme" => show_readme(&app.db, p).await,
         "mkdir" => Ok(ok(json!({"completed":1,"failed":[]}))),
@@ -439,7 +468,7 @@ pub async fn upload(
     let _permit = EDIT.acquire().await.map_err(|_| unavailable())?;
     let mut tx = edit_tx(&app.db).await?;
     let mut changes = Changes::default();
-    let mut occupied = children(&app.db, dir)
+    let mut occupied = children(&mut tx, dir)
         .await?
         .into_iter()
         .map(|e| fold(name(&e.path)))
@@ -459,7 +488,6 @@ pub async fn upload(
     }
     tx.commit().await?;
     changes.commit();
-    browse::invalidate().await;
     Ok((
         StatusCode::CREATED,
         ok(json!({"uploaded":batch.files.len()})),

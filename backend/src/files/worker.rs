@@ -270,7 +270,6 @@ async fn publish(app: &App) -> Result<bool> {
     // on rollback this job can resume, on commit cleanup removes the links.
     changes.commit();
     tx.commit().await?;
-    browse::invalidate().await;
     if clean(app, id).await.is_err() {
         tracing::warn!(id, "staged source cleanup deferred")
     }
@@ -371,7 +370,6 @@ async fn withdraw_interrupted(
             complete = false;
         } else {
             store::mark(c, &store::key(&path)).await?;
-            browse::invalidate().await;
         }
     }
     Ok(complete)

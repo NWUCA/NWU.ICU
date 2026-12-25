@@ -91,8 +91,11 @@ pub fn media_response(body: Body, n: &str, len: i64) -> Result {
         .map_err(|_| ApiError::internal())
 }
 async fn inspect(app: &App, a: &Actor, p: &str) -> Result<Entry> {
-    check_access(app, a, p).await?;
+    check_path(p, false)?;
+    let rules = Rules::load(app, a).await?;
+    rules.require(p)?;
     let e = stat(&app.db, p).await?;
+    rules.verify(&app.db).await?;
     if e.dir {
         return Err(missing());
     }
@@ -462,6 +465,7 @@ pub async fn serve(
     let acl = Rules::load(&app, &a).await?;
     acl.require(p)?;
     let e = stat(&app.db, p).await?;
+    acl.verify(&app.db).await?;
     if e.dir {
         return Err(missing());
     }

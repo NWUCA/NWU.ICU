@@ -124,6 +124,7 @@ bash scripts/test.sh
 
 | 领域 | 对应测试与人工复查项 |
 | --- | --- |
+| 资料目录与搜索 | [目录回归](../backend/src/files/integration/directories.rs)覆盖按层选择、目录改名与撤销、权限和黑名单、待审投稿、索引增量同步、变更缺失回退，以及本地、镜像与 R2 数据库目录。R2 用例使用隔离的 PostgreSQL 目录和合成数据。 |
 | 登录、找回、校邮、Passkey、管理后台 | [账号](../backend/src/auth/tests.rs)覆盖账号生命周期、空口令恢复、一次性证明、校邮链接并发消费、凭据注册和撤销。[控制台](../backend/src/console/tests.rs)覆盖角色、内容编辑、并发锁与审核。邮件送达与真实设备认证仍需在受控测试站检查。 |
 | 教师、课程、互动、私信 | [社区](../backend/src/community/integration.rs)覆盖检索、列表、软删除、并发重试、审核、公告可见性、未读状态与通知。[读音与高亮](../backend/src/community/phonetic.rs)覆盖词组与混输，前端另测字符区间。在线教务导入按[导入指南](../backend/deploy/course-import.md)验证。 |
 | 文件、票据和审核 | [投稿测试](../backend/src/files/integration.rs)覆盖匿名归属、配额、慢速接收、超时、幂等、版本、篡改、审核、发布回滚和人工重试。[通知测试](../backend/src/files/notice.rs)覆盖历史版本、顺序、邮件转义及无快照回退。[浏览器验收](../frontend/scripts/browser-resume/README.md)验证真实传输、过期、续传和本地 ZIP。另在实际移动设备检查临时容量、取消与保存。 |

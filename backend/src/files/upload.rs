@@ -560,7 +560,9 @@ pub async fn block(
         "remove" => "DELETE FROM common_resourceuploaddirectoryblacklist WHERE path=$1",
         _ => return Err(invalid("action")),
     };
-    sqlx::query(query).bind(p).execute(&app.db).await?;
+    let mut tx = admin::edit_tx(&app.db).await?;
+    sqlx::query(query).bind(p).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(ok(json!({"paths":blocked_paths(&app.db).await?})))
 }
 pub async fn directories(
@@ -571,34 +573,35 @@ pub async fn directories(
 ) -> Result {
     let p = param(&q, "path", "/");
     check_path(p, false)?;
-    let rules = Rules::load(&app, &a).await?;
     let admin = uri.path().starts_with("/api/management/");
-    let blocked_dirs = if admin {
+    let limits = if admin {
         auth::require_admin(&app, &a, REVIEW).await?;
-        vec![]
+        None
     } else {
+        let rules = Rules::load(&app, &a).await?;
         rules.require(p)?;
-        blocked_paths(&app.db).await?
+        let blocked_dirs = blocked_paths(&app.db).await?;
+        if blocked(&blocked_dirs, p) {
+            return Err(missing());
+        }
+        Some((rules, blocked_dirs))
     };
-    if blocked(&blocked_dirs, p) {
-        return Err(missing());
+    let mut entries = store::directories(&app.db, p).await?;
+    if let Some((rules, _)) = &limits {
+        rules.verify(&app.db).await?;
     }
-    let entries = browse::snapshot(&app, false).await?;
+    entries.retain(|e| {
+        check_path(&e.path, false).is_ok()
+            && limits.as_ref().is_none_or(|(rules, blocked_dirs)| {
+                !blocked(blocked_dirs, &e.path) && rules.mode(&e.path) <= rules.level
+            })
+    });
+    browse::order(&mut entries);
     let dirs: Vec<_> = entries
-        .entries
         .iter()
-        .filter(|e| {
-            e.dir
-                && e.path != p
-                && parent(&e.path) == p
-                && (admin
-                    || (!blocked(&blocked_dirs, &e.path) && rules.mode(&e.path) <= rules.level))
-        })
         .map(|e| json!({"name":name(&e.path),"path":e.path,"modified":null}))
         .collect();
-    Ok(ok(
-        json!({"directories":dirs,"path":p,"updated_at":entries.updated}),
-    ))
+    Ok(ok(json!({"directories":dirs,"path":p,"updated_at":null})))
 }
 
 const HISTORY: &str = r"SELECT to_jsonb(q) FROM (
@@ -1031,6 +1034,7 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
     let result = async {
         stage(app, &mut b).await?;
         let mut tx = app.db.begin().await?;
+        rules.verify(&mut *tx).await?;
         if let Some(guest) = guest.as_deref() {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,2))")
                 .bind(guest)
@@ -1174,6 +1178,9 @@ pub async fn review(
         )
     };
     let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(854733163)")
+        .execute(&mut *tx)
+        .await?;
     lock_owner(&mut tx, id).await?;
     let (status,rev,guest):(String,i32,bool)=sqlx::query_as("SELECT status,revision,uploaded_by_id IS NULL FROM common_resourceuploadrequest WHERE id=$1 FOR UPDATE")
         .bind(id).fetch_one(&mut *tx).await?;
@@ -1471,6 +1478,7 @@ mod tests {
     #[test]
     fn reject_file_as_parent_in_both_orders() {
         let rules = Rules {
+            directory_revision: Uuid::nil(),
             level: Access::Public,
             permissions: HashMap::new(),
         };

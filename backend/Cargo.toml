@@ -54,6 +54,9 @@ uuid = { version = "1", features = ["v4","serde"] }
 walkdir = "2"
 webauthn-rs-core = "0.5"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 openssl = "0.10"
 
