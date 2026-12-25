@@ -13,6 +13,14 @@ fn pattern(text: &str) -> String {
     value.push('%');
     value
 }
+
+// For these case-invariant literals, exact one- and two-character fragments
+// are equivalent to the case-insensitive substring predicate.
+fn short_han(text: &str) -> bool {
+    (1..=2).contains(&text.chars().count())
+        && text.chars().all(|c| matches!(c, '\u{3400}'..='\u{9fff}'))
+}
+
 fn paging(data: &Value, key: &str, default: i32, max: i32) -> Result<i64> {
     match data.get(key) {
         None => Ok(i64::from(default)),
@@ -88,21 +96,60 @@ pub(super) async fn catalog(
     // stored for a phrase. Only then do we need contextual matches in
     // addition to the regular indexed hits. Keep the normal path at one SQL.
     let anchors = phonetic::mixed_anchors(keyword);
-    let by_course = if kind == "course" {
-        " OR upper(course_code)=upper($1) OR upper(translate(name,'（） 　','()')) LIKE upper($3) ESCAPE '!'"
+    // Course keywords already have spaces removed and brackets folded, so
+    // the normalized name also contains every literal hit of the raw name.
+    // Keep the short-name GIN scan separate: a lossy pinyin bitmap OR would
+    // otherwise rebuild all fragments for each rechecked row. UNION removes
+    // overlaps before scoring, counting and slicing the page.
+    let (literal, short_names, needle) = match kind {
+        "course" if short_han(keyword) => (
+            "upper(course_code)=upper($1)",
+            "UNION SELECT id,name,pinyin FROM course_assessment_course
+             WHERE public.nwu_course_parts(name) @> ARRAY[$3::text]",
+            keyword.to_owned(),
+        ),
+        "course" => (
+            "upper(course_code)=upper($1) OR upper(translate(name,'（） 　','()')) LIKE upper($3) ESCAPE '!'",
+            "",
+            pattern(keyword),
+        ),
+        "review" => (
+            "upper(visible_text) LIKE upper($3) ESCAPE '!'",
+            "",
+            pattern(keyword),
+        ),
+        _ => (
+            "upper(name) LIKE upper($3) ESCAPE '!'",
+            "",
+            pattern(keyword),
+        ),
+    };
+    // A one- or two-letter pinyin fragment has no usable trigram. A generic
+    // LIKE plan can scan the entire GIN index before rechecking every row.
+    let py_pattern;
+    let (phonetic, py_needle) = if py.len() < 3 {
+        ("strpos(upper(pinyin),upper($4))>0", py.as_str())
     } else {
-        ""
+        py_pattern = pattern(&py);
+        (
+            "upper(pinyin) LIKE upper($4) ESCAPE '!'",
+            py_pattern.as_str(),
+        )
     };
     let extra = if anchors.is_some() {
         " OR id=ANY($7::int[])"
     } else {
         ""
     };
-    let stmt=format!("WITH hits AS MATERIALIZED (
-        SELECT id,similarity({column},$1)+similarity(pinyin,$2) AS score
-        FROM course_assessment_{table} v WHERE {filter}
-        (search_vector @@ (plainto_tsquery($1) || plainto_tsquery($2))
-         OR upper({column}) LIKE upper($3) ESCAPE '!' OR upper(pinyin) LIKE upper($4) ESCAPE '!'{by_course}{extra})),
+    // The uncorrelated SELECT parses the text query once, including on
+    // sequential scans for broad teacher and review keywords.
+    let stmt=format!("WITH candidates AS (
+        SELECT id,{column},pinyin FROM course_assessment_{table} v WHERE {filter}
+        (search_vector @@ (SELECT plainto_tsquery($1) || plainto_tsquery($2))
+         OR {phonetic} OR {literal}{extra})
+        {short_names}),
+        hits AS MATERIALIZED (
+        SELECT id,similarity({column},$1)+similarity(pinyin,$2) AS score FROM candidates),
         totals AS (SELECT count(*) n FROM hits),
         page AS (SELECT id,score FROM hits ORDER BY score DESC,id LIMIT $5 OFFSET (SELECT least($6,(n-1)/$5)*$5 FROM totals))
         SELECT n,(SELECT row_to_json(card) FROM LATERAL (SELECT {columns}) card)
@@ -111,8 +158,8 @@ pub(super) async fn catalog(
     let ranked = query_as::<_, (i64, Value)>(&stmt)
         .bind(keyword)
         .bind(&py)
-        .bind(pattern(keyword))
-        .bind(pattern(&py))
+        .bind(needle)
+        .bind(py_needle)
         .bind(size)
         .bind(page - 1);
     let rows = if let Some((literal, latin)) = anchors {

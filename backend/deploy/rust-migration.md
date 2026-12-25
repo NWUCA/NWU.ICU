@@ -6,9 +6,12 @@
 
 ### 评价搜索升级
 
-已有 Rust 库的 `migrate --plan` 若在 `[X] 001` 后显示 `[ ] review search`、`[ ] submission receipts` 或 `[ ] course classification`，请按对应发布手册在停写窗口备份并迁移。原生和单机工具执行升级时都要显式加 `--migrate`。所有变更在同一事务内完成。
+已有 Rust 库的 `migrate --plan` 若在 `[X] 001` 后显示 `[ ] review search`、`[ ] submission receipts`、`[ ] course classification` 或 `[ ] course indexes`，请按对应发布手册在停写窗口备份并迁移。原生和单机工具执行升级时都要显式加 `--migrate`。所有变更在同一事务内完成。
 
 - `course classification` 创建课程名规范化函数、非唯一索引和分类更正申请表 `nwu_course_classification_requests`。保留同名课程、教师绑定、学院编号和原分类。备份包含申请表。迁移前后在同一快照上比对学院 ID 与名称、课程 ID 与所属学院、教师关系和评价归属。检查同名课程按完整授课组合分别展示，分类申请可由超级管理员在 `/admin/course_assessment/classification/` 核对。
+- `course indexes` 可紧跟 `course classification`，也可单独出现。它创建 `public.nwu_course_parts(text)`，提取去空格、统一括号后的连续一字和二字片段。五个索引分别支持课程代码转大写后精确匹配、规范化课名的三元组匹配、短词片段 GIN 查找，以及评分和热门两种排序。两个排序索引都包含 `like_count` 和 `id`，用于同分或同热度时稳定分页。
+  评分变化会影响多门课的标准化评分。迁移仅在定义与原版一致时移除 `normalized_rating` 的默认单列索引，保留评分数据。课程表设置 `fillfactor=60` 并执行 `ANALYZE`。新写入的数据页会预留空间供后续更新，表可能变大，已有页面不强制重写。若另有自定义评分索引，需单独评估写入成本。
+  迁移期间需停写，部分操作还会阻塞读取。先在同规模副本测量耗时，除停写备份外还需为新增索引、WAL 和临时文件预留磁盘空间。全新安装和首次接管会自动建索引。已有 Rust 库仅升级此项时，无需另跑 `reindex`。迁移后运行 `migrate --check`，复核短词、大小写混合的课程代码、全半角括号、拼音混输及评分和热门列表的跨页顺序。回滚兼容的旧版时可保留新函数、索引及填充率，旧版不要求恢复标准化评分索引。
 - `review search` 从原 HTML 分批提取显示文字，更新拼音和全文向量。首次升级到支持段落边界的版本时，已有 `visible_text` 的库也会新增 `search_layout_at` 并全量回填。保留原 HTML、匿名选择、评价时间和已有子串索引。迁移会锁表，先在副本测量耗时、WAL 和临时空间。完成后运行 `migrate --check`，验证跨加粗标签的词可搜索并高亮，跨段落的两个词不会拼成一个命中。
 - `submission receipts` 新建 `nwu_submission_receipts`。私信和评价回复的幂等回执与原消息在同一事务写入，包含提交标识、目标、摘要和响应编号等元数据，不保存第二份正文。随业务库一起备份和恢复。旧版本不使用回执，回滚期间避免对已成功的提交重复发送。
 

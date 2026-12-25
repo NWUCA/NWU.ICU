@@ -176,7 +176,14 @@ pub(super) async fn chat(
     } else if cursor.after {
         (cursor.bound, "m.id>$3 ORDER BY m.id")
     } else {
-        (cursor.bound, "($3=0 OR m.id<$3) ORDER BY m.id DESC")
+        // Keep a plain index range even when PostgreSQL reuses a generic
+        // plan. An absent cursor starts at the inclusive high-water mark.
+        let end = if cursor.bound == 0 {
+            state.latest
+        } else {
+            cursor.bound - 1
+        };
+        (end, "m.id<=$3 ORDER BY m.id DESC")
     };
     // Never leak messages committed after the reported high-water mark.
     let stmt=as_json(&format!("SELECT m.id,m.content,m.created_at AS datetime,{AUTHOR} chatter

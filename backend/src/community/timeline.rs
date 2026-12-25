@@ -75,13 +75,15 @@ pub(super) async fn latest(
         .fetch_one(&app.db)
         .await?;
     let p = Page::from(&q, count)?;
+    // Page before looking up faculty, votes or history for individual rows.
+    let order = format!("v.modify_time {},v.id", direction(&q));
     let statement = as_json(&format!(
         "SELECT v.id,{},v.modify_time AS datetime,v.content,v.edited,
         json_build_object('id',c.id,'name',{NAME},'semester',{TERM}) course,{FACULTY},{VOTES}
-        FROM course_assessment_review v JOIN user_user u ON u.id=v.created_by_id {JOINS}
-        WHERE NOT v.is_deleted ORDER BY v.modify_time {},v.id LIMIT $2 OFFSET $3",
-        identity(),
-        direction(&q)
+        FROM (SELECT v.* FROM course_assessment_review v WHERE NOT v.is_deleted
+              ORDER BY {order} LIMIT $2 OFFSET $3) v
+        JOIN user_user u ON u.id=v.created_by_id {JOINS} ORDER BY {order}",
+        identity()
     ));
     let mut rows: Vec<Value> = query_scalar(&statement)
         .bind(a.user)
@@ -130,9 +132,9 @@ pub(super) async fn activities(
             &format!("{label}仅允许登陆用户查看"),
         ));
     }
-    let (source, filter, fields, order) = if replies {
+    let (source, filter, fields, order, joins) = if replies {
         (
-            "FROM course_assessment_reviewreply b JOIN course_assessment_review v ON v.id=b.review_id JOIN user_user u ON u.id=v.created_by_id",
+            "FROM course_assessment_reviewreply b",
             "WHERE b.created_by_id=$1 AND NOT b.is_deleted",
             format!(
                 r#"b.id,b.create_time AS datetime,json_build_object('id',b.id,'content',b.content) reply,
@@ -141,6 +143,7 @@ pub(super) async fn activities(
                 identity()
             ),
             format!("b.create_time {},b.id", direction(&q)),
+            "b JOIN course_assessment_review v ON v.id=b.review_id JOIN user_user u ON u.id=v.created_by_id",
         )
     } else {
         let extra = if me {
@@ -161,6 +164,7 @@ pub(super) async fn activities(
           json_build_object('rating',v.rating,'difficulty',v.difficulty,'grade',v.grade,'homework',v.homework,'reward',v.reward) rating{extra}"#
             ),
             format!("v.modify_time {},v.id", direction(&q)),
+            "v",
         )
     };
     let count = query_scalar(&format!("SELECT count(*) {source} {filter}"))
@@ -170,7 +174,8 @@ pub(super) async fn activities(
     let p = Page::from(&q, count)?;
     let mut rows: Vec<Value> = query_scalar(&as_json(&format!(
         "SELECT {fields},json_build_object('id',c.id,'name',{NAME},'semester',{TERM}) course
-        {source} {JOINS} {filter} ORDER BY {order} LIMIT $2 OFFSET $3"
+        FROM (SELECT * {source} {filter} ORDER BY {order} LIMIT $2 OFFSET $3)
+        {joins} {JOINS} ORDER BY {order}"
     )))
     .bind(user)
     .bind(p.size)
@@ -311,8 +316,9 @@ async fn discussion(
     let stmt=as_json(&format!("SELECT v.id,v.is_deleted,CASE WHEN v.is_deleted THEN '内容已被删除' ELSE v.content END content,
         v.rating,v.modify_time modified_time,v.create_time created_time,v.edited,v.difficulty,v.grade,v.homework,v.reward,
         {TERM} semester,{}, {VOTES}
-        FROM course_assessment_review v JOIN user_user u ON u.id=v.created_by_id JOIN course_assessment_semeseter t ON t.id=v.semester_id
-        {FILTER} ORDER BY {order} LIMIT $5 OFFSET $6",identity()));
+        FROM (SELECT v.* FROM course_assessment_review v {FILTER} ORDER BY {order} LIMIT $5 OFFSET $6) v
+        JOIN user_user u ON u.id=v.created_by_id JOIN course_assessment_semeseter t ON t.id=v.semester_id
+        ORDER BY {order}",identity()));
     let mut rows: Vec<Value> = query_scalar(&stmt)
         .bind(user)
         .bind(course)

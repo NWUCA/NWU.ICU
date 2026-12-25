@@ -14,6 +14,7 @@ mod messaging;
 mod query_counts;
 mod ratings;
 mod review_changes;
+mod search_regression;
 
 #[tokio::test]
 async fn simultaneous_offerings_cannot_duplicate_the_same_teaching_team() -> Result<()> {

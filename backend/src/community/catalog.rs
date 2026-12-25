@@ -139,9 +139,18 @@ pub(super) async fn courses(State(app): State<App>, Query(q): Query<Params>) -> 
         .fetch_one(&app.db)
         .await?;
     let p = Page::from(&q, count)?;
-    let mut rows:Vec<Value>=query_scalar(&as_json(&format!("SELECT c.id,{NAME} name,c.classification,{TEACHERS} teacher,array_to_string({TERMS},' ') semester,
+    // An outer LIMIT would aggregate teachers and terms for skipped rows too.
+    let sort = format!("ORDER BY {order},c.like_count,c.id");
+    let mut rows: Vec<Value> = query_scalar(&as_json(&format!(
+        "SELECT c.id,{NAME} name,c.classification,{TEACHERS} teacher,array_to_string({TERMS},' ') semester,
         c.review_count,coalesce(c.average_rating,0) average_rating,coalesce(c.normalized_rating,0) normalized_rating
-        {from} ORDER BY {order},c.like_count,c.id LIMIT $2 OFFSET $3"))).bind(kind).bind(p.size).bind(p.offset()).fetch_all(&app.db).await?;
+        FROM (SELECT c.* {from} {sort} LIMIT $2 OFFSET $3) c {sort}"
+    )))
+    .bind(kind)
+    .bind(p.size)
+    .bind(p.offset())
+    .fetch_all(&app.db)
+    .await?;
     for row in &mut rows {
         label(row)
     }

@@ -107,14 +107,30 @@ class AdoptionTests(unittest.TestCase):
         self.assertFalse(any(c.args[0][0] in {"recount-reviews", "storage", "init", "serve"} for c in run.call_args_list))
 
     def test_existing_rust_catalogue_accepts_additive_migrations(self):
-        run = Mock(return_value=b"[X] 001\n[ ] download metrics\n[ ] review search\n[ ] submission receipts\n[ ] course classification")
+        run = Mock(return_value=b"[X] 001\n[ ] download metrics\n[ ] review search\n[ ] submission receipts"
+                                b"\n[ ] course classification\n[ ] course indexes")
         with self.assertRaisesRegex(ValueError, "Original data"):
             self._simulate(run, [b"a", b"b"])
         self.assertIn(["reindex"], [c.args[0] for c in run.call_args_list])
 
+    def test_course_indexes_can_be_the_only_pending_migration(self):
+        run = Mock(side_effect=[b"[X] 001\n[ ] course indexes\n", b"", b"", b"",
+                                b"course_review_counts_updated=0\n", b"", b""])
+        self._simulate(run, [b"a", b"a"])
+        self.assertEqual([c.args[0] for c in run.call_args_list[:3]],
+                         [["migrate", "--plan"], ["migrate"], ["migrate", "--check"]])
+
     def test_unrecognized_migration_remains_blocked(self):
+        run = Mock(return_value=b"[X] 001\n[ ] course indexes\n[ ] other")
         with self.assertRaisesRegex(ValueError, "Unsupported migration plan"):
-            self._simulate(Mock(return_value=b"[X] 001\n[ ] review search\n[ ] other"), [b"a"])
+            self._simulate(run, [b"a"])
+        run.assert_called_once_with(["migrate", "--plan"], None)
+
+    def test_course_indexes_out_of_order_remain_blocked(self):
+        run = Mock(return_value=b"[X] 001\n[ ] course indexes\n[ ] course classification")
+        with self.assertRaisesRegex(ValueError, "Unsupported migration plan"):
+            self._simulate(run, [b"a"])
+        run.assert_called_once_with(["migrate", "--plan"], None)
 
     def test_missing_count_receipt_blocks_storage_and_activation(self):
         run = Mock(side_effect=[b"[ ] 001 adopt business tables", b"", b"", b"", b""])

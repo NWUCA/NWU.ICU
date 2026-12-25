@@ -248,6 +248,32 @@ async fn course_classification(c: &mut PgConnection, args: &[String]) -> Result<
     Ok(())
 }
 
+async fn course_indexes(c: &mut PgConnection, args: &[String]) -> Result<()> {
+    let (parts, indexes): (bool, i64) = sqlx::query_as(
+        "SELECT to_regprocedure('public.nwu_course_parts(text)') IS NOT NULL, count(*)
+         FROM pg_index WHERE indrelid='public.course_assessment_course'::regclass
+         AND indisvalid AND indexrelid IN (
+            to_regclass('public.nwu_course_short'), to_regclass('public.nwu_course_normalized'),
+            to_regclass('public.nwu_course_code'), to_regclass('public.nwu_course_rating'),
+            to_regclass('public.nwu_course_popular'))",
+    )
+    .fetch_one(&mut *c)
+    .await?;
+    match (parts, indexes) {
+        (true, 5) => return Ok(()),
+        (false, 0) => {}
+        _ => anyhow::bail!("incomplete course indexes"),
+    }
+    if args == ["--plan"] {
+        println!("[ ] course indexes");
+        return Ok(());
+    }
+    ensure!(args.is_empty(), "course indexes migration required");
+    c.execute(include_str!("../migrations/course_indexes.ddl"))
+        .await?;
+    Ok(())
+}
+
 // Optional additive table, independent of the v1 business data fingerprint.
 // Previous releases can start against this database during rollback.
 async fn download_metrics(c: &mut PgConnection, args: &[String]) -> Result<()> {
@@ -290,6 +316,7 @@ pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
         review_search(&mut tx, args, false).await?;
         submission_receipts(&mut tx, args).await?;
         course_classification(&mut tx, args).await?;
+        course_indexes(&mut tx, args).await?;
         tx.commit().await?;
         return Ok(());
     }
@@ -331,6 +358,7 @@ async fn install(tx: &mut PgConnection, existing: bool) -> Result<()> {
     review_search(tx, &[], existing).await?;
     submission_receipts(tx, &[]).await?;
     course_classification(tx, &[]).await?;
+    course_indexes(tx, &[]).await?;
     tx.execute("CREATE TABLE nwu_rust_schema(version integer PRIMARY KEY,digest text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())").await?;
     sqlx::query("INSERT INTO nwu_rust_schema(version,digest) VALUES(1,$1)")
         .bind(fingerprint())
@@ -585,6 +613,45 @@ mod tests {
         .fetch_one(&mut *tx)
         .await?;
         assert_eq!(indexed, 130);
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn course_indexes_upgrade_is_atomic_and_repeatable() -> anyhow::Result<()> {
+        if std::env::var_os("NWU_INTEGRATION").is_none() {
+            return Ok(());
+        }
+        let app = crate::testing::app().await?;
+        let mut tx = app.db.begin().await?;
+        let check = ["--check".to_owned()];
+        super::course_indexes(&mut tx, &check).await?;
+        tx.execute("DROP INDEX public.nwu_course_short").await?;
+        assert!(super::course_indexes(&mut tx, &check).await.is_err());
+        tx.execute(
+            "DROP FUNCTION public.nwu_course_parts(text);
+            DROP INDEX public.nwu_course_code, public.nwu_course_normalized,
+                       public.nwu_course_rating, public.nwu_course_popular;
+            ALTER TABLE public.course_assessment_course RESET (fillfactor);
+            CREATE INDEX course_assessment_course_normalized_rating_467f65e7
+                ON public.course_assessment_course (normalized_rating)",
+        )
+        .await?;
+        super::course_indexes(&mut tx, &["--plan".to_owned()]).await?;
+        assert!(super::course_indexes(&mut tx, &check).await.is_err());
+        super::course_indexes(&mut tx, &[]).await?;
+        super::course_indexes(&mut tx, &[]).await?;
+        super::course_indexes(&mut tx, &check).await?;
+        let hot_eligible: bool = sqlx::query_scalar(
+            "SELECT to_regclass('public.course_assessment_course_normalized_rating_467f65e7') IS NULL
+             AND 'fillfactor=60'=ANY(reloptions) FROM pg_class
+             WHERE oid='public.course_assessment_course'::regclass",
+        ).fetch_one(&mut *tx).await?;
+        assert!(hot_eligible);
+        let matched: bool = sqlx::query_scalar(
+            "SELECT public.nwu_course_parts('高 等　数 学（上）') @> ARRAY['高','学','上','等数','数学','(上','上)']"
+        ).fetch_one(&mut *tx).await?;
+        assert!(matched);
         tx.rollback().await?;
         Ok(())
     }

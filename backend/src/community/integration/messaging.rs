@@ -56,6 +56,11 @@ async fn consecutive_chat_pages_have_no_duplicates_or_gaps_in_either_direction()
         }
         assert_eq!(received, expected);
     }
+    for before in [json!(1), ids[0].clone()] {
+        let drained = peer.get(&format!("{path}?before_id={before}")).await?;
+        assert_eq!(drained["results"], json!([]));
+        assert_eq!(drained["has_older"], false);
+    }
     let drained = peer.get(&format!("{path}?after_id={}", ids[25])).await?;
     assert_eq!(drained["results"], json!([]));
     assert_eq!(drained["has_more"], false);

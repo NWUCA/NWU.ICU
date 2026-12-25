@@ -52,7 +52,7 @@ async fn catalogue_and_reply_preview_queries_do_not_scale_with_page_size() -> Re
             SELECT $1,$2,'讨论',now(),i=1,0,0 FROM generate_series(1,21) i",
         )
         .bind(int(&saved["review_id"]).context("review id")?)
-        .bind(writer.user)
+        .bind(reader.user)
         .execute(&app.db)
         .await?;
     }
@@ -112,6 +112,37 @@ async fn catalogue_and_reply_preview_queries_do_not_scale_with_page_size() -> Re
     bounded("course list", list, 2);
     bounded("search with rate limit", search, 2);
     bounded("course with reply previews", details, 6);
+    for course in ids {
+        reader
+            .post("assessment/review/", ratings::review(course, term, 4), 200)
+            .await?;
+    }
+    // Moving LIMIT below the projections must preserve ordering, ties and
+    // data associated with a nonzero offset.
+    for (path, section) in [
+        ("assessment/courselist/?order_by=rating".to_owned(), false),
+        ("assessment/courselist/?order_by=popular".to_owned(), false),
+        ("assessment/latest-review/?desc=0".to_owned(), false),
+        (format!("assessment/course/{}/?sort=liked", ids[0]), true),
+        (
+            format!("assessment/user/activities/review/{}/?desc=1", reader.user),
+            false,
+        ),
+        (
+            format!("assessment/user/activities/reply/{}/?desc=1", reader.user),
+            false,
+        ),
+    ] {
+        let full = reader.get(&format!("{path}&pageSize=3")).await?;
+        let last = reader.get(&format!("{path}&pageSize=1&page=3")).await?;
+        let (full, last) = if section {
+            (&full["reviews"], &last["reviews"])
+        } else {
+            (&full, &last)
+        };
+        assert!(full["results"][2]["id"].is_number(), "{path}");
+        assert_eq!(full["results"][2], last["results"][0], "{path}");
+    }
     Ok(())
 }
 

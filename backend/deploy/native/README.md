@@ -101,7 +101,7 @@ site_ctl status
 ```
 
 - `preflight` 显示迁移计划并运行严格校验。遇到待执行迁移时检查会失败。单独审核 `[ ]` 项、回退方案及演练结果后，使用 `site_ctl upgrade "$REV" --migrate`。不要忽略其他失败。
-- 出现 `[ ] review search`、`[ ] submission receipts` 或 `[ ] course classification` 时按[业务库升级说明](../rust-migration.md#评价搜索升级)评估停写时间和磁盘空间，带 `--migrate` 升级。仅有课程分类待迁移时，会创建函数、索引和申请表，不需要重建评价搜索数据。
+- 出现 `[ ] review search`、`[ ] submission receipts`、`[ ] course classification` 或 `[ ] course indexes` 时，先按[业务库升级说明](../rust-migration.md#评价搜索升级)评估停写时间和磁盘空间，再带 `--migrate` 升级。课程索引可单独出现，需为五个索引、WAL 和临时文件预留空间。仅升级课程分类或索引时无需重建评价搜索数据。全新安装自动建立索引，回滚兼容的旧版时保留函数和索引。
 - 升级、兼容回滚都先停止本站应用，制作本地恢复点。校验成功后切换软链接，核对实际二进制、用户、端口、运行配置及 CSRF 响应。兼容升级启动失败会尝试回切。迁移开始后失败会保留维护状态，避免旧程序误用变更后的库。
 - 仅在旧版本兼容当前数据结构和已有写入时使用 `site_ctl rollback "$PREVIOUS"`。不回退库和文件。结构不兼容时，在新空实例恢复变更前的点，核对迁移后新增数据再决定流量切换。
 - `pause` 落下 `maintenance` 和 `native/paused`，停止服务并阻止重启。`resume` 默认使用当前版本，也可显式指定已核实的提交。若启动中断且仅残留维护标志，先核对版本与服务，再用 `resume` 复验。`native/restoring` 表示恢复中断，保留现场，在新空实例重试。切勿靠手工删除标记强行启动。
