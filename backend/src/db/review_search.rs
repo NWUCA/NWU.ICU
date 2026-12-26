@@ -17,17 +17,22 @@ pub(super) const DDL: &[&str] = &[ADD_TEXT, DROP_STALE, ADD_LAYOUT, INDEX_VISIBL
 /// None means current. Otherwise the existing column count selects the
 /// initial install, old layout upgrade, or repair of stale rows only.
 pub(super) async fn pending(c: &mut PgConnection) -> Result<Option<i64>> {
-    let (columns, indexes): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM information_schema.columns WHERE table_schema='public'
-         AND table_name='course_assessment_review' AND (column_name,data_type) IN
-            (('visible_text','text'),('search_indexed_at','timestamp with time zone'),
-             ('search_layout_at','timestamp with time zone'))),
+    // A bad type must not turn a three-column layout into an apparent
+    // two-column upgrade. Old writers also rely on these columns being nullable.
+    let (columns, layout, indexes): (i64, bool, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE column_name='search_layout_at')>0,
          (SELECT count(*) FROM pg_index WHERE indexrelid IN
             (to_regclass('public.review_visible_substrings'),to_regclass('public.review_stale_search'))
-         AND indrelid='public.course_assessment_review'::regclass AND indisvalid)",
-    ).fetch_one(&mut *c).await?;
-    match (columns, indexes) {
-        (0, 0) | (2, 2) | (3, 2) => {}
+         AND indrelid='public.course_assessment_review'::regclass AND indisvalid)
+         FROM information_schema.columns WHERE table_schema='public'
+           AND table_name='course_assessment_review'
+           AND column_name IN ('visible_text','search_indexed_at','search_layout_at')
+         HAVING bool_and(is_nullable='YES' AND (column_name,data_type) IN
+            (('visible_text','text'),('search_indexed_at','timestamp with time zone'),
+             ('search_layout_at','timestamp with time zone'))) IS NOT FALSE",
+    ).fetch_optional(&mut *c).await?.context("incomplete review search schema")?;
+    match (columns, layout, indexes) {
+        (0, false, 0) | (2, false, 2) | (3, true, 2) => {}
         _ => anyhow::bail!("incomplete review search schema"),
     };
     // Older writers advance modify_time and possibly search_indexed_at,

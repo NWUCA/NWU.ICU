@@ -454,11 +454,14 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
-    async fn edit_receipt_upgrade_preserves_the_base_schema() -> anyhow::Result<()> {
+    async fn pre_ledger_receipt_upgrade_preserves_the_base_schema() -> anyhow::Result<()> {
         let app = crate::testing::app().await?;
         let mut tx = app.db.begin().await?;
-        tx.execute("DROP TABLE public.nwu_upload_edit_receipts")
-            .await?;
+        tx.execute(
+            "DROP TABLE public.nwu_rust_migrations, public.nwu_submission_receipts,
+                    public.nwu_upload_edit_receipts",
+        )
+        .await?;
         extensions::run(&mut tx, Mode::Plan, false).await?;
         assert!(extensions::run(&mut tx, Mode::Check, false).await.is_err());
         extensions::run(&mut tx, Mode::Apply, false).await?;
@@ -477,7 +480,7 @@ mod tests {
         let revision = "SELECT revision FROM public.resource_index_revision WHERE id";
         let before: uuid::Uuid = sqlx::query_scalar(revision).fetch_one(&mut *tx).await?;
         tx.execute(
-            "DROP TABLE public.nwu_resource_index_change;
+            "DROP TABLE public.nwu_rust_migrations, public.nwu_resource_index_change;
             ALTER TABLE public.resource_index_revision DROP COLUMN directory_revision",
         )
         .await?;

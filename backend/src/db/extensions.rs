@@ -3,6 +3,12 @@
 use super::*;
 use std::collections::BTreeSet;
 
+mod schema;
+
+// The first ledger release installed all mandatory steps through v8 in one
+// transaction. Only later releases can have a legitimate pending suffix.
+const FIRST_LEDGER_VERSION: i32 = 8;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Plan,
@@ -19,9 +25,8 @@ struct Migration {
 
 enum Change {
     Table {
-        relation: &'static str,
+        schema: schema::Table,
         ddl: &'static str,
-        probe: &'static str,
     },
     ReviewSearch,
     CourseClassification,
@@ -44,9 +49,8 @@ const MIGRATIONS: &[Migration] = &[
         name: "download metrics",
         requires_metrics: true,
         change: Table {
-            relation: "public.nwu_download_metrics",
+            schema: schema::METRICS,
             ddl: include_str!("../../migrations/download_metrics.ddl"),
-            probe: "SELECT id,started_at,client_ip,resource_key,size,initial,reason,trigger_at,trigger_ms,range_start,resume_at,direct_bytes,direct_ms,relay_bytes,relay_ms,status,server_start,server_bytes,server_requests,server_incomplete,server_ms FROM public.nwu_download_metrics LIMIT 0",
         },
     },
     Migration {
@@ -60,9 +64,8 @@ const MIGRATIONS: &[Migration] = &[
         name: "submission receipts",
         requires_metrics: false,
         change: Table {
-            relation: "public.nwu_submission_receipts",
+            schema: schema::SUBMISSIONS,
             ddl: include_str!("../../migrations/submission_receipts.ddl"),
-            probe: "SELECT user_id,kind,submission_id,target_id,parent_id,content_hash,result FROM public.nwu_submission_receipts LIMIT 0",
         },
     },
     Migration {
@@ -70,9 +73,8 @@ const MIGRATIONS: &[Migration] = &[
         name: "upload edit receipts",
         requires_metrics: false,
         change: Table {
-            relation: "public.nwu_upload_edit_receipts",
+            schema: schema::EDITS,
             ddl: include_str!("../../migrations/upload_edit_receipts.ddl"),
-            probe: "SELECT user_id,edit_request_id,upload_request_id,revision,fingerprint FROM public.nwu_upload_edit_receipts LIMIT 0",
         },
     },
     Migration {
@@ -122,29 +124,27 @@ impl Change {
     // kept derived data current. Always check the actual database as well.
     async fn pending(&self, c: &mut PgConnection) -> Result<Option<Action>> {
         match self {
-            Table {
-                relation,
-                ddl,
-                probe,
-            } => {
-                if !exists(c, relation).await? {
+            Table { schema, ddl } => {
+                if !schema.present(c).await? {
                     return Ok(Some(ApplySql(ddl)));
                 }
-                c.execute(*probe).await?;
             }
             CourseClassification => {
-                let (table, index): (bool, bool) = sqlx::query_as(
-                    "SELECT to_regclass('public.nwu_course_classification_requests') IS NOT NULL,
+                let table = schema::CLASSIFICATION.present(c).await?;
+                let (function, index): (bool, bool) = sqlx::query_as(
+                    "SELECT to_regprocedure('public.nwu_course_name(text)') IS NOT NULL,
                      EXISTS(SELECT FROM pg_index WHERE indexrelid=to_regclass('public.nwu_course_names')
                          AND indrelid='public.course_assessment_course'::regclass AND indisvalid)",
                 )
                 .fetch_one(&mut *c)
                 .await?;
-                ensure!(table == index, "incomplete course classification schema");
+                ensure!(
+                    table == index && table == function,
+                    "incomplete course classification schema"
+                );
                 if !table {
                     return Ok(Some(ApplySql(CLASSIFICATION)));
                 }
-                c.execute("SELECT id,course_id,original,proposed,requested_by_id,created_at FROM public.nwu_course_classification_requests LIMIT 0").await?;
             }
             CourseIndexes => {
                 let (parts, indexes): (bool, i64) = sqlx::query_as(
@@ -164,10 +164,13 @@ impl Change {
                 };
             }
             ResourceIndex => {
-                if !exists(c, "public.nwu_resource_index_change").await? {
+                if !schema::CHANGES.present(c).await? {
                     return Ok(Some(ApplySql(RESOURCE)));
                 }
-                c.execute("SELECT seq,previous,revision,path,destination FROM public.nwu_resource_index_change LIMIT 0").await?;
+                ensure!(
+                    schema::REVISION.present(c).await?,
+                    "missing resource index revision"
+                );
                 let seeded: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT FROM public.resource_index_revision
                      WHERE id AND directory_revision IS NOT NULL)",
@@ -182,13 +185,6 @@ impl Change {
     }
 }
 
-async fn exists(c: &mut PgConnection, name: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-        .bind(name)
-        .fetch_one(c)
-        .await?)
-}
-
 pub(super) async fn run(c: &mut PgConnection, mode: Mode, adopting: bool) -> Result<()> {
     migrate(
         c,
@@ -200,7 +196,7 @@ pub(super) async fn run(c: &mut PgConnection, mode: Mode, adopting: bool) -> Res
 }
 
 async fn migrate(c: &mut PgConnection, mode: Mode, adopting: bool, metrics: bool) -> Result<()> {
-    let installed = exists(c, "public.nwu_rust_migrations").await?;
+    let installed = schema::LEDGER.present(c).await?;
     let mut recorded = BTreeSet::new();
     if installed {
         let rows: Vec<(i32, String, String, bool)> = sqlx::query_as(
@@ -217,10 +213,10 @@ async fn migrate(c: &mut PgConnection, mode: Mode, adopting: bool, metrics: bool
                 "unsupported or altered migration history at version {version}"
             );
         }
-        let last = recorded.last().context("empty migration history")?;
+        let last = (*recorded.last().context("empty migration history")?).max(FIRST_LEDGER_VERSION);
         for step in MIGRATIONS {
             ensure!(
-                step.requires_metrics || step.version > *last || recorded.contains(&step.version),
+                step.requires_metrics || step.version > last || recorded.contains(&step.version),
                 "incomplete migration history at version {}",
                 step.version
             );
@@ -238,11 +234,18 @@ async fn migrate(c: &mut PgConnection, mode: Mode, adopting: bool, metrics: bool
             change,
             ..
         } = migration;
-        if migration.requires_metrics && !metrics {
+        let applied = recorded.contains(version);
+        if migration.requires_metrics && !metrics && !applied {
             continue;
         }
         let pending = change.pending(c).await?;
         if let Some(action) = pending {
+            // Old writers can leave derived search data stale. Never treat
+            // missing durable data as an unapplied migration after a restore.
+            ensure!(
+                !applied || matches!(change, ReviewSearch | CourseIndexes),
+                "missing schema for recorded migration {version} ({name}), verify the backup"
+            );
             match mode {
                 Mode::Plan => println!("[ ] {name}"),
                 Mode::Check => anyhow::bail!("{name} migration required"),
@@ -260,7 +263,7 @@ async fn migrate(c: &mut PgConnection, mode: Mode, adopting: bool, metrics: bool
                 }
             }
         }
-        if !recorded.contains(version) {
+        if !applied {
             // Adopt verified, pre-ledger objects without rerunning their DDL.
             needs_record = true;
             if mode == Mode::Apply {
@@ -286,115 +289,4 @@ async fn migrate(c: &mut PgConnection, mode: Mode, adopting: bool, metrics: bool
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ordered_unique_versions() {
-        let mut names = BTreeSet::new();
-        let mut last = 1;
-        for migration in MIGRATIONS {
-            assert!(migration.version > last);
-            assert!(names.insert(migration.name));
-            last = migration.version;
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
-    async fn adopts_legacy_extensions_once_and_leaves_v1_readable() -> Result<()> {
-        let app = crate::testing::app().await?;
-        let mut tx = app.db.begin().await?;
-        tx.execute(
-            "DROP TABLE public.nwu_rust_migrations;
-                    DROP TABLE IF EXISTS public.nwu_download_metrics",
-        )
-        .await?;
-        let oid_sql = "SELECT 'public.nwu_upload_edit_receipts'::regclass::oid::bigint";
-        let oid: i64 = sqlx::query_scalar(oid_sql).fetch_one(&mut *tx).await?;
-        migrate(&mut tx, Mode::Plan, false, false).await?;
-        assert!(migrate(&mut tx, Mode::Check, false, false).await.is_err());
-        assert!(!exists(&mut tx, "public.nwu_rust_migrations").await?);
-        migrate(&mut tx, Mode::Apply, false, false).await?;
-        migrate(&mut tx, Mode::Check, false, false).await?;
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>(oid_sql)
-                .fetch_one(&mut *tx)
-                .await?,
-            oid
-        );
-        assert!(!exists(&mut tx, "public.nwu_download_metrics").await?);
-        let rows =
-            "SELECT version,ctid::text,digest FROM public.nwu_rust_migrations ORDER BY version";
-        let before: Vec<(i32, String, String)> = sqlx::query_as(rows).fetch_all(&mut *tx).await?;
-        assert_eq!(
-            before.iter().map(|r| r.0).collect::<Vec<_>>(),
-            [3, 4, 5, 6, 7, 8]
-        );
-        assert!(migrate(&mut tx, Mode::Check, false, true).await.is_err());
-        migrate(&mut tx, Mode::Apply, false, true).await?;
-        migrate(&mut tx, Mode::Apply, false, true).await?;
-        migrate(&mut tx, Mode::Check, false, false).await?;
-        let after: Vec<(i32, String, String)> = sqlx::query_as(rows).fetch_all(&mut *tx).await?;
-        assert_eq!(after[0].0, 2);
-        assert_eq!(after[1..], before);
-        // The previous binary compares every row against exactly this pair.
-        let marker: Vec<(i32, String)> =
-            sqlx::query_as("SELECT version,digest FROM public.nwu_rust_schema ORDER BY version")
-                .fetch_all(&mut *tx)
-                .await?;
-        assert_eq!(marker, [(1, fingerprint())]);
-        tx.rollback().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
-    async fn rejects_changed_unknown_or_gapped_history_before_ddl() -> Result<()> {
-        let app = crate::testing::app().await?;
-        for change in [
-            "UPDATE public.nwu_rust_migrations SET digest=repeat('x',64) WHERE version=4",
-            "INSERT INTO public.nwu_rust_migrations(version,name,digest) VALUES(999,'unknown',repeat('a',64))",
-            "DELETE FROM public.nwu_rust_migrations WHERE version=4",
-        ] {
-            let mut tx = app.db.begin().await?;
-            tx.execute(change).await?;
-            tx.execute("DROP TABLE public.nwu_upload_edit_receipts")
-                .await?;
-            for mode in [Mode::Plan, Mode::Check, Mode::Apply] {
-                let error = run(&mut tx, mode, false).await.unwrap_err();
-                assert!(error.to_string().contains("migration history"));
-            }
-            assert!(!exists(&mut tx, "public.nwu_upload_edit_receipts").await?);
-            tx.rollback().await?;
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
-    async fn later_failure_rolls_back_ddl_and_ledger_together() -> Result<()> {
-        use sqlx::Connection;
-        let app = crate::testing::app().await?;
-        let mut tx = app.db.begin().await?;
-        tx.execute(
-            "DROP TABLE public.nwu_rust_migrations, public.nwu_upload_edit_receipts;
-                    DROP INDEX public.nwu_course_short",
-        )
-        .await?;
-        let mut savepoint = tx.begin().await?;
-        assert!(
-            run(&mut savepoint, Mode::Apply, false)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("incomplete course indexes")
-        );
-        assert!(exists(&mut savepoint, "public.nwu_upload_edit_receipts").await?);
-        savepoint.rollback().await?;
-        assert!(!exists(&mut tx, "public.nwu_rust_migrations").await?);
-        assert!(!exists(&mut tx, "public.nwu_upload_edit_receipts").await?);
-        tx.rollback().await?;
-        Ok(())
-    }
-}
+mod tests;
