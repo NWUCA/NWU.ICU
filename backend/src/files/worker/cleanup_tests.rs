@@ -104,7 +104,7 @@ async fn slow_private_deletes_resume_after_the_last_attempt_and_wrap() -> Result
     for &expected in ranks.iter().chain(&ranks[..1]) {
         let (gate, mut requests) = mpsc::unbounded_channel();
         let exercise = async {
-            let pass = remote_pass(&app, Duration::from_millis(400), Duration::from_secs(5));
+            let pass = remote_pass(&app, Duration::from_millis(700), Duration::from_millis(400));
             tokio::pin!(pass);
             let (method, blocked) = tokio::select! {
                 result = &mut pass => panic!("no private delete: {result:?}"),
@@ -130,6 +130,100 @@ async fn slow_private_deletes_resume_after_the_last_attempt_and_wrap() -> Result
         .await?;
     r2::mock(sweep_remote(&app)).await??;
     assert_eq!(pending(&app).await?, [fresh]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn slow_predecessors_leave_the_healthy_key_first_for_the_next_pass() -> Result<()> {
+    use tokio::{sync::mpsc, time::timeout};
+    let app = fixture().await?;
+    let keys: Vec<String> = query_scalar(
+        "WITH keys AS (
+           INSERT INTO pending_cleanup(key,created_at)
+           SELECT 'pending/v1/'||md5(i::text),now()-interval '48 hours'
+           FROM generate_series(1,3) i RETURNING key)
+         SELECT key FROM keys ORDER BY hashtextextended(key,0),key",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    // A and B time out. C must not get a partial attempt and be skipped
+    // on the next lap. Release only the first request of that next lap.
+    for (lap, millis) in [2000, 1200].into_iter().enumerate() {
+        let (gate, mut requests) =
+            mpsc::unbounded_channel::<(Method, tokio::sync::oneshot::Sender<()>)>();
+        let exercise = async {
+            let pass = remote_pass(
+                &app,
+                Duration::from_millis(millis),
+                Duration::from_millis(750),
+            );
+            tokio::pin!(pass);
+            let mut held = Vec::new();
+            for index in 0..2 {
+                let (method, resume) = tokio::select! {
+                    result = &mut pass => panic!("missing private delete: {result:?}"),
+                    request = requests.recv() => request.context("missing staging request")?,
+                };
+                assert_eq!(method, Method::DELETE);
+                if lap == 1 && index == 0 {
+                    assert!(resume.send(()).is_ok());
+                } else {
+                    held.push(resume);
+                }
+            }
+            pass.await?;
+            assert!(requests.try_recv().is_err());
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(4), r2::mock_paused(gate, exercise)).await???;
+        let remaining = pending(&app).await?;
+        assert_eq!(remaining.len(), 3 - lap);
+        assert!(remaining.contains(&keys[0]) && remaining.contains(&keys[1]));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn remote_cleanup_bounds_pool_wait_and_passes_a_fully_referenced_page() -> Result<()> {
+    let app = fixture().await?;
+    let held = app.db.acquire().await?;
+    let short = remote_pass(&app, Duration::from_millis(100), Duration::from_millis(20));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), short)
+            .await?
+            .is_err()
+    );
+    drop(held);
+    let keys: Vec<String> = query_scalar(
+        "WITH keys AS (
+           INSERT INTO pending_cleanup(key,created_at)
+           SELECT 'pending/v1/'||md5(i::text),now()-interval '48 hours'
+           FROM generate_series(1,101) i RETURNING key)
+         SELECT key FROM keys ORDER BY hashtextextended(key,0),key",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    query(
+        "INSERT INTO common_resourceuploadfile(upload_request_id,file,staging_key,
+             original_name,relative_path,size,content_hash,published_path)
+         SELECT 1,CASE WHEN n%2=0 THEN key ELSE '' END,CASE WHEN n%2=1 THEN key END,
+                'a',n::text,1,'','' FROM unnest($1::text[]) WITH ORDINALITY AS k(key,n)",
+    )
+    .bind(&keys[..100])
+    .execute(&app.db)
+    .await?;
+    r2::mock(async {
+        sweep_remote(&app).await?;
+        assert_eq!(pending(&app).await?.len(), 101);
+        sweep_remote(&app).await?;
+        let remaining = pending(&app).await?;
+        assert_eq!(remaining.len(), 100);
+        assert!(!remaining.contains(&keys[100]));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
     Ok(())
 }
 
@@ -253,11 +347,26 @@ async fn approved_local_cleanup_preserves_links_on_rollback_and_follows_rename()
     assert_eq!(counts["requests_due"], 1);
     assert_eq!(counts["receipts_due"], 0);
 
+    // A legacy worker stopped after approval and before detach. Recover
+    // just the proven link, with no journal yet and without detaching bytes.
+    let unknown = base
+        .join("old")
+        .join(format!(".nwu-publish-{}", digest("other")));
+    fs::hard_link(base.join("old/file.txt"), &unknown)?;
+    recover_publication_receipts(&app).await?;
+    recover_publication_receipts(&app).await?;
+    assert!(!link.exists());
+    assert!(unknown.exists());
+    assert_eq!(fs::read(&source)?, b"approved");
+    assert!(pending(&app).await?.is_empty());
+    let counts = crate::ops::cleanup_counts(&mut *app.db.acquire().await?).await?;
+    assert_eq!(counts["requests_due"], 1);
+    fs::remove_file(&unknown)?;
+
     query("ALTER TABLE common_resourceuploadrequest DROP CONSTRAINT fail_detach")
         .execute(&app.db)
         .await?;
     // A failed marker cleanup must not block the other deletions in this batch.
-    fs::remove_file(&link)?;
     fs::create_dir(&link)?;
     assert!(clean(&app, 1).await.is_err());
     assert!(!source.exists());
@@ -266,13 +375,19 @@ async fn approved_local_cleanup_preserves_links_on_rollback_and_follows_rename()
     assert_eq!(counts["requests_due"], 0);
     assert_eq!(counts["receipts_due"], 1);
     fs::remove_dir(&link)?;
+    // Same path and bytes, different inode. Keep both it and the journal.
+    fs::write(&link, b"approved")?;
+    assert!(recover_publication_receipts(&app).await.is_err());
+    assert_eq!(fs::read(&link)?, b"approved");
+    assert_eq!(pending(&app).await?.len(), 1);
+    fs::remove_file(&link)?;
     fs::hard_link(base.join("old/file.txt"), &link)?;
     fs::rename(base.join("old"), base.join("new"))?;
     query("UPDATE common_resourceuploadfile SET published_path=$1")
         .bind(format!("/{folder}/new/file.txt"))
         .execute(&app.db)
         .await?;
-    sweep_pending(&app).await?;
+    recover_publication_receipts(&app).await?;
     assert!(pending(&app).await?.is_empty());
     assert!(!base.join("new").join(name(&marker)).exists());
     assert_eq!(fs::read(base.join("new/file.txt"))?, b"approved");

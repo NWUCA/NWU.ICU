@@ -519,10 +519,32 @@ pub fn router(app: App) -> Router {
         hsts: if seconds > 0 { hsts.parse().ok() } else { None },
     };
     let limit = number("MAX_REQUEST_BYTES", 3 << 30).clamp(1 << 20, 16 << 30) as usize;
-    Router::new()
+    let with_session = |routes: Router<App>| {
+        routes
+            .layer(DefaultBodyLimit::max(limit))
+            .layer(tower_http::limit::RequestBodyLimitLayer::new(limit))
+            .layer(middleware::from_fn_with_state(
+                app.clone(),
+                auth::middleware,
+            ))
+    };
+    // All routes share one semaphore, including probes and downloads.
+    let concurrency = tower::limit::GlobalConcurrencyLimitLayer::new(
+        number("MAX_CONCURRENCY", 128).clamp(4, 1024) as usize,
+    );
+    let with_protection = |routes: Router<App>| {
+        routes
+            .layer(tower_http::catch_panic::CatchPanicLayer::custom(|_| {
+                tracing::error!("request handler panicked");
+                ApiError::internal().into_response()
+            }))
+            .layer(middleware::from_fn_with_state(security.clone(), protect))
+            .layer(concurrency.clone())
+    };
+    let ordinary = Router::new()
         .merge(auth::routes())
         .merge(community::routes())
-        .merge(files::routes())
+        .merge(files::other_routes())
         .route("/api/resources/archives/config/", get(batch_limits))
         .merge(admin::routes())
         .merge(console::routes())
@@ -531,24 +553,13 @@ pub fn router(app: App) -> Router {
             "/api/site-config/bootstrap/",
             get(|| async { axum::response::Html(bootstrap()) }),
         )
-        .fallback(|| async { ApiError::missing() })
-        .layer(DefaultBodyLimit::max(limit))
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(limit))
-        .layer(middleware::from_fn_with_state(
-            app.clone(),
-            auth::middleware,
-        ))
+        .fallback(|| async { ApiError::missing() });
+    let ordinary = with_session(ordinary)
         // Independent of cookies, session state, object storage and queue age.
         .route("/readyz", get(ready))
-        .route("/readyz/uploads", get(files::uploads_drained))
-        .layer(tower_http::catch_panic::CatchPanicLayer::custom(|_| {
-            tracing::error!("request handler panicked");
-            ApiError::internal().into_response()
-        }))
-        .layer(middleware::from_fn_with_state(security, protect))
-        .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
-            number("MAX_CONCURRENCY", 128).clamp(4, 1024) as usize,
-        ))
+        .route("/readyz/uploads", get(files::uploads_drained));
+    with_protection(ordinary)
+        .merge(files::download_routes(|r| with_protection(with_session(r))))
         .with_state(app)
 }
 

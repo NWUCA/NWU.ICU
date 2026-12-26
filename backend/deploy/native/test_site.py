@@ -224,10 +224,208 @@ class Lifecycle(unittest.TestCase):
         self.state(self.old, True)
         self.assertEqual(self.actions, [])
         self.snapshot.assert_not_called()
-        self.app.run.side_effect = [old, active, due, idle]
+        self.app.run.side_effect = [old, active, due, idle, idle]
         self.operate("pause")
         self.state(self.old, False)
         self.assertEqual(self.actions, ["stop"])
+
+    def test_legacy_local_drain_waits_for_transfers_then_two_quiet_queue_probes(self):
+        self.live()
+        self.app.cfg.update(NWU_MODE="serve", FILE_STORAGE_MODE="local")
+        # 8360083 can return preparation to the queue, but lacks recovery.
+        self.app.capabilities.return_value = {b"publication-drain", b"upload-drain"}
+        events = []
+        queues = iter(((0, 0), (0, 1), (1, 0), (0, 0), (0, 0)))
+
+        def probe(target, args):
+            self.assertEqual((target, args), (self.old, ["queue-probe"]))
+            self.assertTrue(self.app.gate.is_file() and self.running)
+            self.assertFalse(self.app.pause.exists())
+            events.append("publish")
+            active, due = next(queues)
+            return f'{{"publish":{{"active":{active},"due":{due}}}}}'.encode()
+
+        self.app.run.side_effect = probe
+        with patch.object(self.app, "transfers_idle", side_effect=lambda: events.append("transfer") or True):
+            self.operate("pause")
+        self.assertEqual(events, ["transfer"] + ["publish"] * 5)
+        self.state(self.old, False)
+
+    def test_legacy_mirror_busy_timeout_only_reopens_an_unchanged_site(self):
+        self.live()
+        self.app.cfg.update(NWU_MODE="serve", FILE_STORAGE_MODE="mirror")
+        self.app.capabilities.return_value = {b"publication-drain"}
+        self.app.run.return_value = b'{"publish":{"active":1,"due":0}}'
+        with self.assertRaisesRegex(RuntimeError, "still busy"):
+            self.operate("backup", offline=True)
+        self.state(self.old, True)
+        self.assertEqual(self.app.run.call_count, 16)
+        self.snapshot.assert_not_called()
+        self.app.healthy.side_effect = [100, 101]
+        with self.assertRaisesRegex(ValueError, "site changed"):
+            self.operate("pause")
+        self.assertTrue(self.running and self.app.gate.exists())
+        self.assertFalse(self.app.pause.exists())
+        self.assertEqual(self.actions, [])
+
+    def test_invalid_publication_probe_preserves_gate_for_inspection(self):
+        self.live()
+        self.app.cfg.update(NWU_MODE="serve", FILE_STORAGE_MODE="local")
+        self.app.capabilities.return_value = {b"publication-drain"}
+        self.app.run.return_value = b'{"publish":{"active":false,"due":0}}'
+        with self.assertRaisesRegex(ValueError, "invalid publication queue"):
+            self.operate("pause")
+        self.assertTrue(self.running and self.app.gate.is_file())
+        self.assertFalse(self.app.pause.exists())
+        self.assertEqual(self.actions, [])
+
+    def test_receipt_recovery_is_offline_and_before_capture_or_resume_verification(self):
+        self.live()
+        self.app.cfg.update(NWU_MODE="serve", FILE_STORAGE_MODE="mirror")
+        self.app.capabilities.return_value = {b"publication-drain", b"publication-receipts"}
+        stages = []
+
+        def run(target, args):
+            self.state(self.old, False)
+            self.assertEqual(target, self.old)
+            stages.append(args[0])
+
+        self.app.run.side_effect = run
+        self.snapshot.side_effect = lambda *a, **kw: stages.append("snapshot")
+        self.operate("backup", offline=True)
+        self.state(self.old, True)
+        self.assertEqual(stages, ["check", "recover-publication-receipts", "snapshot", "check"])
+        stages.clear()
+        self.operate("pause")
+        self.state(self.old, False)
+        self.assertEqual(stages, ["check", "recover-publication-receipts"])
+        stages.clear()
+        self.operate("resume", commit=None)
+        self.state(self.old, True)
+        self.assertEqual(stages, ["check", "recover-publication-receipts", "storage"])
+
+    def test_receipt_failure_before_offline_snapshot_restarts_the_unchanged_site(self):
+        self.live()
+        self.app.cfg.update(NWU_MODE="serve", FILE_STORAGE_MODE="local")
+        self.app.capabilities.return_value = {b"publication-drain", b"publication-receipts"}
+        self.app.run.side_effect = [b"", RuntimeError("receipt recovery timeout"), b""]
+        with self.assertRaisesRegex(RuntimeError, "receipt recovery timeout"):
+            self.operate("backup", offline=True)
+        self.snapshot.assert_not_called()
+        self.app.run.assert_called_with(self.old, ["check"])
+        self.assertEqual(self.actions, ["stop", "start"])
+        self.state(self.old, True)
+
+    def test_paused_recovery_failure_is_retryable_and_unknown_links_still_block_resume(self):
+        self.live()
+        self.app.cfg.update(NWU_MODE="serve", FILE_STORAGE_MODE="local")
+        self.app.capabilities.return_value = {b"publication-drain", b"publication-receipts"}
+        self.app.run.side_effect = [b"", OSError("link cleanup failed")]
+        with self.assertRaisesRegex(OSError, "link cleanup failed"):
+            self.operate("pause")
+        self.state(self.old, False)
+        self.snapshot.assert_not_called()
+        self.app.run.side_effect = [b"", b"", RuntimeError("unknown file")]
+        with self.assertRaisesRegex(RuntimeError, "unknown file"):
+            self.operate("resume", commit=None)
+        self.app.run.assert_called_with(self.old, ["storage", "verify", "--verify-staging"])
+        self.state(self.old, False)
+        self.app.run.side_effect = None
+        self.operate("resume", commit=None)
+        self.state(self.old, True)
+        self.assertEqual(sum(c.args[1] == ["recover-publication-receipts"]
+                             for c in self.app.run.call_args_list), 3)
+        self.assertEqual(self.actions, ["stop", "start"])
+
+    def test_compatible_upgrade_recovers_with_verified_candidate_but_never_before_migration(self):
+        self.live()
+        self.app.cfg.update(NWU_MODE="serve", FILE_STORAGE_MODE="local")
+        self.app.capabilities.side_effect = lambda target: (
+            {b"publication-drain"} if target == self.old else {b"publication-receipts"})
+        stages = []
+        migrate = True
+
+        def run(target, args):
+            if args == ["queue-probe"]:
+                self.assertEqual(target, self.old)
+                return b'{"publish":{"active":0,"due":0}}'
+            if target == self.old:
+                self.assertEqual(args, ["check"])
+                return b""
+            self.assertEqual(target, self.new)
+            if args == ["migrate", "--plan"]:
+                return b"[ ] upload edit receipts" if migrate else b"[X] 001"
+            if args[0] in ("recover-publication-receipts", "migrate"):
+                self.state(self.old, False)
+                stages.append(args[0])
+            return b""
+
+        self.app.run.side_effect = run
+        self.snapshot.side_effect = OSError("failed capture")
+        with self.assertRaisesRegex(OSError, "failed capture"):
+            self.operate(migrate=True)
+        self.state(self.old, True)
+        self.assertEqual(stages, [])
+        migrate = False
+        self.snapshot.side_effect = lambda *a, **kw: stages.append("snapshot")
+        self.operate()
+        self.state(self.new, True)
+        self.assertEqual(stages, ["recover-publication-receipts", "snapshot"])
+
+    def test_legacy_resume_uses_an_explicit_verified_helper_without_switching_release(self):
+        self.live()
+        self.app.cfg.update(NWU_MODE="serve", FILE_STORAGE_MODE="local")
+        self.app.capabilities.return_value = {b"publication-drain"}
+        self.app.run.return_value = b'{"publish":{"active":0,"due":0}}'
+        self.operate("pause")
+        self.app.run.reset_mock()
+        with self.assertRaisesRegex(ValueError, "compatible"):
+            self.operate("resume", commit=None, receipt_helper=self.new.name)
+        self.app.run.assert_not_called()
+        self.state(self.old, False)
+        self.app.capabilities.side_effect = lambda target: (
+            {b"publication-receipts"} if target == self.new else {b"publication-drain"})
+        self.app.run.side_effect = RuntimeError("incomplete schema")
+        with self.assertRaisesRegex(RuntimeError, "incomplete schema"):
+            self.operate("resume", commit=None, receipt_helper=self.new.name)
+        self.app.run.assert_called_once_with(self.new, ["check"])
+        self.state(self.old, False)
+        self.app.run.reset_mock(side_effect=True)
+        self.verify.reset_mock()
+        self.operate("resume", commit=None, receipt_helper=self.new.name)
+        self.verify.assert_any_call(self.new, self.new.name)
+        self.assertEqual([c.args for c in self.app.run.call_args_list], [
+            (self.new, ["check"]), (self.new, ["recover-publication-receipts"]),
+            (self.old, ["check"]), (self.old, ["storage", "verify", "--verify-staging"])])
+        self.state(self.old, True)
+
+    def test_preflight_online_backup_and_live_resume_never_recover_receipts(self):
+        self.live()
+        self.app.cfg.update(NWU_MODE="serve", FILE_STORAGE_MODE="local")
+        self.app.capabilities.return_value = {b"publication-drain", b"publication-receipts"}
+        self.operate("preflight")
+        self.operate("backup")
+        self.app.gate.touch()
+        with self.assertRaisesRegex(ValueError, "stopped"):
+            self.operate("resume", commit=None, receipt_helper=self.new.name)
+        self.operate("resume", commit=None)
+        self.assertNotIn(["recover-publication-receipts"], [c.args[1] for c in self.app.run.call_args_list])
+        self.assertEqual(self.actions, [])
+        self.state(self.old, True)
+
+    def test_web_and_r2_never_recover_publication_receipts(self):
+        self.live()
+        self.app.capabilities.return_value = {b"publication-drain", b"publication-receipts"}
+        for mode, storage in (("serve", "r2"), ("web", "local"), ("web", "mirror")):
+            with self.subTest(mode=mode, storage=storage):
+                self.app.cfg.update(NWU_MODE=mode, FILE_STORAGE_MODE=storage)
+                self.operate("pause")
+                with self.assertRaisesRegex(ValueError, "local or mirror"):
+                    self.operate("resume", commit=None, receipt_helper=self.new.name)
+                self.state(self.old, False)
+                self.operate("resume", commit=None)
+                self.state(self.old, True)
+        self.assertNotIn(["recover-publication-receipts"], [c.args[1] for c in self.app.run.call_args_list])
 
     def test_current_release_can_requeue_inflight_publication_on_stop(self):
         self.live()
@@ -619,9 +817,12 @@ class Lifecycle(unittest.TestCase):
 
     def test_unclean_stop_does_not_back_up_or_restart(self):
         self.live()
+        self.app.cfg.update(NWU_MODE="serve", FILE_STORAGE_MODE="local")
+        self.app.capabilities.return_value = {b"publication-drain", b"publication-receipts"}
         self.shutdown = "timeout"
         with self.assertRaises(ValueError):
             self.operate("backup", offline=True)
+        self.app.run.assert_not_called()
         self.snapshot.assert_not_called()
         self.state(self.old, False)
 

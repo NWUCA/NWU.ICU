@@ -18,7 +18,8 @@ pub use browse::{reindex, search};
 pub use media::{check_references, clean_media, lock_file_lifecycle};
 pub(crate) use worker::{CLEAN, cleanup_submissions, sweep_remote};
 pub use worker::{
-    cleanup, notification_step, publication_step, publication_step_until, worker_step,
+    cleanup, notification_step, publication_step, publication_step_until,
+    recover_publication_receipts, worker_step,
 };
 
 use crate::{Actor, ApiError, App, Input, Result, auth, env, flag, number, ok};
@@ -58,7 +59,13 @@ const COUNT: usize = 20;
 const TRASH: &str = "/.nwuicu-management";
 
 pub fn routes() -> Router<App> {
-    Router::new()
+    other_routes().merge(download_routes(std::convert::identity))
+}
+
+// Build this group only once. Tracking must wrap the server's entire request
+// stack, including any wait for admission or a session lookup.
+pub(crate) fn download_routes(wrap: impl FnOnce(Router<App>) -> Router<App>) -> Router<App> {
+    let downloads = Router::new()
         .route("/api/resources/file/", get(delivery::serve))
         .route("/api/resources/file/legacy/", get(delivery::serve))
         // Legacy rich text contains both spellings, sometimes with a query.
@@ -71,8 +78,12 @@ pub fn routes() -> Router<App> {
         .route(
             "/api/management/uploads/files/{id}/download/",
             get(upload::download),
-        )
-        .route_layer(axum::middleware::from_fn(intake::track_download))
+        );
+    wrap(downloads).route_layer(axum::middleware::from_fn(intake::track_download))
+}
+
+pub(crate) fn other_routes() -> Router<App> {
+    Router::new()
         .route("/api/resources/browse/", get(browse::browse))
         .route("/api/resources/search/", get(browse::query))
         .route("/api/resources/file/authorize/", post(delivery::authorize))

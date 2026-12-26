@@ -19,6 +19,94 @@ fn router(app: &App, actor: &Actor) -> Router {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn download_drain_includes_requests_waiting_for_authentication() -> anyhow::Result<()> {
+    use axum::extract::ConnectInfo;
+    use tokio::time::{sleep, timeout};
+
+    let app = crate::testing::app().await?;
+    let service = crate::router(app.clone());
+    let local = |path: &str| {
+        request(path)
+            .extension(ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                8000,
+            ))))
+            .header(header::HOST, "localhost")
+            .header("x-forwarded-proto", "https")
+    };
+    let probe = || -> anyhow::Result<_> {
+        Ok(service
+            .clone()
+            .oneshot(local("/readyz/uploads").body(Body::empty())?))
+    };
+    for (method, path, busy) in [
+        (Method::HEAD, "/api/download/invalid/", false),
+        (Method::GET, "/api/site-config/", false),
+        (Method::GET, "/api/download/invalid", true),
+        (Method::GET, "/api/download/invalid/", true),
+        (Method::GET, "/api/resources/file/legacy/", true),
+        (
+            Method::GET,
+            "/api/upload/request/file/invalid/download/",
+            true,
+        ),
+        (
+            Method::GET,
+            "/api/management/uploads/files/invalid/download/",
+            true,
+        ),
+        (Method::GET, "/api/resources/file/", true),
+    ] {
+        // An authenticated request can be inside the app but still far from
+        // opening a file. Wait for the real session query to block on our lock.
+        let mut blocker = app.db.begin().await?;
+        sqlx::query("LOCK TABLE nwu_sessions IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await?;
+        let req = local(path)
+            .method(method)
+            .header(header::COOKIE, format!("sessionid={}", "a".repeat(43)))
+            .body(Body::empty())?;
+        let mut response = Box::pin(service.clone().oneshot(req));
+        let waiting = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM pg_locks WHERE relation='nwu_sessions'::regclass
+                 AND mode='AccessShareLock' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *blocker)
+            .await?
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            early = &mut response => panic!("session did not block: {early:?}"),
+            result = timeout(Duration::from_secs(3), waiting) => result??,
+        }
+        for _ in 0..2 {
+            let expected = if busy { 503 } else { 204 };
+            assert_eq!(probe()?.await?.status(), expected, "{path}");
+        }
+        if path == "/api/resources/file/" {
+            // A client disconnects before the session query can complete.
+            drop(response);
+            assert_eq!(probe()?.await?.status(), 204);
+            blocker.rollback().await?;
+        } else {
+            blocker.rollback().await?;
+            let response = response.await?;
+            if busy {
+                assert!(response.status().is_client_error(), "{path}");
+            }
+            assert_eq!(probe()?.await?.status(), 204, "{path}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
     // Run with a private environment. Changing process-wide storage settings
     // in a running test binary would affect concurrent tests.

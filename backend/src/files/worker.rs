@@ -4,6 +4,8 @@ use super::*;
 use sqlx::Connection;
 
 mod publication;
+mod receipts;
+pub use receipts::recover_publication_receipts;
 
 // A single diagnostic pass still delivers results from the job it publishes.
 // The long-running worker polls the two queues independently.
@@ -406,21 +408,15 @@ async fn remove_receipt(c: &mut PgConnection, key: &str) -> Result<()> {
         .execute(&mut *c)
         .await?;
     let path: String = sqlx::query_scalar(
-        "SELECT published_path FROM common_resourceuploadfile
-         WHERE id=$1 AND file='' AND staging_key IS NULL AND published_path<>''",
+        "SELECT f.published_path FROM common_resourceuploadfile f
+         JOIN common_resourceuploadrequest r ON r.id=f.upload_request_id
+         WHERE f.id=$1 AND f.file='' AND f.staging_key IS NULL AND f.published_path<>''
+           AND r.status='approved' AND r.files_deleted_at IS NOT NULL",
     )
     .bind(id)
     .fetch_one(c)
     .await?;
-    if !store::safe(&path) {
-        return Err(unavailable());
-    }
-    if let Err(e) = store::unlink(&storage_root(), &join(parent(&path), marker))
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        return Err(e.into());
-    }
-    Ok(())
+    receipts::unlink_linked(&path, marker)
 }
 
 // Fresh random staging keys can be attached only while the journal row
@@ -523,30 +519,54 @@ pub(crate) async fn sweep_remote(app: &App) -> Result<()> {
     remote_pass(app, Duration::from_secs(15), Duration::from_secs(5)).await
 }
 
+async fn cleanup_tx(app: &App) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = app.db.begin().await?;
+    // Also bound server-side work if the caller drops a pending SQL future.
+    sqlx::query("SET LOCAL statement_timeout='2s'")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 async fn remote_pass(app: &App, budget: Duration, per_key: Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + budget;
+    // Include pool waits in the deadline and reserve time to save progress.
+    let deletes_until = deadline - (budget / 8).min(Duration::from_secs(2));
+    tokio::time::timeout_at(deadline, remote_page(app, deletes_until, per_key))
+        .await
+        .map_err(|_| unavailable())?
+}
+
+async fn remote_page(
+    app: &App,
+    deletes_until: tokio::time::Instant,
+    per_key: Duration,
+) -> Result<()> {
     // Use a circular ordering and remember the last attempted position across
     // restarts. Advancing created_at instead could reopen an expired upload.
+    // Page the journal first. discard() rechecks age and both references for
+    // each visited key, so an entirely referenced page also advances the cursor.
+    let mut tx = cleanup_tx(app).await?;
     let rows: Vec<(String, i64)> = sqlx::query_as(
         "WITH due AS (
-             SELECT key,hashtextextended(key,0) AS pos FROM pending_cleanup p
+             SELECT key,hashtextextended(key,0) AS pos FROM pending_cleanup
              WHERE key LIKE 'pending/v1/%' AND created_at<now()-interval '24 hours'
-               AND NOT EXISTS(SELECT FROM common_resourceuploadfile
-                              WHERE staging_key=p.key OR file=p.key)
          ) SELECT key,pos FROM due
          ORDER BY pos <= (SELECT slot FROM nwu_schedule WHERE name='upload-delete-cursor'),
                   pos,key LIMIT 100",
     )
-    .fetch_all(&app.db)
+    .fetch_all(&mut *tx)
     .await?;
-    let deadline = tokio::time::Instant::now() + budget;
+    tx.commit().await?;
     let mut cursor = None;
     let mut failed = 0;
     for (key, pos) in rows {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
+        // Never advance past a key with a truncated attempt. Otherwise the
+        // same slow predecessors can leave it only milliseconds on every lap.
+        let until = tokio::time::Instant::now() + per_key;
+        if until > deletes_until {
             break;
         }
-        let until = deadline.min(now + per_key);
         if !matches!(
             tokio::time::timeout_at(until, discard(app, &key)).await,
             Ok(Ok(()))
@@ -556,13 +576,15 @@ async fn remote_pass(app: &App, budget: Duration, per_key: Duration) -> Result<(
         cursor = Some(pos);
     }
     if let Some(pos) = cursor {
+        let mut tx = cleanup_tx(app).await?;
         sqlx::query(
             "INSERT INTO nwu_schedule(name,slot) VALUES('upload-delete-cursor',$1)
              ON CONFLICT(name) DO UPDATE SET slot=excluded.slot",
         )
         .bind(pos)
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
     }
     if failed > 0 {
         tracing::warn!(failed, "private staging deletes deferred until next sweep");

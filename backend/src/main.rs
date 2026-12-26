@@ -24,7 +24,9 @@ async fn main() -> Result<()> {
             println!("NWU.ICU Rust {}", env!("CARGO_PKG_VERSION"));
             // Older binaries ignore this flag and print just the version.
             if flags == ["--capabilities"] {
-                println!("readyz publication-drain upload-drain download-drain");
+                println!(
+                    "readyz publication-drain publication-receipts upload-drain download-drain"
+                );
             }
             return Ok(());
         }
@@ -57,7 +59,13 @@ async fn main() -> Result<()> {
     let app = App::connect().await?;
     if matches!(
         command,
-        "resource-worker" | "cron" | "index" | "clean-uploads" | "clean-unused-file" | "check"
+        "resource-worker"
+            | "cron"
+            | "index"
+            | "clean-uploads"
+            | "clean-unused-file"
+            | "check"
+            | "recover-publication-receipts"
     ) {
         db::migrate(&app, &["--check".into()]).await?;
         storage::check_authority(&app).await?;
@@ -112,6 +120,21 @@ async fn main() -> Result<()> {
             println!("{}", files::clean_media(&app, !flags.is_empty()).await?);
         }
         "clean-uploads" => files::cleanup(&app).await?,
+        "recover-publication-receipts" => {
+            ensure!(flags.is_empty(), "unexpected receipt recovery options");
+            ensure!(
+                env("FILE_STORAGE_MODE", "local") != "r2",
+                "local publication receipts only"
+            );
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                files::recover_publication_receipts(&app),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("publication receipt recovery timed out, retry before resuming")
+            })??;
+        }
         "passkey" | "create-admin" | "clean-auth" => auth::cli(&app, &args).await?,
         "resource-worker" | "cron" => {
             let once = flags == ["--once"];

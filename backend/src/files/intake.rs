@@ -29,8 +29,8 @@ impl Drop for Download {
     }
 }
 
-// Cover opening the file or fetching upstream headers as well as streaming
-// the bytes. The handler returns long before a slow client finishes reading.
+// Hold the guard across admission, session validation, opening the file and
+// streaming its bytes. Dropping a pending request also releases the guard.
 pub(super) async fn track_download(req: Request, next: Next) -> Response {
     if req.method() != Method::GET {
         return next.run(req).await;

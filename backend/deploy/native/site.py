@@ -283,6 +283,9 @@ class Site:
 
     def verify_app(self, target):
         self.run(target, ["check"])
+        self.verify_storage(target)
+
+    def verify_storage(self, target):
         self.run(target, ["storage", "verify", "--verify-staging"])
 
     def capabilities(self, target):
@@ -325,16 +328,37 @@ class Site:
     def stopped(self):
         return property_of(self.unit, "ActiveState") in ("inactive", "failed")
 
-    def drain_legacy(self, old):
-        # Older releases cannot return a slow publication to the queue on
-        # SIGTERM. Bound the wait and keep serving if they are still busy.
+    def local_publications(self):
+        return self.cfg["NWU_MODE"] == "serve" and self.cfg["FILE_STORAGE_MODE"] in ("local", "mirror")
+
+    def publications_idle(self, old):
+        # Some releases can requeue preparation but skip post-commit link
+        # cleanup on SIGTERM. Require a quiet interval after the last job.
+        idle = False
         for attempt in range(16):
             if attempt:
                 time.sleep(2)
             jobs = json.loads(self.run(old, ["queue-probe"]))["publish"]
-            if jobs["active"] == 0 and jobs["due"] == 0:
-                return
-        raise RuntimeError("legacy publication queue still busy, retry after it drains")
+            need(all(type(jobs[k]) is int and jobs[k] >= 0 for k in ("active", "due")),
+                 "invalid publication queue status")
+            clear = jobs["active"] == 0 and jobs["due"] == 0
+            if clear and idle:
+                return True
+            idle = clear
+        return False
+
+    def check_and_recover_receipts(self, target, *, required=False):
+        if not self.local_publications() or b"publication-receipts" not in self.capabilities(target):
+            need(not required, "receipt recovery requires a compatible local or mirror serve release")
+            return False
+        # An explicitly selected helper needs its own schema and storage
+        # checks. Never migrate or run a broad upload cleanup here.
+        self.run(target, ["check"])
+        need(self.stopped() and not os.path.lexists(self.restoring)
+             and all(stat.S_ISREG(p.lstat().st_mode) for p in (self.gate, self.pause)),
+             "receipt recovery requires a stopped site under maintenance")
+        self.run(target, ["recover-publication-receipts"])
+        return True
 
     def transfers_idle(self):
         # Two observations allow a request already being forwarded before the
@@ -360,29 +384,43 @@ class Site:
         if old is not None:
             pid = self.healthy(old)
             features = self.capabilities(old)
-            if self.cfg["NWU_MODE"] == "serve" and b"publication-drain" not in features:
-                self.drain_legacy(old)
+        wait_jobs = old is not None and self.cfg["NWU_MODE"] == "serve" and (
+            b"publication-drain" not in features
+            or (self.local_publications() and b"publication-receipts" not in features))
+        wait_transfers = features & {b"upload-drain", b"download-drain"}
         with self.gate.open("x") as f:
             os.fchmod(f.fileno(), 0o644)
-            if features & {b"upload-drain", b"download-drain"}:
-                idle = self.transfers_idle()
+            if wait_transfers or wait_jobs:
+                busy = None
+                if wait_transfers and not self.transfers_idle():
+                    kind = "transfers" if b"download-drain" in features else "uploads"
+                    busy = f"{kind} still active"
+                elif wait_jobs and not self.publications_idle(old):
+                    busy = "legacy publication queue still busy"
                 # Only undo a busy timeout on the original, still healthy
                 # release. A replaced gate or interrupted operation needs inspection.
                 need(self.active_release() == old and self.healthy(old) == pid
                      and os.path.samestat(os.fstat(f.fileno()), self.gate.lstat())
                      and not os.path.lexists(self.pause) and not os.path.lexists(self.restoring),
-                     "site changed during transfer drain, inspect maintenance state")
-                if not idle:
+                     "site changed during drain, inspect maintenance state")
+                if busy:
                     self.gate.unlink()
-                    kind = "transfers" if b"download-drain" in features else "uploads"
-                    raise RuntimeError(f"{kind} still active, site kept online, retry after they finish")
+                    raise RuntimeError(f"{busy}, site kept online, retry after it drains")
         self.pause.touch(exist_ok=False)
         if not self.stopped():
             command("systemctl", "stop", self.unit)
             need(self.stopped() and property_of(self.unit, "Result") == "success",
                  "unclean shutdown, inspect logs before resuming")
+        return features
 
-    def start(self, target, *, unchanged=False, already_verified=False):
+    def recover_after_stop(self, old, features, *, candidate=None):
+        if self.local_publications():
+            if b"publication-receipts" in features:
+                self.check_and_recover_receipts(old, required=True)
+            elif candidate is not None and candidate != old:
+                self.check_and_recover_receipts(candidate)
+
+    def start(self, target, *, unchanged=False, already_verified=False, resume=False, receipt_helper=None):
         need(self.stopped() and self.gate.is_file() and self.pause.is_file(),
              "expected a stopped site under maintenance")
         need(not self.restoring.exists(), "incomplete restore, do not activate")
@@ -395,7 +433,14 @@ class Site:
             need(self.active_release() == target, "unexpected release during backup")
             self.run(target, ["check"])
         elif not already_verified:
-            self.verify_app(target)
+            checked = False
+            if resume:
+                helper = self.resolve(receipt_helper) if receipt_helper is not None else target
+                recovered = self.check_and_recover_receipts(helper, required=receipt_helper is not None)
+                checked = recovered and helper == target
+            if not checked:
+                self.run(target, ["check"])
+            self.verify_storage(target)
         link = self.root / (".next-" + secrets.token_hex(8))
         link.symlink_to(target.relative_to(self.root))
         os.replace(link, self.current)
@@ -466,8 +511,12 @@ class Site:
                 self.run(target, ["site-config"])
             else:
                 self.verify_app(target)
-        self.freeze(old)
+        features = self.freeze(old)
         try:
+            # A candidate requiring migrations cannot operate on the old
+            # database. Until the snapshot succeeds we can still restart
+            # the original site if either recovery or capture fails.
+            self.recover_after_stop(old, features, candidate=None if migrate else target)
             point = self.capture(old)
         except Exception:
             self.start(old, unchanged=True)
@@ -566,6 +615,10 @@ class Site:
         if action == "resume":
             target = self.resolve(args.commit) if args.commit else self.active_release()
             need(not self.restoring.exists(), "incomplete restore, do not activate")
+            helper = getattr(args, "receipt_helper", None)
+            if helper is not None:
+                need(self.local_publications() and self.stopped(),
+                     "receipt helper requires a stopped local or mirror serve site")
             if self.gate.is_file() and not self.pause.exists():
                 # Lost the supervisor after dropping the start inhibitor.
                 need(self.active_release() == target, "unexpected release after interruption")
@@ -576,7 +629,7 @@ class Site:
                     print("Ready", self.unit, target.name, flush=True)
                     return
                 self.pause.touch(exist_ok=False)
-            self.start(target)
+            self.start(target, resume=True, receipt_helper=helper)
             return
         self.require_ungated()
         old = self.active_release()
@@ -584,7 +637,8 @@ class Site:
             self.healthy(old)
             print("Healthy", self.name, old.name)
         elif action == "pause":
-            self.freeze(old)
+            features = self.freeze(old)
+            self.recover_after_stop(old, features)
         elif action == "backup":
             self.run_backup(args, old, pg_pid)
         elif action == "retention":
@@ -611,7 +665,9 @@ def main():
             cmd.add_argument("--migrate", action="store_true")
         if key == "activate":
             cmd.add_argument("--from-static", action="store_true")
-    sub.add_parser("resume").add_argument("commit", nargs="?")
+    resume = sub.add_parser("resume")
+    resume.add_argument("commit", nargs="?")
+    resume.add_argument("--receipt-helper", help="verified release SHA for offline publication link recovery only")
     snapshot = sub.add_parser("backup")
     snapshot.add_argument("--offline", action="store_true",
                           help="explicitly stop and restart this application for a frozen backup")

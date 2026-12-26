@@ -11,6 +11,16 @@ type PausedRequest = (Method, oneshot::Sender<()>);
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn shutdown_during_local_install_removes_verification_blocking_receipts() -> Result<()> {
+    stop_during_install(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn offline_recovery_replays_receipt_after_post_commit_lock_timeout() -> Result<()> {
+    stop_during_install(true).await
+}
+
+async fn stop_during_install(contended: bool) -> Result<()> {
     let app = crate::testing::app().await?;
     let reviewer = router(&app, &admin(&app).await?);
     let folder = format!("/shutdown-{}", random());
@@ -29,27 +39,60 @@ async fn shutdown_during_local_install_removes_verification_blocking_receipts() 
         .await?;
     let (stop, rx) = tokio::sync::watch::channel(());
     let publish = worker::publication_step_until(&app, rx);
+    let mut editor = app.db.begin().await?;
     let signal = async {
-        while !query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM pg_locks held JOIN pg_locks waiting
+        const WAITERS: &str = "SELECT count(*) FROM pg_locks held JOIN pg_locks waiting
                 USING(database,classid,objid,objsubid)
              WHERE held.pid=pg_backend_pid() AND held.locktype='advisory'
-               AND held.granted AND NOT waiting.granted)",
-        )
-        .fetch_one(&mut *blocker)
-        .await?
+               AND held.granted AND NOT waiting.granted";
+        while query_scalar::<_, i64>(WAITERS)
+            .fetch_one(&mut *blocker)
+            .await?
+            == 0
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         stop.send_replace(());
-        blocker.commit().await?;
+        if contended {
+            // Queue the editor *behind* installation but before the worker
+            // can reacquire the lock to clean up its committed link.
+            let queue = query("SELECT pg_advisory_xact_lock(854733162)").execute(&mut *editor);
+            let release = async {
+                while query_scalar::<_, i64>(WAITERS)
+                    .fetch_one(&mut *blocker)
+                    .await?
+                    < 2
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                blocker.commit().await
+            };
+            tokio::try_join!(queue, release)?;
+        } else {
+            blocker.commit().await?;
+        }
         Ok::<_, anyhow::Error>(())
     };
-    let (published, ()) = timeout(Duration::from_secs(8), async {
+    let (published, ()) = timeout(Duration::from_secs(15), async {
         tokio::try_join!(async { Ok::<_, anyhow::Error>(publish.await?) }, signal)
     })
     .await??;
     assert!(published);
+    editor.commit().await?;
+    let dir = storage_root().join(&folder[1..]);
+    if contended {
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 2);
+        let due: bool = query_scalar(
+            "SELECT EXISTS(SELECT FROM common_resourceuploadfile f JOIN pending_cleanup p
+             ON p.key LIKE 'receipt/'||f.id||'/%' WHERE f.upload_request_id=$1)",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await?;
+        assert!(due);
+        recover_publication_receipts(&app).await?;
+        recover_publication_receipts(&app).await?;
+    }
     let installed = query_scalar::<_, bool>(
         "SELECT r.status='approved' AND r.files_deleted_at IS NOT NULL
          AND f.staging_key IS NULL AND f.file='' AND NOT EXISTS(
@@ -61,7 +104,6 @@ async fn shutdown_during_local_install_removes_verification_blocking_receipts() 
     .fetch_one(&app.db)
     .await?;
     assert!(installed);
-    let dir = storage_root().join(&folder[1..]);
     assert_eq!(std::fs::read(dir.join("local.txt"))?, b"complete");
     assert_eq!(std::fs::read_dir(dir)?.count(), 1);
     Ok(())
