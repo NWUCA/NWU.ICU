@@ -130,6 +130,7 @@ bash scripts/test.sh
 | 文件、票据和审核 | [投稿测试](../backend/src/files/integration.rs)覆盖匿名归属、配额、慢速接收、超时、幂等、版本、篡改、审核、发布回滚和人工重试。[通知测试](../backend/src/files/notice.rs)覆盖历史版本、顺序、邮件转义及无快照回退。[浏览器验收](../frontend/scripts/browser-resume/README.md)验证真实传输、过期、续传和本地 ZIP。另在实际移动设备检查临时容量、取消与保存。 |
 | 远端文件和灾备 | [对象存储替身](../backend/src/files/r2/fixture.rs)及[镜像和恢复测试](../backend/src/storage/tests.rs)覆盖条件写、范围读取、暂存、清单核对、抽样预算、损坏修复和私有数据范围。按[历史迁移](../backend/deploy/rust-migration.md)核对原值与授权。实际桶的权限、时钟、预签名、浏览器跨域和故障切换需用独立测试桶验证。 |
 | 账号权限和头像 | [改密](../backend/src/auth/tests.rs)核对历史密码的错误码和失败后的登录状态。[管理会话](../backend/src/console/tests.rs)核对连续续期和过期失效。[头像](../backend/src/files/integration/avatars.rs)核对图片校验、压缩、文件归属和系统头像。 |
+| 附件并发与评价 | [媒体并发测试](../backend/src/community/integration/media.rs)在模拟 R2 写入和回读时暂停请求，核对无附件评价可提交、同内容去重、配额竞争和引用清理。另用独立连接持有文件锁，验证超时返回 503 和 `Retry-After`，释放后重试成功。 |
 | 资料目录与下载统计 | [Sitemap 和统计接口](../backend/src/files/integration/reports.rs)核对父目录权限即时生效、多条件筛选、历史缺失字段、用户改名与分页。[XML 分页](../backend/src/files/document.rs)检查公开条目达到和超过一万条的边界。 |
 | 评分与私信 | [课程评分](../backend/src/community/integration/ratings.rs)核对跨课程归一化、并发提交、回滚和重算。[私信接口](../backend/src/community/integration/messaging.rs)核对双向翻页、积压未读、跨设备回执与中途退出。[聊天窗口](../frontend/src/components/message/ChatView.test.ts)覆盖可见范围、前后台切换、遮挡、发送和重试。[消息中心](../frontend/src/views/message/PMLayout.test.ts)核对跨栏目草稿与换号隔离。 |
 | 通知与告警重试 | [站内通知](../backend/src/files/worker/delivery_tests.rs)注入数据库确认失败，检查回滚、退避和去重。[R2 告警](../backend/src/storage/objects/usage_tests.rs)核对 UTC 跨月阈值、未配置渠道、发送失败和中断恢复，使用模拟发送器。 |

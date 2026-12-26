@@ -2,11 +2,15 @@
 //! Simulates object semantics and response validation, not signature verification.
 use super::*;
 use bytes::Bytes;
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, mpsc, oneshot},
+};
 tokio::task_local! {
     pub(super) static ENDPOINT: url::Url;
 }
 type Objects = Arc<Mutex<HashMap<String, Bytes>>>;
+type Gate = mpsc::UnboundedSender<(Method, oneshot::Sender<()>)>;
 
 pub(crate) async fn mock<F: Future>(f: F) -> anyhow::Result<F::Output> {
     mock_with(&[], f).await
@@ -26,10 +30,27 @@ pub(crate) async fn mock_objects<F: Future>(
     data: HashMap<String, Bytes>,
     f: F,
 ) -> anyhow::Result<F::Output> {
+    serve(data, None, f).await
+}
+
+// Let a test run other writes while an HTTP request is outstanding.
+// Closing the receiver lets subsequent requests proceed normally.
+pub(crate) async fn mock_paused<F: Future>(gate: Gate, f: F) -> anyhow::Result<F::Output> {
+    serve(HashMap::new(), Some(gate), f).await
+}
+
+async fn serve<F: Future>(
+    data: HashMap<String, Bytes>,
+    gate: Option<Gate>,
+    f: F,
+) -> anyhow::Result<F::Output> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("http://{}", listener.local_addr()?).parse()?;
     let objects = Arc::new(Mutex::new(data));
-    let router = Router::new().fallback(service).with_state(objects);
+    let router = Router::new()
+        .fallback(service)
+        .with_state(objects)
+        .layer(Extension(gate));
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let outcome = ENDPOINT.scope(url, f).await;
     server.abort();
@@ -38,6 +59,7 @@ pub(crate) async fn mock_objects<F: Future>(
 
 async fn service(
     State(objects): State<Objects>,
+    Extension(gate): Extension<Option<Gate>>,
     OriginalUri(uri): OriginalUri,
     method: Method,
     h: HeaderMap,
@@ -47,6 +69,12 @@ async fn service(
     let query = uri.query().unwrap_or_default();
     if !query.contains("X-Amz-Signature=") {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(gate) = gate {
+        let (resume, wait) = oneshot::channel();
+        if gate.send((method.clone(), resume)).is_ok() {
+            let _ = wait.await;
+        }
     }
     let mut objects = objects.lock().await;
     let etag = |v: &Bytes| format!("\"{}\"", digest(v));

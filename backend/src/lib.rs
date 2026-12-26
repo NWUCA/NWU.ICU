@@ -204,6 +204,9 @@ impl ApiError {
         self.retry = Some(secs.max(1));
         self
     }
+    fn busy() -> Self {
+        Self::new(503, "server", "busy", "服务繁忙，请稍后重试").retry_after(2)
+    }
     pub fn internal() -> Self {
         Self::body(500, json!({"detail":"Internal Server Error"}))
     }
@@ -227,14 +230,16 @@ impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         match &e {
             sqlx::Error::RowNotFound => return Self::missing(),
+            sqlx::Error::PoolTimedOut => return Self::busy(),
+            sqlx::Error::Database(d) if d.code().as_deref() == Some("55P03") => {
+                tracing::warn!(code = "55P03", "database lock unavailable");
+                return Self::busy();
+            }
             sqlx::Error::Database(d) => {
                 tracing::error!(code=?d.code(),constraint=?d.constraint(),"database operation failed");
                 if d.is_unique_violation() || d.is_foreign_key_violation() {
                     return Self::new(409, "data", "conflict", "数据已变化，请刷新后重试");
                 }
-            }
-            sqlx::Error::PoolTimedOut => {
-                return Self::new(503, "server", "busy", "服务繁忙，请稍后重试").retry_after(2);
             }
             sqlx::Error::ColumnDecode { index, .. } => {
                 tracing::error!(index, "SQL column type mismatch")

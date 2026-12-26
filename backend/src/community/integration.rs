@@ -10,6 +10,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod anonymous;
+mod media;
 mod messaging;
 mod query_counts;
 mod ratings;

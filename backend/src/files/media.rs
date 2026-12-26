@@ -162,6 +162,65 @@ pub async fn clean_media(app: &App, apply: bool) -> Result<Value> {
         json!({"dry_run":!apply,"unused":total,"unreferenced_bytes":bytes,"deleted":removed,"unlink_errors":failed}),
     )
 }
+
+// Lock the lifecycle before the owner, as in profile edits. Cleanup cannot
+// remove a reusable path until the caller has registered the new UUID.
+async fn lock_and_check_upload(
+    app: &App,
+    user: i32,
+    file: &upload::Received,
+    initial_size: i64,
+    image: bool,
+) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, Option<String>)> {
+    let mut tx = app.db.begin().await?;
+    lock_file_lifecycle(&mut tx).await?;
+    upload::lock_user(&mut tx, user).await?;
+    if let Some(excess) = upload::quota_exceeded(&mut tx, user, file.size.max(initial_size)).await?
+    {
+        tx.rollback().await?;
+        return Err(excess.reject(app, "POST /api/upload/").await);
+    }
+    let candidates = sqlx::query_as::<_, (String, String)>(
+        "SELECT DISTINCT file,file_type FROM common_uploadedfile WHERE file_hash=$1 AND file_size=$2",
+    )
+    .bind(&file.hash)
+    .bind(file.size as i32)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (stored, ty) in candidates {
+        if (ty != "file" || r2::local_image(&stored)) != image {
+            continue;
+        }
+        if remote() {
+            let k = format!("media/{stored}");
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM common_storageentry
+                 WHERE token=$1 AND name=$2 AND digest=$3 AND local_only=$4 AND size=$5 AND NOT directory
+                 AND EXISTS(SELECT 1 FROM common_storagestate WHERE id=1 AND authority='r2'))",
+            )
+            .bind(digest(&k))
+            .bind(k)
+            .bind(&file.hash)
+            .bind(image)
+            .bind(file.size)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !valid {
+                continue;
+            }
+        }
+        if (!remote() || image)
+            && !store::open(&media_root(), &format!("/{stored}"))
+                .and_then(|fd| fd.metadata())
+                .is_ok_and(|m| m.len() == file.size as u64)
+        {
+            continue;
+        }
+        return Ok((tx, Some(stored)));
+    }
+    Ok((tx, None))
+}
+
 pub async fn upload(
     State(app): State<App>,
     Extension(a): Extension<Actor>,
@@ -212,41 +271,19 @@ pub async fn upload(
     if image && !r2::local_image(&key) {
         key = format!("uploads/images/{id}")
     }
-    let mut tx = app.db.begin().await?;
-    lock_file_lifecycle(&mut tx).await?;
-    upload::lock_user(&mut tx, a.user).await?;
-    if let Some(excess) = upload::quota_exceeded(&mut tx, a.user, f.size.max(initial)).await? {
+    let check = || lock_and_check_upload(&app, a.user, &f, initial, image);
+    let (mut tx, mut reuse) = check().await?;
+    if remote() && !image && reuse.is_none() {
+        // Release both locks and the connection before the conditional PUT
+        // and full readback. Another upload can win the path or spend quota.
         tx.rollback().await?;
-        return Err(excess.reject(&app, "POST /api/upload/").await);
-    }
-    let candidates=sqlx::query_as::<_,(String,String)>("SELECT DISTINCT file,file_type FROM common_uploadedfile WHERE file_hash=$1 AND file_size=$2")
-        .bind(&f.hash).bind(f.size as i32).fetch_all(&mut *tx).await?;
-    let mut reuse = false;
-    for (stored, ty) in candidates {
-        if (ty != "file" || r2::local_image(&stored)) != image {
-            continue;
-        }
-        if remote() {
-            let k = format!("media/{stored}");
-            let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM common_storageentry WHERE token=$1 AND name=$2 AND digest=$3 AND local_only=$4 AND size=$5 AND NOT directory AND EXISTS(SELECT 1 FROM common_storagestate WHERE id=1 AND authority='r2'))")
-                .bind(digest(&k)).bind(k).bind(&f.hash).bind(image).bind(f.size).fetch_one(&mut *tx).await?;
-            if !valid {
-                continue;
-            }
-        }
-        if (!remote() || image)
-            && !store::open(&media_root(), &format!("/{stored}"))
-                .and_then(|fd| fd.metadata())
-                .is_ok_and(|m| m.len() == f.size as u64)
-        {
-            continue;
-        }
-        key = stored;
-        reuse = true;
-        break;
+        r2::put(&app, &format!("blobs/v1/{}", f.hash), f.size, &f.path).await?;
+        (tx, reuse) = check().await?;
     }
     let mut cleanup = None;
-    if !reuse {
+    if let Some(stored) = reuse {
+        key = stored;
+    } else {
         if !remote() || image {
             let dir = media_root();
             tokio::fs::create_dir_all(dir.join("uploads/images")).await?;
@@ -263,8 +300,6 @@ pub async fn upload(
             let (p, src) = (format!("/{key}"), f.path.to_path_buf());
             store::blocking(move || store::write_local(&dir, &p, &src)).await?;
             cleanup = Some(Rollback(key.clone()));
-        } else {
-            r2::put(&app, &format!("blobs/v1/{}", f.hash), f.size, &f.path).await?;
         }
         let k = format!("media/{key}");
         if remote() {
