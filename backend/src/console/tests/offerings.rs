@@ -5,10 +5,8 @@ const INBOX: &str = "course_assessment/classification";
 const CREATE: &str = "/api/assessment/course/";
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn public_and_admin_courses_share_identity_and_correction_queue() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let root = Client::new(&app, true).await?;
     let peer = Client::new(&app, false).await?;

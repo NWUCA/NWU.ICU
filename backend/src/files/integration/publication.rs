@@ -1,0 +1,203 @@
+use super::*;
+use anyhow::Result;
+use sqlx::{query, query_scalar};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+
+type PausedRequest = (Method, oneshot::Sender<()>);
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn r2_publication_rechecks_leases_and_conflicts_after_unlocked_io() -> Result<()> {
+    if !remote() {
+        crate::testing::app().await?.db.close().await;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--include-ignored", "--exact",
+                "files::integration::publication::r2_publication_rechecks_leases_and_conflicts_after_unlocked_io"])
+            .env("FILE_STORAGE_MODE", "r2")
+            .env("R2_ACCOUNT_ID", "")
+            .status()?;
+        anyhow::ensure!(status.success(), "R2 worker concurrency fixture failed");
+        return Ok(());
+    }
+    let app = publication_app().await?;
+    // Isolate both queues and all submission references on the single pooled
+    // connection. HTTP waits must not keep this connection checked out.
+    sqlx::raw_sql("CREATE TEMP TABLE common_resourcepublishjob (LIKE public.common_resourcepublishjob INCLUDING ALL);
+        CREATE TEMP TABLE common_resourcenotificationoutbox (LIKE public.common_resourcenotificationoutbox INCLUDING ALL);
+        CREATE TEMP TABLE common_resourceuploadrequest (LIKE public.common_resourceuploadrequest INCLUDING ALL);
+        CREATE TEMP TABLE common_resourceuploadfile (LIKE public.common_resourceuploadfile INCLUDING ALL);
+        CREATE TEMP TABLE common_resourceuploadsubmission (LIKE public.common_resourceuploadsubmission INCLUDING ALL);
+        CREATE TEMP TABLE common_storagepage (LIKE public.common_storagepage INCLUDING ALL);
+        CREATE TEMP TABLE pending_cleanup (LIKE public.pending_cleanup INCLUDING ALL);")
+        .execute(&app.db).await?;
+    let reviewer = router(&app, &admin(&app).await?);
+    for conflict in [false, true] {
+        race(&app, &reviewer, conflict).await?;
+    }
+    Ok(())
+}
+
+async fn race(app: &App, reviewer: &Router, conflict: bool) -> Result<()> {
+    let folder = format!("/race-{}", random());
+    let path = join(&folder, "readme.md");
+    let (gate, mut requests) = mpsc::unbounded_channel::<PausedRequest>();
+    let exercise = async {
+        let publish = async {
+            let id = submit_for_review(
+                reviewer,
+                reviewer,
+                &folder,
+                form(&folder, "readme.md", Uuid::new_v4(), "original"),
+            )
+            .await?;
+            assert!(publication_step(app).await?);
+            if !conflict {
+                // The first worker lost its lease during readback. No result,
+                // directory or file may become visible from that attempt.
+                let pending: bool = query_scalar("SELECT r.status='publishing' AND j.status='processing'
+                    AND j.attempts=0 AND r.files_deleted_at IS NULL AND f.published_path=''
+                    AND NOT EXISTS(SELECT FROM common_resourcenotificationoutbox
+                        WHERE upload_request_id=r.id AND event_key LIKE '%:approved:%')
+                    FROM common_resourceuploadrequest r JOIN common_resourcepublishjob j ON j.upload_request_id=r.id
+                    JOIN common_resourceuploadfile f ON f.upload_request_id=r.id WHERE r.id=$1")
+                    .bind(id).fetch_one(&app.db).await?;
+                assert!(pending);
+                assert!(stat(&app.db, &folder).await.is_err());
+                assert!(publication_step(app).await?);
+            }
+            Ok::<_, anyhow::Error>(id)
+        };
+        let contend = async {
+            let (method, resume) = requests.recv().await.context("staging PUT")?;
+            assert_eq!(method, Method::PUT);
+            resume.send(()).unwrap();
+            let mut operations = vec![Method::GET, Method::PUT, Method::GET];
+            if !conflict {
+                operations.extend([Method::GET, Method::PUT, Method::GET, Method::DELETE]);
+            }
+            for (i, expected) in operations.into_iter().enumerate() {
+                let (method, resume) = requests.recv().await.context("publication I/O")?;
+                assert_eq!(method, expected);
+                assert!(!publication_step(app).await?);
+                let mut tx = app.db.begin().await?;
+                assert!(
+                    query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(854733162)")
+                        .fetch_one(&mut *tx)
+                        .await?
+                );
+                if i == 2 {
+                    if conflict {
+                        store::catalog(&mut tx, &store::key(&folder), "", 0, 1, false).await?;
+                        store::catalog(&mut tx, &store::key(&path), &digest("other"), 5, 1, false)
+                            .await?;
+                    } else {
+                        let updated = query(
+                            "UPDATE common_resourcepublishjob
+                            SET locked_at=now()-interval '16 minutes' WHERE status='processing'",
+                        )
+                        .execute(&mut *tx)
+                        .await?;
+                        assert_eq!(updated.rows_affected(), 1);
+                    }
+                }
+                if method == Method::DELETE {
+                    assert_eq!(
+                        query_scalar::<_, i64>("SELECT count(*) FROM pending_cleanup")
+                            .fetch_one(&mut *tx)
+                            .await?,
+                        1
+                    );
+                }
+                tx.commit().await?;
+                resume.send(()).unwrap();
+            }
+            requests.close();
+            Ok::<_, anyhow::Error>(())
+        };
+        let (id, ()) = timeout(Duration::from_secs(10), async {
+            tokio::try_join!(publish, contend)
+        })
+        .await??;
+        let (status, stage): (String, Option<String>) = sqlx::query_as(
+            "SELECT r.status,f.staging_key FROM common_resourceuploadrequest r
+             JOIN common_resourceuploadfile f ON f.upload_request_id=r.id WHERE r.id=$1",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await?;
+        let entry = stat(&app.db, &path).await?;
+        if conflict {
+            assert_eq!(status, "publish_failed");
+            assert_eq!(entry.hash, digest("other"));
+            assert_eq!(
+                r2::head(app, &stage.context("lost staging key")?).await?,
+                Some(8)
+            );
+        } else {
+            assert_eq!(status, "approved");
+            assert!(stage.is_none());
+            assert_eq!(entry.hash, digest("original"));
+            let page: Vec<u8> =
+                query_scalar("SELECT data FROM common_storagepage WHERE entry_id=$1")
+                    .bind(digest(store::key(&path)))
+                    .fetch_one(&app.db)
+                    .await?;
+            assert_eq!(page, b"original");
+            assert_eq!(
+                query_scalar::<_, i64>("SELECT count(*) FROM pending_cleanup")
+                    .fetch_one(&app.db)
+                    .await?,
+                0
+            );
+            assert_eq!(
+                query_scalar::<_, i64>(
+                    "SELECT count(*) FROM common_resourcenotificationoutbox
+                WHERE upload_request_id=$1 AND event_key LIKE '%:approved:%'"
+                )
+                .bind(id)
+                .fetch_one(&app.db)
+                .await?,
+                2
+            );
+        }
+        Ok(())
+    };
+    r2::mock_paused(gate, exercise).await?
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn interrupted_private_delete_keeps_the_journal_until_retry() -> Result<()> {
+    let app =
+        crate::testing::with_temp_tables(&["pending_cleanup", "common_resourceuploadfile"]).await?;
+    let key = format!("pending/v1/{}", random());
+    query("INSERT INTO pending_cleanup(key) VALUES($1)")
+        .bind(&key)
+        .execute(&app.db)
+        .await?;
+    let (gate, mut requests) = mpsc::unbounded_channel::<PausedRequest>();
+    let exercise = async {
+        let keys = [key.as_str()];
+        let count = "SELECT count(*) FROM pending_cleanup";
+        let (method, resume) = {
+            let cleanup = worker::abandon(&app, &keys);
+            tokio::select! {
+                result = cleanup => panic!("premature cleanup {result:?}"),
+                request = requests.recv() => request.context("missing DELETE")?,
+            }
+        };
+        assert_eq!(method, Method::DELETE);
+        // The first request was dropped after transmission. Whether or not
+        // storage completes the deletion, the next pass must be idempotent.
+        requests.close();
+        let _ = resume.send(());
+        assert_eq!(query_scalar::<_, i64>(count).fetch_one(&app.db).await?, 1);
+        worker::abandon(&app, &keys).await?;
+        assert_eq!(query_scalar::<_, i64>(count).fetch_one(&app.db).await?, 0);
+        Ok(())
+    };
+    timeout(Duration::from_secs(5), r2::mock_paused(gate, exercise)).await??
+}

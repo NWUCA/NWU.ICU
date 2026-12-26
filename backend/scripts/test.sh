@@ -67,12 +67,12 @@ elif [[ ${1:-} == --test-image ]]; then
     build_args=()
 fi
 test_dc run "${build_args[@]}" --rm -T test sh -ec '
-    # Rust database tests return early outside the integration environment.
+    # cargo test lists PostgreSQL cases as ignored. Opt in only in this isolated project.
     if [ "${NWU_INTEGRATION:-}" != 1 ]; then
         echo "NWU_INTEGRATION=1 is required for PostgreSQL tests" >&2
         exit 1
     fi
     for binary in /tests/nwuicu-*; do
-        "$binary" --test-threads=1 "$@"
+        "$binary" --include-ignored --test-threads=1 "$@"
     done
 ' test "$@"

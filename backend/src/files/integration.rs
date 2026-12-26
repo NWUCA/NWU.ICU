@@ -7,6 +7,7 @@ use tower::ServiceExt;
 
 mod avatars;
 mod directories;
+mod publication;
 mod reports;
 
 fn router(app: &App, actor: &Actor) -> Router {
@@ -16,16 +17,15 @@ fn router(app: &App, actor: &Actor) -> Router {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     // Run with a private environment. Changing process-wide storage settings
     // in a running test binary would affect concurrent tests.
     if !remote() {
         crate::testing::app().await?.db.close().await;
         let status = std::process::Command::new(std::env::current_exe()?)
             .args([
+                "--include-ignored",
                 "--exact",
                 "files::integration::direct_r2_handoff_to_local_range",
             ])
@@ -40,8 +40,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         anyhow::ensure!(status.success(), "isolated handoff test failed");
         return Ok(());
     }
-    assert_eq!(env("DB_NAME", ""), "nwuicu_test");
-    assert_eq!(env("DB_HOST", ""), "db");
+    crate::testing::require_integration()?;
     let mut app = App::connect().await?;
     app.client = reqwest::Client::builder().no_proxy().build()?;
     app.db = sqlx::postgres::PgPoolOptions::new()
@@ -362,10 +361,8 @@ async fn admin(app: &App) -> anyhow::Result<Actor> {
     })
 }
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn idempotent_submission_publication_and_management() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     assert!(!remote());
     let a = admin(&app).await?;
@@ -701,10 +698,8 @@ async fn idempotent_submission_publication_and_management() -> anyhow::Result<()
     Ok(())
 }
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn invalid_upload_ids_and_malformed_guest_forms_use_json() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let reviewer = router(&app, &admin(&app).await?);
     for path in [
@@ -778,10 +773,8 @@ async fn invalid_upload_ids_and_malformed_guest_forms_use_json() -> anyhow::Resu
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn guest_isolation_and_staging_quota() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let guest = guest_with_proof(&app).await?;
     let admin = router(&app, &admin(&app).await?);
@@ -845,10 +838,8 @@ async fn guest_isolation_and_staging_quota() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn media_deduplication_and_live_reference_cleanup() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let a = admin(&app).await?;
     let r = router(&app, &a);
@@ -929,10 +920,8 @@ async fn media_deduplication_and_live_reference_cleanup() -> anyhow::Result<()> 
     Ok(())
 }
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let r = router(&app, &admin(&app).await?);
     let target = format!("/{}", random());
@@ -1062,10 +1051,8 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn interrupted_guest_body_times_out_and_releases_quota() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let guest = guest_with_proof(&app).await?;
     let before = get(&guest, "/api/upload/config/").await?["quota"]["used"].clone();
@@ -1096,10 +1083,8 @@ async fn interrupted_guest_body_times_out_and_releases_quota() -> anyhow::Result
 // Hold one body per receiver after admission. No writer, database connection
 // or thread should be tied up waiting for those clients to produce bytes.
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn slow_guests_do_not_spend_an_overflowing_clients_proof() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let capacity = number("UPLOAD_RECEIVERS", 8).clamp(1, 32) as usize;
     let mut tasks = tokio::task::JoinSet::new();
@@ -1157,10 +1142,8 @@ async fn slow_guests_do_not_spend_an_overflowing_clients_proof() -> anyhow::Resu
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn guest_publication_rolls_back_then_allows_manual_retry() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let guest = guest_with_proof(&app).await?;
     let reviewer = router(&app, &admin(&app).await?);
@@ -1384,16 +1367,15 @@ async fn publication_conflicts(app: &App) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn independent_submissions_cannot_reuse_existing_names() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     if !remote() {
         let app = crate::testing::app().await?;
         publication_conflicts(&app).await?;
         app.db.close().await;
         let status = std::process::Command::new(std::env::current_exe()?)
             .args([
+                "--include-ignored",
                 "--exact",
                 "files::integration::independent_submissions_cannot_reuse_existing_names",
             ])
@@ -1403,8 +1385,12 @@ async fn independent_submissions_cannot_reuse_existing_names() -> anyhow::Result
         anyhow::ensure!(status.success(), "R2 publication fixture failed");
         return Ok(());
     }
-    assert_eq!(env("DB_NAME", ""), "nwuicu_test");
-    assert_eq!(env("DB_HOST", ""), "db");
+    let app = publication_app().await?;
+    r2::mock(publication_conflicts(&app)).await?
+}
+
+async fn publication_app() -> anyhow::Result<App> {
+    crate::testing::require_integration()?;
     let mut app = App::connect().await?;
     app.client = reqwest::Client::builder().no_proxy().build()?;
     app.db = sqlx::postgres::PgPoolOptions::new()
@@ -1422,15 +1408,13 @@ async fn independent_submissions_cannot_reuse_existing_names() -> anyhow::Result
     sqlx::query("INSERT INTO common_storageentry(token,name,parent,directory,size,modified_ns,digest,source)
                  VALUES($1,'resources','',true,0,1,'','')")
         .bind(digest("resources")).execute(&app.db).await?;
-    r2::mock(publication_conflicts(&app)).await?
+    Ok(app)
 }
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn interrupted_publication_requires_its_own_linked_receipt() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let reviewer = router(&app, &admin(&app).await?);
     for before_link in [false, true] {
@@ -1470,10 +1454,8 @@ async fn interrupted_publication_requires_its_own_linked_receipt() -> anyhow::Re
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn interrupted_batch_rolls_back_before_retarget_or_reject() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let reviewer = router(&app, &admin(&app).await?);
     for situation in [

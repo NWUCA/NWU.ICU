@@ -9,10 +9,8 @@ use tokio::{sync::mpsc, time::timeout};
 const REVIEW: &str = "assessment/review/";
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn file_lock_timeout_returns_busy_and_allows_retry() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = ratings::catalogue().await?;
     let writer = Client::new(&app, false).await?;
     let (ids, term) = ratings::courses(&app.db).await?;
@@ -92,13 +90,12 @@ async fn during_upload<T>(
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn r2_upload_releases_locks_and_rechecks_quota_and_reuse() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     if env("FILE_STORAGE_MODE", "local") != "r2" {
         let result = std::process::Command::new(std::env::current_exe()?)
             .args([
+                "--include-ignored",
                 "--exact",
                 "community::integration::media::r2_upload_releases_locks_and_rechecks_quota_and_reuse",
             ])

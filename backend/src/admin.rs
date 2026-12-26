@@ -114,10 +114,8 @@ async fn enqueue(app: &App, kind: &str, content: &str) -> Result<()> {
 mod tests {
     use super::*;
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn notices_follow_settings_and_are_durable() -> anyhow::Result<()> {
-        if std::env::var_os("NWU_INTEGRATION").is_none() {
-            return Ok(());
-        }
         let app = crate::testing::app().await?;
         assert!(
             read(State(app.clone()), Extension(Actor::default()))

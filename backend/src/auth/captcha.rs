@@ -205,10 +205,8 @@ pub async fn proof(app: &App, actor: &Actor, scope: &str, value: &str) -> Result
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn challenges_are_spent_even_on_invalid_answer() -> anyhow::Result<()> {
-        if std::env::var_os("NWU_INTEGRATION").is_none() {
-            return Ok(());
-        }
         let app = crate::testing::app().await?;
         for value in ["ABCC", "ABCD"] {
             let key = super::token();

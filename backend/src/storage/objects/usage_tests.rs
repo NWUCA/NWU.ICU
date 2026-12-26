@@ -16,10 +16,8 @@ async fn markers(db: &PgPool) -> Result<Vec<String>> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn utc_rollover_limits_days_but_includes_the_whole_previous_month() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = fixture().await?;
     sqlx::query(
         "INSERT INTO common_r2dailyusage(day,writes,reads,node_reads) VALUES
@@ -70,10 +68,8 @@ async fn utc_rollover_limits_days_but_includes_the_whole_previous_month() -> Res
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn failed_alert_is_retryable_without_repeating_successful_classes() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = fixture().await?;
     let rows = [Usage {
         period: "DAILY".into(),
@@ -99,10 +95,8 @@ async fn failed_alert_is_retryable_without_repeating_successful_classes() -> Res
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn cancelled_send_never_commits_a_marker() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = fixture().await?;
     let rows = [Usage {
         period: "DAILY".into(),
@@ -126,10 +120,8 @@ async fn cancelled_send_never_commits_a_marker() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn reporting_is_read_only_and_unconfigured_alerts_are_logged_once() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = fixture().await?;
     r2::usage(&app, 25000, 249998, 2).await;
     for days in ["0", "367", "invalid"] {

@@ -15,7 +15,7 @@ pub(crate) use upload::review;
 mod worker;
 pub use browse::{reindex, search};
 pub use media::{check_references, clean_media, lock_file_lifecycle};
-pub use worker::{cleanup, worker_step};
+pub use worker::{cleanup, notification_step, publication_step, worker_step};
 
 use crate::{Actor, ApiError, App, Input, Result, auth, env, flag, number, ok};
 use axum::{

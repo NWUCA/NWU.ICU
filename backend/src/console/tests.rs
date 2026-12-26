@@ -134,10 +134,8 @@ fn uuid_token() -> String {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn elevation_slides_on_live_requests_but_never_after_expiry() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let admin = Client::new(&app, true).await?;
     let session = "/api/management/session/";
@@ -191,10 +189,8 @@ async fn elevation_slides_on_live_requests_but_never_after_expiry() -> Result<()
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn content_edit_waits_for_media_before_locking_the_admin() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let root = Client::new(&app, true).await?;
     let mut upload = app.db.begin().await?;
@@ -223,10 +219,8 @@ async fn content_edit_waits_for_media_before_locking_the_admin() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn notification_tests_require_a_live_grant_and_only_accept_channel_ids() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let staff = Client::new(&app, false).await?;
     let list = "/api/management/notifications/channels/";
@@ -279,10 +273,8 @@ async fn notification_tests_require_a_live_grant_and_only_accept_channel_ids() -
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn console_permissions_and_writes() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let root = Client::new(&app, true).await?;
     let staff = Client::new(&app, false).await?;
@@ -419,10 +411,8 @@ async fn console_permissions_and_writes() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn batch_actions_respect_visibility_and_revisions() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let root = Client::new(&app, true).await?;
     let moderator = Client::new(&app, false).await?;

@@ -626,10 +626,8 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn import_idempotently_and_merge_references() -> Result<()> {
-        if std::env::var_os("NWU_INTEGRATION").is_none() {
-            return Ok(());
-        }
         let app = crate::testing::app().await?;
         let id = Uuid::new_v4();
         let name = format!("导入测试{}", &id.to_string()[..8]);

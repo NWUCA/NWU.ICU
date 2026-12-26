@@ -35,10 +35,8 @@ async fn rename(app: &App, staff: &Router, path: &str, to: &str, code: u16) -> R
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn live_picker_and_directory_rename_preserve_boundaries() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let staff = router(&app, &admin(&app).await?);
     let guest = router(&app, &Actor::default());
@@ -204,10 +202,8 @@ async fn live_picker_and_directory_rename_preserve_boundaries() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn interrupted_rename_and_pending_review() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let staff = router(&app, &admin(&app).await?);
     let base = tempfile::Builder::new()
@@ -271,10 +267,8 @@ async fn interrupted_rename_and_pending_review() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn publication_and_multiple_edits_patch_one_snapshot() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let staff = router(&app, &admin(&app).await?);
     let root = format!("/{}", random());
@@ -322,16 +316,15 @@ async fn publication_and_multiple_edits_patch_one_snapshot() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn r2_catalog_rename_and_media_isolation() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let mirror = env("FILE_STORAGE_MODE", "local") == "mirror";
     if !remote() && !mirror {
         crate::testing::app().await?.db.close().await;
         for mode in ["r2", "mirror"] {
             let status = std::process::Command::new(std::env::current_exe()?)
                 .args([
+                    "--include-ignored",
                     "--exact",
                     "files::integration::directories::r2_catalog_rename_and_media_isolation",
                 ])
@@ -342,8 +335,7 @@ async fn r2_catalog_rename_and_media_isolation() -> Result<()> {
         }
         return Ok(());
     }
-    assert_eq!(env("DB_NAME", ""), "nwuicu_test");
-    assert_eq!(env("DB_HOST", ""), "db");
+    crate::testing::require_integration()?;
     let mut app = App::connect().await?;
     app.db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)

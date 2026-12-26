@@ -130,6 +130,7 @@ else:
         _, calls = self.run_checks('--test-image', 'nwuicu-ci-test:local')
         run = next(args for args, *_ in calls if 'run' in args)
         command = run[run.index('sh'):]
+        self.assertIn('"$binary" --include-ignored --test-threads=1 "$@"', command[2])
         for env in ({}, {'NWU_INTEGRATION': '0'}):
             result = subprocess.run(command, env=env, text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)

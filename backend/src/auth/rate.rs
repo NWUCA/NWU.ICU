@@ -355,10 +355,8 @@ impl Attempt {
 mod tests {
     use super::*;
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn pending_requests_share_login_budget() -> anyhow::Result<()> {
-        if std::env::var_os("NWU_INTEGRATION").is_none() {
-            return Ok(());
-        }
         let app = crate::testing::app().await?;
         let name = format!("account_{}", Uuid::new_v4());
         let mut actor = Actor {

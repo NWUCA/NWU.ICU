@@ -14,7 +14,15 @@
 | [storage](src/storage/)、[transfer](src/transfer.rs) | 本地目录、镜像同步、R2 对象目录、内容校验、灾备清单、统计与可选下载节点。读写进程检查数据库权威端，配置与已切换的权威端冲突时停止启动。 |
 | [ops](src/ops.rs) | 按上海时区调度，记录最后成功的时间段，下一轮补做未完成的周期。会话锁保证同一时间只有一个调度器执行。 |
 
-开发和[小内存单机](deploy/native/README.md)用 `serve` 共用连接池。独立 gateway 部署按发布顺序将 `web`、`resource-worker`、`cron` 拆成三个独立进程，复用同一镜像。投稿发布和通知使用数据库队列，过期或丢失的处理锁可以恢复。文件按摘要核对，通知写入发件箱，外部系统接收后本地提交前崩溃仍可能重复投递。使用 `queue-probe` 观察等待、重试和失败数量。使用容器部署时优先在构建机产出镜像，按[发布说明](deploy/registry-images.md)验证固定摘要。
+开发和[小内存单机](deploy/native/README.md)用 `serve` 共用连接池。独立 gateway 部署按发布顺序将 `web`、`resource-worker`、`cron` 拆成三个独立进程，复用同一镜像。使用容器部署时优先在构建机产出镜像，按[发布说明](deploy/registry-images.md)验证固定摘要。
+
+### 投稿与通知队列
+
+常驻的 `resource-worker` 和 `serve` 独立轮询发布和通知队列。`resource-worker --once` 仍先处理一份投稿，再尝试投递一批通知。两条队列用 `processing` 和数据库时间 `locked_at` 标识本次认领，时间戳缺失或超过 15 分钟可重新认领。旧 worker 的确认和失败回写只对原认领有效。用 `queue-probe` 观察等待、重试和失败数量。
+
+[资料发布](src/files/worker/publication.rs)先检查整批目标路径。R2 私有暂存读取、不可变对象条件写入、完整回读与预览生成在事务外完成，长任务每分钟续期。安装时重新核对投稿归属、版本、文件清单、目标路径和同名冲突，目录、审核结果和发件箱记录一起提交。本地文件安装保留原来的硬链接凭据和回滚流程。私有暂存引用与清理日志一起更新，提交后再删除无人引用的对象，失败由定时任务重试。并发冲突留下的主桶对象按[恢复策略](deploy/native/backup.md)保留。
+
+[通知投递](src/files/worker.rs)在事务内认领至多 50 条同组、同渠道、同收件人的记录，释放连接后发送邮件或 Telegram，再用短事务确认或记录退避。站内信与发送状态在同一事务中提交。外部服务已接收、本地确认前进程退出时仍可能重复投递。
 
 ## 开发、命令和测试
 
@@ -31,7 +39,7 @@ python3 -B -m unittest discover -s deploy/tests
 python3 -B -m scripts.recovery_smoke
 ```
 
-直接运行 Cargo 不会打开数据库集成用例。完整的隔离约束、前端、网关、Chrome 和恢复步骤见[测试说明](../docs/testing.md)。详细的负载模型与环境变量见[基准方法](bench/README.md)。
+普通 `cargo test --locked` 将数据库集成用例列为 `ignored`。运行 `bash scripts/test.sh` 可在隔离库中执行全部用例。安装 `cargo-audit` 0.23.0 后运行 `python3 -B scripts/audit.py` 可复现 CI 的 RustSec 检查。完整的隔离约束、前端、网关、Chrome 和恢复步骤见[测试说明](../docs/testing.md)。详细的负载模型与环境变量见[基准方法](bench/README.md)。
 
 在已经过发布预检的容器内使用 `/nwuicu` 及下列子命令。一次性操作使用该发布配套的一次性容器。
 

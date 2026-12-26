@@ -439,7 +439,16 @@ async fn save_page(
     source: &FsPath,
     size: i64,
 ) -> Result<()> {
-    if let Some((kind, data)) = r2::page(source, path, size).await? {
+    write_page(c, path, hash, r2::page(source, path, size).await?).await
+}
+
+pub(super) async fn write_page(
+    c: &mut PgConnection,
+    path: &str,
+    hash: &str,
+    page: Option<(&'static str, Vec<u8>)>,
+) -> Result<()> {
+    if let Some((kind, data)) = page {
         sqlx::query("INSERT INTO common_storagepage(entry_id,digest,kind,data)
             SELECT $1,$2,$3,$4 WHERE $3::text<>'thumbnail' OR
             (SELECT coalesce(sum(octet_length(data)),0) FROM common_storagepage WHERE kind='thumbnail')+octet_length($4::bytea)<=$5")

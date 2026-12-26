@@ -195,10 +195,8 @@ fn endpoint_override_is_local_only() -> anyhow::Result<()> {
     Ok(())
 }
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn conditional_put_range_and_staging() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let mut app = crate::testing::app().await?;
     app.client = reqwest::ClientBuilder::new()
         .no_proxy()

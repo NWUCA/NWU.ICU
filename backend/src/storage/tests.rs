@@ -28,10 +28,8 @@ async fn app() -> Result<App> {
 // Use a distinct template0 database: initialization must inspect the entire
 // database, including non-public schemas, and commit its own transaction.
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn fresh_r2_install_rolls_back_and_cannot_adopt_existing_data() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let mut a = app().await?;
     let admin = a.db.clone();
     let name = format!("fresh_test_{}", Uuid::new_v4().simple());
@@ -131,10 +129,8 @@ async fn fresh_r2_install_rolls_back_and_cannot_adopt_existing_data() -> Result<
 // Keep every mirror write inside a session-private schema, even if another
 // integration test has already created real rows in its own test database.
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn mirror_recovers_page_damage_without_reuploading() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let mut a = app().await?;
     a.db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
@@ -264,10 +260,8 @@ fn r2_snapshot_requires_every_local_image() {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn required_pages_must_be_intact() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let a = app().await?;
     let mut tx = a.db.begin().await?;
     query("CREATE TEMP TABLE common_storagepage (LIKE public.common_storagepage INCLUDING ALL) ON COMMIT DROP")
@@ -303,10 +297,8 @@ async fn required_pages_must_be_intact() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn export_private_submission_at_original_snapshot() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let a = app().await?;
     r2::mock(async {
         let mut reader = a.db.acquire().await?;
@@ -396,10 +388,8 @@ fn storage_commands_select_the_expected_read_budget() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn inventory_and_restore_read_only_referenced_objects() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     use Verification::*;
     use bytes::Bytes;
     let app = crate::testing::with_temp_tables(&["common_r2dailyusage", "pending_cleanup"]).await?;
@@ -510,10 +500,8 @@ fn snapshot_only_permits_a_single_online_export() {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn verify_private_staging_is_opt_in() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let a = app().await?;
     r2::mock(async {
         let mut tx = a.db.begin().await?;
@@ -561,10 +549,8 @@ async fn verify_private_staging_is_opt_in() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn repair_and_export_are_verified_and_private() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let a = app().await?;
     r2::mock(async {
         let src = tempfile::NamedTempFile::new_in(tree::path("resources")?)?;

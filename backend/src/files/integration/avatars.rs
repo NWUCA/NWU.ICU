@@ -37,10 +37,8 @@ async fn member(app: &App) -> Result<Router> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn invalid_avatars_leave_no_upload_records() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let client = member(&app).await?;
     let count = || {
@@ -61,10 +59,8 @@ async fn invalid_avatars_leave_no_upload_records() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn avatar_resize_preserves_aspect_format_and_byte_budget() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let client = member(&app).await?;
     for (w, h, expected) in [
@@ -100,10 +96,8 @@ async fn avatar_resize_preserves_aspect_format_and_byte_budget() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn avatar_selection_enforces_ownership_type_and_shared_exceptions() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let owner = member(&app).await?;
     let other = member(&app).await?;

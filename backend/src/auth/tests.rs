@@ -102,10 +102,8 @@ fn username() -> String {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn password_change_failures_preserve_the_session_and_password() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = test_app().await?;
     let mut browser = Browser::new(&app);
     browser.call("user/csrf/", None, 200).await?;
@@ -157,10 +155,8 @@ async fn password_change_failures_preserve_the_session_and_password() -> Result<
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn incomplete_requests_identify_all_missing_fields() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = test_app().await?;
     let mut browser = Browser::new(&app);
     browser.call("user/csrf/", None, 200).await?;
@@ -185,10 +181,8 @@ async fn incomplete_requests_identify_all_missing_fields() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn account_lifecycle() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = test_app().await?;
     let mut browser = Browser::new(&app);
     let name = username();
@@ -388,10 +382,8 @@ async fn account_lifecycle() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn imported_empty_password_requires_email_reset() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = test_app().await?;
     let mut browser = Browser::new(&app);
     let name = username();
@@ -435,10 +427,8 @@ async fn imported_empty_password_requires_email_reset() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn scoped_proofs_are_single_use() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = test_app().await?;
     let mut browser = Browser::new(&app);
     browser.call("user/csrf/", None, 200).await?;
@@ -568,10 +558,8 @@ impl Authenticator {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn passkey_ceremony_and_revocation() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = test_app().await?;
     let mut browser = Browser::new(&app);
     let name = username();

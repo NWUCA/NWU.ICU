@@ -3,18 +3,52 @@
 use super::*;
 use sqlx::Connection;
 
+mod publication;
+
+// A single diagnostic pass still delivers results from the job it publishes.
+// The long-running worker polls the two queues independently.
 pub async fn worker_step(app: &App) -> Result<bool> {
-    // Only reserve connections and open transactions when a queue has work.
-    let (has_jobs, has_notices): (bool, bool) = sqlx::query_as(&format!(
-        "SELECT EXISTS(SELECT FROM common_resourcepublishjob WHERE {READY}),
-          EXISTS(SELECT FROM common_resourcenotificationoutbox WHERE {READY})"
+    let published = publication_step(app).await?;
+    let notified = notification_step(app).await?;
+    Ok(published || notified)
+}
+
+enum Step<T> {
+    Idle,
+    Handled,
+    Claimed(T),
+}
+
+pub async fn publication_step(app: &App) -> Result<bool> {
+    let ready: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT FROM common_resourcepublishjob WHERE {READY})"
     ))
     .fetch_one(&app.db)
     .await?;
-    let published = has_jobs && publish(app).await?;
-    let notified = (has_notices || published) && deliver(app).await?;
-    Ok(published || notified)
+    Ok(ready && publication::publish(app).await?)
 }
+
+pub async fn notification_step(app: &App) -> Result<bool> {
+    let ready: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT FROM common_resourcenotificationoutbox WHERE {READY})"
+    ))
+    .fetch_one(&app.db)
+    .await?;
+    Ok(ready
+        && deliver_with(app, |message| async move {
+            match message {
+                Outgoing::Email {
+                    address,
+                    subject,
+                    body,
+                    html,
+                } => auth::send_mail(&address, &subject, &body, &html).await,
+                Outgoing::Telegram(body) => crate::send_telegram(app, &body).await,
+            }
+        })
+        .await?)
+}
+
 pub async fn enqueue(c: &mut PgConnection, id: i32, event: &str) -> Result<()> {
     let row=sqlx::query("SELECT revision,uploaded_by_id,target_path,total_size,reviewed_at,reviewed_by_id,rejection_reason,publish_error,
         coalesce((SELECT username FROM user_user WHERE id=uploaded_by_id),'匿名投稿') AS author FROM common_resourceuploadrequest WHERE id=$1")
@@ -94,9 +128,67 @@ pub async fn enqueue(c: &mut PgConnection, id: i32, event: &str) -> Result<()> {
 
 const READY: &str = "((status IN ('pending','retry') AND available_at<=now()) OR
     (status='processing' AND (locked_at IS NULL OR locked_at<now()-interval '15 minutes')))";
-async fn deliver(app: &App) -> Result<bool> {
-    let mut conn = app.db.acquire().await?;
-    deliver_next(app, &mut conn).await
+enum Outgoing {
+    Email {
+        address: String,
+        subject: String,
+        body: String,
+        html: String,
+    },
+    Telegram(String),
+}
+
+struct Delivery {
+    ids: Vec<i32>,
+    locked_at: DateTime<Utc>,
+    message: Outgoing,
+}
+
+async fn deliver_with<F: Future<Output = Result<()>>>(
+    app: &App,
+    send: impl FnOnce(Outgoing) -> F,
+) -> Result<bool> {
+    let delivery = {
+        let mut conn = app.db.acquire().await?;
+        match claim_notice(&mut conn).await? {
+            Step::Idle => return Ok(false),
+            Step::Handled => return Ok(true),
+            Step::Claimed(delivery) => delivery,
+        }
+    };
+    // No transaction or pooled connection crosses the external send. Keep
+    // the total timeout below the 15-minute crash recovery threshold.
+    let sent = matches!(
+        tokio::time::timeout(Duration::from_secs(120), send(delivery.message)).await,
+        Ok(Ok(()))
+    );
+    let mut tx = app.db.begin().await?;
+    let owned = sqlx::query_scalar::<_, i32>(
+        "SELECT id FROM common_resourcenotificationoutbox
+         WHERE id=ANY($1) AND status='processing' AND locked_at=$2 ORDER BY id FOR UPDATE",
+    )
+    .bind(&delivery.ids)
+    .bind(delivery.locked_at)
+    .fetch_all(&mut *tx)
+    .await?;
+    if owned != delivery.ids {
+        tracing::warn!("lost notification claim before acknowledgement");
+        return Ok(true);
+    }
+    if sent {
+        mark_sent(&mut tx, &delivery.ids).await?;
+    } else {
+        retry_notices(&mut tx, &delivery.ids).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+async fn retry_notices(conn: &mut PgConnection, ids: &[i32]) -> Result<()> {
+    sqlx::query("UPDATE common_resourcenotificationoutbox SET attempts=attempts+1,status=CASE WHEN attempts>=4 THEN 'failed' ELSE 'retry' END,last_error='通知发送失败',locked_at=NULL,
+        available_at=now()+((ARRAY[1,5,15,60,360])[least(attempts+1,5)])*interval '1 minute',updated_at=now() WHERE id=ANY($1)")
+        .bind(ids).execute(conn).await?;
+    Ok(())
 }
 
 async fn mark_sent(conn: &mut PgConnection, ids: &[i32]) -> Result<()> {
@@ -110,10 +202,17 @@ async fn mark_sent(conn: &mut PgConnection, ids: &[i32]) -> Result<()> {
     Ok(())
 }
 
-async fn deliver_next(app: &App, conn: &mut PgConnection) -> Result<bool> {
+async fn claim_notice(conn: &mut PgConnection) -> Result<Step<Delivery>> {
     let mut tx = conn.begin().await?;
-    let Some((id,key,channel,recipient))=sqlx::query_as::<_,(i32,String,String,Option<i32>)>(&format!("SELECT id,aggregation_key,channel,recipient_id FROM common_resourcenotificationoutbox WHERE {READY} ORDER BY available_at,id LIMIT 1"))
-        .fetch_optional(&mut *tx).await? else{return Ok(false)};
+    let next = sqlx::query_as::<_, (i32, String, String, Option<i32>)>(&format!(
+        "SELECT id,aggregation_key,channel,recipient_id FROM common_resourcenotificationoutbox
+         WHERE {READY} ORDER BY available_at,id LIMIT 1"
+    ))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, key, channel, recipient)) = next else {
+        return Ok(Step::Idle);
+    };
     let locked: bool =
         sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,3))")
             .bind(if key.is_empty() {
@@ -124,7 +223,7 @@ async fn deliver_next(app: &App, conn: &mut PgConnection) -> Result<bool> {
             .fetch_one(&mut *tx)
             .await?;
     if !locked {
-        return Ok(false);
+        return Ok(Step::Idle);
     }
     // An imported batch key alone must never authorize mixing recipients.
     let rows=sqlx::query_as::<_,notice::Notice>(&format!("SELECT id,event_key,channel,recipient_id,subject,body,result_snapshot FROM common_resourcenotificationoutbox WHERE {READY}
@@ -133,7 +232,7 @@ async fn deliver_next(app: &App, conn: &mut PgConnection) -> Result<bool> {
         ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED"))
         .bind(id).bind(&key).bind(channel).bind(recipient).fetch_all(&mut *tx).await?;
     let Some(first) = rows.first() else {
-        return Ok(false);
+        return Ok(Step::Idle);
     };
     let ids = rows.iter().map(|n| n.id).collect::<Vec<_>>();
     let rendered = (!key.is_empty() && first.channel != "telegram").then(|| notice::batch(&rows));
@@ -141,7 +240,7 @@ async fn deliver_next(app: &App, conn: &mut PgConnection) -> Result<bool> {
         Some((subject, body, html)) => (subject.as_str(), body.as_str(), html.as_str()),
         None => (first.subject.as_str(), first.body.as_str(), ""),
     };
-    let send = match first.channel.as_str() {
+    let message = match first.channel.as_str() {
         "site_message" => {
             let mut keys = rows
                 .iter()
@@ -163,7 +262,11 @@ async fn deliver_next(app: &App, conn: &mut PgConnection) -> Result<bool> {
             } else {
                 sp.rollback().await?;
             }
-            sent
+            if sent.is_err() {
+                retry_notices(&mut tx, &ids).await?;
+            }
+            tx.commit().await?;
+            return Ok(Step::Handled);
         }
         "email" => {
             let address = sqlx::query_scalar::<_, String>(
@@ -173,116 +276,43 @@ async fn deliver_next(app: &App, conn: &mut PgConnection) -> Result<bool> {
             .fetch_optional(&mut *tx)
             .await?
             .unwrap_or_default();
-            if address.is_empty() {
-                Err(unavailable())
-            } else {
-                auth::send_mail(&address, subject, body, html).await
-            }
+            (!address.is_empty()).then(|| Outgoing::Email {
+                address,
+                subject: subject.to_owned(),
+                body: body.to_owned(),
+                html: html.to_owned(),
+            })
         }
-        "telegram" => crate::send_telegram(app, body).await,
-        _ => Err(unavailable()),
+        "telegram" => Some(Outgoing::Telegram(body.to_owned())),
+        _ => None,
     };
-    if send.is_err() {
-        sqlx::query("UPDATE common_resourcenotificationoutbox SET attempts=attempts+1,status=CASE WHEN attempts>=4 THEN 'failed' ELSE 'retry' END,last_error='通知发送失败',locked_at=NULL,
-            available_at=now()+((ARRAY[1,5,15,60,360])[least(attempts+1,5)])*interval '1 minute',updated_at=now() WHERE id=ANY($1)")
-            .bind(ids).execute(&mut *tx).await?;
-    } else if first.channel != "site_message" {
-        mark_sent(&mut tx, &ids).await?;
-    }
-    tx.commit().await?;
-    Ok(true)
-}
-async fn publish(app: &App) -> Result<bool> {
-    let mut tx = app.db.begin().await?;
-    let candidate=sqlx::query_as::<_,(i32,i32)>(&format!("SELECT id,upload_request_id FROM (SELECT id,upload_request_id FROM common_resourcepublishjob
-        WHERE {READY} ORDER BY available_at,id LIMIT 16) q WHERE pg_try_advisory_xact_lock(hashtextextended(id::text,13)) LIMIT 1")).fetch_optional(&mut *tx).await?;
-    let Some((job, id)) = candidate else {
-        return Ok(false);
+    let Some(message) = message else {
+        retry_notices(&mut tx, &ids).await?;
+        tx.commit().await?;
+        return Ok(Step::Handled);
     };
-    upload::lock_owner(&mut tx, id).await?;
-    let (rev, status): (i32, String) = sqlx::query_as(
-        "SELECT revision,status FROM common_resourceuploadrequest WHERE id=$1 FOR UPDATE",
+    // One database timestamp identifies the whole batch, including a retry
+    // reclaimed after a previous worker stopped responding.
+    let locked_at = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let update = sqlx::query(
+        "UPDATE common_resourcenotificationoutbox SET status='processing',
+        locked_at=$2,updated_at=now() WHERE id=ANY($1)",
     )
-    .bind(id)
-    .fetch_one(&mut *tx)
+    .bind(&ids)
+    .bind(locked_at)
+    .execute(&mut *tx)
     .await?;
-    let Some((version,target,attempts))=sqlx::query_as::<_,(i32,String,i32)>(&format!("SELECT revision,target_path,attempts FROM common_resourcepublishjob WHERE id=$1 AND {READY} FOR UPDATE SKIP LOCKED")).bind(job).fetch_optional(&mut *tx).await? else{return Ok(false)};
-    if status != "publishing" || version != rev {
-        sqlx::query("UPDATE common_resourcepublishjob SET status='failed',last_error='投稿版本已变化',locked_at=NULL,updated_at=now() WHERE id=$1").bind(job).execute(&mut *tx).await?;
-        tx.commit().await?;
-        return Ok(true);
+    if update.rows_affected() != ids.len() as u64 {
+        return Err(unavailable());
     }
-    let items = sqlx::query_as::<_, Source>(upload::SOURCES)
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(854733162)")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("SET LOCAL idle_in_transaction_session_timeout='16min'")
-        .execute(&mut *tx)
-        .await?;
-    let mut changes = store::Changes::default();
-    let mut sp = tx.begin().await?;
-    if let Err(error) = publish_files(app, &mut sp, id, rev, &target, &items, &mut changes).await {
-        drop(changes);
-        sp.rollback().await?;
-        // A prior process may have linked files before its SQL commit. The
-        // current attempt can fail even before seeing those paths. Do not
-        // let a new target or rejection orphan links from the old attempt.
-        let restored =
-            remote() || withdraw_interrupted(app, &mut tx, id, rev, &target, &items).await?;
-        let (issue, failed) = match error {
-            // Only disclose the submission's own validated relative path,
-            // never a server path or another user's file name.
-            PublishIssue::Conflict(relative) => {
-                tracing::warn!(id, job, "submission path conflict");
-                (
-                    format!("目标文件或上级目录存在名称冲突，未覆盖：{relative}"),
-                    true,
-                )
-            }
-            PublishIssue::Temporary(error) => {
-                tracing::warn!(id,job,status=?error.status,"submission publication failed");
-                (
-                    "文件发布失败，请核对存储和投稿内容".to_owned(),
-                    attempts >= 4,
-                )
-            }
-        };
-        let failed = failed && restored;
-        sqlx::query("UPDATE common_resourcepublishjob SET attempts=attempts+1,locked_at=NULL,last_error=$2,status=CASE WHEN $3 THEN 'failed' ELSE 'retry' END,updated_at=now(),
-            available_at=now()+((ARRAY[1,5,15,60,360])[least(attempts+1,5)])*interval '1 minute' WHERE id=$1")
-            .bind(job).bind(&issue).bind(failed).execute(&mut *tx).await?;
-        sqlx::query("UPDATE common_resourceuploadrequest SET publish_error=$2,status=CASE WHEN $3 THEN 'publish_failed' ELSE 'publishing' END,updated_at=now() WHERE id=$1")
-            .bind(id).bind(issue).bind(failed).execute(&mut *tx).await?;
-        if failed {
-            enqueue(&mut tx, id, "publish_failed").await?
-        }
-        tx.commit().await?;
-        return Ok(true);
-    }
-    sp.commit().await?;
-    sqlx::query("UPDATE common_resourcepublishjob SET status='succeeded',locked_at=NULL,last_error='',updated_at=now() WHERE id=$1").bind(job).execute(&mut *tx).await?;
-    sqlx::query("UPDATE common_resourceuploadrequest SET status='approved',publish_error='',updated_at=now() WHERE id=$1").bind(id).execute(&mut *tx).await?;
-    enqueue(&mut tx, id, "approved").await?;
-    // A lost commit reply is ambiguous. Leave the linked files in place:
-    // on rollback this job can resume, on commit cleanup removes the links.
-    changes.commit();
     tx.commit().await?;
-    if clean(app, id).await.is_err() {
-        tracing::warn!(id, "staged source cleanup deferred")
-    }
-    Ok(true)
-}
-enum PublishIssue {
-    Conflict(String),
-    Temporary(ApiError),
-}
-impl<E: Into<ApiError>> From<E> for PublishIssue {
-    fn from(value: E) -> Self {
-        Self::Temporary(value.into())
-    }
+    Ok(Step::Claimed(Delivery {
+        ids,
+        locked_at,
+        message,
+    }))
 }
 
 // The filename binds the hidden inode to this job and staged source. The
@@ -292,261 +322,6 @@ pub(super) fn receipt(id: i32, revision: i32, item: &Source, path: &str) -> Stri
     join(parent(path), &format!(".nwu-publish-{token}"))
 }
 
-async fn withdraw_interrupted(
-    app: &App,
-    c: &mut PgConnection,
-    id: i32,
-    revision: i32,
-    target: &str,
-    items: &[Source],
-) -> Result<bool> {
-    let mut complete = true;
-    for item in items {
-        // A failed legacy job may retain published_path even after undoing
-        // its files. Only a receipt for *this* revision and destination can
-        // authorize withdrawing a link. Never follow the old path here.
-        if !upload::valid_upload(target, &item.relative_path) {
-            continue;
-        }
-        let path = join(target, &item.relative_path);
-        let marker = receipt(id, revision, item, &path);
-        match store::local_stat(&marker) {
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                continue;
-            }
-            Err(error) => {
-                tracing::error!(id,file=item.id,%error,"cannot inspect publication receipt, will retry");
-                complete = false;
-                continue;
-            }
-            Ok(_) => {}
-        }
-        let verified = match item.local_source()? {
-            Some(source) => store::blocking(move || source.copy_checked(&mut io::sink()))
-                .await
-                .ok(),
-            None => item.verified(app, c).await.ok().map(|(_, hash)| hash),
-        };
-        let backup = store::LocalSource {
-            base: storage_root(),
-            path: marker,
-            size: item.size,
-            expected: verified
-                .clone()
-                .unwrap_or_else(|| item.content_hash.clone()),
-        };
-        let dest = path.clone();
-        let outcome = store::blocking(move || {
-            if verified.is_none() {
-                backup.quarantine()?;
-            }
-            // A different inode (even one holding identical bytes) belongs
-            // to somebody else. Never remove that target or a modified file.
-            let linked = match store::linked_receipt(&dest, &backup.path) {
-                Ok(linked) => linked,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e),
-            };
-            if linked && !backup.expected.is_empty() {
-                match backup.copy_checked(&mut io::sink()) {
-                    Ok(_) if store::linked_receipt(&dest, &backup.path)? => {
-                        store::unlink(&backup.base, &dest)?
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            store::unlink(&backup.base, &backup.path)
-        })
-        .await;
-        if let Err(error) = outcome {
-            tracing::error!(id,file=item.id,%error,"interrupted publication rollback will retry");
-            complete = false;
-        } else {
-            store::mark(c, &store::key(&path)).await?;
-        }
-    }
-    Ok(complete)
-}
-
-struct Destination<'a> {
-    item: &'a Source,
-    path: String,
-    receipt: Option<String>,
-}
-impl Destination<'_> {
-    fn conflict(&self) -> PublishIssue {
-        PublishIssue::Conflict(self.item.relative_path.clone())
-    }
-}
-
-struct Plan<'a> {
-    directories: Vec<&'a str>,
-    resume: HashSet<i32>,
-}
-
-// Share the file edit lock with management operations. Validate every parent
-// and leaf before the first PUT, including collisions between proposed paths.
-// Sorted parents put ancestors first. Only list each existing directory once.
-async fn preflight<'a>(
-    c: &mut PgConnection,
-    batch: &'a [Destination<'_>],
-) -> std::result::Result<Plan<'a>, PublishIssue> {
-    let mut requested = std::collections::BTreeMap::new();
-    for dest in batch {
-        let path = dest.path.as_str();
-        for end in path
-            .match_indices('/')
-            .skip(1)
-            .map(|(i, _)| i)
-            .chain([path.len()])
-        {
-            let prefix = &path[..end];
-            let children = requested.entry(parent(prefix)).or_insert_with(HashMap::new);
-            if let Some((previous, other)) = children.insert(fold(name(prefix)), (prefix, dest))
-                && (previous != prefix || previous == other.path || prefix == path)
-            {
-                return Err(dest.conflict());
-            }
-        }
-    }
-
-    let mut directories = Vec::new();
-    let mut resume = HashSet::new();
-    let mut existing = HashSet::from(["/"]);
-    for (dir, children) in requested {
-        if existing.contains(dir) {
-            for entry in list(&mut *c, dir).await? {
-                let Some(&(prefix, dest)) = children.get(&fold(name(&entry.path))) else {
-                    continue;
-                };
-                let directory = prefix != dest.path;
-                if prefix != entry.path || directory != entry.dir {
-                    return Err(dest.conflict());
-                }
-                if directory {
-                    existing.insert(prefix);
-                    continue;
-                }
-                // R2 catalog entries and job state commit atomically. Only
-                // local files can survive the rollback of a publication.
-                let Some(marker) = &dest.receipt else {
-                    return Err(dest.conflict());
-                };
-                let item = dest.item;
-                let recorded =
-                    item.published_path == prefix && r2::valid_hex(&item.content_hash, 64);
-                if item.size != entry.size || !(recorded || store::linked_receipt(prefix, marker)?)
-                {
-                    return Err(dest.conflict());
-                }
-                resume.insert(item.id);
-            }
-        }
-        for (prefix, dest) in children.values() {
-            if *prefix != dest.path && !existing.contains(prefix) {
-                directories.push(*prefix);
-            }
-        }
-    }
-    Ok(Plan {
-        directories,
-        resume,
-    })
-}
-
-async fn publish_files(
-    app: &App,
-    c: &mut PgConnection,
-    id: i32,
-    revision: i32,
-    target: &str,
-    items: &[Source],
-    changes: &mut store::Changes,
-) -> std::result::Result<(), PublishIssue> {
-    if items.is_empty() || items.len() > COUNT {
-        return Err(invalid("files").into());
-    }
-    let mut batch = Vec::with_capacity(items.len());
-    for item in items {
-        if !upload::valid_upload(target, &item.relative_path) {
-            return Err(invalid("relative_path").into());
-        }
-        let path = join(target, &item.relative_path);
-        batch.push(Destination {
-            receipt: (!remote()).then(|| receipt(id, revision, item, &path)),
-            item,
-            path,
-        });
-    }
-    let plan = preflight(c, &batch).await?;
-    for dir in plan.directories {
-        changes.mkdir(c, dir).await?;
-    }
-    for dest in &batch {
-        let f = dest.item;
-        let path = &dest.path;
-        let hash = if plan.resume.contains(&f.id) {
-            let hash = if let Some(source) = f.local_source()? {
-                store::blocking(move || source.copy_checked(&mut io::sink())).await?
-            } else {
-                f.verified(app, c).await?.1
-            };
-            let source = store::LocalSource {
-                base: storage_root(),
-                path: path.clone(),
-                size: f.size,
-                expected: String::new(),
-            };
-            let previous = store::blocking(move || source.copy_checked(&mut io::sink())).await?;
-            if previous != hash {
-                return Err(dest.conflict());
-            }
-            store::mark(c, &store::key(path)).await?;
-            hash
-        } else if let Some(marker) = &dest.receipt {
-            if let Some(source) = f.local_source()? {
-                // Do not replace an orphaned link if its staged source has
-                // also gone missing. Failure handling will first preserve it.
-                let source = if store::local_stat(marker).is_ok() {
-                    store::blocking(move || {
-                        source.copy_checked(&mut io::sink())?;
-                        Ok(source)
-                    })
-                    .await?
-                } else {
-                    source
-                };
-                changes
-                    .install(c, path, Some(marker.clone()), move |out| {
-                        source.copy_checked(out)
-                    })
-                    .await?
-            } else {
-                let (source, hash) = f.verified(app, c).await?;
-                changes
-                    .install(c, path, Some(marker.clone()), move |out| {
-                        io::copy(&mut std::fs::File::open(source)?, out)?;
-                        Ok(hash)
-                    })
-                    .await?
-            }
-        } else {
-            let (source, hash) = f.verified(app, c).await?;
-            changes.create(c, app, path, &source, f.size, &hash).await?;
-            hash
-        };
-        sqlx::query("UPDATE common_resourceuploadfile SET published_path=$2,content_hash=$3,published_at=coalesce(published_at,now()) WHERE id=$1")
-            .bind(f.id).bind(path).bind(hash).execute(&mut *c).await?;
-    }
-    Ok(())
-}
 const CLEAN: &str = "files_deleted_at IS NULL AND (status='approved' OR (status='rejected' AND (uploaded_by_id IS NULL OR reviewed_at<=now()-interval '30 days')))";
 pub async fn clean(app: &App, id: i32) -> Result<()> {
     let mut tx = app.db.begin().await?;
@@ -559,6 +334,7 @@ pub async fn clean(app: &App, id: i32) -> Result<()> {
     else {
         return Ok(());
     };
+    let mut pending = Vec::new();
     for item in sqlx::query_as::<_, Source>(upload::SOURCES)
         .bind(id)
         .fetch_all(&mut *tx)
@@ -572,7 +348,20 @@ pub async fn clean(app: &App, id: i32) -> Result<()> {
                 return Err(e.into());
             }
         }
-        upload::erase(app, &mut tx, item.key()).await?;
+        if r2::pending(item.key()) {
+            // Detach the reference and journal the private key atomically.
+            // A crash or remote failure leaves a durable cleanup request.
+            sqlx::query(
+                "INSERT INTO pending_cleanup(key,created_at)
+                VALUES($1,now()-interval '25 hours') ON CONFLICT DO NOTHING",
+            )
+            .bind(item.key())
+            .execute(&mut *tx)
+            .await?;
+            pending.push(item.key().to_owned());
+        } else {
+            upload::erase(&mut tx, item.key()).await?;
+        }
     }
     sqlx::query(
         "UPDATE common_resourceuploadfile SET file='',staging_key=NULL WHERE upload_request_id=$1",
@@ -582,11 +371,37 @@ pub async fn clean(app: &App, id: i32) -> Result<()> {
     .await?;
     sqlx::query("UPDATE common_resourceuploadrequest SET files_deleted_at=now(),updated_at=now() WHERE id=$1").bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
+    for key in pending {
+        discard(app, &key).await?;
+    }
     Ok(())
 }
-// Consume the journal entry only if the object is still unreferenced. The
-// journal deletion rolls back on interruption or storage failure.
+
+// Fresh random staging keys can be attached only while the journal row
+// is less than 24 hours old. Lock it briefly to serialize with attachment.
+// A repeated DELETE after interruption is safe (404 is also success).
 async fn discard(app: &App, key: &str) -> Result<()> {
+    if r2::pending(key) {
+        let eligible = sqlx::query(
+            "SELECT key FROM pending_cleanup
+            WHERE key=$1 AND created_at<now()-interval '24 hours'
+            AND NOT EXISTS(SELECT FROM common_resourceuploadfile WHERE staging_key=$1 OR file=$1)
+            FOR UPDATE SKIP LOCKED",
+        )
+        .bind(key)
+        .fetch_optional(&app.db)
+        .await?;
+        if eligible.is_some() {
+            r2::delete_pending(app, key).await?;
+            sqlx::query(
+                "DELETE FROM pending_cleanup WHERE key=$1 AND created_at<now()-interval '24 hours'",
+            )
+            .bind(key)
+            .execute(&app.db)
+            .await?;
+        }
+        return Ok(());
+    }
     let mut tx = app.db.begin().await?;
     if sqlx::query(
         "DELETE FROM pending_cleanup WHERE key=$1 AND created_at<now()-interval '24 hours'
@@ -598,7 +413,7 @@ async fn discard(app: &App, key: &str) -> Result<()> {
     .rows_affected()
         == 1
     {
-        upload::erase(app, &mut tx, key).await?;
+        upload::erase(&mut tx, key).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -699,10 +514,8 @@ pub async fn cleanup(app: &App) -> Result<()> {
 mod delivery_tests;
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn result_delivery_keeps_events_scoped_and_retries_missing_recipient() -> anyhow::Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let mut tx = app.db.begin().await?;
     sqlx::raw_sql(r#"
@@ -716,7 +529,7 @@ async fn result_delivery_keeps_events_scoped_and_retries_missing_recipient() -> 
         (4,'email','email',1,'仅邮件','{}'),
         (5,'missing','site_message',NULL,'无收件人','{}')) AS t(id,k,ch,u,b,s);
     "#).execute(&mut *tx).await?;
-    assert!(deliver_next(&app, &mut tx).await?);
+    assert!(matches!(claim_notice(&mut tx).await?, Step::Handled));
     let msg: String = sqlx::query_scalar(
         "SELECT payload->>'content' FROM common_notification WHERE recipient_id=1",
     )
@@ -733,7 +546,7 @@ async fn result_delivery_keeps_events_scoped_and_retries_missing_recipient() -> 
     .await?;
     assert_eq!(pending, 3);
     sqlx::query("UPDATE common_resourcenotificationoutbox SET available_at=now()-interval '1 day' WHERE id=5").execute(&mut *tx).await?;
-    assert!(deliver_next(&app, &mut tx).await?);
+    assert!(matches!(claim_notice(&mut tx).await?, Step::Handled));
     let retried: bool = sqlx::query_scalar("SELECT status='retry' AND attempts=1 AND available_at>now() FROM common_resourcenotificationoutbox WHERE id=5").fetch_one(&mut *tx).await?;
     assert!(retried);
     tx.rollback().await?;

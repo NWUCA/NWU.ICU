@@ -47,10 +47,8 @@ async fn scores(db: &PgPool, ids: &[i32]) -> Result<Scores> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn course_facets_follow_the_other_filter_and_related_scores_match_detail() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = catalogue().await?;
     let (ids, term) = courses(&app.db).await?;
     let (spring, name): (i32, String) = query_as(
@@ -103,10 +101,8 @@ async fn course_facets_follow_the_other_filter_and_related_scores_match_detail()
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn shared_prior_is_independent_of_order_and_votes() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     for order in [[0, 1], [1, 0]] {
         let app = catalogue().await?;
         let writer = Client::new(&app, false).await?;
@@ -132,10 +128,8 @@ async fn shared_prior_is_independent_of_order_and_votes() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn edits_deletion_rollback_and_restore_recompute_other_courses() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = catalogue().await?;
     let writer = Client::new(&app, false).await?;
     let (ids, term) = courses(&app.db).await?;
@@ -191,10 +185,8 @@ async fn edits_deletion_rollback_and_restore_recompute_other_courses() -> Result
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn repair_uses_review_counts_and_excludes_deleted_reviews() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = catalogue().await?;
     let (ids, term) = courses(&app.db).await?;
     let first = Client::new(&app, false).await?;
@@ -222,10 +214,8 @@ async fn repair_uses_review_counts_and_excludes_deleted_reviews() -> Result<()> 
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn simultaneous_reviews_commit_one_global_baseline() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     // Use the multi-connection pool here. Include any pre-existing reviews
     // in the independent expectation instead of clearing shared test data.
     let app = crate::testing::app().await?;

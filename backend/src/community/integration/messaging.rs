@@ -3,10 +3,8 @@ use super::*;
 const READ: &str = "message/notifications/read/";
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn consecutive_chat_pages_have_no_duplicates_or_gaps_in_either_direction() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let sender = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;
@@ -84,10 +82,8 @@ async fn consecutive_chat_pages_have_no_duplicates_or_gaps_in_either_direction()
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn chat_resumes_at_first_unread_across_pages_and_devices() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let reader = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;
@@ -194,10 +190,8 @@ async fn chat_resumes_at_first_unread_across_pages_and_devices() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn concurrent_message_retries_replay_only_the_same_submission() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let sender = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;
@@ -226,10 +220,8 @@ async fn concurrent_message_retries_replay_only_the_same_submission() -> Result<
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn legacy_post_and_reply_retries_only_accept_equivalent_submissions() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let writer = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;
@@ -271,10 +263,8 @@ fn receipt(notice: &Value) -> Value {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn stale_receipts_do_not_clear_aggregated_likes() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let owner = Client::new(&app, false).await?;
     let first = Client::new(&app, false).await?;
@@ -329,10 +319,8 @@ async fn stale_receipts_do_not_clear_aggregated_likes() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn focused_reply_floors_and_redaction_preserve_notification_order() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let owner = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;

@@ -118,7 +118,7 @@ pub(super) async fn private_staging(
                     r2::put(a, key, row.size, &path).await?;
                 }
             } else {
-                let (file, _) = row.verified(a, conn).await?;
+                let (file, _) = row.verified(a, &mut *conn).await?;
                 file.persist_noclobber(path)?;
             }
         }
@@ -155,7 +155,7 @@ pub(super) async fn staging(a: &App, conn: &mut PgConnection, verify: bool) -> R
                     row.file.is_empty(),
                     "ambiguous source for upload file {last}"
                 );
-                row.verified(a, conn)
+                row.verified(a, &mut *conn)
                     .await
                     .with_context(|| format!("staged file {last} failed verification"))?;
                 checked += 1;

@@ -1,5 +1,5 @@
 use crate::{App, db, env};
-pub async fn app() -> anyhow::Result<App> {
+pub fn require_integration() -> anyhow::Result<()> {
     anyhow::ensure!(
         env("NWU_INTEGRATION", "") == "1"
             && env("DB_NAME", "") == "nwuicu_test"
@@ -8,6 +8,11 @@ pub async fn app() -> anyhow::Result<App> {
             && env("TELEGRAM_BOT_API_TOKEN", "").is_empty(),
         "test isolation required"
     );
+    Ok(())
+}
+
+pub async fn app() -> anyhow::Result<App> {
+    require_integration()?;
     let app = App::connect().await?;
     db::migrate(&app, &[]).await?;
     db::seed(&app).await?;
@@ -46,15 +51,13 @@ pub async fn with_temp_tables(tables: &[&str]) -> anyhow::Result<App> {
 // Original client-facing paths, expanded for the supported message types.
 // OPTIONS asks the live router for its Allow header without mutating state.
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn client_routes_and_browser_only_archives() -> anyhow::Result<()> {
     use axum::{
         body::Body,
         http::{Request, StatusCode, header},
     };
     use tower::ServiceExt;
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let router = crate::router(app().await?);
     let call = |method: &str, path: &str| -> anyhow::Result<_> {
         Ok(router.clone().oneshot(

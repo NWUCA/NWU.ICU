@@ -1090,7 +1090,10 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
                 VALUES($1,$2,nullif($3,''),$4,$5,$6,$7,'')")
                 .bind(id).bind(&f.local).bind(&f.stage).bind(&f.name).bind(&f.relative).bind(f.size).bind(&f.hash).execute(&mut *tx).await?;
             if owner.is_some() {
-                sqlx::query("DELETE FROM pending_cleanup WHERE key=$1")
+                // Expired journal entries may already be undergoing remote
+                // deletion. Never accept such a key, even on a delayed commit.
+                let claimed = sqlx::query("DELETE FROM pending_cleanup WHERE key=$1
+                    AND created_at>=clock_timestamp()-interval '24 hours'")
                     .bind(if f.local.is_empty() {
                         &f.stage
                     } else {
@@ -1098,6 +1101,9 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
                     })
                     .execute(&mut *tx)
                     .await?;
+                if claimed.rows_affected() != 1 {
+                    return Err(unavailable());
+                }
             }
         }
         worker::enqueue(
@@ -1234,7 +1240,7 @@ pub async fn review(
     }
     one(&app, None, id).await
 }
-#[derive(sqlx::FromRow)]
+#[derive(sqlx::FromRow, PartialEq)]
 pub struct Source {
     pub id: i32,
     pub file: String,
@@ -1273,7 +1279,16 @@ impl Source {
             expected: self.content_hash.clone(),
         }))
     }
-    pub async fn verified(&self, app: &App, c: &mut PgConnection) -> Result<(TempPath, String)> {
+    pub(super) async fn legacy_digest<'c>(&self, c: impl sqlx::PgExecutor<'c>) -> Result<String> {
+        let k = format!("media/{}", self.file);
+        Ok(sqlx::query_scalar("SELECT digest FROM common_storageentry WHERE token=$1 AND name=$2 AND size=$3 AND NOT directory AND NOT local_only")
+            .bind(digest(&k)).bind(k).bind(self.size).fetch_one(c).await?)
+    }
+    pub async fn verified<'c>(
+        &self,
+        app: &App,
+        c: impl sqlx::PgExecutor<'c>,
+    ) -> Result<(TempPath, String)> {
         if let Some(local) = self.local_source()? {
             return store::blocking(move || {
                 let (mut fd, path) = tempfile::NamedTempFile::new()?.into_parts();
@@ -1293,9 +1308,7 @@ impl Source {
         let key = if r2::pending(&self.staging_key) {
             self.staging_key.clone()
         } else if self.staging_key.is_empty() && self.file.starts_with("resource_uploads/") {
-            let k = format!("media/{}", self.file);
-            let hash:String=sqlx::query_scalar("SELECT digest FROM common_storageentry WHERE token=$1 AND name=$2 AND size=$3 AND NOT directory AND NOT local_only")
-                .bind(digest(&k)).bind(k).bind(self.size).fetch_one(c).await?;
+            let hash = self.legacy_digest(c).await?;
             if !expected.is_empty() && expected != hash {
                 return Err(unavailable());
             }
@@ -1332,10 +1345,9 @@ pub async fn download(
 ) -> Result {
     auth::require_admin(&app, &a, REVIEW).await?;
     let Path(id) = path.map_err(|_| missing())?;
-    let mut c = app.db.acquire().await?;
     let item=sqlx::query_as::<_,Source>("SELECT id,file,coalesce(staging_key,'') AS staging_key,original_name,relative_path,content_hash,size,published_path FROM common_resourceuploadfile WHERE id=$1")
-        .bind(id).fetch_one(&mut *c).await?;
-    let (temp, _) = item.verified(&app, &mut c).await?;
+        .bind(id).fetch_one(&app.db).await?;
+    let (temp, _) = item.verified(&app, &app.db).await?;
     let fd = File::open(&temp).await?;
     delivery::media_response(
         Body::from_stream(ReaderStream::with_capacity(fd, 64 << 10)),
@@ -1343,12 +1355,9 @@ pub async fn download(
         item.size,
     )
 }
-pub async fn erase(app: &App, c: &mut PgConnection, key: &str) -> Result<()> {
+pub async fn erase(c: &mut PgConnection, key: &str) -> Result<()> {
     if key.is_empty() {
         return Ok(());
-    }
-    if r2::pending(key) {
-        return r2::delete_pending(app, key).await;
     }
     let base = if guest_file(key) {
         guest_root()
@@ -1395,10 +1404,8 @@ mod tests {
         );
     }
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn failed_member_staging_reclaims_only_unreferenced_objects() -> anyhow::Result<()> {
-        if std::env::var_os("NWU_INTEGRATION").is_none() {
-            return Ok(());
-        }
         let mut app = crate::testing::app().await?;
         app.client = reqwest::Client::builder().no_proxy().build()?;
         r2::mock(async {

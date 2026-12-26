@@ -31,10 +31,8 @@ fn bounded(label: &str, counts: [i64; 2], limit: i64) {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn catalogue_and_reply_preview_queries_do_not_scale_with_page_size() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = ratings::catalogue().await?;
     query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public")
         .execute(&app.db)
@@ -147,10 +145,8 @@ async fn catalogue_and_reply_preview_queries_do_not_scale_with_page_size() -> Re
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn unread_and_conversation_queries_stay_bounded_across_senders() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public")
         .execute(&app.db)

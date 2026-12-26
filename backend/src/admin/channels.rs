@@ -150,10 +150,8 @@ mod tests {
     use sqlx::{query, query_scalar};
 
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn tests_use_the_operators_mailbox_and_never_queue_retries() -> anyhow::Result<()> {
-        if std::env::var_os("NWU_INTEGRATION").is_none() {
-            return Ok(());
-        }
         let app = crate::testing::with_temp_tables(&[
             "user_user",
             "nwu_limit",

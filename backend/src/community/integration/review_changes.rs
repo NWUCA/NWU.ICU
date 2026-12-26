@@ -3,10 +3,8 @@ use super::*;
 const REVIEW: &str = "assessment/review/";
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn stale_edits_deletes_and_visible_search() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let author = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;

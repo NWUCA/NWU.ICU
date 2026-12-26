@@ -5,10 +5,8 @@ const COURSE: &str = "course_assessment/course";
 const REVIEW: &str = "/api/assessment/review/";
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn live_terms_follow_reviews_without_becoming_fixed_offerings() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let admin = Client::new(&app, true).await?;
     let peer = Client::new(&app, false).await?;

@@ -30,7 +30,7 @@ COPY --from=checks /usr/lib/*/libcrypto.so.3 /usr/local/lib/
 COPY --from=checks /usr/lib/*/libssl.so.3 /usr/local/lib/
 ENV LD_LIBRARY_PATH=/usr/local/lib
 WORKDIR /app
-CMD ["sh", "-ec", "for test in /tests/*; do \"$test\" --test-threads=1; done"]
+CMD ["sh", "-ec", "[ \"${NWU_INTEGRATION:-}\" = 1 ] || exit 1; for test in /tests/*; do \"$test\" --include-ignored --test-threads=1; done"]
 
 FROM dependencies AS release-deps
 RUN cargo build --locked --release && \

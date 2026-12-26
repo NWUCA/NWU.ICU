@@ -1,10 +1,8 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn anonymous_replies_follow_the_root_and_mask_identifiers() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let owner = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;
@@ -138,10 +136,8 @@ async fn anonymous_replies_follow_the_root_and_mask_identifiers() -> Result<()> 
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn public_guestbook_posts_and_announcements_never_allow_anonymous_replies() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let author = Client::new(&app, true).await?;
     for (create, read) in [

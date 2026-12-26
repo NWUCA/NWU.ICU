@@ -18,10 +18,8 @@ mod review_changes;
 mod search_regression;
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn simultaneous_offerings_cannot_duplicate_the_same_teaching_team() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let me = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;
@@ -119,10 +117,8 @@ impl Client {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn course_search_history_and_tombstones() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let me = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;
@@ -360,10 +356,8 @@ async fn course_search_history_and_tombstones() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn board_concurrent_retries_and_moderation() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let me = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;
@@ -451,10 +445,8 @@ async fn board_concurrent_retries_and_moderation() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn announcements_visibility_and_notification_hydration() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let staff = Client::new(&app, true).await?;
     let peer = Client::new(&app, false).await?;
@@ -587,10 +579,8 @@ async fn announcements_visibility_and_notification_hydration() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn messages_first_send_and_read_watermark() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let me = Client::new(&app, false).await?;
     let peer = Client::new(&app, false).await?;

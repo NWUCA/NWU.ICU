@@ -27,10 +27,8 @@ async fn visible_urls(client: &Router) -> Result<Vec<String>> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn sitemap_uses_live_parent_permissions_even_for_admins() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let staff = router(&app, &admin(&app).await?);
     let guest = router(&app, &Actor::default());
@@ -89,10 +87,8 @@ const STATS: &str = "/api/management/resources/statistics/";
 const METRICS: &str = "/api/management/resources/download-metrics/";
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn unavailable_metrics_still_require_management_access() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     assert_eq!(app.download_stats_retention_days, 30);
     let mut actor = admin(&app).await?;
@@ -253,10 +249,8 @@ pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> 
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn statistics_require_elevation_and_valid_filters() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::app().await?;
     let mut actor = admin(&app).await?;
     let staff = router(&app, &actor);
@@ -285,10 +279,8 @@ async fn statistics_require_elevation_and_valid_filters() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn download_statistics_filter_history_group_renames_and_paginate() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = crate::testing::with_temp_tables(&["common_resourcedownloadevent"]).await?;
     let client = router(&app, &admin(&app).await?);
     sqlx::raw_sql(

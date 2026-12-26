@@ -1,10 +1,8 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn course_search_keeps_literal_hits_ranking_and_pagination() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = ratings::catalogue().await?;
     let reader = Client::new(&app, false).await?;
     let insert = format!(
@@ -106,10 +104,8 @@ async fn course_search_keeps_literal_hits_ranking_and_pagination() -> Result<()>
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn short_queries_match_teachers_and_only_visible_reviews() -> Result<()> {
-    if std::env::var_os("NWU_INTEGRATION").is_none() {
-        return Ok(());
-    }
     let app = ratings::catalogue().await?;
     query("CREATE TEMP TABLE course_assessment_teacher (LIKE public.course_assessment_teacher INCLUDING ALL)")
         .execute(&app.db)

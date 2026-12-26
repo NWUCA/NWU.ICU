@@ -114,7 +114,9 @@ bash scripts/test.sh
 
 脚本先后检查开发栈，以独立的 `nwuicu-test-<UUID>` 项目启动 PostgreSQL 和 Rust 测试容器。始终显式传递 `--env-file .env.test`、`docker-compose.yaml`、`docker-compose.test.yaml`。测试库只发布回环端口 `55432`，被占用时等待前一个任务结束。脚本只停止本次测试的 `db`，保留卷，不执行 `docker compose down`。如果曾用 `-p`、`-f` 或 `--env-file` 启动开发栈，先按原配置提供 `COMPOSE_PROJECT_NAME`、`COMPOSE_FILE` 或 `COMPOSE_ENV_FILES`。请避开含生产变量的终端。
 
-可在 `backend/` 用 `bash scripts/test.sh community::` 筛选测试。使用同一锁文件运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked` 做本地检查。未传入隔离环境变量时数据库用例直接返回，必须再用完整脚本验证。历史数据与基准见[后端验证说明](../backend/README.md)。
+可在 `backend/` 用 `bash scripts/test.sh community::` 筛选测试。使用同一锁文件运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked` 做本地检查。数据库用例默认显示为 `ignored`，完整脚本验证隔离环境后为主进程和 R2 测试子进程启用 `--include-ignored`。在完整脚本的最终汇总中核对 `0 ignored`。历史数据与基准见[后端验证说明](../backend/README.md)。
+
+CI 使用校验过 SHA-256 的 `cargo-audit` 0.23.0 扫描整个 `backend/Cargo.lock`。本地安装同版本工具后，在 `backend/` 运行 `python3 -B scripts/audit.py`。[检查脚本](../backend/scripts/audit.py)用 `cargo tree --locked --target all` 核对默认功能下所有平台的正常、构建和测试依赖，按包名和版本精确匹配。已启用依赖的漏洞、依赖图错误和扫描失败都会阻止 CI 通过。锁文件中未启用的可选依赖和停止维护等警告仍会列出。直接运行 `cargo audit` 会对锁文件中的所有漏洞返回失败。
 
 测试编排只在隔离库预加载 `pg_stat_statements`。[查询次数测试](../backend/src/community/integration/query_counts.rs)在同一请求前后读取计数差值，核对课程列表、搜索、最新评价、回复预览、未读数和会话列表的 SQL 次数上限。脚本串行运行测试，以免其他请求干扰计数。无需重置统计或调整开发库及生产库。
 
@@ -127,13 +129,13 @@ bash scripts/test.sh
 | 资料目录与搜索 | [目录回归](../backend/src/files/integration/directories.rs)覆盖按层选择、目录改名与撤销、权限和黑名单、待审投稿、索引增量同步、变更缺失回退，以及本地、镜像与 R2 数据库目录。R2 用例使用隔离的 PostgreSQL 目录和合成数据。 |
 | 登录、找回、校邮、Passkey、管理后台 | [账号](../backend/src/auth/tests.rs)覆盖账号生命周期、空口令恢复、一次性证明、校邮链接并发消费、凭据注册和撤销。[控制台](../backend/src/console/tests.rs)覆盖角色、内容编辑、并发锁与审核。邮件送达与真实设备认证仍需在受控测试站检查。 |
 | 教师、课程、互动、私信 | [社区](../backend/src/community/integration.rs)覆盖检索、列表、软删除、并发重试、审核、公告可见性、未读状态与通知。[读音与高亮](../backend/src/community/phonetic.rs)覆盖词组与混输，前端另测字符区间。在线教务导入按[导入指南](../backend/deploy/course-import.md)验证。 |
-| 文件、票据和审核 | [投稿测试](../backend/src/files/integration.rs)覆盖匿名归属、配额、慢速接收、超时、幂等、版本、篡改、审核、发布回滚和人工重试。[通知测试](../backend/src/files/notice.rs)覆盖历史版本、顺序、邮件转义及无快照回退。[浏览器验收](../frontend/scripts/browser-resume/README.md)验证真实传输、过期、续传和本地 ZIP。另在实际移动设备检查临时容量、取消与保存。 |
+| 文件、票据和审核 | [投稿测试](../backend/src/files/integration.rs)覆盖匿名归属、配额、慢速接收、超时、幂等、版本、篡改、审核、发布回滚和人工重试。[发布并发测试](../backend/src/files/integration/publication.rs)在 R2 读写、回读和删除期间检查单连接池可用、认领失效、目标冲突和清理重试。[通知测试](../backend/src/files/notice.rs)覆盖历史版本、顺序、邮件转义及无快照回退。[浏览器验收](../frontend/scripts/browser-resume/README.md)验证真实传输、过期、续传和本地 ZIP。另在实际移动设备检查临时容量、取消与保存。 |
 | 远端文件和灾备 | [对象存储替身](../backend/src/files/r2/fixture.rs)及[镜像和恢复测试](../backend/src/storage/tests.rs)覆盖条件写、范围读取、暂存、清单核对、抽样预算、损坏修复和私有数据范围。按[历史迁移](../backend/deploy/rust-migration.md)核对原值与授权。实际桶的权限、时钟、预签名、浏览器跨域和故障切换需用独立测试桶验证。 |
 | 账号权限和头像 | [改密](../backend/src/auth/tests.rs)核对历史密码的错误码和失败后的登录状态。[管理会话](../backend/src/console/tests.rs)核对连续续期和过期失效。[头像](../backend/src/files/integration/avatars.rs)核对图片校验、压缩、文件归属和系统头像。 |
 | 附件并发与评价 | [媒体并发测试](../backend/src/community/integration/media.rs)在模拟 R2 写入和回读时暂停请求，核对无附件评价可提交、同内容去重、配额竞争和引用清理。另用独立连接持有文件锁，验证超时返回 503 和 `Retry-After`，释放后重试成功。 |
 | 资料目录与下载统计 | [Sitemap 和统计接口](../backend/src/files/integration/reports.rs)核对父目录权限即时生效、多条件筛选、历史缺失字段、用户改名与分页。[XML 分页](../backend/src/files/document.rs)检查公开条目达到和超过一万条的边界。 |
 | 评分与私信 | [课程评分](../backend/src/community/integration/ratings.rs)核对跨课程归一化、并发提交、回滚和重算。[私信接口](../backend/src/community/integration/messaging.rs)核对双向翻页、积压未读、跨设备回执与中途退出。[聊天窗口](../frontend/src/components/message/ChatView.test.ts)覆盖可见范围、前后台切换、遮挡、发送和重试。[消息中心](../frontend/src/views/message/PMLayout.test.ts)核对跨栏目草稿与换号隔离。 |
-| 通知与告警重试 | [站内通知](../backend/src/files/worker/delivery_tests.rs)注入数据库确认失败，检查回滚、退避和去重。[R2 告警](../backend/src/storage/objects/usage_tests.rs)核对 UTC 跨月阈值、未配置渠道、发送失败和中断恢复，使用模拟发送器。 |
+| 通知与告警重试 | [投递测试](../backend/src/files/worker/delivery_tests.rs)注入站内信确认失败，检查回滚、退避和去重。暂停外部发送后用同一连接池重入队列，核对接管前不会重复认领，旧任务也不能覆盖新结果。[R2 告警](../backend/src/storage/objects/usage_tests.rs)核对 UTC 跨月阈值、未配置渠道、发送失败和中断恢复，使用模拟发送器。 |
 
 旧框架的调试页、自动生成的管理页面和历史服务端 ZIP 收据不纳入客户端合约。管理入口由新的控制台处理。客户端批量选择仍读取配置，后端只处理各文件的授权和传输。
 

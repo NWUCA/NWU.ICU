@@ -535,10 +535,8 @@ mod tests {
     use sqlx::Executor;
 
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn imports_only_authorized_direct_and_group_grants() -> anyhow::Result<()> {
-        if std::env::var_os("NWU_INTEGRATION").is_none() {
-            return Ok(());
-        }
         let app = crate::testing::app().await?;
         let mut tx = app.db.begin().await?;
         // The legacy tables need not exist on new installs. Isolate even the
@@ -584,11 +582,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn review_search_preserves_unverified_django_columns_and_upgrades_rust_keys()
     -> anyhow::Result<()> {
-        if std::env::var_os("NWU_INTEGRATION").is_none() {
-            return Ok(());
-        }
         let app = crate::testing::app().await?;
         let mut tx = app.db.begin().await?;
         tx.execute(
@@ -643,10 +639,8 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn resource_index_upgrade_preserves_existing_revision() -> anyhow::Result<()> {
-        if std::env::var_os("NWU_INTEGRATION").is_none() {
-            return Ok(());
-        }
         let app = crate::testing::app().await?;
         let mut tx = app.db.begin().await?;
         let revision = "SELECT revision FROM public.resource_index_revision WHERE id";
@@ -669,10 +663,8 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn course_indexes_upgrade_is_atomic_and_repeatable() -> anyhow::Result<()> {
-        if std::env::var_os("NWU_INTEGRATION").is_none() {
-            return Ok(());
-        }
         let app = crate::testing::app().await?;
         let mut tx = app.db.begin().await?;
         let check = ["--check".to_owned()];
@@ -708,10 +700,8 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn incomplete_restore_is_detected() -> anyhow::Result<()> {
-        if std::env::var_os("NWU_INTEGRATION").is_none() {
-            return Ok(());
-        }
         let app = crate::testing::app().await?;
         let mut tx = app.db.begin().await?;
         sqlx::query("ALTER TABLE nwu_schedule RENAME COLUMN slot TO broken")

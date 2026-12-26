@@ -151,27 +151,51 @@ async fn main() -> Result<()> {
     app.db.close().await;
     Ok(())
 }
+#[derive(Clone, Copy, Debug)]
+enum Queue {
+    Cron,
+    Publication,
+    Notification,
+}
+
 async fn worker(
     app: &App,
     command: &str,
     once: bool,
-    mut stop: tokio::sync::watch::Receiver<()>,
+    stop: tokio::sync::watch::Receiver<()>,
 ) -> Result<()> {
+    if once {
+        if command == "cron" {
+            ops::scheduled(app, true).await?;
+        } else {
+            files::worker_step(app).await?;
+        }
+        return Ok(());
+    }
+    if command == "cron" {
+        poll_queue(app, Queue::Cron, stop).await;
+    } else {
+        tokio::join!(
+            poll_queue(app, Queue::Publication, stop.clone()),
+            poll_queue(app, Queue::Notification, stop)
+        );
+    }
+    Ok(())
+}
+
+async fn poll_queue(app: &App, queue: Queue, mut stop: tokio::sync::watch::Receiver<()>) {
     // Finish work already claimed, then leave the next item for the new process.
     while matches!(stop.has_changed(), Ok(false)) {
-        let result = match command {
-            "cron" => ops::scheduled(app, once).await.map(|_| false),
-            _ => files::worker_step(app).await.map_err(Into::into),
+        let result = match queue {
+            Queue::Cron => ops::scheduled(app, false).await.map(|_| false),
+            Queue::Publication => files::publication_step(app).await.map_err(Into::into),
+            Queue::Notification => files::notification_step(app).await.map_err(Into::into),
         };
-        if once {
-            result?;
-            return Ok(());
-        }
         let delay = match result {
             Ok(true) => continue,
-            Ok(false) => Duration::from_secs(if command == "cron" { 30 } else { 2 }),
+            Ok(false) => Duration::from_secs(if matches!(queue, Queue::Cron) { 30 } else { 2 }),
             Err(e) => {
-                tracing::error!(command,error=%e,"worker iteration failed");
+                tracing::error!(?queue,error=%e,"worker iteration failed");
                 Duration::from_secs(10)
             }
         };
@@ -180,7 +204,6 @@ async fn worker(
             _=stop.changed()=>break,
         }
     }
-    Ok(())
 }
 async fn shutdown() {
     #[cfg(unix)]
