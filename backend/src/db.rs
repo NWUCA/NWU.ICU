@@ -139,233 +139,35 @@ async fn validate(c: &mut PgConnection) -> Result<()> {
     );
     Ok(())
 }
-// Additive extension of v1. Keep the original fingerprint and indexes intact.
-async fn review_search(c: &mut PgConnection, args: &[String], adopting: bool) -> Result<()> {
-    let (columns, indexes): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM information_schema.columns WHERE table_schema='public'
-         AND table_name='course_assessment_review' AND (column_name,data_type) IN
-            (('visible_text','text'),('search_indexed_at','timestamp with time zone'),
-             ('search_layout_at','timestamp with time zone'))),
-         (SELECT count(*) FROM pg_index WHERE indexrelid IN
-            (to_regclass('public.review_visible_substrings'),to_regclass('public.review_stale_search'))
-         AND indrelid='public.course_assessment_review'::regclass AND indisvalid)",
-    ).fetch_one(&mut *c).await?;
-    match (columns, indexes) {
-        (0, 0) | (2, 2) | (3, 2) => {}
-        _ => anyhow::bail!("incomplete review search schema"),
-    };
-    // Older writers advance modify_time and possibly search_indexed_at,
-    // but never search_layout_at (paragraph-aware visible text).
-    // The partial index stays empty during normal operation.
-    if columns == 3
-        && !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM course_assessment_review
-         WHERE visible_text IS NULL OR search_layout_at IS DISTINCT FROM modify_time)",
-        )
-        .fetch_one(&mut *c)
-        .await?
-    {
-        return Ok(());
-    }
-    if args == ["--plan"] {
-        println!("[ ] review search");
-        return Ok(());
-    }
-    ensure!(args.is_empty(), "review search migration required");
-    if columns == 3 {
-        c.execute("LOCK TABLE public.course_assessment_review IN SHARE ROW EXCLUSIVE MODE")
-            .await?;
-        community::backfill_reviews(c, false).await?;
-        return Ok(());
-    }
-    if columns == 0 {
-        c.execute(
-            "ALTER TABLE public.course_assessment_review ADD COLUMN visible_text text,
-            ADD COLUMN search_indexed_at timestamptz",
-        )
-        .await?;
-    } else {
-        c.execute("DROP INDEX public.review_stale_search").await?;
-    }
-    c.execute(
-        "ALTER TABLE public.course_assessment_review ADD COLUMN search_layout_at timestamptz",
-    )
-    .await?;
-    community::backfill_reviews(c, adopting).await?;
-    if columns == 0 {
-        c.execute(
-            "CREATE INDEX review_visible_substrings ON public.course_assessment_review
-            USING gin (upper(visible_text) gin_trgm_ops) WHERE NOT is_deleted",
-        )
-        .await?;
-    }
-    c.execute(
-        "CREATE INDEX review_stale_search ON public.course_assessment_review (id)
-        WHERE visible_text IS NULL OR search_layout_at IS DISTINCT FROM modify_time",
-    )
-    .await?;
-    Ok(())
-}
 
-async fn submission_receipts(c: &mut PgConnection, args: &[String]) -> Result<()> {
-    if !sqlx::query_scalar::<_, bool>(
-        "SELECT to_regclass('public.nwu_submission_receipts') IS NOT NULL",
-    )
-    .fetch_one(&mut *c)
-    .await?
-    {
-        if args == ["--plan"] {
-            println!("[ ] submission receipts");
-            return Ok(());
-        }
-        ensure!(args.is_empty(), "submission receipts migration required");
-        c.execute(include_str!("../migrations/submission_receipts.ddl"))
-            .await?;
-    }
-    c.execute("SELECT user_id,kind,submission_id,target_id,parent_id,content_hash,result FROM public.nwu_submission_receipts LIMIT 0").await?;
-    Ok(())
-}
+mod extensions;
+mod review_search;
+use extensions::Mode;
 
-async fn upload_edit_receipts(c: &mut PgConnection, args: &[String]) -> Result<()> {
-    if !sqlx::query_scalar::<_, bool>(
-        "SELECT to_regclass('public.nwu_upload_edit_receipts') IS NOT NULL",
-    )
-    .fetch_one(&mut *c)
-    .await?
-    {
-        if args == ["--plan"] {
-            println!("[ ] upload edit receipts");
-            return Ok(());
-        }
-        ensure!(args.is_empty(), "upload edit receipts migration required");
-        c.execute(include_str!("../migrations/upload_edit_receipts.ddl"))
-            .await?;
-    }
-    c.execute("SELECT user_id,edit_request_id,upload_request_id,revision,fingerprint FROM public.nwu_upload_edit_receipts LIMIT 0").await?;
-    Ok(())
-}
-
-async fn course_classification(c: &mut PgConnection, args: &[String]) -> Result<()> {
-    let (table, index): (bool, bool) = sqlx::query_as(
-        "SELECT to_regclass('public.nwu_course_classification_requests') IS NOT NULL,
-         EXISTS(SELECT FROM pg_index WHERE indexrelid=to_regclass('public.nwu_course_names')
-             AND indrelid='public.course_assessment_course'::regclass AND indisvalid)",
-    )
-    .fetch_one(&mut *c)
-    .await?;
-    ensure!(table == index, "incomplete course classification schema");
-    if !table {
-        if args == ["--plan"] {
-            println!("[ ] course classification");
-            return Ok(());
-        }
-        ensure!(args.is_empty(), "course classification migration required");
-        c.execute(include_str!("../migrations/course_classification.ddl"))
-            .await?;
-    }
-    c.execute("SELECT id,course_id,original,proposed,requested_by_id,created_at FROM public.nwu_course_classification_requests LIMIT 0").await?;
-    Ok(())
-}
-
-async fn course_indexes(c: &mut PgConnection, args: &[String]) -> Result<()> {
-    let (parts, indexes): (bool, i64) = sqlx::query_as(
-        "SELECT to_regprocedure('public.nwu_course_parts(text)') IS NOT NULL, count(*)
-         FROM pg_index WHERE indrelid='public.course_assessment_course'::regclass
-         AND indisvalid AND indexrelid IN (
-            to_regclass('public.nwu_course_short'), to_regclass('public.nwu_course_normalized'),
-            to_regclass('public.nwu_course_code'), to_regclass('public.nwu_course_rating'),
-            to_regclass('public.nwu_course_popular'))",
-    )
-    .fetch_one(&mut *c)
-    .await?;
-    match (parts, indexes) {
-        (true, 5) => return Ok(()),
-        (false, 0) => {}
-        _ => anyhow::bail!("incomplete course indexes"),
-    }
-    if args == ["--plan"] {
-        println!("[ ] course indexes");
-        return Ok(());
-    }
-    ensure!(args.is_empty(), "course indexes migration required");
-    c.execute(include_str!("../migrations/course_indexes.ddl"))
-        .await?;
-    Ok(())
-}
-
-async fn resource_index(c: &mut PgConnection, args: &[String]) -> Result<()> {
-    if !sqlx::query_scalar::<_, bool>(
-        "SELECT to_regclass('public.nwu_resource_index_change') IS NOT NULL",
-    )
-    .fetch_one(&mut *c)
-    .await?
-    {
-        if args == ["--plan"] {
-            println!("[ ] resource index changes");
-            return Ok(());
-        }
-        ensure!(args.is_empty(), "resource index migration required");
-        c.execute(include_str!("../migrations/resource_index.ddl"))
-            .await?;
-    }
-    c.execute("SELECT seq,previous,revision,path,destination FROM public.nwu_resource_index_change LIMIT 0").await?;
-    ensure!(
-        sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM public.resource_index_revision WHERE id AND directory_revision IS NOT NULL)").fetch_one(c).await?,
-        "missing resource index revision"
-    );
-    Ok(())
-}
-
-// Optional additive table, independent of the v1 business data fingerprint.
-// Previous releases can start against this database during rollback.
-async fn download_metrics(c: &mut PgConnection, args: &[String]) -> Result<()> {
-    if !crate::flag("DOWNLOAD_STATS_ENABLED", false) {
-        return Ok(());
-    }
-    let exists: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.nwu_download_metrics') IS NOT NULL")
-            .fetch_one(&mut *c)
-            .await?;
-    if !exists {
-        if args == ["--plan"] {
-            println!("[ ] download metrics");
-            return Ok(());
-        }
-        ensure!(args.is_empty(), "download metrics migration required");
-        c.execute(include_str!("../migrations/download_metrics.ddl"))
-            .await?;
-    }
-    c.execute("SELECT id,started_at,client_ip,resource_key,size,initial,reason,trigger_at,trigger_ms,range_start,resume_at,direct_bytes,direct_ms,relay_bytes,relay_ms,status,server_start,server_bytes,server_requests,server_incomplete,server_ms FROM public.nwu_download_metrics LIMIT 0").await?;
-    Ok(())
-}
 pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
     let mut tx = app.db.begin().await?;
-    match args {
-        [] => {
-            tx.execute("SELECT pg_advisory_xact_lock(854733160)")
-                .await?;
-        }
-        [v] if v == "--check" || v == "--plan" => {
-            tx.execute("SET TRANSACTION READ ONLY").await?;
-        }
+    let mode = match args {
+        [] => Mode::Apply,
+        [v] if v == "--check" => Mode::Check,
+        [v] if v == "--plan" => Mode::Plan,
         _ => anyhow::bail!("migrate [--check|--plan]"),
+    };
+    if mode == Mode::Apply {
+        tx.execute("SELECT pg_advisory_xact_lock(854733160)")
+            .await?;
+    } else {
+        tx.execute("SET TRANSACTION READ ONLY").await?;
     }
     let (applied, existing) = state(&mut tx).await?;
     if applied {
         validate(&mut tx).await?;
         println!("[X] 001");
-        download_metrics(&mut tx, args).await?;
-        review_search(&mut tx, args, false).await?;
-        submission_receipts(&mut tx, args).await?;
-        upload_edit_receipts(&mut tx, args).await?;
-        course_classification(&mut tx, args).await?;
-        course_indexes(&mut tx, args).await?;
-        resource_index(&mut tx, args).await?;
+        extensions::run(&mut tx, mode, false).await?;
         tx.commit().await?;
         return Ok(());
     }
-    if let Some(v) = args.first() {
-        ensure!(v == "--plan", "schema migration required");
+    if mode != Mode::Apply {
+        ensure!(mode == Mode::Plan, "schema migration required");
         println!(
             "[ ] 001 {}",
             if existing {
@@ -398,13 +200,7 @@ async fn install(tx: &mut PgConnection, existing: bool) -> Result<()> {
         tx.execute(PERMISSIONS).await?;
     }
     validate(tx).await?;
-    download_metrics(tx, &[]).await?;
-    review_search(tx, &[], existing).await?;
-    submission_receipts(tx, &[]).await?;
-    upload_edit_receipts(tx, &[]).await?;
-    course_classification(tx, &[]).await?;
-    course_indexes(tx, &[]).await?;
-    resource_index(tx, &[]).await?;
+    extensions::run(tx, Mode::Apply, existing).await?;
     tx.execute("CREATE TABLE nwu_rust_schema(version integer PRIMARY KEY,digest text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())").await?;
     sqlx::query("INSERT INTO nwu_rust_schema(version,digest) VALUES(1,$1)")
         .bind(fingerprint())
@@ -553,6 +349,7 @@ async fn seed_in(
 }
 #[cfg(test)]
 mod tests {
+    use super::{Mode, extensions};
     use sqlx::Executor;
 
     #[tokio::test]
@@ -634,14 +431,10 @@ mod tests {
             VALUES(131,'重<strong>庆</strong>银行','old')",
         )
         .await?;
-        super::review_search(&mut tx, &["--plan".into()], false).await?;
-        assert!(
-            super::review_search(&mut tx, &["--check".into()], false)
-                .await
-                .is_err()
-        );
-        super::review_search(&mut tx, &[], false).await?;
-        super::review_search(&mut tx, &["--check".into()], false).await?;
+        extensions::run(&mut tx, Mode::Plan, false).await?;
+        assert!(extensions::run(&mut tx, Mode::Check, false).await.is_err());
+        extensions::run(&mut tx, Mode::Apply, false).await?;
+        extensions::run(&mut tx, Mode::Check, false).await?;
         let untouched: String =
             sqlx::query_scalar("SELECT pinyin FROM course_assessment_review WHERE id=1")
                 .fetch_one(&mut *tx)
@@ -666,12 +459,11 @@ mod tests {
         let mut tx = app.db.begin().await?;
         tx.execute("DROP TABLE public.nwu_upload_edit_receipts")
             .await?;
-        let check = ["--check".into()];
-        super::upload_edit_receipts(&mut tx, &["--plan".into()]).await?;
-        assert!(super::upload_edit_receipts(&mut tx, &check).await.is_err());
-        super::upload_edit_receipts(&mut tx, &[]).await?;
-        super::upload_edit_receipts(&mut tx, &[]).await?;
-        super::upload_edit_receipts(&mut tx, &check).await?;
+        extensions::run(&mut tx, Mode::Plan, false).await?;
+        assert!(extensions::run(&mut tx, Mode::Check, false).await.is_err());
+        extensions::run(&mut tx, Mode::Apply, false).await?;
+        extensions::run(&mut tx, Mode::Apply, false).await?;
+        extensions::run(&mut tx, Mode::Check, false).await?;
         assert_eq!(super::state(&mut tx).await?, (true, true));
         tx.rollback().await?;
         Ok(())
@@ -689,12 +481,11 @@ mod tests {
             ALTER TABLE public.resource_index_revision DROP COLUMN directory_revision",
         )
         .await?;
-        let check = ["--check".into()];
-        super::resource_index(&mut tx, &["--plan".into()]).await?;
-        assert!(super::resource_index(&mut tx, &check).await.is_err());
-        super::resource_index(&mut tx, &[]).await?;
-        super::resource_index(&mut tx, &[]).await?;
-        super::resource_index(&mut tx, &check).await?;
+        extensions::run(&mut tx, Mode::Plan, false).await?;
+        assert!(extensions::run(&mut tx, Mode::Check, false).await.is_err());
+        extensions::run(&mut tx, Mode::Apply, false).await?;
+        extensions::run(&mut tx, Mode::Apply, false).await?;
+        extensions::run(&mut tx, Mode::Check, false).await?;
         let after: uuid::Uuid = sqlx::query_scalar(revision).fetch_one(&mut *tx).await?;
         assert_eq!(before, after);
         tx.rollback().await?;
@@ -706,10 +497,9 @@ mod tests {
     async fn course_indexes_upgrade_is_atomic_and_repeatable() -> anyhow::Result<()> {
         let app = crate::testing::app().await?;
         let mut tx = app.db.begin().await?;
-        let check = ["--check".to_owned()];
-        super::course_indexes(&mut tx, &check).await?;
+        extensions::run(&mut tx, Mode::Check, false).await?;
         tx.execute("DROP INDEX public.nwu_course_short").await?;
-        assert!(super::course_indexes(&mut tx, &check).await.is_err());
+        assert!(extensions::run(&mut tx, Mode::Check, false).await.is_err());
         tx.execute(
             "DROP FUNCTION public.nwu_course_parts(text);
             DROP INDEX public.nwu_course_code, public.nwu_course_normalized,
@@ -719,11 +509,11 @@ mod tests {
                 ON public.course_assessment_course (normalized_rating)",
         )
         .await?;
-        super::course_indexes(&mut tx, &["--plan".to_owned()]).await?;
-        assert!(super::course_indexes(&mut tx, &check).await.is_err());
-        super::course_indexes(&mut tx, &[]).await?;
-        super::course_indexes(&mut tx, &[]).await?;
-        super::course_indexes(&mut tx, &check).await?;
+        extensions::run(&mut tx, Mode::Plan, false).await?;
+        assert!(extensions::run(&mut tx, Mode::Check, false).await.is_err());
+        extensions::run(&mut tx, Mode::Apply, false).await?;
+        extensions::run(&mut tx, Mode::Apply, false).await?;
+        extensions::run(&mut tx, Mode::Check, false).await?;
         let hot_eligible: bool = sqlx::query_scalar(
             "SELECT to_regclass('public.course_assessment_course_normalized_rating_467f65e7') IS NULL
              AND 'fillfactor=60'=ANY(reloptions) FROM pg_class

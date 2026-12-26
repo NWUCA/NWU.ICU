@@ -2,6 +2,9 @@
 //! Acquire owner, submission, job, then the shared file-edit lock in that order.
 use super::*;
 use sqlx::Connection;
+use status::{
+    MAX_RETRIES, NoticeStatus, PublicationResult, PublishStatus, READY, UploadEvent, UploadStatus,
+};
 
 mod publication;
 mod receipts;
@@ -59,7 +62,7 @@ pub async fn notification_step(app: &App) -> Result<bool> {
         .await?)
 }
 
-pub async fn enqueue(c: &mut PgConnection, id: i32, event: &str) -> Result<()> {
+pub(super) async fn enqueue(c: &mut PgConnection, id: i32, event: UploadEvent) -> Result<()> {
     let row=sqlx::query("SELECT revision,uploaded_by_id,target_path,total_size,reviewed_at,reviewed_by_id,rejection_reason,publish_error,
         coalesce((SELECT username FROM user_user WHERE id=uploaded_by_id),'匿名投稿') AS author FROM common_resourceuploadrequest WHERE id=$1")
         .bind(id).fetch_one(&mut *c).await?;
@@ -68,20 +71,20 @@ pub async fn enqueue(c: &mut PgConnection, id: i32, event: &str) -> Result<()> {
     let reviewer: Option<i32> = row.try_get("reviewed_by_id")?;
     let target: &str = row.try_get("target_path")?;
     let reason: &str = row.try_get("rejection_reason")?;
-    let mut key = format!("resource-upload:{id}:revision:{rev}:{event}");
-    let outcome = matches!(event, "approved" | "rejected");
+    let mut key = format!("resource-upload:{id}:revision:{rev}:{}", event.as_str());
+    let outcome = event.is_result();
     if outcome && owner.is_none() {
         return Ok(());
     }
     let body = match event {
-        "approved" => format!(
+        UploadEvent::Approved => format!(
             "你的资料投稿 #{id}（第 {rev} 版）已审核通过并成功发布到 {target}。\n{}",
             upload::resource_url(target)
         ),
-        "rejected" => {
+        UploadEvent::Rejected => {
             format!("你的资料投稿 #{id}（第 {rev} 版）未通过审核，已退回修改。理由：{reason}")
         }
-        "publish_failed" => {
+        UploadEvent::PublishFailed => {
             let reviewed: Option<DateTime<Utc>> = row.try_get("reviewed_at")?;
             key.push_str(&format!(
                 ":review:{}",
@@ -92,9 +95,9 @@ pub async fn enqueue(c: &mut PgConnection, id: i32, event: &str) -> Result<()> {
                 row.try_get::<&str, _>("publish_error")?
             )
         }
-        _ => format!(
+        UploadEvent::Created | UploadEvent::Updated => format!(
             "{} #{id}\n用户：{}\n目标路径：{target}\n总大小：{}",
-            if event == "created" {
+            if event == UploadEvent::Created {
                 "收到新的资料上传请求"
             } else {
                 "资料投稿已更新"
@@ -114,7 +117,7 @@ pub async fn enqueue(c: &mut PgConnection, id: i32, event: &str) -> Result<()> {
         String::new()
     };
     let snapshot = if outcome {
-        json!({"id":id,"revision":rev,"result":event,"target_path":target,"rejection_reason":reason})
+        json!({"id":id,"revision":rev,"result":event.as_str(),"target_path":target,"rejection_reason":reason})
     } else {
         json!({})
     };
@@ -127,17 +130,32 @@ pub async fn enqueue(c: &mut PgConnection, id: i32, event: &str) -> Result<()> {
         } else {
             String::new()
         };
-        sqlx::query("INSERT INTO common_resourcenotificationoutbox(event_key,channel,subject,body,status,attempts,available_at,last_error,created_at,updated_at,recipient_id,sender_id,upload_request_id,aggregation_key,result_snapshot)
-            VALUES($1,$2,$3,$4,'pending',0,CASE WHEN $8::text='' THEN now() ELSE coalesce((SELECT min(available_at) FROM common_resourcenotificationoutbox WHERE aggregation_key=$8 AND status='pending' AND available_at>now()),now()+interval '10 minutes') END,
-            '',now(),now(),$5,$6,$7,$8,$9) ON CONFLICT(event_key) DO NOTHING")
-            .bind(format!("{key}:{channel}")).bind(channel).bind(&subject).bind(&body)
-            .bind(owner.filter(|_|outcome)).bind(reviewer.filter(|_|outcome)).bind(id).bind(group).bind(&snapshot).execute(&mut *c).await?;
+        sqlx::query(
+            "INSERT INTO common_resourcenotificationoutbox(event_key,channel,subject,body,status,
+             attempts,available_at,last_error,created_at,updated_at,recipient_id,sender_id,
+             upload_request_id,aggregation_key,result_snapshot)
+             VALUES($1,$2,$3,$4,$10,0,CASE WHEN $8::text='' THEN now()
+               ELSE coalesce((SELECT min(available_at) FROM common_resourcenotificationoutbox
+                              WHERE aggregation_key=$8 AND status=$10 AND available_at>now()),
+                             now()+interval '10 minutes') END,
+               '',now(),now(),$5,$6,$7,$8,$9) ON CONFLICT(event_key) DO NOTHING",
+        )
+        .bind(format!("{key}:{channel}"))
+        .bind(channel)
+        .bind(&subject)
+        .bind(&body)
+        .bind(owner.filter(|_| outcome))
+        .bind(reviewer.filter(|_| outcome))
+        .bind(id)
+        .bind(group)
+        .bind(&snapshot)
+        .bind(NoticeStatus::Pending.as_str())
+        .execute(&mut *c)
+        .await?;
     }
     Ok(())
 }
 
-const READY: &str = "((status IN ('pending','retry') AND available_at<=now()) OR
-    (status='processing' AND (locked_at IS NULL OR locked_at<now()-interval '15 minutes')))";
 enum Outgoing {
     Email {
         address: String,
@@ -175,10 +193,11 @@ async fn deliver_with<F: Future<Output = Result<()>>>(
     let mut tx = app.db.begin().await?;
     let owned = sqlx::query_scalar::<_, i32>(
         "SELECT id FROM common_resourcenotificationoutbox
-         WHERE id=ANY($1) AND status='processing' AND locked_at=$2 ORDER BY id FOR UPDATE",
+         WHERE id=ANY($1) AND status=$3 AND locked_at=$2 ORDER BY id FOR UPDATE",
     )
     .bind(&delivery.ids)
     .bind(delivery.locked_at)
+    .bind(NoticeStatus::Processing.as_str())
     .fetch_all(&mut *tx)
     .await?;
     if owned != delivery.ids {
@@ -195,17 +214,27 @@ async fn deliver_with<F: Future<Output = Result<()>>>(
 }
 
 async fn retry_notices(conn: &mut PgConnection, ids: &[i32]) -> Result<()> {
-    sqlx::query("UPDATE common_resourcenotificationoutbox SET attempts=attempts+1,status=CASE WHEN attempts>=4 THEN 'failed' ELSE 'retry' END,last_error='通知发送失败',locked_at=NULL,
-        available_at=now()+((ARRAY[1,5,15,60,360])[least(attempts+1,5)])*interval '1 minute',updated_at=now() WHERE id=ANY($1)")
-        .bind(ids).execute(conn).await?;
+    sqlx::query(
+        "UPDATE common_resourcenotificationoutbox SET attempts=attempts+1,
+         status=CASE WHEN attempts>=$2 THEN $3::text ELSE $4::text END,
+         last_error='通知发送失败',locked_at=NULL,
+         available_at=now()+((ARRAY[1,5,15,60,360])[least(attempts+1,5)])*interval '1 minute',
+         updated_at=now() WHERE id=ANY($1)",
+    )
+    .bind(ids)
+    .bind(MAX_RETRIES)
+    .bind(NoticeStatus::Failed.as_str())
+    .bind(NoticeStatus::Retry.as_str())
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
 async fn mark_sent(conn: &mut PgConnection, ids: &[i32]) -> Result<()> {
     let updated = sqlx::query("UPDATE common_resourcenotificationoutbox
-        SET status='sent',sent_at=now(),body=CASE WHEN event_key LIKE 'operator:%' THEN '' ELSE body END,
+        SET status=$2,sent_at=now(),body=CASE WHEN event_key LIKE 'operator:%' THEN '' ELSE body END,
         last_error='',locked_at=NULL,updated_at=now() WHERE id=ANY($1)")
-        .bind(ids).execute(conn).await?;
+        .bind(ids).bind(NoticeStatus::Sent.as_str()).execute(conn).await?;
     if updated.rows_affected() != ids.len() as u64 {
         return Err(unavailable());
     }
@@ -307,11 +336,12 @@ async fn claim_notice(conn: &mut PgConnection) -> Result<Step<Delivery>> {
         .fetch_one(&mut *tx)
         .await?;
     let update = sqlx::query(
-        "UPDATE common_resourcenotificationoutbox SET status='processing',
+        "UPDATE common_resourcenotificationoutbox SET status=$3,
         locked_at=$2,updated_at=now() WHERE id=ANY($1)",
     )
     .bind(&ids)
     .bind(locked_at)
+    .bind(NoticeStatus::Processing.as_str())
     .execute(&mut *tx)
     .await?;
     if update.rows_affected() != ids.len() as u64 {
@@ -332,7 +362,6 @@ pub(super) fn receipt(id: i32, revision: i32, item: &Source, path: &str) -> Stri
     join(parent(path), &format!(".nwu-publish-{token}"))
 }
 
-pub(crate) const CLEAN: &str = "files_deleted_at IS NULL AND (status='approved' OR (status='rejected' AND (uploaded_by_id IS NULL OR reviewed_at<=now()-interval '30 days')))";
 pub async fn clean(app: &App, id: i32) -> Result<()> {
     let mut tx = app.db.begin().await?;
     let Some(revision) = sqlx::query_scalar::<_, i32>(&format!(
@@ -411,9 +440,10 @@ async fn remove_receipt(c: &mut PgConnection, key: &str) -> Result<()> {
         "SELECT f.published_path FROM common_resourceuploadfile f
          JOIN common_resourceuploadrequest r ON r.id=f.upload_request_id
          WHERE f.id=$1 AND f.file='' AND f.staging_key IS NULL AND f.published_path<>''
-           AND r.status='approved' AND r.files_deleted_at IS NOT NULL",
+           AND r.status=$2 AND r.files_deleted_at IS NOT NULL",
     )
     .bind(id)
+    .bind(UploadStatus::Approved.as_str())
     .fetch_one(c)
     .await?;
     receipts::unlink_linked(&path, marker)

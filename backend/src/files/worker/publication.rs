@@ -44,8 +44,8 @@ async fn claim_publication(app: &App) -> Result<Step<(Publication, DateTime<Utc>
     else {
         return Ok(Step::Idle);
     };
-    if status != "publishing" || version != rev || requested != target {
-        sqlx::query("UPDATE common_resourcepublishjob SET status='failed',last_error='投稿版本已变化',locked_at=NULL,updated_at=now() WHERE id=$1").bind(job).execute(&mut *tx).await?;
+    if status != UploadStatus::Publishing.as_str() || version != rev || requested != target {
+        sqlx::query("UPDATE common_resourcepublishjob SET status=$2,last_error='投稿版本已变化',locked_at=NULL,updated_at=now() WHERE id=$1").bind(job).bind(PublishStatus::Failed.as_str()).execute(&mut *tx).await?;
         tx.commit().await?;
         return Ok(Step::Handled);
     }
@@ -55,10 +55,11 @@ async fn claim_publication(app: &App) -> Result<Step<(Publication, DateTime<Utc>
         .await?;
     let locked_at = sqlx::query_scalar(
         "UPDATE common_resourcepublishjob
-        SET status='processing',locked_at=clock_timestamp(),updated_at=now()
+        SET status=$2,locked_at=clock_timestamp(),updated_at=now()
         WHERE id=$1 RETURNING locked_at",
     )
     .bind(job)
+    .bind(PublishStatus::Processing.as_str())
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -94,8 +95,8 @@ pub(super) async fn publish(app: &App, mut stop: tokio::sync::watch::Receiver<()
                 _ = tokio::time::sleep(Duration::from_secs(60)) => {
                     let next = sqlx::query_scalar("UPDATE common_resourcepublishjob
                         SET locked_at=clock_timestamp(),updated_at=now()
-                        WHERE id=$1 AND status='processing' AND locked_at=$2 RETURNING locked_at")
-                        .bind(claim.job).bind(stamp).fetch_optional(&app.db).await?;
+                        WHERE id=$1 AND status=$3 AND locked_at=$2 RETURNING locked_at")
+                        .bind(claim.job).bind(stamp).bind(PublishStatus::Processing.as_str()).fetch_optional(&app.db).await?;
                     let Some(next) = next else { return Ok(true) };
                     stamp = next;
                 }
@@ -106,12 +107,14 @@ pub(super) async fn publish(app: &App, mut stop: tokio::sync::watch::Receiver<()
         // Preparation was dropped before reacquiring a connection. A completed
         // PUT is immutable and reusable. No visible paths have been installed.
         let released = sqlx::query(
-            "UPDATE common_resourcepublishjob SET status='retry',locked_at=NULL,
+            "UPDATE common_resourcepublishjob SET status=$3,locked_at=NULL,
              available_at=now(),updated_at=now()
-             WHERE id=$1 AND status='processing' AND locked_at=$2",
+             WHERE id=$1 AND status=$4 AND locked_at=$2",
         )
         .bind(claim.job)
         .bind(stamp)
+        .bind(PublishStatus::Retry.as_str())
+        .bind(PublishStatus::Processing.as_str())
         .execute(&app.db)
         .await?;
         if released.rows_affected() == 1 {
@@ -124,6 +127,20 @@ pub(super) async fn publish(app: &App, mut stop: tokio::sync::watch::Receiver<()
     };
     // Once installation starts, always finish the commit or rollback.
     finish_publication(app, &claim, stamp, prepared, &mut stop).await
+}
+
+async fn record_result(
+    c: &mut PgConnection,
+    id: i32,
+    outcome: PublicationResult,
+    issue: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE common_resourceuploadrequest SET publish_error=$2,status=$3,updated_at=now() WHERE id=$1")
+        .bind(id).bind(issue).bind(outcome.upload.as_str()).execute(&mut *c).await?;
+    if let Some(event) = outcome.event {
+        enqueue(c, id, event).await?;
+    }
+    Ok(())
 }
 
 async fn finish_publication(
@@ -143,13 +160,14 @@ async fn finish_publication(
         .await?;
     let attempts: Option<i32> = sqlx::query_scalar(
         "SELECT attempts FROM common_resourcepublishjob WHERE id=$1 AND upload_request_id=$2
-        AND revision=$3 AND target_path=$4 AND status='processing' AND locked_at=$5 FOR UPDATE",
+        AND revision=$3 AND target_path=$4 AND status=$6 AND locked_at=$5 FOR UPDATE",
     )
     .bind(job)
     .bind(id)
     .bind(rev)
     .bind(target)
     .bind(stamp)
+    .bind(PublishStatus::Processing.as_str())
     .fetch_optional(&mut *tx)
     .await?;
     let Some(attempts) = attempts else {
@@ -160,15 +178,16 @@ async fn finish_publication(
         .fetch_all(&mut *tx)
         .await?;
     if !matches!(request, Some((version, status, owner, path))
-        if version == rev && status == "publishing" && owner == claim.owner && path == *target)
+        if version == rev && status == UploadStatus::Publishing.as_str() && owner == claim.owner && path == *target)
         || items != claim.items
     {
         // Nothing has been installed. Let the next claim inspect current state.
         sqlx::query(
-            "UPDATE common_resourcepublishjob SET status='retry',locked_at=NULL,
+            "UPDATE common_resourcepublishjob SET status=$2,locked_at=NULL,
             available_at=now(),updated_at=now() WHERE id=$1",
         )
         .bind(job)
+        .bind(PublishStatus::Retry.as_str())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -197,7 +216,7 @@ async fn finish_publication(
         // current attempt can fail even before seeing those paths. Do not
         // let a new target or rejection orphan links from the old attempt.
         let restored = remote() || withdraw_interrupted(&mut tx, id, rev, target, &items).await?;
-        let (issue, failed) = match error {
+        let (issue, conflict) = match error {
             // Only disclose the submission's own validated relative path,
             // never a server path or another user's file name.
             PublishIssue::Conflict(relative) => {
@@ -209,28 +228,22 @@ async fn finish_publication(
             }
             PublishIssue::Temporary(error) => {
                 tracing::warn!(id,job,status=?error.status,"submission publication failed");
-                (
-                    "文件发布失败，请核对存储和投稿内容".to_owned(),
-                    attempts >= 4,
-                )
+                ("文件发布失败，请核对存储和投稿内容".to_owned(), false)
             }
         };
-        let failed = failed && restored;
-        sqlx::query("UPDATE common_resourcepublishjob SET attempts=attempts+1,locked_at=NULL,last_error=$2,status=CASE WHEN $3 THEN 'failed' ELSE 'retry' END,updated_at=now(),
+        let outcome = PublicationResult::failure(attempts, conflict, restored);
+        sqlx::query("UPDATE common_resourcepublishjob SET attempts=attempts+1,locked_at=NULL,last_error=$2,status=$3,updated_at=now(),
             available_at=now()+((ARRAY[1,5,15,60,360])[least(attempts+1,5)])*interval '1 minute' WHERE id=$1")
-            .bind(job).bind(&issue).bind(failed).execute(&mut *tx).await?;
-        sqlx::query("UPDATE common_resourceuploadrequest SET publish_error=$2,status=CASE WHEN $3 THEN 'publish_failed' ELSE 'publishing' END,updated_at=now() WHERE id=$1")
-            .bind(id).bind(issue).bind(failed).execute(&mut *tx).await?;
-        if failed {
-            enqueue(&mut tx, id, "publish_failed").await?
-        }
+            .bind(job).bind(&issue).bind(outcome.job.as_str()).execute(&mut *tx).await?;
+        record_result(&mut tx, id, outcome, &issue).await?;
         tx.commit().await?;
         return Ok(true);
     }
     sp.commit().await?;
-    sqlx::query("UPDATE common_resourcepublishjob SET status='succeeded',locked_at=NULL,last_error='',updated_at=now() WHERE id=$1").bind(job).execute(&mut *tx).await?;
-    sqlx::query("UPDATE common_resourceuploadrequest SET status='approved',publish_error='',updated_at=now() WHERE id=$1").bind(id).execute(&mut *tx).await?;
-    enqueue(&mut tx, id, "approved").await?;
+    let outcome = PublicationResult::SUCCESS;
+    sqlx::query("UPDATE common_resourcepublishjob SET status=$2,locked_at=NULL,last_error='',updated_at=now() WHERE id=$1")
+        .bind(job).bind(outcome.job.as_str()).execute(&mut *tx).await?;
+    record_result(&mut tx, id, outcome, "").await?;
     let pending = detach(&mut tx, id, rev).await?;
     // A lost commit reply is ambiguous. Leave the linked files in place:
     // on rollback this job can resume, on commit cleanup removes the links.

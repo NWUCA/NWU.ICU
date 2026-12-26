@@ -31,6 +31,19 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(pending=pending), self.assertRaisesRegex(ValueError, "Unsupported migration plan"):
                 a._migration_steps(b"[X] 001\n" + b"\n".join(pending))
 
+    def test_ledger_is_last_and_preserves_preexisting_rows(self):
+        step = b"[ ] migration ledger"
+        self.assertEqual(a._migration_steps(b"[X] 001\n" + step), [step])
+        self.assertEqual(a._migration_steps(b"[X] 001\n" + a.INDEX_STEP + b"\n" + step), [a.INDEX_STEP, step])
+        for bad in (step, a.INDEX_STEP, b"[ ] unknown"):
+            with self.assertRaisesRegex(ValueError, "Unsupported migration plan"):
+                a._migration_steps(b"[X] 001\n" + step + b"\n" + bad)
+        tables = '{"nwu_rust_migrations":["version","digest","recorded_at"],"user_user":["id"]}'
+        with patch.object(a.pg, "sql", side_effect=[tables, "", "3\n4\n5"]):
+            projection = a._projection("db", "user", "name")
+        self.assertIn(b'"recorded_at" FROM public."nwu_rust_migrations" WHERE version IN (3,4,5)', projection)
+        self.assertIn(b'FROM public."user_user")', projection)
+
     def test_only_a_previously_empty_revision_table_can_be_seeded(self):
         tables = '{"resource_index_revision":["id","revision"],"user_user":["id"]}'
         for seed in (False, True):

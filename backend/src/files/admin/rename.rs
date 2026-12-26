@@ -1,4 +1,5 @@
 use super::*;
+use status::UploadStatus;
 
 // Serialize retargeting with submission edits and review. The resource edit
 // lock already excludes workers while they publish files.
@@ -21,12 +22,14 @@ pub(super) async fn references(c: &mut PgConnection, src: &str, dst: &str) -> Re
     let busy: bool = sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT FROM common_resourceuploadrequest u
-            WHERE (u.status='publishing' OR (u.status='approved' AND u.files_deleted_at IS NULL))
+            WHERE (u.status=$2 OR (u.status=$3 AND u.files_deleted_at IS NULL))
               AND (u.target_path=$1 OR starts_with(u.target_path,$1||'/')
                    OR EXISTS(SELECT FROM common_resourceuploadfile f WHERE f.upload_request_id=u.id
                           AND starts_with(u.target_path||'/'||f.relative_path,$1||'/'))))",
     )
     .bind(src)
+    .bind(UploadStatus::Publishing.as_str())
+    .bind(UploadStatus::Approved.as_str())
     .fetch_one(&mut *c)
     .await?;
     if busy {
@@ -37,11 +40,13 @@ pub(super) async fn references(c: &mut PgConnection, src: &str, dst: &str) -> Re
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT FROM common_resourceuploadrequest u
             JOIN common_resourceuploadfile f ON f.upload_request_id=u.id
-            WHERE u.status IN ('pending','publish_failed')
+            WHERE u.status IN ($2,$3)
               AND starts_with($1,u.target_path||'/')
               AND starts_with(u.target_path||'/'||f.relative_path,$1||'/'))",
     )
     .bind(src)
+    .bind(UploadStatus::Pending.as_str())
+    .bind(UploadStatus::PublishFailed.as_str())
     .fetch_one(&mut *c)
     .await?
     {

@@ -105,8 +105,8 @@ async fn enqueue(app: &App, kind: &str, content: &str) -> Result<()> {
     }
     let msg: String = content.chars().take(4000).collect();
     sqlx::query("INSERT INTO common_resourcenotificationoutbox(event_key,channel,subject,body,status,attempts,available_at,last_error,created_at,updated_at,aggregation_key,result_snapshot)
-          VALUES($1,'telegram',$2,$3,'pending',0,now(),'',now(),now(),'','{}')")
-        .bind(format!("operator:{}",uuid::Uuid::new_v4())).bind(kind).bind(msg).execute(&app.db).await?;
+          VALUES($1,'telegram',$2,$3,$4,0,now(),'',now(),now(),'','{}')")
+        .bind(format!("operator:{}",uuid::Uuid::new_v4())).bind(kind).bind(msg).bind(crate::files::status::NoticeStatus::Pending.as_str()).execute(&app.db).await?;
     Ok(())
 }
 

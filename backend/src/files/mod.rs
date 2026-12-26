@@ -9,6 +9,7 @@ mod media;
 pub mod metrics;
 mod notice;
 pub mod r2;
+pub(crate) mod status;
 pub(crate) mod store;
 mod upload;
 pub(crate) use upload::Source;
@@ -16,11 +17,12 @@ pub(crate) use upload::review;
 mod worker;
 pub use browse::{reindex, search};
 pub use media::{check_references, clean_media, lock_file_lifecycle};
-pub(crate) use worker::{CLEAN, cleanup_submissions, sweep_remote};
+pub(crate) use status::CLEAN;
 pub use worker::{
     cleanup, notification_step, publication_step, publication_step_until,
     recover_publication_receipts, worker_step,
 };
+pub(crate) use worker::{cleanup_submissions, sweep_remote};
 
 use crate::{Actor, ApiError, App, Input, Result, auth, env, flag, number, ok};
 use axum::{

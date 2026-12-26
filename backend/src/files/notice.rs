@@ -53,9 +53,13 @@ pub(super) fn batch(rows: &[Notice]) -> (String, String, String) {
     let mut html = String::from("<html><body>");
     let mut previous = None;
     for row in rows {
-        let outcome = match row.result_snapshot["result"].as_str() {
-            Some("approved") => Some(false),
-            Some("rejected") => Some(true),
+        use status::UploadEvent;
+        let outcome = match row.result_snapshot["result"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+        {
+            Some(UploadEvent::Approved) => Some(false),
+            Some(UploadEvent::Rejected) => Some(true),
             _ => None,
         };
         let rejected = outcome.unwrap_or_else(|| row.event_key.contains(":rejected:"));

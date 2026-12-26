@@ -452,9 +452,10 @@ impl Batch {
             .collect::<Result<Vec<_>>>()?;
         let records: Vec<(i32, String, i32)> = query_as(
             "SELECT id,target_path,revision FROM common_resourceuploadrequest
-            WHERE id=ANY($1) AND status='pending' ORDER BY id",
+            WHERE id=ANY($1) AND status=$2 ORDER BY id",
         )
         .bind(&ids)
+        .bind(files::status::UploadStatus::Pending.as_str())
         .fetch_all(&mut *tx)
         .await?;
         if records.len() != ids.len()

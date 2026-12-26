@@ -26,6 +26,7 @@ INDEX_STEP = b"[ ] resource index changes"
 ADDITIVE = (
     b"[ ] download metrics", b"[ ] review search", b"[ ] submission receipts",
     b"[ ] upload edit receipts", b"[ ] course classification", b"[ ] course indexes", INDEX_STEP,
+    b"[ ] migration ledger",
 )
 
 
@@ -140,10 +141,19 @@ def _projection(db, user, name, *, seed_revision=False):
             columns = [col for col in columns if col not in {"search_vector", "pinyin"}]
         if table == "course_assessment_review":
             columns = [col for col in columns if col not in {"visible_text", "search_indexed_at", "search_layout_at"}]
+        # Optional extensions may add rows to an existing ledger. Include
+        # every original row in both hashes, including its recorded time.
+        where = ""
+        if table == "nwu_rust_migrations":
+            versions = pg.sql(db, user, "SELECT version FROM public.nwu_rust_migrations ORDER BY version",
+                              name).splitlines()
+            pg.require(versions and all(re.fullmatch(r"[0-9]+", v) for v in versions),
+                       "Invalid migration history")
+            where = f" WHERE version IN ({','.join(versions)})"
         fields = ",".join('"' + pg.identifier(col) + '"' for col in columns)
         statements.append(f"""SELECT '{pg.identifier(table)}';
             SELECT encode(sha256(convert_to(row_to_json(r)::text,'UTF8')), 'hex')
-            FROM (SELECT {fields} FROM public."{table}") r ORDER BY 1;""")
+            FROM (SELECT {fields} FROM public."{table}"{where}) r ORDER BY 1;""")
     for sequence in sequences:
         statements.append(f"""SELECT '{pg.identifier(sequence)}',last_value,is_called FROM public."{sequence}";""")
     print(f"original tables={len(tables)} sequences={len(sequences)}", flush=True)

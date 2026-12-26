@@ -50,10 +50,11 @@ pub async fn recover_publication_receipts(app: &App) -> Result<()> {
             .await?;
         let requests: Vec<(i32, i32)> = sqlx::query_as(
             "SELECT id,revision FROM common_resourceuploadrequest
-             WHERE id>$1 AND status='approved' AND files_deleted_at IS NULL
+             WHERE id>$1 AND status=$2 AND files_deleted_at IS NULL
              ORDER BY id LIMIT 100",
         )
         .bind(after)
+        .bind(UploadStatus::Approved.as_str())
         .fetch_all(&mut *tx)
         .await?;
         if requests.is_empty() {

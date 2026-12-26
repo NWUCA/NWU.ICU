@@ -260,3 +260,39 @@ async fn late_telegram_failure_cannot_reverse_a_new_workers_success() -> Result<
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn failed_batch_retries_only_rows_with_budget_remaining() -> Result<()> {
+    let app = batch().await?;
+    sqlx::raw_sql(
+        "UPDATE common_resourcenotificationoutbox SET status='retry',attempts=2+id;
+         ALTER TABLE common_resourcenotificationoutbox ADD CONSTRAINT block_sent CHECK(status <> 'sent')",
+    ).execute(&app.db).await?;
+    assert!(notification_step(&app).await?);
+    let rows: Vec<(String, i32, bool)> = query_as(
+        "SELECT status,attempts,available_at-updated_at=(CASE id WHEN 1 THEN interval '60 minutes'
+             ELSE interval '360 minutes' END)
+         FROM common_resourcenotificationoutbox ORDER BY id",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    assert_eq!(
+        rows,
+        [("retry".into(), 4, true), ("failed".into(), 5, true)]
+    );
+    assert!(notices(&app.db).await?.is_empty());
+    sqlx::raw_sql(
+        "ALTER TABLE common_resourcenotificationoutbox DROP CONSTRAINT block_sent;
+         UPDATE common_resourcenotificationoutbox SET available_at=now()",
+    )
+    .execute(&app.db)
+    .await?;
+    assert!(notification_step(&app).await?);
+    let messages = notices(&app.db).await?;
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].1.contains("item-1"));
+    assert!(!messages[0].1.contains("item-2"));
+    assert!(!notification_step(&app).await?);
+    Ok(())
+}
