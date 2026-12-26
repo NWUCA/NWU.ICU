@@ -126,8 +126,6 @@ pub async fn query(
 pub async fn results(app: &App, a: &Actor, q: &Params) -> Result<Value> {
     let path = param(q, "path", "/");
     check_path(path, false)?;
-    let rules = Rules::load(app, a).await?;
-    rules.require(path)?;
     let key = param(q, "q", "").trim();
     if key.is_empty() || key.chars().count() > 200 {
         return Err(invalid("q"));
@@ -146,6 +144,11 @@ pub async fn results(app: &App, a: &Actor, q: &Params) -> Result<Value> {
         _ => return Err(invalid("direction")),
     };
     let mut n = page_number(q)? as usize;
+    // The disk API and server-rendered search share this entry point. The
+    // global search endpoint charges its own request and calls search() above.
+    auth::limit(app, a, "search").await?;
+    let rules = Rules::load(app, a).await?;
+    rules.require(path)?;
     let idx = snapshot(app, false).await?;
     idx.verify(&rules)?;
     let current = idx.get(path).ok_or_else(missing)?;

@@ -367,6 +367,21 @@ describe('resource browser page', () => {
     host.querySelector<HTMLButtonElement>('[aria-label="刷新目录"]')!.click(); await flush()
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
+  it('hydrates a throttled search without sending a duplicate request and allows an explicit retry', async () => {
+    vi.useFakeTimers()
+    const query = { path: '/', q: '试卷', page: 1, sort: 'name', direction: 'asc' }
+    addBootstrap('resource-bootstrap', folder())
+    addBootstrap('resource-search-bootstrap', { query, retry_after: 15 })
+    await mount('/disk?q=试卷')
+    await vi.advanceTimersByTimeAsync(1000); await flush()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('15 秒后重试')
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '12' } }))
+    host.querySelector<HTMLButtonElement>('[role="alert"] button')!.click()
+    await vi.advanceTimersByTimeAsync(1); await flush()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('12 秒后重试')
+  })
   it('keeps the initial search page without a second request and restores the full directory on clear', async () => {
     vi.useFakeTimers()
     const query = { path: '/', q: '试卷', page: 2, sort: 'size', direction: 'asc' }

@@ -233,7 +233,7 @@ class Lifecycle(unittest.TestCase):
         self.live()
         del self.app.capabilities
         self.app.cfg["NWU_MODE"] = "serve"
-        self.app.run.return_value = b"NWU.ICU Rust 0.1.0\nreadyz publication-drain upload-drain\n"
+        self.app.run.return_value = b"NWU.ICU Rust 0.1.0\nreadyz publication-drain upload-drain download-drain\n"
         statuses = iter((503, 204, 503, 204, 204))
 
         def drain():
@@ -253,7 +253,7 @@ class Lifecycle(unittest.TestCase):
         self.app.run.assert_called_once_with(self.old, ["version", "--capabilities"])
         self.assertEqual(self.actions, ["stop"])
 
-    def test_upload_timeout_removes_only_our_gate_without_stopping_or_backing_up(self):
+    def test_legacy_upload_timeout_removes_only_our_gate_without_stopping_or_backing_up(self):
         self.live()
         self.app.capabilities.return_value = {b"upload-drain"}
         with patch.object(site.http.client, "HTTPConnection") as client:
@@ -261,6 +261,20 @@ class Lifecycle(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "uploads still active"):
                 self.operate()
             self.assertEqual(client.call_count, 31)
+        self.state(self.old, True)
+        self.assertEqual(self.actions, [])
+        self.snapshot.assert_not_called()
+
+    def test_download_timeout_reopens_original_site_without_a_stop(self):
+        self.live()
+        self.app.capabilities.return_value = {b"publication-drain", b"upload-drain", b"download-drain"}
+        with patch.object(site.http.client, "HTTPConnection") as client:
+            conn = client.return_value
+            conn.getresponse.return_value.status = 503
+            with self.assertRaisesRegex(RuntimeError, "transfers still active"):
+                self.operate("backup", offline=True)
+            self.assertEqual(conn.request.call_count, 31)
+            self.assertEqual(conn.request.call_args.args, ("GET", "/readyz/uploads"))
         self.state(self.old, True)
         self.assertEqual(self.actions, [])
         self.snapshot.assert_not_called()
@@ -274,13 +288,13 @@ class Lifecycle(unittest.TestCase):
             self.app.gate.write_text("another operation")
             return False
 
-        with patch.object(self.app, "uploads_idle", side_effect=replace_gate), \
+        with patch.object(self.app, "transfers_idle", side_effect=replace_gate), \
                 self.assertRaisesRegex(ValueError, "site changed"):
             self.operate("pause")
         self.assertEqual(self.app.gate.read_text(), "another operation")
         self.app.gate.unlink()
         self.app.healthy.side_effect = [100, 101]
-        with patch.object(self.app, "uploads_idle", return_value=True), \
+        with patch.object(self.app, "transfers_idle", return_value=True), \
                 self.assertRaisesRegex(ValueError, "site changed"):
             self.operate("pause")
         self.assertTrue(self.app.gate.is_file())

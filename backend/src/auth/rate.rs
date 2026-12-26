@@ -372,6 +372,85 @@ impl Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+    async fn disk_and_catalog_search_share_quotas_without_charging_directory_views()
+    -> anyhow::Result<()> {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, header},
+        };
+        use tower::ServiceExt;
+        let app = crate::testing::with_temp_tables(&["nwu_limit"]).await?;
+        let mut guest = Actor {
+            browser: Uuid::new_v4().to_string(),
+            ip: "192.0.2.10".into(),
+            ..Actor::default()
+        };
+        let routes = |actor: &Actor| {
+            crate::files::routes()
+                .merge(crate::community::routes())
+                .layer(Extension(actor.clone()))
+                .with_state(app.clone())
+        };
+        let router = routes(&guest);
+        let api = "/api/resources/search/?q=sample";
+        let page = "/disk?q=sample";
+        let catalog = || {
+            Request::post("/api/search/")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"keyword":"sample","type":"resource"}"#))
+        };
+        let get = |uri: &str| Request::get(uri).body(Body::empty());
+        for req in [
+            get("/disk")?,
+            get("/api/resources/browse/")?,
+            get(api)?,
+            get(page)?,
+            catalog()?,
+        ] {
+            assert_eq!(router.clone().oneshot(req).await?.status(), StatusCode::OK);
+        }
+        let hits: Vec<i32> = sqlx::query_scalar("SELECT cardinality(hits) FROM nwu_limit")
+            .fetch_all(&app.db)
+            .await?;
+        assert_eq!(hits, [3, 3]);
+        let fill = |id: String| {
+            sqlx::query("UPDATE nwu_limit SET hits=array_fill(now(),ARRAY[10000]) WHERE id=$1")
+                .bind(id)
+                .execute(&app.db)
+        };
+        assert_eq!(fill(key("search", &guest.id())).await?.rows_affected(), 1);
+        assert_eq!(router.clone().oneshot(get(api)?).await?.status(), 429);
+        let address = key("search:ip", &guest.ip);
+        assert_eq!(fill(address).await?.rows_affected(), 1);
+        guest.browser = Uuid::new_v4().to_string();
+        let other = routes(&guest);
+        for req in [get(api)?, catalog()?, get(page)?] {
+            let html = req.uri().path() == "/disk";
+            let res = other.clone().oneshot(req).await?;
+            assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+            let retry: i32 = res.headers()[header::RETRY_AFTER].to_str()?.parse()?;
+            assert!(retry > 0);
+            if html {
+                let body = String::from_utf8(to_bytes(res.into_body(), 4 << 20).await?.to_vec())?;
+                assert!(
+                    body.contains("resource-search-bootstrap") && body.contains("搜索过于频繁")
+                );
+                assert!(body.contains(&format!(r#""retry_after":{retry}"#)));
+            }
+        }
+        for uri in ["/disk", "/api/resources/browse/"] {
+            assert_eq!(other.clone().oneshot(get(uri)?).await?.status(), 200);
+        }
+        guest.user = 42;
+        assert_eq!(routes(&guest).oneshot(get(api)?).await?.status(), 200);
+        assert_eq!(fill(key("search", &guest.id())).await?.rows_affected(), 1);
+        assert_eq!(routes(&guest).oneshot(get(page)?).await?.status(), 429);
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn search_charges_anonymous_browsers_and_networks_atomically() -> anyhow::Result<()> {

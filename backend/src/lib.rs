@@ -438,14 +438,21 @@ async fn protect(State(cfg): State<Security>, req: Request, next: Next) -> Respo
         .extensions()
         .get::<axum::extract::MatchedPath>()
         .map_or("unmatched", |p| p.as_str());
-    let span = tracing::info_span!("request", request_id=%id, method=%req.method(), route);
-    let mut response = next.run(req).instrument(span).await;
-    if response.status().is_server_error() {
-        tracing::warn!(request_id=%id, status=response.status().as_u16(), "request failed");
-        if let Ok(value) = id.to_string().parse() {
-            response.headers_mut().insert("x-request-id", value);
+    // The native service runs with RUST_LOG=warn. Keep both the cause and
+    // the final status inside the same span even at that filter level.
+    let span = tracing::warn_span!("request", request_id=%id, method=%req.method(), route);
+    let mut response = async {
+        let mut response = next.run(req).await;
+        if response.status().is_server_error() {
+            tracing::warn!(status = response.status().as_u16(), "request failed");
+            if let Ok(value) = id.to_string().parse() {
+                response.headers_mut().insert("x-request-id", value);
+            }
         }
+        response
     }
+    .instrument(span)
+    .await;
     let h = response.headers_mut();
     h.insert(
         "x-content-type-options",
@@ -534,10 +541,11 @@ pub fn router(app: App) -> Router {
         // Independent of cookies, session state, object storage and queue age.
         .route("/readyz", get(ready))
         .route("/readyz/uploads", get(files::uploads_drained))
-        .layer(middleware::from_fn_with_state(security, protect))
         .layer(tower_http::catch_panic::CatchPanicLayer::custom(|_| {
+            tracing::error!("request handler panicked");
             ApiError::internal().into_response()
         }))
+        .layer(middleware::from_fn_with_state(security, protect))
         .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
             number("MAX_CONCURRENCY", 128).clamp(4, 1024) as usize,
         ))

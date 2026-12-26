@@ -330,7 +330,7 @@ pub(super) fn receipt(id: i32, revision: i32, item: &Source, path: &str) -> Stri
     join(parent(path), &format!(".nwu-publish-{token}"))
 }
 
-const CLEAN: &str = "files_deleted_at IS NULL AND (status='approved' OR (status='rejected' AND (uploaded_by_id IS NULL OR reviewed_at<=now()-interval '30 days')))";
+pub(crate) const CLEAN: &str = "files_deleted_at IS NULL AND (status='approved' OR (status='rejected' AND (uploaded_by_id IS NULL OR reviewed_at<=now()-interval '30 days')))";
 pub async fn clean(app: &App, id: i32) -> Result<()> {
     let mut tx = app.db.begin().await?;
     let Some(revision) = sqlx::query_scalar::<_, i32>(&format!(
@@ -342,10 +342,18 @@ pub async fn clean(app: &App, id: i32) -> Result<()> {
     else {
         return Ok(());
     };
+    let pending = detach(&mut tx, id, revision).await?;
+    tx.commit().await?;
+    // Cron handles all remote deletes in a separate bounded pass.
+    discard_local(app, pending).await?;
+    Ok(())
+}
+
+async fn detach(c: &mut PgConnection, id: i32, revision: i32) -> Result<Vec<String>> {
     let mut pending = Vec::new();
     for item in sqlx::query_as::<_, Source>(upload::SOURCES)
         .bind(id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *c)
         .await?
     {
         if !remote() && !item.published_path.is_empty() && store::safe(&item.published_path) {
@@ -365,17 +373,24 @@ pub async fn clean(app: &App, id: i32) -> Result<()> {
          SELECT unnest($1::text[]),now()-interval '25 hours' ON CONFLICT DO NOTHING",
     )
     .bind(&pending)
-    .execute(&mut *tx)
+    .execute(&mut *c)
     .await?;
     sqlx::query(
         "UPDATE common_resourceuploadfile SET file='',staging_key=NULL WHERE upload_request_id=$1",
     )
     .bind(id)
-    .execute(&mut *tx)
+    .execute(&mut *c)
     .await?;
-    sqlx::query("UPDATE common_resourceuploadrequest SET files_deleted_at=now(),updated_at=now() WHERE id=$1").bind(id).execute(&mut *tx).await?;
-    tx.commit().await?;
-    discard_batch(app, pending).await
+    sqlx::query("UPDATE common_resourceuploadrequest SET files_deleted_at=now(),updated_at=now() WHERE id=$1").bind(id).execute(c).await?;
+    Ok(pending)
+}
+
+// Local receipts would prevent storage verification after a clean shutdown.
+// Never put them behind an R2 call or cancel them on an ordinary stop.
+async fn discard_local(app: &App, keys: Vec<String>) -> Result<Vec<String>> {
+    let (remote, local) = keys.into_iter().partition(|key| r2::pending(key));
+    discard_batch(app, local).await?;
+    Ok(remote)
 }
 
 async fn remove_receipt(c: &mut PgConnection, key: &str) -> Result<()> {
@@ -487,7 +502,7 @@ async fn sweep_pending(app: &App) -> Result<()> {
     let mut cursor = None;
     loop {
         let keys: Vec<String> = sqlx::query_scalar(
-            "SELECT key FROM pending_cleanup WHERE created_at<$1
+            "SELECT key FROM pending_cleanup WHERE created_at<$1 AND key NOT LIKE 'pending/v1/%'
              AND ($2::text IS NULL OR key>$2) ORDER BY key LIMIT 100",
         )
         .bind(cutoff)
@@ -499,9 +514,60 @@ async fn sweep_pending(app: &App) -> Result<()> {
             return Ok(());
         }
         if discard_batch(app, keys).await.is_err() {
-            tracing::warn!("staged object cleanup deferred until next sweep");
+            tracing::warn!("local staged file cleanup deferred until next sweep");
         }
     }
+}
+
+pub(crate) async fn sweep_remote(app: &App) -> Result<()> {
+    remote_pass(app, Duration::from_secs(15), Duration::from_secs(5)).await
+}
+
+async fn remote_pass(app: &App, budget: Duration, per_key: Duration) -> Result<()> {
+    // Use a circular ordering and remember the last attempted position across
+    // restarts. Advancing created_at instead could reopen an expired upload.
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "WITH due AS (
+             SELECT key,hashtextextended(key,0) AS pos FROM pending_cleanup p
+             WHERE key LIKE 'pending/v1/%' AND created_at<now()-interval '24 hours'
+               AND NOT EXISTS(SELECT FROM common_resourceuploadfile
+                              WHERE staging_key=p.key OR file=p.key)
+         ) SELECT key,pos FROM due
+         ORDER BY pos <= (SELECT slot FROM nwu_schedule WHERE name='upload-delete-cursor'),
+                  pos,key LIMIT 100",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut cursor = None;
+    let mut failed = 0;
+    for (key, pos) in rows {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let until = deadline.min(now + per_key);
+        if !matches!(
+            tokio::time::timeout_at(until, discard(app, &key)).await,
+            Ok(Ok(()))
+        ) {
+            failed += 1;
+        }
+        cursor = Some(pos);
+    }
+    if let Some(pos) = cursor {
+        sqlx::query(
+            "INSERT INTO nwu_schedule(name,slot) VALUES('upload-delete-cursor',$1)
+             ON CONFLICT(name) DO UPDATE SET slot=excluded.slot",
+        )
+        .bind(pos)
+        .execute(&app.db)
+        .await?;
+    }
+    if failed > 0 {
+        tracing::warn!(failed, "private staging deletes deferred until next sweep");
+    }
+    Ok(())
 }
 
 async fn orphans(app: &App) -> Result<()> {
@@ -523,6 +589,27 @@ async fn orphans(app: &App) -> Result<()> {
         {
             continue;
         }
+        // An upload can still be receiving data long after the directory
+        // itself was last modified. Lock the same file across processes, then
+        // check the marker's age and committed references in that order.
+        let marker = format!("/{batch}/.receiving");
+        let guard = match store::open(&guest_root(), &marker) {
+            Ok(file) => {
+                match file.try_lock() {
+                    Ok(()) => {}
+                    Err(std::fs::TryLockError::WouldBlock) => continue,
+                    Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+                }
+                if file.metadata()?.modified()?.elapsed().unwrap_or_default()
+                    < Duration::from_secs(86400)
+                {
+                    continue;
+                }
+                Some(file)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
         let live: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM common_resourceuploadfile WHERE staging_key LIKE $1)",
         )
@@ -530,6 +617,10 @@ async fn orphans(app: &App) -> Result<()> {
         .fetch_one(&app.db)
         .await?;
         if live {
+            // A process can die after COMMIT but before removing this flag.
+            if guard.is_some() {
+                let _ = store::unlink(&guest_root(), &marker);
+            }
             continue;
         }
         let mut children = tokio::fs::read_dir(dir.path()).await?;
@@ -544,6 +635,11 @@ async fn orphans(app: &App) -> Result<()> {
     Ok(())
 }
 pub async fn cleanup(app: &App) -> Result<()> {
+    cleanup_submissions(app).await?;
+    sweep_remote(app).await
+}
+
+pub(crate) async fn cleanup_submissions(app: &App) -> Result<()> {
     sqlx::query("DELETE FROM resource_capability WHERE expires_at<=now()")
         .execute(&app.db)
         .await?;

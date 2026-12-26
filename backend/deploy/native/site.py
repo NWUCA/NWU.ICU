@@ -336,9 +336,10 @@ class Site:
                 return
         raise RuntimeError("legacy publication queue still busy, retry after it drains")
 
-    def uploads_idle(self):
+    def transfers_idle(self):
         # Two observations allow a request already being forwarded before the
-        # gate closed to enter the receiver pool. Never change upload state.
+        # gate closed to enter the transfer handlers. The original endpoint
+        # also counts open response streams on download-drain releases.
         idle = False
         for attempt in range(31):
             if attempt:
@@ -347,7 +348,7 @@ class Site:
                 conn.request("GET", "/readyz/uploads", headers={
                     "Host": self.cfg["SITE_HOST"], "X-Forwarded-Proto": "https"})
                 status = conn.getresponse().status
-                need(status in (204, 503), "unexpected upload drain response")
+                need(status in (204, 503), "unexpected transfer drain response")
                 if idle and status == 204:
                     return True
                 idle = status == 204
@@ -363,17 +364,18 @@ class Site:
                 self.drain_legacy(old)
         with self.gate.open("x") as f:
             os.fchmod(f.fileno(), 0o644)
-            if b"upload-drain" in features:
-                idle = self.uploads_idle()
+            if features & {b"upload-drain", b"download-drain"}:
+                idle = self.transfers_idle()
                 # Only undo a busy timeout on the original, still healthy
                 # release. A replaced gate or interrupted operation needs inspection.
                 need(self.active_release() == old and self.healthy(old) == pid
                      and os.path.samestat(os.fstat(f.fileno()), self.gate.lstat())
                      and not os.path.lexists(self.pause) and not os.path.lexists(self.restoring),
-                     "site changed during upload drain, inspect maintenance state")
+                     "site changed during transfer drain, inspect maintenance state")
                 if not idle:
                     self.gate.unlink()
-                    raise RuntimeError("uploads still active, site kept online, retry after they finish")
+                    kind = "transfers" if b"download-drain" in features else "uploads"
+                    raise RuntimeError(f"{kind} still active, site kept online, retry after they finish")
         self.pause.touch(exist_ok=False)
         if not self.stopped():
             command("systemctl", "stop", self.unit)

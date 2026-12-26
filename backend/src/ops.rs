@@ -96,17 +96,19 @@ pub(crate) async fn cleanup_counts(db: &mut sqlx::PgConnection) -> Result<serde_
     {
         return Ok(serde_json::Value::Null);
     }
-    Ok(sqlx::query_scalar(
+    Ok(sqlx::query_scalar(&format!(
         "SELECT to_jsonb(q) FROM (
              SELECT count(*) AS due,min(p.created_at+interval '24 hours') AS oldest_due,
-                    count(live.key) AS referenced
+                    count(live.key) AS referenced,
+                    count(*) FILTER(WHERE p.key LIKE 'receipt/%') AS receipts_due,
+                    (SELECT count(*) FROM common_resourceuploadrequest WHERE {}) AS requests_due
              FROM pending_cleanup p LEFT JOIN (
                  SELECT staging_key AS key FROM common_resourceuploadfile WHERE staging_key IS NOT NULL
                  UNION SELECT file FROM common_resourceuploadfile WHERE file<>''
              ) live USING (key)
              WHERE p.created_at<now()-interval '24 hours'
-         ) q",
-    )
+         ) q", files::CLEAN,
+    ))
     .fetch_one(db)
     .await?)
 }
@@ -130,8 +132,11 @@ pub async fn scheduled(app: &App, force: bool) -> Result<()> {
         ("cleanup", 600, 0),
         ("mirror", 300, 0),
         ("usage", 900, 0),
+        ("upload-delete", 600, 0),
     ] {
-        if job == "mirror" && mode != "mirror" || job == "usage" && mode == "local" {
+        if job == "mirror" && mode != "mirror"
+            || matches!(job, "usage" | "upload-delete") && mode == "local"
+        {
             continue;
         }
         let slot = (Utc::now().timestamp() + 8 * 3600 - offset) / period;
@@ -147,7 +152,8 @@ pub async fn scheduled(app: &App, force: bool) -> Result<()> {
         let result:Result<()>=async{
             match job{
                 "semester"=>community::ensure_semesters(&app.db,number("SEMESTER_START_YEAR",2017) as i32).await?,
-                "upload"=>files::cleanup(app).await?,
+                "upload"=>files::cleanup_submissions(app).await?,
+                "upload-delete"=>files::sweep_remote(app).await?,
                 "mirror"=>storage::run(app,&["drain".into()]).await?,
                 "usage"=>storage::run(app,&["usage".into(),"--notify".into()]).await?,
                 _=>{

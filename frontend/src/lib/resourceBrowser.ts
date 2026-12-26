@@ -39,13 +39,14 @@ export function takeResourceBootstrap(path: string): ResourceContents | undefine
 }
 
 export type ResourceSearchPage = { entries: ResourceEntry[]; total_count: number; page: number; page_size: number }
-export function takeResourceSearchBootstrap(params: Record<string, string>): ResourceSearchPage | undefined {
+export function takeResourceSearchBootstrap(params: Record<string, string>): ResourceSearchPage | { retryAfter: number } | undefined {
   const element = document.getElementById('resource-search-bootstrap')
   if (!element) return
   element.remove()
   try {
-    const { query, contents } = JSON.parse(element.textContent || '')
+    const { query, contents, retry_after: retryAfter } = JSON.parse(element.textContent || '')
     if (!Object.entries(params).every(([key, value]) => query[key]?.toString() === value)) return
+    if (Number.isSafeInteger(retryAfter) && retryAfter > 0) return { retryAfter }
     if (!Array.isArray(contents.entries) || !Number.isSafeInteger(contents.total_count) || contents.total_count < 0) return
     if (![contents.page, contents.page_size].every(n => Number.isSafeInteger(n) && n > 0)) return
     return contents

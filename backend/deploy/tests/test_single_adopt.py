@@ -21,6 +21,25 @@ def catalog():
 
 
 class CatalogTests(unittest.TestCase):
+    def test_known_additions_match_rust_order_without_repeats(self):
+        edit = b"[ ] upload edit receipts"
+        index = b"[ ] resource index changes"
+        for pending in ([edit], [index], [edit, index], [edit, b"[ ] course classification", index]):
+            with self.subTest(pending=pending):
+                self.assertEqual(a._migration_steps(b"[X] 001\n" + b"\n".join(pending)), pending)
+        for pending in ([edit, edit], [index, edit], [edit, b"[ ] unknown"], [index, b"[ ] course indexes"]):
+            with self.subTest(pending=pending), self.assertRaisesRegex(ValueError, "Unsupported migration plan"):
+                a._migration_steps(b"[X] 001\n" + b"\n".join(pending))
+
+    def test_only_a_previously_empty_revision_table_can_be_seeded(self):
+        tables = '{"resource_index_revision":["id","revision"],"user_user":["id"]}'
+        for seed in (False, True):
+            with self.subTest(seed=seed), patch.object(a.pg, "sql", side_effect=[tables, "existing_seq"]):
+                sql = a._projection("db", "user", "name", seed_revision=seed)
+                self.assertEqual(b'FROM public."resource_index_revision"' in sql, not seed)
+                self.assertIn(b'FROM public."user_user"', sql)
+                self.assertIn(b'FROM public."existing_seq"', sql)
+
     def test_skip_only_exact_legacy_search_objects(self):
         ids = a._catalog(catalog()).splitlines()
         self.assertEqual(ids, [f"{i};" for i in range(4, 16)])
@@ -86,13 +105,14 @@ class AdoptionTests(unittest.TestCase):
         docker.assert_not_called()
         self.assertFalse(any(self.data.iterdir()))
 
-    def _simulate(self, run, digests, mode="local"):
+    def _simulate(self, run, digests, mode="local", *, sql=None):
         sha = a.manifest(self.src, self.dump, mode=mode)
         with patch.object(a.backup, "empty_database", return_value=("test", "test")), \
-             patch.object(a, "_import"), patch.object(a, "_projection"), \
-             patch.object(a, "_digest", side_effect=digests), patch.object(a.pg, "sql"):
+             patch.object(a, "_import"), patch.object(a, "_projection") as projection, \
+             patch.object(a, "_digest", side_effect=digests), patch.object(a.pg, "sql", side_effect=sql):
             a.restore("db", self.data, self.src, sha, mode=mode, run_app=run,
                       uid=os.getuid(), gid=os.getgid())
+        return projection
 
     def test_initial_r2_import_requires_full_content_verification(self):
         run = Mock(side_effect=[b"[ ] 001 adopt business tables", b"", b"", b"",
@@ -115,10 +135,35 @@ class AdoptionTests(unittest.TestCase):
 
     def test_existing_rust_catalogue_accepts_additive_migrations(self):
         run = Mock(return_value=b"[X] 001\n[ ] download metrics\n[ ] review search\n[ ] submission receipts"
-                                b"\n[ ] course classification\n[ ] course indexes")
+                                b"\n[ ] upload edit receipts\n[ ] course classification\n[ ] course indexes"
+                                b"\n[ ] resource index changes")
         with self.assertRaisesRegex(ValueError, "Original data"):
-            self._simulate(run, [b"a", b"b"])
+            self._simulate(run, [b"a", b"b"], sql=["f"])
         self.assertIn(["reindex"], [c.args[0] for c in run.call_args_list])
+
+    def test_pending_edit_receipts_only_keeps_original_projection(self):
+        run = Mock(side_effect=[b"[X] 001\n[ ] upload edit receipts\n", b"", b"", b"",
+                                b"course_review_counts_updated=0\n", b"", b""])
+        projection = self._simulate(run, [b"a", b"a"])
+        projection.assert_called_once_with("db", "test", "test", seed_revision=False)
+
+    def test_index_upgrade_preserves_existing_revision(self):
+        run = Mock(side_effect=[b"[X] 001\n[ ] resource index changes\n", b"", b"", b"",
+                                b"course_review_counts_updated=0\n", b"", b""])
+        projection = self._simulate(run, [b"a", b"a"], sql=["f", ""])
+        projection.assert_called_once_with("db", "test", "test", seed_revision=False)
+
+    def test_index_upgrade_checks_new_revision_on_an_empty_table(self):
+        run = Mock(side_effect=[b"[X] 001\n[ ] resource index changes\n", b"", b"", b"",
+                                b"course_review_counts_updated=0\n", b"", b""])
+        projection = self._simulate(run, [b"a", b"a"], sql=["t", "t", ""])
+        projection.assert_called_once_with("db", "test", "test", seed_revision=True)
+
+    def test_invalid_seed_stops_before_activation(self):
+        run = Mock(return_value=b"[X] 001\n[ ] resource index changes")
+        with self.assertRaisesRegex(ValueError, "Invalid seeded resource revision"):
+            self._simulate(run, [b"a"], sql=["t", "f"])
+        run.assert_called_with(["reindex"], None)
 
     def test_course_indexes_can_be_the_only_pending_migration(self):
         run = Mock(side_effect=[b"[X] 001\n[ ] course indexes\n", b"", b"", b"",

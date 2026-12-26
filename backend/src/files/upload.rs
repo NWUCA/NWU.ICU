@@ -184,7 +184,7 @@ pub struct Batch {
     _permit: Option<tokio::sync::SemaphorePermit<'static>>,
     fields: HashMap<String, Vec<String>>,
     pub files: Vec<Received>,
-    guest: Option<TempDir>,
+    guest: Option<GuestReservation>,
     total: i64,
 }
 impl Batch {
@@ -194,14 +194,17 @@ impl Batch {
             .and_then(|v| v.first())
             .map_or("", String::as_str)
     }
-    fn keep(&mut self) {
-        if let Some(dir) = self.guest.take() {
-            let p = dir.keep();
-            for f in self.files.drain(..) {
-                let _ = f.path.keep();
-            }
-            let _ = std::fs::remove_file(p.join(".receiving"));
+    fn keep(&mut self) -> io::Result<Option<(PathBuf, std::fs::File)>> {
+        let Some(GuestReservation { marker, dir }) = self.guest.take() else {
+            return Ok(None);
+        };
+        // An interrupted COMMIT can close our handle before PostgreSQL has
+        // settled the transaction. Start a fresh grace period for that case.
+        marker.set_modified(std::time::SystemTime::now())?;
+        for f in self.files.drain(..) {
+            f.path.keep().map_err(|e| e.error)?;
         }
+        Ok(Some((dir.keep().join(".receiving"), marker)))
     }
     fn metadata(&self, target: &str, new: bool) -> String {
         let files = self
@@ -264,7 +267,20 @@ fn quoted(s: &str) -> String {
     out.push('"');
     out
 }
-async fn reserve(app: &App, a: &Actor, h: &HeaderMap) -> Result<Option<(TempDir, i64)>> {
+pub(super) struct GuestReservation {
+    marker: std::fs::File,
+    dir: TempDir,
+}
+
+impl GuestReservation {
+    pub(super) fn new(dir: TempDir) -> io::Result<Self> {
+        let marker = std::fs::File::create_new(dir.path().join(".receiving"))?;
+        marker.try_lock().map_err(io::Error::from)?;
+        Ok(Self { marker, dir })
+    }
+}
+
+async fn reserve(app: &App, a: &Actor, h: &HeaderMap) -> Result<Option<(GuestReservation, i64)>> {
     let raw = header_value(h, "x-upload-bytes");
     if h.contains_key("x-upload-bytes") != (a.user == 0) {
         return Err(ApiError::new(
@@ -309,9 +325,9 @@ async fn reserve(app: &App, a: &Actor, h: &HeaderMap) -> Result<Option<(TempDir,
         .rand_bytes(0)
         .tempdir_in(guest_root())
         .map_err(|_| full())?;
-    File::create_new(dir.path().join(".receiving")).await?;
+    let reservation = GuestReservation::new(dir)?;
     tx.commit().await?;
-    Ok(Some((dir, n)))
+    Ok(Some((reservation, n)))
 }
 // Re-check during the transfer. Concurrent uploads and PostgreSQL may share
 // the same small volume. Keep this independent from per-user/guest quotas.
@@ -333,7 +349,7 @@ pub async fn receive(
     field: &str,
     each: i64,
     count: usize,
-    reservation: Option<(TempDir, i64)>,
+    reservation: Option<(GuestReservation, i64)>,
 ) -> Result<Batch> {
     let (guest, limit) = reservation.map_or((None, each * count as i64), |(d, n)| (Some(d), n));
     let mut b = Batch {
@@ -377,7 +393,7 @@ pub async fn receive(
         }
         let mime = part.content_type().unwrap_or_default().to_string();
         let mut stage = String::new();
-        let tmp = if let Some(dir) = &b.guest {
+        let tmp = if let Some(GuestReservation { dir, .. }) = &b.guest {
             let nonce = random();
             let temp = tempfile::Builder::new()
                 .prefix(&nonce)
@@ -1189,8 +1205,12 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
             },
         )
         .await?;
-        b.keep();
+        let receiving = b.keep()?;
         tx.commit().await?;
+        if let Some((path, marker)) = receiving {
+            drop(marker);
+            let _ = std::fs::remove_file(path);
+        }
         Ok((id, true))
     }.await;
     if owner.is_some() && !matches!(result, Ok((_, true))) {

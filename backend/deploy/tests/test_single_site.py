@@ -76,6 +76,35 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "promotion"):
             site.compatible(self.active, self.target, True)
 
+    def test_migration_rejects_invalid_config_before_maintenance(self):
+        self.args.root = self.root
+        self.args.points = None
+        self.args.commit = self.target.rev
+        self.args.migrate = True
+        self.target.run.side_effect = [
+            b"[X] 001\n[ ] upload edit receipts\n", ValueError("invalid quota in SEARCH_ANON_IP_RATE"),
+        ]
+        with patch.object(site, "Site", side_effect=[self.active, self.target]), \
+                patch.object(site.backup, "snapshot") as snapshot, \
+                self.assertRaisesRegex(ValueError, "invalid quota"):
+            site.operate(self.args)
+        self.assertEqual([c.args[0] for c in self.target.run.call_args_list], [["migrate", "--plan"], ["site-config"]])
+        self.active.stop.assert_not_called()
+        snapshot.assert_not_called()
+        self.assertFalse(self.gate.exists())
+        self.assertEqual(site.current(self.root), self.active.rev)
+
+    def test_adoption_checks_config_before_importing_archive(self):
+        from deploy.single import adopt
+        self.target.run.side_effect = ValueError("invalid FRONTEND_URL")
+        args = SimpleNamespace(action="adopt", source=self.root, manifest_sha256="a" * 64)
+        with patch.object(adopt, "verify"), patch.object(adopt, "restore") as restore, \
+                self.assertRaisesRegex(ValueError, "invalid FRONTEND_URL"):
+            site.initialize(self.target, args)
+        self.target.run.assert_called_once_with(["site-config"])
+        restore.assert_not_called()
+        self.assertFalse(self.gate.exists())
+
     @patch.object(site.backup, "snapshot", side_effect=OSError("full"))
     def test_failed_snapshot_restores_service(self, snapshot):
         with self.assertRaisesRegex(OSError, "full"):

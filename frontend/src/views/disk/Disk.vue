@@ -228,6 +228,11 @@ function entryActionLabel(action: string, entry: ResourceEntry) {
 function searchParams() {
   return { q: filter.value.trim(), path: currentPath.value, page: String(page.value), sort: sort.value, direction: sortDirection.value }
 }
+function searchLimitMessage(seconds: number) {
+  return Number.isSafeInteger(seconds) && seconds > 0
+    ? `搜索过于频繁，请在 ${seconds} 秒后重试。`
+    : '搜索过于频繁，请稍后重试。'
+}
 function showSearchResults(data: ResourceSearchPage) {
   archives.reconcile(data.entries, data.entries.length === data.total_count, filter.value.trim())
   searchEntries.value = data.entries
@@ -254,6 +259,7 @@ function queueSearch(delay = 600) {
     try {
       const params = new URLSearchParams({ ...searchParams(), clamp_page: '1' })
       const response = await fetch(`/api/resources/search/?${params}`, { signal: active.signal })
+      if (response.status === 429) throw new Error(searchLimitMessage(Number(response.headers.get('Retry-After'))))
       if (!response.ok) throw new Error(response.status === 401 ? '请登录后重新搜索。' : response.status === 404 ? '当前目录不存在或无权访问，请刷新目录。' : '搜索暂时不可用，请稍后重试。')
       const data = (await response.json()).contents as ResourceSearchPage
       if (version !== searchVersion) return
@@ -309,8 +315,11 @@ async function loadContents() {
     readmeHtml.value = html
     const search = takeResourceSearchBootstrap(searchParams())
     if (data.type === 'directory' && searching.value) {
-      if (bootstrap && search) showSearchResults(search)
-      else queueSearch(0)
+      if (!bootstrap || !search) queueSearch(0)
+      else if ('retryAfter' in search) {
+        searchLoading.value = false
+        searchError.value = searchLimitMessage(search.retryAfter)
+      } else showSearchResults(search)
     }
     if (data.type === 'file' && isImage.value) {
       if (data.download_gate_enabled) void authorizeImagePreview(data.path, signal)

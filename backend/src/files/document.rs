@@ -186,10 +186,8 @@ async fn document_rows(
     q: &Params,
     content: &Value,
     ctx: &mut Value,
-) {
-    let Some(rows) = content["entries"].as_array() else {
-        return;
-    };
+) -> Option<i32> {
+    let rows = content["entries"].as_array()?;
     let folders = rows
         .iter()
         .filter(|item| item["type"] == "directory")
@@ -228,10 +226,22 @@ async fn document_rows(
             ("clamp_page".into(), "true".into()),
             ("page".into(), page.to_string()),
         ]);
-        let Ok(hits) = browse::results(app, a, &args).await else {
-            ctx["search_error"] = json!("搜索暂时不可用，请稍后重试。");
-            ctx["pages"] = json!(1);
-            return;
+        let query = json!({"page":page,"sort":by,"direction":direction,"q":keyword,"path":dir});
+        let hits = match browse::results(app, a, &args).await {
+            Ok(hits) => hits,
+            Err(error) if error.status == StatusCode::TOO_MANY_REQUESTS => {
+                let seconds = error.retry.unwrap_or(1);
+                ctx["search_error"] = json!(format!("搜索过于频繁，请在 {seconds} 秒后重试。"));
+                ctx["pages"] = json!(1);
+                // Let the client hydrate the error without submitting the search again.
+                ctx["search_bootstrap"] = json!({"query":query,"retry_after":seconds});
+                return Some(seconds);
+            }
+            Err(_) => {
+                ctx["search_error"] = json!("搜索暂时不可用，请稍后重试。");
+                ctx["pages"] = json!(1);
+                return None;
+            }
         };
         count = hits["total_count"].as_u64().unwrap_or_default() as usize;
         entries = hits["entries"]
@@ -245,7 +255,7 @@ async fn document_rows(
                 v
             })
             .collect::<Vec<_>>();
-        ctx["search_bootstrap"] = json!({"query":{"page":page,"sort":by,"direction":direction,"q":keyword,"path":dir},"contents":hits});
+        ctx["search_bootstrap"] = json!({"query":query,"contents":hits});
     } else {
         count = rows.len();
         page = page.min(count.div_ceil(100).max(1));
@@ -282,6 +292,7 @@ async fn document_rows(
     if page < pages {
         ctx["next_url"] = json!(format!("{link}&page={}", page + 1))
     }
+    None
 }
 pub async fn page(
     State(app): State<App>,
@@ -309,6 +320,7 @@ pub async fn page(
     let mut ctx = json!({"site_name":site,"site_config":crate::site_config(),"request_url":request,"escaped_url":encoded(request),"noindex":true,
         "css":include_str!("document.css"),"readme_collapsed":header_value(&h,"cookie").split(';').any(|part|part.trim()=="resource_readme_collapsed=true")});
     let mut code = StatusCode::OK;
+    let mut retry_after = None;
     match browse::folder(&app, &a, path).await {
         Err(error) => {
             let (status, title, reason) = match error.status {
@@ -351,7 +363,10 @@ pub async fn page(
                     ctx["description"] = json!(format!("{title}，浏览目录中的学习资料和文件。"));
                     ctx["parent_url"] = json!(disk_url(parent(path)));
                 }
-                document_rows(&app, &a, path, &q, &content, &mut ctx).await;
+                retry_after = document_rows(&app, &a, path, &q, &content, &mut ctx).await;
+                if retry_after.is_some() {
+                    code = StatusCode::TOO_MANY_REQUESTS;
+                }
             } else {
                 let folder = if parent(path) == "/" {
                     "资料下载"
@@ -375,6 +390,11 @@ pub async fn page(
         }
     }
     let mut response = (code, axum::response::Html(render(&ctx)?)).into_response();
+    if let Some(seconds) = retry_after {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, seconds.into());
+    }
     if code == StatusCode::SERVICE_UNAVAILABLE {
         response
             .headers_mut()

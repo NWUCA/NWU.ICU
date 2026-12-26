@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
             println!("NWU.ICU Rust {}", env!("CARGO_PKG_VERSION"));
             // Older binaries ignore this flag and print just the version.
             if flags == ["--capabilities"] {
-                println!("readyz publication-drain upload-drain");
+                println!("readyz publication-drain upload-drain download-drain");
             }
             return Ok(());
         }

@@ -20,6 +20,22 @@ TAG = "nwuicu-adoption-v1"
 MANIFEST = "adopt.json"
 MODES = ("local", "mirror", "r2")
 BUSINESS = {"user_user", "course_assessment_course", "common_uploadedfile", "common_resourceuploadrequest"}
+# Keep this explicit and in the order printed by db::migrate. A pinned older
+# release may emit any subset, but never an unknown or repeated step.
+INDEX_STEP = b"[ ] resource index changes"
+ADDITIVE = (
+    b"[ ] download metrics", b"[ ] review search", b"[ ] submission receipts",
+    b"[ ] upload edit receipts", b"[ ] course classification", b"[ ] course indexes", INDEX_STEP,
+)
+
+
+def _migration_steps(plan):
+    if plan == b"[ ] 001 adopt business tables":
+        return []
+    steps = plan.split(b"\n")
+    pg.require(steps[0] == b"[X] 001" and steps[1:] == [s for s in ADDITIVE if s in steps[1:]],
+               "Unsupported migration plan")
+    return steps[1:]
 
 
 def _inputs(source, mode):
@@ -101,7 +117,7 @@ IDS
 """, "adopt", user, name, ids, stdin=source)
 
 
-def _projection(db, user, name):
+def _projection(db, user, name, *, seed_revision=False):
     # Preserve all original columns except the three search tables' derived
     # fields. PostgreSQL sorts row hashes with work_mem and may spill to disk.
     tables = json.loads(pg.sql(db, user, """
@@ -116,6 +132,10 @@ def _projection(db, user, name):
                                  "ORDER BY sequencename", name).splitlines()
     statements = []
     for table, columns in sorted(tables.items()):
+        if table == "resource_index_revision" and seed_revision:
+            # No original row to hash. Check the newly inserted singleton
+            # separately, without skipping any pre-existing revision.
+            continue
         if table in {"course_assessment_teacher", "course_assessment_course", "course_assessment_review"}:
             columns = [col for col in columns if col not in {"search_vector", "pinyin"}]
         if table == "course_assessment_review":
@@ -149,17 +169,19 @@ def restore(db_container, data_root, source, manifest_sha256, *, mode, run_app, 
         saved = {key.removeprefix(root + "/"): val for key, val in files.items() if key.startswith(root + "/")}
         pg.require(saved == pg.inventory(data / root), "Target file mismatch")
     _import(db_container, user, name, source / "site.dump", files["site.dump"][1])
-    projection = _projection(db_container, user, name)
+    steps = _migration_steps(run_app(["migrate", "--plan"], None).strip())
+    # Older Rust databases only created this singleton on the first file edit.
+    seed_revision = INDEX_STEP in steps and pg.sql(
+        db_container, user, "SELECT NOT EXISTS (SELECT FROM public.resource_index_revision)", name) == "t"
+    projection = _projection(db_container, user, name, seed_revision=seed_revision)
     before = _digest(db_container, user, name, projection)
-    plan = run_app(["migrate", "--plan"], None).strip()
-    pg.require(plan == b"[ ] 001 adopt business tables" or
-               re.fullmatch(rb"\[X\] 001(?:\n\[ \] download metrics)?(?:\n\[ \] review search)?"
-                            rb"(?:\n\[ \] submission receipts)?(?:\n\[ \] course classification)?"
-                            rb"(?:\n\[ \] course indexes)?", plan),
-               "Unsupported migration plan")
     run_app(["migrate"], None)
     run_app(["migrate", "--check"], None)
     run_app(["reindex"], None)
+    if seed_revision:
+        pg.require(pg.sql(db_container, user, """
+            SELECT count(*)=1 AND bool_and(id IS TRUE AND revision IS NOT NULL AND directory_revision IS NOT NULL)
+            FROM public.resource_index_revision""", name) == "t", "Invalid seeded resource revision")
     pg.require(before == _digest(db_container, user, name, projection), "Original data or sequence mismatch")
     print("original columns and sequences matched", flush=True)
     receipt = run_app(["recount-reviews"], None).strip()

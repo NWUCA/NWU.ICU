@@ -8,6 +8,7 @@ async fn fixture() -> Result<App> {
         "common_resourceuploadrequest",
         "common_resourceuploadfile",
         "pending_cleanup",
+        "nwu_schedule",
     ])
     .await
 }
@@ -16,6 +17,120 @@ async fn pending(app: &App) -> Result<Vec<String>> {
     Ok(query_scalar("SELECT key FROM pending_cleanup ORDER BY key")
         .fetch_all(&app.db)
         .await?)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn orphan_scan_respects_active_guest_lock_and_reclaims_abandoned_batches() -> Result<()> {
+    let app = fixture().await?;
+    let root = guest_root();
+    fs::create_dir_all(&root)?;
+    let old = std::time::SystemTime::now() - Duration::from_secs(2 * 86400);
+    let batch = format!("{}-1", random());
+    let dir = tempfile::Builder::new()
+        .prefix(&batch)
+        .rand_bytes(0)
+        .tempdir_in(&root)?;
+    let path = dir.path().to_owned();
+    let receiving = upload::GuestReservation::new(dir)?;
+    let key = format!("{batch}/{}", random());
+    fs::write(root.join(&key), b"x")?;
+    let age = || -> io::Result<()> {
+        fs::File::open(path.join(".receiving"))?.set_modified(old)?;
+        fs::File::open(&path)?.set_modified(old)
+    };
+    age()?;
+    // The directory and marker both look stale, and nothing is committed.
+    // The sweeper opens its own file description just like a separate worker.
+    orphans(&app).await?;
+    assert_eq!(fs::read(root.join(&key))?, b"x");
+    assert!(path.join(".receiving").exists());
+    drop(receiving);
+
+    // Crash after commit. Only the obsolete reservation flag can be removed.
+    fs::create_dir(&path)?;
+    fs::write(root.join(&key), b"x")?;
+    fs::write(path.join(".receiving"), [])?;
+    age()?;
+    query(
+        "INSERT INTO common_resourceuploadfile(upload_request_id,file,staging_key,original_name,
+           relative_path,size,content_hash,published_path) VALUES(1,'',$1,'a','a',1,$2,'')",
+    )
+    .bind(&key)
+    .bind(digest("x"))
+    .execute(&app.db)
+    .await?;
+    orphans(&app).await?;
+    assert!(!path.join(".receiving").exists());
+    assert_eq!(fs::read(root.join(&key))?, b"x");
+
+    // Without a live reference or a receiving process the same files are garbage.
+    query("DELETE FROM common_resourceuploadfile")
+        .execute(&app.db)
+        .await?;
+    fs::write(path.join(".receiving"), [])?;
+    age()?;
+    orphans(&app).await?;
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn slow_private_deletes_resume_after_the_last_attempt_and_wrap() -> Result<()> {
+    use tokio::{sync::mpsc, time::timeout};
+    let app = fixture().await?;
+    let cursor = "SELECT slot FROM nwu_schedule WHERE name='upload-delete-cursor'";
+    // No keys yet. No cursor or requests are needed.
+    sweep_remote(&app).await?;
+    assert!(
+        query_scalar::<_, i64>(cursor)
+            .fetch_optional(&app.db)
+            .await?
+            .is_none()
+    );
+    let ranks: Vec<i64> = query_scalar(
+        "WITH keys AS (
+           INSERT INTO pending_cleanup(key,created_at)
+           SELECT 'pending/v1/'||md5(i::text),now()-interval '48 hours'
+           FROM generate_series(1,3) i RETURNING key)
+         SELECT hashtextextended(key,0) FROM keys ORDER BY 1",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    // Each request remains blocked longer than an entire pass. Subsequent
+    // invocations can only communicate through the persisted schedule row.
+    for &expected in ranks.iter().chain(&ranks[..1]) {
+        let (gate, mut requests) = mpsc::unbounded_channel();
+        let exercise = async {
+            let pass = remote_pass(&app, Duration::from_millis(400), Duration::from_secs(5));
+            tokio::pin!(pass);
+            let (method, blocked) = tokio::select! {
+                result = &mut pass => panic!("no private delete: {result:?}"),
+                request = requests.recv() => request.context("missing staging request")?,
+            };
+            assert_eq!(method, Method::DELETE);
+            assert_eq!(pending(&app).await?.len(), 3);
+            pass.await?;
+            assert_eq!(
+                query_scalar::<_, i64>(cursor).fetch_one(&app.db).await?,
+                expected
+            );
+            assert!(requests.try_recv().is_err());
+            drop(blocked);
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(3), r2::mock_paused(gate, exercise)).await???;
+    }
+    let fresh = format!("pending/v1/{}", random());
+    query("INSERT INTO pending_cleanup(key) VALUES($1)")
+        .bind(&fresh)
+        .execute(&app.db)
+        .await?;
+    r2::mock(sweep_remote(&app)).await??;
+    assert_eq!(pending(&app).await?, [fresh]);
+    Ok(())
 }
 
 #[tokio::test]
@@ -134,6 +249,9 @@ async fn approved_local_cleanup_preserves_links_on_rollback_and_follows_rename()
     assert_eq!(fs::read(&source)?, b"approved");
     assert_eq!(fs::read(&link)?, b"approved");
     assert!(pending(&app).await?.is_empty());
+    let counts = crate::ops::cleanup_counts(&mut *app.db.acquire().await?).await?;
+    assert_eq!(counts["requests_due"], 1);
+    assert_eq!(counts["receipts_due"], 0);
 
     query("ALTER TABLE common_resourceuploadrequest DROP CONSTRAINT fail_detach")
         .execute(&app.db)
@@ -144,6 +262,9 @@ async fn approved_local_cleanup_preserves_links_on_rollback_and_follows_rename()
     assert!(clean(&app, 1).await.is_err());
     assert!(!source.exists());
     assert_eq!(pending(&app).await?.len(), 1);
+    let counts = crate::ops::cleanup_counts(&mut *app.db.acquire().await?).await?;
+    assert_eq!(counts["requests_due"], 0);
+    assert_eq!(counts["receipts_due"], 1);
     fs::remove_dir(&link)?;
     fs::hard_link(base.join("old/file.txt"), &link)?;
     fs::rename(base.join("old"), base.join("new"))?;

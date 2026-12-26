@@ -1041,7 +1041,18 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
         .oneshot(request(native_url).body(Body::empty())?)
         .await?;
     assert_eq!(initial.status(), 200);
+    let drain = || -> anyhow::Result<_> {
+        Ok(intake::drained(
+            Request::get("/readyz/uploads")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:2451".parse::<std::net::SocketAddr>()?,
+                ))
+                .body(Body::empty())?,
+        ))
+    };
+    assert_eq!(drain()?.await, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(to_bytes(initial.into_body(), 32).await?, "data");
+    assert_eq!(drain()?.await, StatusCode::NO_CONTENT);
     let path = storage_root().join(&logical[1..]);
     let old_time = std::fs::metadata(&path)?.modified()?;
     let opened = r.clone().oneshot(request(url).body(Body::empty())?).await?;

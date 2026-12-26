@@ -16,6 +16,7 @@ pub(crate) use upload::review;
 mod worker;
 pub use browse::{reindex, search};
 pub use media::{check_references, clean_media, lock_file_lifecycle};
+pub(crate) use worker::{CLEAN, cleanup_submissions, sweep_remote};
 pub use worker::{
     cleanup, notification_step, publication_step, publication_step_until, worker_step,
 };
@@ -58,10 +59,22 @@ const TRASH: &str = "/.nwuicu-management";
 
 pub fn routes() -> Router<App> {
     Router::new()
-        .route("/api/resources/browse/", get(browse::browse))
-        .route("/api/resources/search/", get(browse::query))
         .route("/api/resources/file/", get(delivery::serve))
         .route("/api/resources/file/legacy/", get(delivery::serve))
+        // Legacy rich text contains both spellings, sometimes with a query.
+        .route("/api/download/{id}", get(media::download))
+        .route("/api/download/{id}/", get(media::download))
+        .route(
+            "/api/upload/request/file/{id}/download/",
+            get(upload::download),
+        )
+        .route(
+            "/api/management/uploads/files/{id}/download/",
+            get(upload::download),
+        )
+        .route_layer(axum::middleware::from_fn(intake::track_download))
+        .route("/api/resources/browse/", get(browse::browse))
+        .route("/api/resources/search/", get(browse::query))
         .route("/api/resources/file/authorize/", post(delivery::authorize))
         .route("/api/resources/file/transfer/", post(delivery::authorize))
         .route(
@@ -82,9 +95,6 @@ pub fn routes() -> Router<App> {
             "/api/upload/",
             post(media::upload).layer(DefaultBodyLimit::max(26 << 20)),
         )
-        // Legacy rich text contains both spellings, sometimes with a query.
-        .route("/api/download/{id}", get(media::download))
-        .route("/api/download/{id}/", get(media::download))
         .route("/api/delete/{id}/", delete(media::remove))
         .route("/api/upload/config/", get(upload::config))
         .route("/api/upload/directories/", get(upload::directories))
@@ -96,18 +106,10 @@ pub fn routes() -> Router<App> {
             "/api/upload/request/{id}/",
             put(upload::edit).layer(batch_limit()),
         )
-        .route(
-            "/api/upload/request/file/{id}/download/",
-            get(upload::download),
-        )
         .route("/api/management/uploads/", get(upload::all))
         .route(
             "/api/management/uploads/{id}/",
             get(upload::detail).post(upload::review_http),
-        )
-        .route(
-            "/api/management/uploads/files/{id}/download/",
-            get(upload::download),
         )
         .route(
             "/api/management/uploads/directories/",

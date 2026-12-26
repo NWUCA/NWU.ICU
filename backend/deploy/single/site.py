@@ -391,6 +391,7 @@ def initialize(site, args):
     if args.action == "restore":
         backup.restore(site.db, site.data, args.point, run_app=site.run)
     elif args.action == "adopt":
+        site.run(["site-config"])
         adopt.restore(site.db, site.data, args.source, args.manifest_sha256, mode=site.mode, run_app=site.run)
     else:
         site.run(["init"], mode="local")
@@ -505,7 +506,11 @@ def operate(args):
             target.connect()
             compatible(active, target, args.action == "promote")
             print(target.run(["migrate", "--plan"]).decode().strip(), flush=True)
-            if not getattr(args, "migrate", False):
+            if getattr(args, "migrate", False):
+                # Full checks require the new schema. Validate origins and
+                # throttle settings before closing the gate or changing data.
+                target.run(["site-config"])
+            else:
                 target.run(["check"], mode=active.mode)
         change(active, target, args, points)
 

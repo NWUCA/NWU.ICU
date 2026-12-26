@@ -44,7 +44,8 @@ python3 -B "$TOOLS/site.py" --root "$NEW" status
 ```
 
 - 首先离线复核清单 SHA-256、归档与文件树。使用新项目和空数据库。复制文件并校验目标摘要，文件归应用 UID/GID 10001 所有。保留源目录不变。
-- 用目标 PostgreSQL 完整读取归档。仅从恢复目录中过滤 `zhparser` 扩展、对应扩展注释和 `public.chinese_zh` 搜索配置。其余条目按目录顺序单事务导入，任何未满足依赖都会阻断流程。
+- 导入前用目标版本的 `site-config` 核对邮件链接来源及限流配置。用目标 PostgreSQL 完整读取归档。仅从恢复目录中过滤 `zhparser` 扩展、对应扩展注释和 `public.chinese_zh` 搜索配置。其余条目按目录顺序单事务导入，任何未满足依赖都会阻断流程。
+- 已有 Rust 库可包含 `[ ] upload edit receipts`、`[ ] resource index changes` 等已知增量步骤，顺序须与程序输出一致。未知、重复或乱序计划会阻断接管。若资料索引迁移前 `resource_index_revision` 为空，迁移后单独核验只补入一条有效版本记录。旧库已有的版本记录仍参与原始数据比对。
 - 只接受已有业务表的迁移计划或已验证的已迁移状态。运行 `migrate`、`migrate --check`、`reindex`，不运行 `init`。对比导入后和 Rust 迁移重建后的原始 public 表列值与序列状态。教师、课程、评价的 `pinyin`、`search_vector` 和评价的 `visible_text` 属于可重建字段，不参加这一比较。数据库排序逐行 SHA-256，宿主机临时文件只包含表名、行摘要和序列状态。大表需要额外临时盘空间。
 - 原始列和序列全部核验通过后，运行 `recount-reviews`，按未删除的评价修正课程的 `review_count` 和 `last_review_time` 缓存。没有有效评价时最近评价时间为空。输出改动的课程数，重复运行应为零。保留所有原始评价、历史评分、评价时间和原备份。
 - 执行 `ANALYZE`、`storage prepare --manifest-stdin --verify-staging` 和启动前检查。缺失、损坏或不一致的原件会阻止激活。已有私有对象不覆盖。首次迁入 R2 权威目录时工具追加 `--full`，回读主桶全部引用并核对摘要，预留流量和停写时间。后续[恢复](backup.md#从空机恢复)默认核对主桶清单并随机抽样。

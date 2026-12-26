@@ -10,6 +10,65 @@ type PausedRequest = (Method, oneshot::Sender<()>);
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn shutdown_during_local_install_removes_verification_blocking_receipts() -> Result<()> {
+    let app = crate::testing::app().await?;
+    let reviewer = router(&app, &admin(&app).await?);
+    let folder = format!("/shutdown-{}", random());
+    let id = submit_for_review(
+        &reviewer,
+        &reviewer,
+        &folder,
+        form(&folder, "local.txt", Uuid::new_v4(), "complete"),
+    )
+    .await?;
+    // Stall the installer only after it has entered the final transaction.
+    // The stop signal must still allow the commit and the local unlink.
+    let mut blocker = app.db.begin().await?;
+    query("SELECT pg_advisory_xact_lock(854733162)")
+        .execute(&mut *blocker)
+        .await?;
+    let (stop, rx) = tokio::sync::watch::channel(());
+    let publish = worker::publication_step_until(&app, rx);
+    let signal = async {
+        while !query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM pg_locks held JOIN pg_locks waiting
+                USING(database,classid,objid,objsubid)
+             WHERE held.pid=pg_backend_pid() AND held.locktype='advisory'
+               AND held.granted AND NOT waiting.granted)",
+        )
+        .fetch_one(&mut *blocker)
+        .await?
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop.send_replace(());
+        blocker.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (published, ()) = timeout(Duration::from_secs(8), async {
+        tokio::try_join!(async { Ok::<_, anyhow::Error>(publish.await?) }, signal)
+    })
+    .await??;
+    assert!(published);
+    let installed = query_scalar::<_, bool>(
+        "SELECT r.status='approved' AND r.files_deleted_at IS NOT NULL
+         AND f.staging_key IS NULL AND f.file='' AND NOT EXISTS(
+             SELECT FROM pending_cleanup WHERE key LIKE 'receipt/'||f.id||'/%')
+         FROM common_resourceuploadrequest r JOIN common_resourceuploadfile f
+         ON f.upload_request_id=r.id WHERE r.id=$1",
+    )
+    .bind(id)
+    .fetch_one(&app.db)
+    .await?;
+    assert!(installed);
+    let dir = storage_root().join(&folder[1..]);
+    assert_eq!(std::fs::read(dir.join("local.txt"))?, b"complete");
+    assert_eq!(std::fs::read_dir(dir)?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn r2_publication_rechecks_leases_and_conflicts_after_unlocked_io() -> Result<()> {
     if !remote() {
         crate::testing::app().await?.db.close().await;
@@ -31,7 +90,8 @@ async fn r2_publication_rechecks_leases_and_conflicts_after_unlocked_io() -> Res
         CREATE TEMP TABLE common_resourceuploadfile (LIKE public.common_resourceuploadfile INCLUDING ALL);
         CREATE TEMP TABLE common_resourceuploadsubmission (LIKE public.common_resourceuploadsubmission INCLUDING ALL);
         CREATE TEMP TABLE common_storagepage (LIKE public.common_storagepage INCLUDING ALL);
-        CREATE TEMP TABLE pending_cleanup (LIKE public.pending_cleanup INCLUDING ALL);")
+        CREATE TEMP TABLE pending_cleanup (LIKE public.pending_cleanup INCLUDING ALL);
+        CREATE TEMP TABLE nwu_schedule (LIKE public.nwu_schedule INCLUDING ALL);")
         .execute(&app.db).await?;
     let reviewer = router(&app, &admin(&app).await?);
     for lost_claim in [false, true] {
@@ -96,9 +156,33 @@ async fn drain(app: &App, reviewer: &Router, lost_claim: bool) -> Result<()> {
         .await?;
         assert!(intact);
         assert!(stat(&app.db, &folder).await.is_err());
-        requests.close();
         let _ = resume.send(());
-        assert!(publication_step(app).await?);
+        if lost_claim {
+            requests.close();
+            assert!(publication_step(app).await?);
+        } else {
+            let next = publication_step(app);
+            tokio::pin!(next);
+            for expected in [Method::GET, Method::PUT, Method::GET, Method::DELETE] {
+                let (method, resume) = tokio::select! {
+                    result = &mut next => panic!("publication stopped before cleanup {result:?}"),
+                    request = requests.recv() => request.context("missing retry I/O")?,
+                };
+                assert_eq!(method, expected);
+                if method == Method::DELETE {
+                    // A hung DELETE cannot occupy the publication loop indefinitely.
+                    assert!(timeout(Duration::from_secs(5), &mut next).await??);
+                    let count = "SELECT count(*) FROM pending_cleanup";
+                    assert_eq!(query_scalar::<_, i64>(count).fetch_one(&app.db).await?, 1);
+                    requests.close();
+                    let _ = resume.send(());
+                    worker::sweep_remote(app).await?;
+                    assert_eq!(query_scalar::<_, i64>(count).fetch_one(&app.db).await?, 0);
+                } else {
+                    resume.send(()).unwrap();
+                }
+            }
+        }
         assert_eq!(
             stat(&app.db, &join(&folder, "drain.txt")).await?.hash,
             digest("staged")

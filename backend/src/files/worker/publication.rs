@@ -231,17 +231,26 @@ async fn finish_publication(
     sqlx::query("UPDATE common_resourcepublishjob SET status='succeeded',locked_at=NULL,last_error='',updated_at=now() WHERE id=$1").bind(job).execute(&mut *tx).await?;
     sqlx::query("UPDATE common_resourceuploadrequest SET status='approved',publish_error='',updated_at=now() WHERE id=$1").bind(id).execute(&mut *tx).await?;
     enqueue(&mut tx, id, "approved").await?;
+    let pending = detach(&mut tx, id, rev).await?;
     // A lost commit reply is ambiguous. Leave the linked files in place:
     // on rollback this job can resume, on commit cleanup removes the links.
     changes.commit();
     tx.commit().await?;
-    // After commit, either the approved request or its persistent deletion
-    // journal is enough for cron to resume cleanup.
+    let remote = match discard_local(app, pending).await {
+        Ok(keys) if keys.is_empty() => return Ok(true),
+        Ok(keys) => keys,
+        Err(_) => {
+            tracing::warn!(id, "local publication cleanup deferred");
+            return Ok(true);
+        }
+    };
+    // Only remote staging can be deferred on shutdown. The time budget is
+    // shared by the entire batch so a slow DELETE cannot stall publication.
     tokio::select! {
         biased;
         _ = stop.changed() => tracing::info!(id, "staged source cleanup deferred on shutdown"),
-        result = clean(app, id) => {
-            if result.is_err() {
+        result = tokio::time::timeout(Duration::from_secs(2), discard_batch(app, remote)) => {
+            if !matches!(result, Ok(Ok(()))) {
                 tracing::warn!(id, "staged source cleanup deferred")
             }
         }

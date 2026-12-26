@@ -209,6 +209,10 @@
             <button v-else-if="canKeepEdits" type="button" class="mt-2 underline" @click="keepEdits">已阅读退回原因，保留修改继续编辑</button>
             <button v-else-if="editConflict.latest?.can_edit" type="button" class="mt-2 underline" @click="openEditDialog(editConflict.latest)">放弃本地修改并载入新版</button>
           </div>
+          <div v-else-if="editUnconfirmed && !editSubmitting" role="alert" class="shrink-0 border-b border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950 sm:px-6">
+            暂时无法确认是否保存成功。已保留修改，可直接核对，无需重新上传。
+            <button type="button" class="underline" @click="recheckEdit">核对保存结果</button>
+          </div>
           <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-6"><fieldset :disabled="editSubmitting || !!editConflict" class="grid min-w-0 gap-6 lg:grid-cols-2 disabled:opacity-70">
             <section>
               <div class="flex items-center justify-between gap-3">
@@ -357,7 +361,7 @@
               </div>
               <p v-if="configState === 'loading'" role="status" class="mt-3 text-sm text-zinc-600">正在刷新上传额度，刷新后可保存。</p>
               <p v-else-if="configState === 'error'" role="alert" class="mt-3 text-sm text-red-700">暂时无法获取上传额度。<button type="button" class="underline" @click="loadUploadConfig">重试</button></p>
-              <p v-else-if="editTotalSize > editQuotaRemaining" role="alert" class="mt-3 rounded-md border border-red-200 px-3 py-2 text-sm leading-5 text-red-600">修改后文件超过可用上传额度，请减少文件后重试。</p>
+              <p v-else-if="!editUnconfirmed && editTotalSize > editQuotaRemaining" role="alert" class="mt-3 rounded-md border border-red-200 px-3 py-2 text-sm leading-5 text-red-600">修改后文件超过可用上传额度，请减少文件后重试。</p>
               <p v-if="editSubmitError" role="alert" class="mt-3 rounded-md border border-red-200 px-3 py-2 text-sm leading-5 text-red-600">{{ editSubmitError }}</p>
             </section>
           </fieldset>
@@ -508,7 +512,7 @@ const editCreateNewFolder = ref(false)
 const editNewFolderName = ref('')
 const editSubmitting = ref(false)
 const editUploadProgress = ref(0)
-const editUploadStage = ref<UploadStage>('idle')
+const editUploadStage = ref<UploadStage | 'checking'>('idle')
 const editSubmitError = ref('')
 const maxFileCount = ref(DEFAULT_MAX_FILE_COUNT)
 const maxFileSize = ref(DEFAULT_MAX_FILE_SIZE)
@@ -532,8 +536,12 @@ watch(selectedFiles, () => {
   requestIdsByTarget.clear()
 }, { flush: 'sync' })
 let editRequestId: string | undefined
+const editUnconfirmed = ref(false)
 watch([editingRequest, editSelectedFiles, removedExistingFileIds, editCurrentPath, editCreateNewFolder, editNewFolderName],
-  () => { editRequestId = undefined }, { flush: 'sync' })
+  () => {
+    editRequestId = undefined
+    editUnconfirmed.value = false
+  }, { flush: 'sync' })
 
 // The server normally grants 120 seconds. Count the upload itself against this shorter window.
 const GUEST_PROOF_RETRY_MS = 30_000
@@ -640,6 +648,7 @@ const canSaveEdit = computed(
 )
 const editSubmitButtonText = computed(() => {
   if (!editSubmitting.value) return '保存修改'
+  if (editUploadStage.value === 'checking') return '正在核对保存结果…'
   if (editUploadStage.value === 'confirming') return '文件已上传，正在保存修改…'
   return `正在上传 ${editUploadProgress.value}%`
 })
@@ -890,6 +899,7 @@ const warnUnsavedEdit = (event: BeforeUnloadEvent) => {
 if (inject(matchedRouteKey, undefined)?.value) onBeforeRouteLeave(canLeaveEdit)
 
 const openEditDialog = (record: ResourceUploadRequest) => {
+  if (editSubmitting.value) return
   editConflict.value = undefined
   editingRequest.value = record
   removedExistingFileIds.value = []
@@ -968,7 +978,7 @@ const addEditFiles = (incoming: { file: File; relativePath?: string }[]) => {
     })
   }
 
-  editSelectedFiles.value = next
+  if (next.length !== editSelectedFiles.value.length) editSelectedFiles.value = next
   if (rejected.length) {
     const visible = rejected.slice(0, 2).join('；')
     editFileError.value = rejected.length > 2
@@ -1260,6 +1270,8 @@ const checkEditConflict = async (id: number) => {
   const records = await loadUploadHistory()
   if (original && editingRequest.value === original) {
     editConflict.value = { latest: records?.find(record => record.id === id), failed: !records }
+    // Approval of the last pending upload stops polling and releases quota.
+    void loadUploadConfig()
   }
 }
 
@@ -1273,19 +1285,34 @@ const finishEdit = (record: ResourceUploadRequest) => {
 
 const recoverEdit = async (requestId: number, token: string, signal: AbortSignal) => {
   // The version alone cannot distinguish this edit from another window's.
+  editUploadStage.value = 'checking'
   const response = await api.get({
     url: '/api/upload/request/', query: { edit_request_id: token },
   }).catch(() => undefined)
   if (signal.aborted || editRequestId !== token) return
   const receipt = response?.status === 200 ? response.content?.confirmed_edit : undefined
   if (receipt?.edit_request_id === token && receipt.upload_request_id === requestId) {
-    const latest = response?.content.upload_requests.find(row => row.id === requestId)
+    const latest = response?.content.upload_requests?.find(row => row.id === requestId)
     if (latest && latest.revision >= receipt.revision) {
       finishEdit(latest)
       return
     }
   }
-  editSubmitError.value = '暂时无法确认是否保存成功。已保留修改，请稍后重试。'
+  editUnconfirmed.value = true
+}
+
+// A committed edit may have used the last free bytes. A read-only check
+// must remain available even when the quota now blocks a second upload.
+const recheckEdit = async () => {
+  if (!editingRequest.value || !editRequestId || !editUnconfirmed.value
+    || editSubmitting.value || isSubmitting.value || formOwner.signal.aborted) return
+  editSubmitting.value = true
+  try {
+    await recoverEdit(editingRequest.value.id, editRequestId, formOwner.signal)
+  } finally {
+    editSubmitting.value = false
+    editUploadStage.value = 'idle'
+  }
 }
 
 const saveEdit = async () => {
@@ -1357,6 +1384,7 @@ const saveEdit = async () => {
     }
     if (response.status !== 200) {
       if (response.status === 409) {
+        editUnconfirmed.value = false
         await checkEditConflict(requestId)
         return
       }
@@ -1382,7 +1410,9 @@ const refreshUploadHistoryWhenVisible = async () => {
   if (
     document.visibilityState === 'visible'
     && !historyLoading.value
-    && uploadHistory.value.some((record) => record.status === 'pending' || record.status === 'publishing')
+    && uploadHistory.value.some(record => record.status === 'pending' || record.status === 'publishing'
+      || (record.status === 'rejected' && !record.files_deleted_at && record.files_expires_at
+        && Date.parse(record.files_expires_at) <= Date.now()))
   ) {
     const before = new Map(uploadHistory.value.map(record => [record.id, record]))
     const records = await loadUploadHistory()
