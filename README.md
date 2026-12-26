@@ -1,46 +1,60 @@
-# NWU.ICU 部署指南
+# NWU.ICU
 
-网站地址　[https://nwu.icu](https://nwu.icu/)
+NWU.ICU 是面向西北大学师生的课程评价与资料分享平台。你可以按课程或教师查找往届评价，在线预览课件，批量下载资料，也可以匿名投稿分享自己的笔记。
 
-![NWU.ICU 首页, 展示最近评价, 留言板, 公告栏和常用校内入口](docs/images/homepage.png)
+[访问网站](https://nwu.icu/) · [使用说明](frontend/README.md#使用) · [本地运行](#本地运行) · [服务器部署](#服务器部署) · [参与开发](#参与开发)
 
-本仓库包含 [Vue 前端](frontend/) 和 [Rust 后端](backend/)。每次部署选定一个通过 CI 的提交，`FRONTEND_COMMIT` 和 `BACKEND_COMMIT` 都使用该提交的 40 位 SHA。服务器上的部署命令默认在 `backend/` 执行。
+![NWU.ICU 首页，展示最近评价、留言板、公告栏和常用校内入口](docs/images/homepage.png)
 
-[Rust 架构与命令](backend/README.md) · [开发](docs/development.md) · [功能与测试](docs/testing.md) · [性能复测](backend/bench/README.md) · [备份与恢复](backend/deploy/native/backup.md)
+## 本地运行
+
+本地开发需要 Docker（含 Compose 插件）、Node.js 22 和 pnpm 9。Docker Compose 负责启动 [Rust 后端](backend/) 和 PostgreSQL 17，Vite 负责启动 [Vue 3 前端](frontend/)。资料默认保存在本地目录，无需配置对象存储。
+
+以下步骤适用于全新的开发环境。开发服务启动时会自动迁移和初始化数据库。如果之前运行过本项目，请先[核对已有数据和挂载路径](docs/development.md#复用旧开发数据)。
+
+### 启动后端
+
+1. 将 [`backend/.env.sample`](backend/.env.sample) 复制为 `backend/.env`，设置随机密钥 `SECRET_KEY`、数据库密码 `DB_PASSWORD` 和测试管理员信息 `DEFAULT_SUPER_USER_*`。
+2. 在 `backend/` 下创建 `media/`、`data/` 和 `resource-storage/`，确保容器用户（默认 UID/GID 为 `10001:10001`）有读写权限。也可以在 `.env` 中[指定其他资料目录](backend/deploy/resource-browser.md#开发环境)。
+3. 从仓库根目录执行以下命令。
+
+   ```sh
+   cd backend
+   docker compose up -d --build
+   ```
+
+当 [http://127.0.0.1:18000/readyz](http://127.0.0.1:18000/readyz) 返回 HTTP 200 时，后端已启动并能连接数据库。
+
+### 启动前端
+
+另开一个终端，从仓库根目录执行以下命令。
+
+```sh
+cd frontend
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+打开 Vite 输出的地址，默认是 [http://localhost:5173](http://localhost:5173/)。如果修改了后端端口，请在 `frontend/.env.local` 中同步设置 [`VITE_BACKEND_API_URL`](frontend/.env.example)。
 
 ## 服务器部署
 
-**全新 Debian 13 主机从[新站安装手册](backend/deploy/native/fresh.md)开始**。使用空数据库、三个独立空桶，无需旧站备份或历史数据。手册包含一键构建、初始管理员、HTTPS、备份取回及重启验收。
+根据反向代理和服务管理方式选择部署方案。使用容器时，请按服务器所用 Linux 发行版的说明安装 Docker Engine 和 Compose。
 
-**小内存单机推荐使用[原生发布流程](backend/deploy/native/README.md)**。宿主 Caddy 提供入口，systemd 管理一个 Rust 进程和原生 PostgreSQL 17，构建机生成固定制品。参阅[存量迁入](backend/deploy/native/migration.md)、[备份和空机恢复](backend/deploy/native/backup.md)、[原生部署演练](docs/testing.md#原生部署演练)。
+| 部署方式 | 服务分工 | 操作手册 |
+| --- | --- | --- |
+| Docker Compose + 独立网关 | Nginx 或 OpenResty 将请求转发到网关。API、投稿处理和定时任务分别运行，可以分阶段更新。 | [首次安装](backend/deploy/first-install.md) · [日常更新](backend/deploy/quick-update.md) · [备份与恢复](backend/deploy/recovery.md) |
+| Docker Compose + Caddy | Caddy 提供前端页面并转发 API。一个 Rust 容器同时处理请求和后台任务，PostgreSQL 独立运行在另一个容器中。 | [安装与升级](backend/deploy/single/README.md) · [备份与恢复](backend/deploy/single/backup.md) |
+| systemd + Caddy | Rust 服务和 PostgreSQL 直接在宿主机上运行。新站手册针对 Debian 13，需为资料、投稿和备份各准备一个空的 R2 桶。 | [首次安装](backend/deploy/native/fresh.md) · [升级与回滚](backend/deploy/native/README.md#升级和回滚) · [备份与恢复](backend/deploy/native/backup.md) |
 
-新站按[原生备份手册](backend/deploy/native/backup.md#异地与计划任务)配置独立的 R2 加密仓库并启用定时器。默认按主机时区每天 06:00 在线备份，随机延迟 0～5 分钟。本地保留最近 2 份，异地保留 7 个日备份、4 个周备份和 12 个月备份，重叠的快照只保留一份。
+### 站点配置与数据
 
-R2 主桶是已发布资料的唯一在线权威存储。日常备份保存目录、哈希、配置和本地数据，故障后通过[主桶清单与随机抽样](backend/deploy/native/backup.md#r2-核验)恢复服务，无需下载整桶。主桶误删或丢失时，可从每天只增不删的外部 Dropbox 备份人工找回。
+- **自建站点**　使用 [Compose 配置模板](backend/.env.production.example)或 [systemd 配置模板](backend/deploy/native/site.env.example)填写域名、站名、学校名称、校邮后缀和导航链接。新站初始化会载入[默认学院列表](backend/assets/schools.json)。为其他学校搭建站点时，请在构建前核对这份列表。
+- **资料存储**　使用本地目录（`local`）时，需备份完整资料目录。使用 Cloudflare R2（`r2`）时，日常恢复点只记录已发布资料的清单和摘要，文件内容需另行备份。
+- **升级与迁移**　前后端从同一个通过 CI 的提交构建。升级前先备份并验证能否恢复。无论是[旧版后端迁移到 Rust](backend/deploy/rust-migration.md)，还是[从容器迁入原生环境](backend/deploy/native/migration.md)，都应在隔离环境演练。请勿对已有业务库执行新站初始化。
 
-已有单机 Compose 站点沿用[容器单站手册](backend/deploy/single/README.md)，在独立空实例中演练迁入。原生站点不需要运行 Docker。
+## 参与开发
 
-以下表格和步骤供使用独立 gateway 的站点选择。
+前后端共用一个仓库，可以在同一个 PR 中修改。按[开发指南](docs/development.md)配置环境，提交前完成[测试](docs/testing.md)和[隐私检查](docs/privacy-check.md)。私有配置、凭据和备份请保留在 Git 之外。
 
-| 服务器状态 | 从哪里开始 |
-| --- | --- |
-| 空白 Debian 主机 | [首次安装](backend/deploy/first-install.md), 在服务器构建镜像并初始化数据库 |
-| 已完成首次安装, 准备第一次更新 | [准备回滚目录](backend/deploy/first-install.md#首次转入常规更新), 确认可以恢复当前版本 |
-| 旧站首次切换到 Rust | 先做[历史数据迁移演练](backend/deploy/rust-migration.md)，按[生产手册](backend/deploy/production-runbook.md)停写和核对回退条件 |
-| 已使用 Rust 固定镜像发布的站点 | [日常更新](backend/deploy/quick-update.md), 按摘要拉取同一次发布的两个镜像 |
-
-### 独立 gateway 首次安装
-
-1. [准备服务器](backend/deploy/first-install.md#1-准备服务器), 安装 Docker Engine, Buildx, Compose, Git, OpenSSL 和 Python 3.9 或以上版本, 配置域名与 HTTPS 证书.
-2. [检出指定提交](backend/deploy/first-install.md#2-获取前后端代码), 将 `backend/.env.production.example` 复制为 `backend/.env.production`. 按[配置清单](backend/deploy/first-install.md#3-填写配置)填写数据库, 邮件, 域名和存储路径. `DEPLOY_ROOT` 指向包含 `backend/` 和 `frontend/` 的仓库根目录.
-3. [构建并启动服务](backend/deploy/first-install.md#4-构建并启动). 在宿主机 Nginx 或使用 host 网络的 OpenResty 上配置[反向代理](backend/deploy/first-install.md#5-接入域名和-https), 将主站和 `/api/` 转发到 `http://127.0.0.1:18080`.
-4. [建立资料索引并绑定管理员 Passkey](backend/deploy/first-install.md#6-导入资料与启用管理), 然后[检查首页, 接口和资料下载](backend/deploy/first-install.md#7-检查是否部署成功).
-
-### 日常更新
-
-1. 在 GitHub Actions 手动运行 [Publish release images](.github/workflows/release.yml). 成功后按[镜像发布说明](backend/deploy/registry-images.md#2-在-github-发布一组固定版本)保存提交号和两个镜像的完整引用 (含 `@sha256:`). 镜像面向 `linux/amd64`, 发布后需在服务器上单独执行更新.
-2. 按[日常更新速查](backend/deploy/quick-update.md)创建独立发布目录, 核验配套镜像和旧版回滚条件, 检查数据库卷, 存储挂载及迁移计划. 迁移前[备份并校验](backend/deploy/production-runbook.md#7-更新前备份与维护)业务库和已启用的统计库, 保存角色, 配置, 上传文件和静态文件.
-3. [分阶段切换服务](backend/deploy/quick-update.md#4-迁移和切换). 切换 `web` 和 `gateway`. 核心验收通过后切换投稿 worker, 最后确认清理任务并单独切换 `cron`.
-4. 按[发布验收说明](backend/deploy/release-validation.md)核对前端版本, 同源 API, 下载, 队列和容器状态. 即时验收通过后连续观察至少 15 分钟. 需要停写或回滚时按[生产发布手册](backend/deploy/production-runbook.md)操作.
-
-[资料挂载预检](backend/deploy/README.md#资料目录预检与备份)按存储模式执行。本地或镜像模式另行备份完整目录及隐藏回收站，批量变更前制作专项快照。R2 模式用小型公开样本验收授权、下载和续传。
+[Rust 架构与命令](backend/README.md) · [前端开发](frontend/README.md#本地开发) · [性能测试](backend/bench/README.md) · [镜像发布](backend/deploy/registry-images.md)
