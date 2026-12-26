@@ -680,9 +680,32 @@ async fn one(app: &App, owner: Option<&Actor>, id: i32) -> Result {
         .ok_or_else(missing)?;
     Ok(ok(json!({"upload_request":r})))
 }
-pub async fn mine(State(app): State<App>, Extension(a): Extension<Actor>) -> Result {
+pub async fn mine(
+    State(app): State<App>,
+    Extension(a): Extension<Actor>,
+    Query(q): Query<Params>,
+) -> Result {
+    // Read the receipt first so the returned history includes at least the
+    // committed revision. Later edits may already have superseded it.
+    let mut result = json!({});
+    if let Some(raw) = q.get("edit_request_id") {
+        let token = raw
+            .parse::<Uuid>()
+            .map_err(|_| invalid("edit_request_id"))?;
+        let receipt: Option<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object('edit_request_id',edit_request_id,
+                    'upload_request_id',upload_request_id,'revision',revision)
+             FROM nwu_upload_edit_receipts WHERE user_id=$1 AND edit_request_id=$2",
+        )
+        .bind(a.login()?)
+        .bind(token)
+        .fetch_optional(&app.db)
+        .await?;
+        result["confirmed_edit"] = json!(receipt);
+    }
     let rows = history(&app, Some(&a), None, "", None, 0).await?;
-    Ok(ok(json!({"upload_requests":rows})))
+    result["upload_requests"] = Value::Array(rows);
+    Ok(ok(result))
 }
 pub async fn all(
     State(app): State<App>,
@@ -968,7 +991,23 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
     } else {
         None
     };
-    let hash = if client.is_some() && editing.is_none() {
+    let edit_token = match (editing, b.val("edit_request_id")) {
+        (None, _) | (_, "") => None,
+        (Some(_), raw) => Some(
+            raw.parse::<Uuid>()
+                .map_err(|_| invalid("edit_request_id"))?,
+        ),
+    };
+    let hash = if edit_token.is_some() {
+        let payload = json!([
+            editing,
+            b.val("expected_revision"),
+            b.val("expected_status"),
+            b.fields.get("remove_file_ids"),
+            b.fingerprint(&target, new),
+        ]);
+        format!("edit:{}", digest(payload.to_string()))
+    } else if client.is_some() && editing.is_none() {
         b.fingerprint(&target, new)
     } else {
         String::new()
@@ -978,15 +1017,28 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
     const RETRY: &str = "SELECT upload_request_id,fingerprint FROM common_resourceuploadsubmission
         WHERE client_request_id=$1 AND (uploaded_by_id=$2 OR guest_key=$3)";
     let replay = || {
-        sqlx::query_as::<_, (i32, String)>(RETRY)
-            .bind(client)
+        if let Some(token) = edit_token {
+            sqlx::query_as::<_, (i32, String)>(
+                "SELECT upload_request_id,fingerprint FROM nwu_upload_edit_receipts
+                 WHERE edit_request_id=$1 AND user_id=$2",
+            )
+            .bind(token)
             .bind(owner)
-            .bind(&guest)
+        } else {
+            sqlx::query_as::<_, (i32, String)>(RETRY)
+                .bind(client)
+                .bind(owner)
+                .bind(&guest)
+        }
     };
     let duplicate = || {
         ApiError::new(
             409,
-            "client_request_id",
+            if edit_token.is_some() {
+                "edit_request_id"
+            } else {
+                "client_request_id"
+            },
             "upload_submission_conflict",
             "该投稿编号已用于其他内容",
         )
@@ -1011,9 +1063,25 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
         let mut delta = b.total;
         if let Some(id) = editing {
             let mut all = paths.clone();
-            let (_, change) = edit_delta(&mut c, id, user, &b, &mut all, false).await?;
-            delta += change;
-            validate(&rules, &black, &target, &all)?;
+            let preflight = edit_delta(&mut c, id, user, &b, &mut all, false)
+                .await
+                .and_then(|(_, change)| {
+                    validate(&rules, &black, &target, &all)?;
+                    Ok(change)
+                });
+            // The first editor can commit between the optimistic receipt
+            // lookup and the revision check, or while we read its files.
+            if preflight.is_err()
+                && edit_token.is_some()
+                && let Some((saved, old)) = replay().fetch_optional(&mut *c).await?
+            {
+                if hash != old {
+                    return Err(duplicate());
+                }
+                drop(c);
+                return one(app, Some(a), saved).await;
+            }
+            delta += preflight?;
         }
         if let Some(excess) = quota_exceeded(&mut c, user, delta).await? {
             // The first submission may have committed after our optimistic
@@ -1071,8 +1139,13 @@ async fn save(app: &App, a: &Actor, editing: Option<i32>, mut b: Batch) -> Resul
                 .bind(id).bind(&target).bind(new).bind(b.total)
                 .bind(!b.files.is_empty() || b.fields.contains_key("remove_file_ids"))
                 .execute(&mut *tx).await?;
+            if let Some(token) = edit_token {
+                sqlx::query("INSERT INTO nwu_upload_edit_receipts(user_id,edit_request_id,upload_request_id,revision,fingerprint)
+                    SELECT uploaded_by_id,$2,id,revision,$3 FROM common_resourceuploadrequest WHERE id=$1")
+                    .bind(id).bind(token).bind(&hash).execute(&mut *tx).await?;
+            }
             if changed.rows_affected() == 0 {
-                tx.rollback().await?;
+                tx.commit().await?;
                 return Ok((id, false));
             }
             id

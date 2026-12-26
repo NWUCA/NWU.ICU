@@ -80,9 +80,35 @@ pub async fn queues(app: &App, args: &[String]) -> Result<()> {
             .fetch_one(&mut *tx)
             .await?;
     }
+    // Keep the top-level snapshot compatible with existing release verifiers.
+    result["publish"]["cleanup"] = cleanup_counts(&mut tx).await?;
     tx.commit().await?;
     println!("{result}");
     Ok(())
+}
+
+pub(crate) async fn cleanup_counts(db: &mut sqlx::PgConnection) -> Result<serde_json::Value> {
+    // The release baseline also runs this binary against pre-adoption Django
+    // databases, which have neither the cleanup journal nor staging_key.
+    if !sqlx::query_scalar::<_, bool>("SELECT to_regclass('pending_cleanup') IS NOT NULL")
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Ok(serde_json::Value::Null);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT to_jsonb(q) FROM (
+             SELECT count(*) AS due,min(p.created_at+interval '24 hours') AS oldest_due,
+                    count(live.key) AS referenced
+             FROM pending_cleanup p LEFT JOIN (
+                 SELECT staging_key AS key FROM common_resourceuploadfile WHERE staging_key IS NOT NULL
+                 UNION SELECT file FROM common_resourceuploadfile WHERE file<>''
+             ) live USING (key)
+             WHERE p.created_at<now()-interval '24 hours'
+         ) q",
+    )
+    .fetch_one(db)
+    .await?)
 }
 
 /// Persist the last successful UTC slot, so restarting cron catches up missed work.
@@ -134,8 +160,8 @@ pub async fn scheduled(app: &App, force: bool) -> Result<()> {
             }
             Ok(())
         }.await;
-        if result.is_err() {
-            tracing::error!(job, "scheduled job failed");
+        if let Err(error) = result {
+            tracing::error!(job, cause=%crate::diagnostics::causes(error.as_ref()), "scheduled job failed");
             failed = true;
             continue;
         }

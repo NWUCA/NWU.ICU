@@ -34,10 +34,79 @@ async fn r2_publication_rechecks_leases_and_conflicts_after_unlocked_io() -> Res
         CREATE TEMP TABLE pending_cleanup (LIKE public.pending_cleanup INCLUDING ALL);")
         .execute(&app.db).await?;
     let reviewer = router(&app, &admin(&app).await?);
+    for lost_claim in [false, true] {
+        drain(&app, &reviewer, lost_claim).await?;
+    }
     for conflict in [false, true] {
         race(&app, &reviewer, conflict).await?;
     }
     Ok(())
+}
+
+async fn drain(app: &App, reviewer: &Router, lost_claim: bool) -> Result<()> {
+    let folder = format!("/drain-{}", random());
+    let (gate, mut requests) = mpsc::unbounded_channel::<PausedRequest>();
+    let exercise = async {
+        let submit = submit_for_review(
+            reviewer,
+            reviewer,
+            &folder,
+            form(&folder, "drain.txt", Uuid::new_v4(), "staged"),
+        );
+        let allow_stage = async {
+            let (method, resume) = requests.recv().await.context("staging PUT")?;
+            assert_eq!(method, Method::PUT);
+            resume.send(()).unwrap();
+            Ok::<_, anyhow::Error>(())
+        };
+        let (id, ()) = tokio::try_join!(submit, allow_stage)?;
+        let (stop, rx) = tokio::sync::watch::channel(());
+        let work = publication_step_until(app, rx);
+        tokio::pin!(work);
+        let (method, resume) = tokio::select! {
+            result = &mut work => panic!("premature publication {result:?}"),
+            request = requests.recv() => request.context("missing slow staging GET")?,
+        };
+        assert_eq!(method, Method::GET);
+        if lost_claim {
+            query(
+                "UPDATE common_resourcepublishjob SET locked_at=now()-interval '16 minutes'
+                   WHERE upload_request_id=$1",
+            )
+            .bind(id)
+            .execute(&app.db)
+            .await?;
+        }
+        stop.send_replace(());
+        // The blocked HTTP call remains suspended for the entire shutdown.
+        assert!(timeout(Duration::from_secs(2), work).await??);
+        let intact = query_scalar::<_, bool>(
+            "SELECT j.attempts=0 AND j.status=$2 AND (j.locked_at IS NULL)=$3
+             AND r.status='publishing' AND r.files_deleted_at IS NULL
+             AND f.staging_key IS NOT NULL AND f.published_path=''
+             AND NOT EXISTS(SELECT FROM common_resourcenotificationoutbox
+                 WHERE upload_request_id=r.id AND event_key LIKE '%:approved:%')
+             FROM common_resourceuploadrequest r JOIN common_resourcepublishjob j ON j.upload_request_id=r.id
+             JOIN common_resourceuploadfile f ON f.upload_request_id=r.id WHERE r.id=$1",
+        )
+        .bind(id)
+        .bind(if lost_claim { "processing" } else { "retry" })
+        .bind(!lost_claim)
+        .fetch_one(&app.db)
+        .await?;
+        assert!(intact);
+        assert!(stat(&app.db, &folder).await.is_err());
+        requests.close();
+        let _ = resume.send(());
+        assert!(publication_step(app).await?);
+        assert_eq!(
+            stat(&app.db, &join(&folder, "drain.txt")).await?.hash,
+            digest("staged")
+        );
+        assert!(!publication_step(app).await?);
+        Ok(())
+    };
+    timeout(Duration::from_secs(10), r2::mock_paused(gate, exercise)).await??
 }
 
 async fn race(app: &App, reviewer: &Router, conflict: bool) -> Result<()> {

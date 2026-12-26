@@ -48,6 +48,45 @@ pub async fn with_temp_tables(tables: &[&str]) -> anyhow::Result<App> {
     Ok(app)
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn readiness_checks_the_live_pool_and_does_not_set_cookies() -> anyhow::Result<()> {
+    use axum::{
+        body::Body,
+        http::{Request, header},
+    };
+    use tower::ServiceExt;
+    let app = with_temp_tables(&[]).await?;
+    let router = crate::router(app.clone());
+    let probe = |path: &str| -> anyhow::Result<_> {
+        Ok(router.clone().oneshot(
+            Request::get(path)
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:2481".parse::<std::net::SocketAddr>()?,
+                ))
+                .header(header::HOST, "localhost")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())?,
+        ))
+    };
+    let response = probe("/readyz")?.await?;
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let held = app.db.acquire().await?;
+    let busy = tokio::time::timeout(std::time::Duration::from_secs(4), probe("/readyz")?).await??;
+    assert_eq!(busy.status(), 503);
+    uuid::Uuid::parse_str(busy.headers()["x-request-id"].to_str()?)?;
+    drop(held);
+    assert_eq!(probe("/readyz")?.await?.status(), 200);
+    app.db.close().await;
+    assert_eq!(probe("/readyz")?.await?.status(), 503);
+    let drained = probe("/readyz/uploads")?.await?;
+    assert_eq!(drained.status(), 204);
+    assert!(!drained.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(probe("/api/user/csrf/")?.await?.status(), 200);
+    Ok(())
+}
+
 // Original client-facing paths, expanded for the supported message types.
 // OPTIONS asks the live router for its Allow header without mutating state.
 #[tokio::test]

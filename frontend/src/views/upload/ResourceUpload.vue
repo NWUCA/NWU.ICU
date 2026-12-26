@@ -109,7 +109,7 @@
       </div>
     </section>
 
-    <ResourceUploadHistory class="mt-8" :records="uploadHistory" :loading="historyLoading" :error="historyError" v-model:filter="selectedHistoryFilter" :highlighted-request-id="highlightedRequestId" :expanded-record-ids="expandedRecordIds" @refresh="loadUploadHistory" @toggle-files="toggleRecordFiles" @edit="openEditDialog" />
+    <ResourceUploadHistory class="mt-8" :records="uploadHistory" :loading="historyLoading" :error="historyError" v-model:filter="selectedHistoryFilter" :highlighted-request-id="highlightedRequestId" :expanded-record-ids="expandedRecordIds" @refresh="refreshUploadData" @toggle-files="toggleRecordFiles" @edit="openEditDialog" />
 
       <ShadcnModal
         :show="directoryModalOpen"
@@ -531,6 +531,9 @@ watch(selectedFiles, () => {
   continueAfterLogin.value = false
   requestIdsByTarget.clear()
 }, { flush: 'sync' })
+let editRequestId: string | undefined
+watch([editingRequest, editSelectedFiles, removedExistingFileIds, editCurrentPath, editCreateNewFolder, editNewFolderName],
+  () => { editRequestId = undefined }, { flush: 'sync' })
 
 // The server normally grants 120 seconds. Count the upload itself against this shorter window.
 const GUEST_PROOF_RETRY_MS = 30_000
@@ -1260,6 +1263,31 @@ const checkEditConflict = async (id: number) => {
   }
 }
 
+const finishEdit = (record: ResourceUploadRequest) => {
+  editUploadProgress.value = 100
+  recordSubmission(record)
+  resetEditDialog()
+  message.success(`投稿 #${record.id} 已更新${record.status === 'pending' ? '，当前为待审核状态' : ''}`)
+  void loadUploadConfig()
+}
+
+const recoverEdit = async (requestId: number, token: string, signal: AbortSignal) => {
+  // The version alone cannot distinguish this edit from another window's.
+  const response = await api.get({
+    url: '/api/upload/request/', query: { edit_request_id: token },
+  }).catch(() => undefined)
+  if (signal.aborted || editRequestId !== token) return
+  const receipt = response?.status === 200 ? response.content?.confirmed_edit : undefined
+  if (receipt?.edit_request_id === token && receipt.upload_request_id === requestId) {
+    const latest = response?.content.upload_requests.find(row => row.id === requestId)
+    if (latest && latest.revision >= receipt.revision) {
+      finishEdit(latest)
+      return
+    }
+  }
+  editSubmitError.value = '暂时无法确认是否保存成功。已保留修改，请稍后重试。'
+}
+
 const saveEdit = async () => {
   if (!editingRequest.value || editSubmitting.value || isSubmitting.value || !configReady.value || formOwner.signal.aborted || editConflict.value) return
   if (!editChanged.value && editingRequest.value.status === 'pending') return
@@ -1286,7 +1314,14 @@ const saveEdit = async () => {
   }
 
   const requestId = editingRequest.value.id
+  editRequestId ??= createUploadRequestId()
+  const token = editRequestId
+  if (!token) {
+    editSubmitError.value = '请升级或更换浏览器后重试。'
+    return
+  }
   const formData = new FormData()
+  formData.append('edit_request_id', token)
   formData.append('expected_revision', String(editingRequest.value.revision))
   formData.append('expected_status', editingRequest.value.status)
   formData.append('target_path', editCurrentPath.value)
@@ -1316,6 +1351,10 @@ const saveEdit = async () => {
       },
     })
     if (signal.aborted) return
+    if (response.status >= 500 || (response.status === 200 && response.content?.upload_request?.id !== requestId)) {
+      await recoverEdit(requestId, token, signal)
+      return
+    }
     if (response.status !== 200) {
       if (response.status === 409) {
         await checkEditConflict(requestId)
@@ -1325,29 +1364,33 @@ const saveEdit = async () => {
       return
     }
 
-    editUploadProgress.value = 100
-    recordSubmission(response.content.upload_request)
-    resetEditDialog()
-    message.success(`投稿 #${requestId} 已更新${response.content.upload_request.status === 'pending' ? '，当前为待审核状态' : ''}`)
-    void loadUploadConfig()
-  } catch (error) {
-    if (signal.aborted) return
-    editSubmitError.value = error instanceof Error
-      ? `保存未完成：${error.message}`
-      : '保存未完成，请稍后重试'
+    finishEdit(response.content.upload_request)
+  } catch {
+    if (!signal.aborted) await recoverEdit(requestId, token, signal)
   } finally {
     editSubmitting.value = false
     editUploadStage.value = 'idle'
   }
 }
 
-const refreshUploadHistoryWhenVisible = () => {
+const refreshUploadData = () => {
+  void loadUploadConfig()
+  void loadUploadHistory()
+}
+
+const refreshUploadHistoryWhenVisible = async () => {
   if (
     document.visibilityState === 'visible'
     && !historyLoading.value
     && uploadHistory.value.some((record) => record.status === 'pending' || record.status === 'publishing')
   ) {
-    loadUploadHistory()
+    const before = new Map(uploadHistory.value.map(record => [record.id, record]))
+    const records = await loadUploadHistory()
+    if (records && (before.size !== records.length || records.some(record => {
+      const old = before.get(record.id)
+      return !old || old.status !== record.status || old.files_deleted_at !== record.files_deleted_at
+        || old.total_size !== record.total_size
+    }))) void loadUploadConfig()
   }
 }
 

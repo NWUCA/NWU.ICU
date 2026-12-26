@@ -4,6 +4,7 @@ mod browse;
 pub(crate) mod delivery;
 mod document;
 mod intake;
+pub(crate) use intake::drained as uploads_drained;
 mod media;
 pub mod metrics;
 mod notice;
@@ -15,7 +16,9 @@ pub(crate) use upload::review;
 mod worker;
 pub use browse::{reindex, search};
 pub use media::{check_references, clean_media, lock_file_lifecycle};
-pub use worker::{cleanup, notification_step, publication_step, worker_step};
+pub use worker::{
+    cleanup, notification_step, publication_step, publication_step_until, worker_step,
+};
 
 use crate::{Actor, ApiError, App, Input, Result, auth, env, flag, number, ok};
 use axum::{

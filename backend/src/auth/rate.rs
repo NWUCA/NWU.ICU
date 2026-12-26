@@ -47,6 +47,7 @@ pub(crate) fn validate_rates() -> anyhow::Result<()> {
         "CAPTCHA_VALIDATION_ANON_RATE",
         "SEARCH_USER_RATE",
         "SEARCH_ANON_RATE",
+        "SEARCH_ANON_IP_RATE",
         "INTERACTION_USER_RATE",
         "INTERACTION_ANON_RATE",
         "RESOURCE_DOWNLOAD_USER_RATE",
@@ -150,10 +151,16 @@ pub(crate) async fn limit_notification_test(app: &App, actor: &Actor, channel: &
 }
 
 pub async fn limit(app: &App, actor: &Actor, kind: &str) -> Result<()> {
-    if matches!(
-        kind,
-        "guestbook_write" | "review_write" | "reply_write" | "catalog_write" | "resource_download"
-    ) {
+    if (kind == "search" && actor.user == 0)
+        || matches!(
+            kind,
+            "guestbook_write"
+                | "review_write"
+                | "reply_write"
+                | "catalog_write"
+                | "resource_download"
+        )
+    {
         let mut tx = app.db.begin().await?;
         limit_in(&mut tx, actor, kind).await?;
         tx.commit().await?;
@@ -178,6 +185,17 @@ pub async fn limit_in(db: &mut PgConnection, actor: &Actor, kind: &str) -> Resul
     }
     let id = actor.id();
     let suffix = if actor.user == 0 { "ANON" } else { "USER" };
+    // Charge both dimensions in the same transaction. A browser already
+    // over its own limit must not consume the whole shared address budget.
+    if kind == "search" && actor.user == 0 {
+        enforce(
+            db,
+            "search:ip",
+            &crate::network::quota_address(&actor.ip),
+            &env("SEARCH_ANON_IP_RATE", "300/minute"),
+        )
+        .await?;
+    }
     let (subject, quota) = match kind {
         "captcha_issue" => (&actor.ip, env("CAPTCHA_ISSUE_IP_RATE", "120/minute")),
         "login" => (&actor.ip, env("LOGIN_EMERGENCY_IP_RATE", "300/minute")),
@@ -354,6 +372,49 @@ impl Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+    async fn search_charges_anonymous_browsers_and_networks_atomically() -> anyhow::Result<()> {
+        let app = crate::testing::with_temp_tables(&["nwu_limit"]).await?;
+        let mut guest = Actor {
+            browser: Uuid::new_v4().to_string(),
+            ip: "2001:db8:1::1".into(),
+            ..Actor::default()
+        };
+        let address = key("search:ip", &crate::network::quota_address(&guest.ip));
+        let browser = key("search", &guest.id());
+        limit(&app, &guest, "search").await?;
+        let fill = |id: String| {
+            sqlx::query("UPDATE nwu_limit SET hits=array_fill(now(),ARRAY[10000]) WHERE id=$1")
+                .bind(id)
+                .execute(&app.db)
+        };
+        assert_eq!(fill(browser).await?.rows_affected(), 1);
+        let err = limit(&app, &guest, "search").await.unwrap_err();
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        let hits: i32 = sqlx::query_scalar("SELECT cardinality(hits) FROM nwu_limit WHERE id=$1")
+            .bind(&address)
+            .fetch_one(&app.db)
+            .await?;
+        assert_eq!(hits, 1);
+        fill(address).await?;
+        guest.ip = "2001:db8:1::2".into();
+        guest.browser = Uuid::new_v4().to_string();
+        let err = limit(&app, &guest, "search").await.unwrap_err();
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(err.retry.is_some_and(|s| s > 0));
+        guest.user = 42;
+        limit(&app, &guest, "search").await?;
+        guest.user = 0;
+        guest.ip = "2001:db8:2::2".into();
+        limit(&app, &guest, "search").await?;
+        assert_eq!(
+            crate::network::quota_address("::ffff:192.0.2.1"),
+            "192.0.2.1"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
     async fn pending_requests_share_login_budget() -> anyhow::Result<()> {

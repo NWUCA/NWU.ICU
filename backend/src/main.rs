@@ -22,6 +22,10 @@ async fn main() -> Result<()> {
     match command {
         "version" => {
             println!("NWU.ICU Rust {}", env!("CARGO_PKG_VERSION"));
+            // Older binaries ignore this flag and print just the version.
+            if flags == ["--capabilities"] {
+                println!("readyz publication-drain upload-drain");
+            }
             return Ok(());
         }
         "download-node" => {
@@ -184,11 +188,27 @@ async fn worker(
 }
 
 async fn poll_queue(app: &App, queue: Queue, mut stop: tokio::sync::watch::Receiver<()>) {
-    // Finish work already claimed, then leave the next item for the new process.
+    // Finish irreversible work. Only interrupt preparation and replayable cron jobs.
     while matches!(stop.has_changed(), Ok(false)) {
         let result = match queue {
-            Queue::Cron => ops::scheduled(app, false).await.map(|_| false),
-            Queue::Publication => files::publication_step(app).await.map_err(Into::into),
+            Queue::Cron => {
+                let pass = ops::scheduled(app, false);
+                tokio::pin!(pass);
+                tokio::select! {
+                    result = &mut pass => result.map(|_| false),
+                    _ = stop.changed() => {
+                        // Unfinished slots are retried at startup. Allow a normal
+                        // pass to finish, but don't hang on slow object storage.
+                        if tokio::time::timeout(Duration::from_secs(120), pass).await.is_err() {
+                            tracing::warn!("unfinished scheduled work deferred until restart");
+                        }
+                        return;
+                    }
+                }
+            }
+            Queue::Publication => files::publication_step_until(app, stop.clone())
+                .await
+                .map_err(Into::into),
             Queue::Notification => files::notification_step(app).await.map_err(Into::into),
         };
         let delay = match result {

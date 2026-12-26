@@ -115,6 +115,7 @@ pub(super) async fn send_action(
     email: &str,
     username: &str,
 ) -> Result {
+    let (_, frontend) = crate::config::site_origins()?;
     let value = token();
     let ttl = number("USER_ACTION_TOKEN_TIMEOUT", 86400).clamp(1, 604800) as i32;
     let inserted=sqlx::query("INSERT INTO nwu_actions(user_id,purpose,digest,email,expires_at)
@@ -131,10 +132,7 @@ pub(super) async fn send_action(
         return Err(password::incorrect());
     }
     let (path, label) = action.message();
-    let link = format!(
-        "{}{path}#token={value}",
-        env("FRONTEND_URL", "http://localhost:5173").trim_end_matches('/')
-    );
+    let link = format!("{frontend}{path}#token={value}");
     if flag("DEBUG", false) {
         let mut result = json!({"token":value,"link":link});
         if action != Action::Reset {

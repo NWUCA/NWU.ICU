@@ -16,11 +16,19 @@
 
 开发和[小内存单机](deploy/native/README.md)用 `serve` 共用连接池。独立 gateway 部署按发布顺序将 `web`、`resource-worker`、`cron` 拆成三个独立进程，复用同一镜像。使用容器部署时优先在构建机产出镜像，按[发布说明](deploy/registry-images.md)验证固定摘要。
 
+### 运行检查
+
+- 生产环境的 `FRONTEND_URL` 用于账号邮件，填写 HTTPS 来源，不带账号、路径、查询串或片段。与 `SITE_ORIGIN` 同源时，把主机名明确列入 `ALLOWED_HOSTS`。前端单独部署时，在 `CSRF_TRUSTED_ORIGINS` 中列出完整前端来源。缺省的 `SITE_ORIGIN` 沿用 `FRONTEND_URL`。可用 `nwuicu site-config` 提前校验。
+- 匿名搜索同时受 `SEARCH_ANON_RATE`（每浏览器默认每分钟 30 次）和 `SEARCH_ANON_IP_RATE`（每个 IPv4 地址或 IPv6 /64 默认每分钟 300 次）限制。任一维度拒绝请求时，另一维度不扣额度。登录用户沿用账号限额。反向代理后请核对 `DOWNLOAD_TRUSTED_PROXIES` 或 `TRUSTED_PROXY_COUNT`，避免全站共用代理地址。配额留空会停用对应维度，`SEARCH_RATE_LIMIT_ENABLED` 控制整个搜索限流。
+- `healthcheck` 用 CSRF 接口检查 HTTP 存活。直接向应用发起 `GET /readyz` 会用服务的连接池查询数据库，限时两秒，成功返回 200，失败返回 503。队列和存储需要分别检查。处理请求时出现的 5xx 可通过响应头 `x-request-id` 关联日志，日志记录路由模板和可识别的错误类别，省略请求参数及原始错误正文。
+
 ### 投稿与通知队列
 
 常驻的 `resource-worker` 和 `serve` 独立轮询发布和通知队列。`resource-worker --once` 仍先处理一份投稿，再尝试投递一批通知。两条队列用 `processing` 和数据库时间 `locked_at` 标识本次认领，时间戳缺失或超过 15 分钟可重新认领。旧 worker 的确认和失败回写只对原认领有效。用 `queue-probe` 观察等待、重试和失败数量。
 
 [资料发布](src/files/worker/publication.rs)先检查整批目标路径。R2 私有暂存读取、不可变对象条件写入、完整回读与预览生成在事务外完成，长任务每分钟续期。安装时重新核对投稿归属、版本、文件清单、目标路径和同名冲突，目录、审核结果和发件箱记录一起提交。本地文件安装保留原来的硬链接凭据和回滚流程。私有暂存引用与清理日志一起更新，提交后再删除无人引用的对象，失败由定时任务重试。并发冲突留下的主桶对象按[恢复策略](deploy/native/backup.md)保留。
+
+本地原件、匿名投稿、发布硬链接和远端暂存对象都通过 `pending_cleanup` 记录清理意图。解除引用和登记清理在同一事务提交，随后才删除文件。每日任务按键分页处理到期记录，每页 100 条，跳过仍被引用的文件，失败项留待下轮重试。`queue-probe` 的 `publish.cleanup` 给出到期数 `due`、最早到期时间 `oldest_due` 和仍有引用的到期数 `referenced`。若持续积压，先检查存储权限和引用，保留日志行供重试。尚未建立清理表的旧库返回 `null`。
 
 [通知投递](src/files/worker.rs)在事务内认领至多 50 条同组、同渠道、同收件人的记录，释放连接后发送邮件或 Telegram，再用短事务确认或记录退避。站内信与发送状态在同一事务中提交。外部服务已接收、本地确认前进程退出时仍可能重复投递。
 

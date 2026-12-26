@@ -747,6 +747,74 @@ describe('resource upload simplified flow', () => {
     expect(api.put).not.toHaveBeenCalled()
   })
 
+  it.each(['poll', 'manual'])('refreshes the quota after approval on %s refresh', async mode => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    const record = makeRequest(1, 'pending', '/课程资料', '2026-09-05T08:00:00Z')
+    mockApi([record], { limit: 1024, used: 1024, remaining: 0 })
+    await mount()
+    await selectCourseFile()
+    expect(buttonWithText('提交审核').disabled).toBe(true)
+    mockApi([{ ...record, status: 'approved', can_edit: false }], { limit: 1024, used: 0, remaining: 1024 })
+    if (mode === 'poll') await vi.advanceTimersByTimeAsync(60_000)
+    else buttonWithText('刷新').click()
+    await flush()
+    expect(buttonWithText('提交审核').disabled).toBe(false)
+    expect(container.querySelector('[role="meter"]')?.getAttribute('aria-valuenow')).toBe('0')
+  })
+
+  it.each(['disconnect', 'proxy'])('confirms the exact committed edit after a %s failure', async failure => {
+    const record = makeRequest(1, 'pending', '/课程资料', '2026-09-05T08:00:00Z')
+    mockApi([record])
+    await mount()
+    buttonWithText('编辑投稿').click()
+    await flush()
+    setInputFiles(container.querySelectorAll<HTMLInputElement>('input[type="file"]')[2]!, [file('修订.pdf')])
+    await flush()
+    if (failure === 'disconnect') vi.mocked(api.put).mockRejectedValueOnce(new Error('断线'))
+    else vi.mocked(api.put).mockResolvedValueOnce({ status: 502 } as never)
+    vi.mocked(api.get).mockImplementationOnce(async ({ query }: any) => ({
+      status: 200,
+      content: {
+        confirmed_edit: { edit_request_id: query.edit_request_id, upload_request_id: record.id, revision: 2 },
+        upload_requests: [{ ...record, revision: 3 }],
+      },
+    } as never))
+    buttonWithText('保存修改').click()
+    await flush()
+    const token = (vi.mocked(api.put).mock.calls[0]![0].query as FormData).get('edit_request_id')
+    expect(token).toMatch(/^[0-9a-f-]{36}$/)
+    expect(api.get).toHaveBeenCalledWith({ url: '/api/upload/request/', query: { edit_request_id: token } })
+    expect(api.put).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('#edit-upload-title')).toBeNull()
+    expect(container.textContent).not.toContain('其他窗口已提交新版')
+  })
+
+  it('retains an unconfirmed edit and only reuses its token for the same payload', async () => {
+    const record = makeRequest(1, 'pending', '/课程资料', '2026-09-05T08:00:00Z')
+    mockApi([record])
+    await mount()
+    buttonWithText('编辑投稿').click()
+    await flush()
+    const input = container.querySelectorAll<HTMLInputElement>('input[type="file"]')[2]!
+    setInputFiles(input, [file('修订.pdf')])
+    await flush()
+    mockApi([{ ...record, revision: 2 }])
+    const attempt = async () => {
+      vi.mocked(api.put).mockRejectedValueOnce(new Error('断线'))
+      buttonWithText('保存修改').click()
+      await flush()
+      expect(container.textContent).toContain('暂时无法确认是否保存成功')
+      expect(container.querySelector('p[title="修订.pdf"]')).not.toBeNull()
+      return (vi.mocked(api.put).mock.lastCall![0].query as FormData).get('edit_request_id')
+    }
+    const token = await attempt()
+    expect(await attempt()).toBe(token)
+    setInputFiles(input, [file('增加.pdf')])
+    await flush()
+    expect(await attempt()).not.toBe(token)
+  })
+
   it('keeps edit files fixed while saving and closes the edit dialog after success', async () => {
     const request = makeRequest(1, 'pending', '/课程资料', '2026-09-05T08:00:00Z')
     mockApi([request])

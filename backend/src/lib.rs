@@ -13,6 +13,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::{sync::Arc, time::Duration};
+use tracing::Instrument;
 use uuid::Uuid;
 
 mod admin;
@@ -20,6 +21,7 @@ pub mod auth;
 pub mod community;
 mod config;
 pub mod db;
+mod diagnostics;
 pub mod files;
 pub mod import;
 mod network;
@@ -227,10 +229,14 @@ impl IntoResponse for ApiError {
     }
 }
 impl From<sqlx::Error> for ApiError {
+    #[track_caller]
     fn from(e: sqlx::Error) -> Self {
         match &e {
             sqlx::Error::RowNotFound => return Self::missing(),
-            sqlx::Error::PoolTimedOut => return Self::busy(),
+            sqlx::Error::PoolTimedOut => {
+                tracing::warn!(at=%std::panic::Location::caller(), "database pool timeout");
+                return Self::busy();
+            }
             sqlx::Error::Database(d) if d.code().as_deref() == Some("55P03") => {
                 tracing::warn!(code = "55P03", "database lock unavailable");
                 return Self::busy();
@@ -244,28 +250,11 @@ impl From<sqlx::Error> for ApiError {
             sqlx::Error::ColumnDecode { index, .. } => {
                 tracing::error!(index, "SQL column type mismatch")
             }
-            _ => tracing::error!(kind=?std::mem::discriminant(&e),"database error"),
+            _ => diagnostics::record(&e),
         }
         Self::internal()
     }
 }
-macro_rules! redact {
-    ($($ty:ty),*)=>{$(
-        impl From<$ty> for ApiError{
-            #[track_caller]
-            fn from(_: $ty)->Self {
-                tracing::error!(kind=stringify!($ty),at=%std::panic::Location::caller(),"request failed");
-                Self::internal()
-            }
-        }
-    )*}
-}
-redact!(
-    std::io::Error,
-    anyhow::Error,
-    serde_json::Error,
-    reqwest::Error
-);
 
 /// Small, non-file forms. File endpoints use streaming Multipart instead.
 pub struct Input(pub Value);
@@ -442,7 +431,21 @@ async fn protect(State(cfg): State<Security>, req: Request, next: Next) -> Respo
         ))
         .into_response();
     }
-    let mut response = next.run(req).await;
+    // Use route templates only. Raw paths, query strings and error messages
+    // can contain private filenames, action tokens or signed URLs.
+    let id = Uuid::new_v4();
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or("unmatched", |p| p.as_str());
+    let span = tracing::info_span!("request", request_id=%id, method=%req.method(), route);
+    let mut response = next.run(req).instrument(span).await;
+    if response.status().is_server_error() {
+        tracing::warn!(request_id=%id, status=response.status().as_u16(), "request failed");
+        if let Ok(value) = id.to_string().parse() {
+            response.headers_mut().insert("x-request-id", value);
+        }
+    }
     let h = response.headers_mut();
     h.insert(
         "x-content-type-options",
@@ -462,6 +465,21 @@ async fn protect(State(cfg): State<Security>, req: Request, next: Next) -> Respo
     }
     response
 }
+async fn ready(State(app): State<App>) -> StatusCode {
+    let probe = sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&app.db);
+    match tokio::time::timeout(Duration::from_secs(2), probe).await {
+        Ok(Ok(1)) => StatusCode::OK,
+        Ok(Err(error)) => {
+            diagnostics::record(&error);
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        _ => {
+            tracing::warn!("database readiness check timed out");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
 async fn batch_limits() -> Result {
     if !flag("RESOURCE_ARCHIVE_ENABLED", true) {
         return Err(ApiError::new(
@@ -513,6 +531,9 @@ pub fn router(app: App) -> Router {
             app.clone(),
             auth::middleware,
         ))
+        // Independent of cookies, session state, object storage and queue age.
+        .route("/readyz", get(ready))
+        .route("/readyz/uploads", get(files::uploads_drained))
         .layer(middleware::from_fn_with_state(security, protect))
         .layer(tower_http::catch_panic::CatchPanicLayer::custom(|_| {
             ApiError::internal().into_response()

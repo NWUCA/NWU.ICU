@@ -21,6 +21,14 @@
 
 回滚到旧 Rust 版后，旧版新增或修改评价不会更新 `search_layout_at`。再次升级前先停写，重新运行 `migrate --plan`。若仍显示 `[ ] review search`，请按上面的步骤带 `--migrate` 升级。已有段落索引版本时只修复缺少可见文字或检索版本落后的行。检查通过前不会启动新版服务。若旧版还单独执行过 `reindex`，请在新版迁移后再做一次全量 `reindex`，因为仅重算旧向量不会更新评价修改时间。
 
+### 投稿编辑回执升级
+
+已有 Rust 库的 `migrate --plan` 若显示 `[ ] upload edit receipts`，先按站点手册备份业务库和投稿暂存，再迁移。原生和单机 Compose 工具使用 `upgrade` 的 `--migrate` 选项。独立 gateway 站点按[生产手册](production-runbook.md#8-迁移和核心启动)在一次性容器中执行 `migrate`、`migrate --check` 和 `check`。全新安装和首次接管会自动建表。
+
+新表 `nwu_upload_edit_receipts` 与投稿修改在同一事务写入，记录用户、编辑请求 UUID、投稿编号、提交后的版本和内容摘要，不复制文件，也不回填历史编辑。随业务库备份和恢复。新建投稿仍使用原有的 `client_request_id`。旧页面未提供 `edit_request_id` 时仍检查版本，无法凭回执确认编辑结果。
+
+在隔离环境编辑测试投稿，模拟提交后响应丢失。确认页面能查回本人的回执，同一编辑重试后只增加一个版本。兼容回退可保留新表。旧版服务不读写编辑回执，切换或回退期间遇到结果不明的保存，先刷新记录核对最新文件和版本，避免重复提交。
+
 ### 资料索引升级
 
 已有 Rust 库在 `migrate --plan` 中显示 `[ ] resource index changes` 时，先迁移再启动新版服务。该项适用于本地、镜像和 R2。迁移会新建 `nwu_resource_index_change`，补齐 `resource_index_revision` 的单行记录并增加 `directory_revision` 列。它不搬动文件、复制 R2 对象或预先生成搜索索引。新装和首次接管会自动创建这些结构。

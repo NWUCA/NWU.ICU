@@ -143,6 +143,8 @@ dc run --rm --no-deps --pull never -T web /nwuicu migrate --plan
 
 出现 `[ ] review search` 时，请按[评价搜索升级](rust-migration.md#评价搜索升级)安排停写窗口，避免旧版并发写入未更新检索数据的评价。
 
+出现 `[ ] upload edit receipts` 时，按[投稿编辑回执升级](rust-migration.md#投稿编辑回执升级)核对业务库和投稿暂存恢复点。完成备份后按第 8 节迁移。新旧版本交替期间，旧 Web 不记录编辑回执，切换前核对尚未确认的修改。
+
 出现 `[ ] resource index changes` 时，按[资料索引升级](rust-migration.md#资料索引升级)核对备份与回退条件。完成本节备份并校验后再执行第 8 节迁移。分阶段切换期间暂缓目录改名，记录旧 R2 写入进程与新版 Web 是否有重叠。
 
 先记录待执行的迁移及第 12 节的回滚方案。只有已确认新结构、数据语义与旧版 web、全部

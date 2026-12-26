@@ -34,6 +34,33 @@ def need(ok, message):
         raise ValueError(message)
 
 
+def failure_summary(argv, result):
+    # Diagnostic strings are constants. Never echo storage keys, paths, SQL,
+    # addresses, signed URLs or snapshot identifiers from arguments or stderr.
+    stage = argv[0]
+    if stage == "storage" and len(argv) > 1 and argv[1] in (
+            "verify", "prepare", "save-staging", "restore-staging"):
+        stage += " " + argv[1]
+    elif argv == ["migrate", "--plan"]:
+        stage = "migration plan"
+    reason = "check service logs"
+    for pattern, label in (
+        (rb"invalid (SITE_ORIGIN|FRONTEND_URL)|FRONTEND_URL must", "invalid site URL configuration"),
+        (rb"migration required|incomplete .*schema|altered migration history", "schema migration mismatch"),
+        (rb"staged file|staging checksum|source reference|invalid staging", "upload staging verification failed"),
+        (rb"authority mismatch|storage mount changed", "storage authority or mount mismatch"),
+        (rb"missing media file|media reference mismatch", "media verification failed"),
+        (rb"no space left on device", "disk full"),
+        (rb"permission denied", "permission denied"),
+        (rb"connection refused|pool timed out|error returned from database", "database connection or query failed"),
+        (rb"timed out|timeout", "operation timed out"),
+    ):
+        if re.search(pattern, result.stderr, re.I):
+            reason = label
+            break
+    return f"{stage} failed (exit {result.returncode}): {reason}"
+
+
 @contextmanager
 def backup_environment(path):
     """Use the site's private settings only for the off-site phase of a manual backup."""
@@ -251,12 +278,31 @@ class Site:
                                    "R2 initialization requires an empty database"):
                     if diagnostic.encode() in result.stderr:
                         raise RuntimeError(diagnostic)
-            raise RuntimeError(f"{argv[0]} failed (exit {result.returncode})")
+            raise RuntimeError(failure_summary(argv, result))
         return result.stdout
 
     def verify_app(self, target):
         self.run(target, ["check"])
         self.run(target, ["storage", "verify", "--verify-staging"])
+
+    def capabilities(self, target):
+        # Ask the verified binary, not the HTTP endpoint. An unavailable
+        # readiness endpoint on a new release must never look like a legacy site.
+        lines = self.run(target, ["version", "--capabilities"]).splitlines()
+        need(len(lines) in (1, 2) and lines[0].startswith(b"NWU.ICU Rust "), "unexpected application version")
+        return set(lines[1].split()) if len(lines) == 2 else set()
+
+    def probe(self, target):
+        headers = {"Host": self.cfg["SITE_HOST"], "X-Forwarded-Proto": "https"}
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)) as conn:
+            conn.request("GET", "/api/user/csrf/", headers=headers)
+            resp = conn.getresponse()
+            need(resp.status == 200 and json.loads(resp.read(16384))["contents"]["csrf_token"],
+                 "unexpected application response")
+        if b"readyz" in self.capabilities(target):
+            with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)) as conn:
+                conn.request("GET", "/readyz", headers=headers)
+                need(conn.getresponse().status == 200, "database readiness probe failed")
 
     def healthy(self, target):
         pid = int(property_of(self.unit, "MainPID"))
@@ -267,12 +313,7 @@ class Site:
         names = self.base / "active-keys"
         check_environment(self.cfg, Path(f"/proc/{pid}/environ").read_bytes(),
                           names.read_text().splitlines() if names.exists() else self.cfg)
-        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)) as conn:
-            conn.request("GET", "/api/user/csrf/", headers={
-                "Host": self.cfg["SITE_HOST"], "X-Forwarded-Proto": "https"})
-            resp = conn.getresponse()
-            need(resp.status == 200 and json.loads(resp.read(16384))["contents"]["csrf_token"],
-                 "unexpected application response")
+        self.probe(target)
         need(property_of(self.unit, "MainPID") == str(pid) and owns_listener(pid, self.port),
              "service restarted during probe")
         return pid
@@ -284,10 +325,55 @@ class Site:
     def stopped(self):
         return property_of(self.unit, "ActiveState") in ("inactive", "failed")
 
-    def freeze(self):
+    def drain_legacy(self, old):
+        # Older releases cannot return a slow publication to the queue on
+        # SIGTERM. Bound the wait and keep serving if they are still busy.
+        for attempt in range(16):
+            if attempt:
+                time.sleep(2)
+            jobs = json.loads(self.run(old, ["queue-probe"]))["publish"]
+            if jobs["active"] == 0 and jobs["due"] == 0:
+                return
+        raise RuntimeError("legacy publication queue still busy, retry after it drains")
+
+    def uploads_idle(self):
+        # Two observations allow a request already being forwarded before the
+        # gate closed to enter the receiver pool. Never change upload state.
+        idle = False
+        for attempt in range(31):
+            if attempt:
+                time.sleep(0.5 if idle else 2)
+            with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)) as conn:
+                conn.request("GET", "/readyz/uploads", headers={
+                    "Host": self.cfg["SITE_HOST"], "X-Forwarded-Proto": "https"})
+                status = conn.getresponse().status
+                need(status in (204, 503), "unexpected upload drain response")
+                if idle and status == 204:
+                    return True
+                idle = status == 204
+        return False
+
+    def freeze(self, old=None):
         need(not self.gate.exists() and not self.pause.exists(), "maintenance already set")
+        features = set()
+        if old is not None:
+            pid = self.healthy(old)
+            features = self.capabilities(old)
+            if self.cfg["NWU_MODE"] == "serve" and b"publication-drain" not in features:
+                self.drain_legacy(old)
         with self.gate.open("x") as f:
             os.fchmod(f.fileno(), 0o644)
+            if b"upload-drain" in features:
+                idle = self.uploads_idle()
+                # Only undo a busy timeout on the original, still healthy
+                # release. A replaced gate or interrupted operation needs inspection.
+                need(self.active_release() == old and self.healthy(old) == pid
+                     and os.path.samestat(os.fstat(f.fileno()), self.gate.lstat())
+                     and not os.path.lexists(self.pause) and not os.path.lexists(self.restoring),
+                     "site changed during upload drain, inspect maintenance state")
+                if not idle:
+                    self.gate.unlink()
+                    raise RuntimeError("uploads still active, site kept online, retry after they finish")
         self.pause.touch(exist_ok=False)
         if not self.stopped():
             command("systemctl", "stop", self.unit)
@@ -373,10 +459,12 @@ class Site:
             migrate = b"[ ]" in plan
             if migrate:
                 need(args.command == "upgrade" and args.migrate, "review migration and specify --migrate")
+                # The full check needs the new schema. Validate public URLs
+                # and rate settings before taking the running site offline.
+                self.run(target, ["site-config"])
             else:
                 self.verify_app(target)
-        self.healthy(old)
-        self.freeze()
+        self.freeze(old)
         try:
             point = self.capture(old)
         except Exception:
@@ -494,8 +582,7 @@ class Site:
             self.healthy(old)
             print("Healthy", self.name, old.name)
         elif action == "pause":
-            self.healthy(old)
-            self.freeze()
+            self.freeze(old)
         elif action == "backup":
             self.run_backup(args, old, pg_pid)
         elif action == "retention":

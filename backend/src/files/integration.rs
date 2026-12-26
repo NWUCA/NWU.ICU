@@ -7,6 +7,7 @@ use tower::ServiceExt;
 
 mod avatars;
 mod directories;
+mod edits;
 mod publication;
 mod reports;
 
@@ -99,6 +100,10 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         for url in [endpoint, "/api/resources/file/authorize/"] {
             post(&client, url, json!({"path":path,"revision":old.file()["revision"]}), 412).await?;
         }
+        let native = post(&client, "/api/resources/file/authorize/",
+            json!({"path":path,"revision":current.file()["revision"]}), 200).await?;
+        let native_url = native["url"].as_str().context("native URL")?;
+        assert!(native_url.contains(&format!("&v={hash}")));
         let grant = post(&client, endpoint, json!({"path":path,"revision":current.file()["revision"]}), 200).await?;
         assert!(text(&grant["url"]).contains("X-Amz-Signature="));
         assert_eq!(grant["route"], "r2");
@@ -279,6 +284,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
             .execute(&app.db)
             .await?;
         call(&client, read()?, 412).await?;
+        call(&client, request(native_url).body(Body::empty())?, 412).await?;
         post(&client, endpoint, resume.clone(), 403).await?;
         post(&client, endpoint, renewal.clone(), 403).await?;
         sqlx::query("INSERT INTO common_resourceaccessrule(path,mode) VALUES($1,'login')")
@@ -1022,6 +1028,20 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
     )
     .await?;
     let url = grant["url"].as_str().context("no url")?;
+    let native = post(
+        &r,
+        "/api/resources/file/authorize/",
+        json!({"path":logical,"revision":revision}),
+        200,
+    )
+    .await?;
+    let native_url = native["url"].as_str().context("no native URL")?;
+    let initial = r
+        .clone()
+        .oneshot(request(native_url).body(Body::empty())?)
+        .await?;
+    assert_eq!(initial.status(), 200);
+    assert_eq!(to_bytes(initial.into_body(), 32).await?, "data");
     let path = storage_root().join(&logical[1..]);
     let old_time = std::fs::metadata(&path)?.modified()?;
     let opened = r.clone().oneshot(request(url).body(Body::empty())?).await?;
@@ -1039,6 +1059,15 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
     )
     .await?;
     assert_eq!(to_bytes(opened.into_body(), 32).await?, "data");
+    call(&r, request(native_url).body(Body::empty())?, 412).await?;
+    call(
+        &r,
+        request(native_url)
+            .header("Range", "bytes=2-")
+            .body(Body::empty())?,
+        412,
+    )
+    .await?;
     call(
         &r,
         request(url)

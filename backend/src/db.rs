@@ -226,6 +226,25 @@ async fn submission_receipts(c: &mut PgConnection, args: &[String]) -> Result<()
     Ok(())
 }
 
+async fn upload_edit_receipts(c: &mut PgConnection, args: &[String]) -> Result<()> {
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT to_regclass('public.nwu_upload_edit_receipts') IS NOT NULL",
+    )
+    .fetch_one(&mut *c)
+    .await?
+    {
+        if args == ["--plan"] {
+            println!("[ ] upload edit receipts");
+            return Ok(());
+        }
+        ensure!(args.is_empty(), "upload edit receipts migration required");
+        c.execute(include_str!("../migrations/upload_edit_receipts.ddl"))
+            .await?;
+    }
+    c.execute("SELECT user_id,edit_request_id,upload_request_id,revision,fingerprint FROM public.nwu_upload_edit_receipts LIMIT 0").await?;
+    Ok(())
+}
+
 async fn course_classification(c: &mut PgConnection, args: &[String]) -> Result<()> {
     let (table, index): (bool, bool) = sqlx::query_as(
         "SELECT to_regclass('public.nwu_course_classification_requests') IS NOT NULL,
@@ -338,6 +357,7 @@ pub async fn migrate(app: &App, args: &[String]) -> Result<()> {
         download_metrics(&mut tx, args).await?;
         review_search(&mut tx, args, false).await?;
         submission_receipts(&mut tx, args).await?;
+        upload_edit_receipts(&mut tx, args).await?;
         course_classification(&mut tx, args).await?;
         course_indexes(&mut tx, args).await?;
         resource_index(&mut tx, args).await?;
@@ -381,6 +401,7 @@ async fn install(tx: &mut PgConnection, existing: bool) -> Result<()> {
     download_metrics(tx, &[]).await?;
     review_search(tx, &[], existing).await?;
     submission_receipts(tx, &[]).await?;
+    upload_edit_receipts(tx, &[]).await?;
     course_classification(tx, &[]).await?;
     course_indexes(tx, &[]).await?;
     resource_index(tx, &[]).await?;
@@ -634,6 +655,24 @@ mod tests {
         .fetch_one(&mut *tx)
         .await?;
         assert_eq!(indexed, 130);
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+    async fn edit_receipt_upgrade_preserves_the_base_schema() -> anyhow::Result<()> {
+        let app = crate::testing::app().await?;
+        let mut tx = app.db.begin().await?;
+        tx.execute("DROP TABLE public.nwu_upload_edit_receipts")
+            .await?;
+        let check = ["--check".into()];
+        super::upload_edit_receipts(&mut tx, &["--plan".into()]).await?;
+        assert!(super::upload_edit_receipts(&mut tx, &check).await.is_err());
+        super::upload_edit_receipts(&mut tx, &[]).await?;
+        super::upload_edit_receipts(&mut tx, &[]).await?;
+        super::upload_edit_receipts(&mut tx, &check).await?;
+        assert_eq!(super::state(&mut tx).await?, (true, true));
         tx.rollback().await?;
         Ok(())
     }

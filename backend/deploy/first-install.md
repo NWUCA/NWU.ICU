@@ -90,7 +90,7 @@ install -d -o "$UPLOAD_UID" -g "$UPLOAD_GID" -m 0750 \
 | 配置项 | 用途 |
 | --- | --- |
 | `WEBSITE_NAME`、`UNIVERSITY_SHORT_NAME`、`SITE_START_YEAR` | 页面名称、校邮提示和页脚年份 |
-| `FRONTEND_URL` | 网站访问地址。资料 canonical、站点地图默认使用该地址 |
+| `FRONTEND_URL` | 账号邮件链接和默认收录地址。填写 HTTPS 来源，不含路径、查询串或片段。同源部署时将域名列入 `ALLOWED_HOSTS`，与 `SITE_ORIGIN` 不同源时将前端完整来源列入 `CSRF_TRUSTED_ORIGINS` |
 | `SITE_ORIGIN` | 可选，单独指定搜索引擎收录使用的站点地址 |
 | `UNIVERSITY_*_MAIL_SUFFIX` | 注册和校邮绑定规则，前后端共同使用 |
 | `SITE_NAVIGATION_LINKS` | 首页导航，格式为单引号包裹的 JSON 数组，例如 `'[{"label":"校园门户","url":"https://portal.example.com"}]'` |

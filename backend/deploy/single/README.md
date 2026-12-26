@@ -150,6 +150,8 @@ python3 -B "$TOOLS/site.py" --root "$ROOT" run storage verify --verify-staging
 
 ## 日常升级与回滚
 
+若预检显示 `[ ] upload edit receipts`，按[投稿编辑回执升级](../rust-migration.md#投稿编辑回执升级)检查恢复点，使用 `python3 -B "$TOOLS/site.py" --root "$ROOT" upgrade "$REV" --migrate` 停服升级。启动后核对投稿编辑记录，兼容回退时保留回执表。
+
 若预检显示 `[ ] resource index changes`，按[资料索引升级](../rust-migration.md#资料索引升级)核对恢复点，将下方升级命令改为 `python3 -B "$TOOLS/site.py" --root "$ROOT" upgrade "$REV" --migrate`。停服切换且无其他写入者时，无需额外重建。启动后检查投稿选目录和资料搜索。
 
 若预检显示 `[ ] review search`、`[ ] submission receipts`、`[ ] course classification` 或 `[ ] course indexes`，先按[业务库升级说明](../rust-migration.md#评价搜索升级)核对停写时间和磁盘空间，再用 `upgrade "$REV" --migrate` 升级。即使只有课程索引待迁移，也要为五个索引、WAL 和临时文件预留空间。全新安装自动建立索引，回滚兼容的旧版时保留函数和索引。

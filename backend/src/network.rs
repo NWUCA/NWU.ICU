@@ -11,6 +11,16 @@ use std::{
 };
 use tokio::sync::RwLock;
 
+// Keep a campus IPv4 NAT on a generous shared budget. IPv6 clients can
+// rotate the host part of their address without changing networks.
+pub(crate) fn quota_address(ip: &str) -> String {
+    match ip.parse::<IpAddr>().map(|addr| addr.to_canonical()) {
+        Ok(IpAddr::V6(addr)) => format!("{:x}", u128::from(addr) >> 64),
+        Ok(IpAddr::V4(addr)) => addr.to_string(),
+        Err(_) => "unknown".to_string(),
+    }
+}
+
 pub(crate) struct Network {
     trusted: Vec<IpNet>,
     depth: usize,

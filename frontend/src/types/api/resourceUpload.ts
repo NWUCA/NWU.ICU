@@ -92,10 +92,12 @@ export type APIResourceUploadConfig = {
 export type APIResourceUploadList = {
   endpoint: '/api/upload/request/'
   method: MethodMap.GET
+  query: { edit_request_id?: string }
   response: {
     upload_requests: ResourceUploadRequest[]
+    confirmed_edit?: { edit_request_id: string; upload_request_id: number; revision: number } | null
   }
-  errors: ErrorFactory<ResourceUploadErrors>[]
+  errors: ErrorFactory<ResourceUploadErrors | 'edit_request_id'>[]
 }
 
 export type APIResourceUploadCreate = {
@@ -118,5 +120,5 @@ export type APIResourceUploadUpdate = {
   response: {
     upload_request: ResourceUploadRequest
   }
-  errors: ErrorFactory<ResourceUploadErrors | 'upload_request' | 'remove_file_ids' | 'expected_revision'>[]
+  errors: ErrorFactory<ResourceUploadErrors | 'upload_request' | 'remove_file_ids' | 'expected_revision' | 'edit_request_id'>[]
 }

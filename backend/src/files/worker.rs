@@ -20,12 +20,20 @@ enum Step<T> {
 }
 
 pub async fn publication_step(app: &App) -> Result<bool> {
+    let (_running, stop) = tokio::sync::watch::channel(());
+    publication_step_until(app, stop).await
+}
+
+pub async fn publication_step_until(
+    app: &App,
+    stop: tokio::sync::watch::Receiver<()>,
+) -> Result<bool> {
     let ready: bool = sqlx::query_scalar(&format!(
         "SELECT EXISTS(SELECT FROM common_resourcepublishjob WHERE {READY})"
     ))
     .fetch_one(&app.db)
     .await?;
-    Ok(ready && publication::publish(app).await?)
+    Ok(ready && matches!(stop.has_changed(), Ok(false)) && publication::publish(app, stop).await?)
 }
 
 pub async fn notification_step(app: &App) -> Result<bool> {
@@ -342,27 +350,23 @@ pub async fn clean(app: &App, id: i32) -> Result<()> {
     {
         if !remote() && !item.published_path.is_empty() && store::safe(&item.published_path) {
             let marker = receipt(id, revision, &item, &item.published_path);
-            if let Err(e) = store::unlink(&storage_root(), &marker)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
+            // Save the original link name, but look up its directory at deletion
+            // time: an administrator may rename the folder after this commit.
+            pending.push(format!("receipt/{}/{}", item.id, name(&marker)));
         }
-        if r2::pending(item.key()) {
-            // Detach the reference and journal the private key atomically.
-            // A crash or remote failure leaves a durable cleanup request.
-            sqlx::query(
-                "INSERT INTO pending_cleanup(key,created_at)
-                VALUES($1,now()-interval '25 hours') ON CONFLICT DO NOTHING",
-            )
-            .bind(item.key())
-            .execute(&mut *tx)
-            .await?;
+        if !item.key().is_empty() {
             pending.push(item.key().to_owned());
-        } else {
-            upload::erase(&mut tx, item.key()).await?;
         }
     }
+    // Detach and journal every source together. Even a lost COMMIT reply must
+    // leave either intact originals or a durable, idempotent deletion request.
+    sqlx::query(
+        "INSERT INTO pending_cleanup(key,created_at)
+         SELECT unnest($1::text[]),now()-interval '25 hours' ON CONFLICT DO NOTHING",
+    )
+    .bind(&pending)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "UPDATE common_resourceuploadfile SET file='',staging_key=NULL WHERE upload_request_id=$1",
     )
@@ -371,8 +375,35 @@ pub async fn clean(app: &App, id: i32) -> Result<()> {
     .await?;
     sqlx::query("UPDATE common_resourceuploadrequest SET files_deleted_at=now(),updated_at=now() WHERE id=$1").bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
-    for key in pending {
-        discard(app, &key).await?;
+    discard_batch(app, pending).await
+}
+
+async fn remove_receipt(c: &mut PgConnection, key: &str) -> Result<()> {
+    let (id, marker) = key.split_once('/').ok_or_else(unavailable)?;
+    let id = id.parse::<i32>().map_err(|_| unavailable())?;
+    if !marker
+        .strip_prefix(".nwu-publish-")
+        .is_some_and(|hash| r2::valid_hex(hash, 64))
+    {
+        return Err(unavailable());
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(854733162)")
+        .execute(&mut *c)
+        .await?;
+    let path: String = sqlx::query_scalar(
+        "SELECT published_path FROM common_resourceuploadfile
+         WHERE id=$1 AND file='' AND staging_key IS NULL AND published_path<>''",
+    )
+    .bind(id)
+    .fetch_one(c)
+    .await?;
+    if !store::safe(&path) {
+        return Err(unavailable());
+    }
+    if let Err(e) = store::unlink(&storage_root(), &join(parent(&path), marker))
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e.into());
     }
     Ok(())
 }
@@ -413,7 +444,11 @@ async fn discard(app: &App, key: &str) -> Result<()> {
     .rows_affected()
         == 1
     {
-        upload::erase(&mut tx, key).await?;
+        if let Some(receipt) = key.strip_prefix("receipt/") {
+            remove_receipt(&mut tx, receipt).await?;
+        } else {
+            upload::erase(&mut tx, key).await?;
+        }
     }
     tx.commit().await?;
     Ok(())
@@ -429,19 +464,47 @@ pub(super) async fn abandon(app: &App, keys: &[&str]) -> Result<()> {
     .bind(keys)
     .fetch_all(&app.db)
     .await?;
-    for key in abandoned {
-        discard(app, &key).await?;
+    discard_batch(app, abandoned).await
+}
+
+async fn discard_batch(app: &App, keys: Vec<String>) -> Result<()> {
+    let mut result = Ok(());
+    for key in keys {
+        if let Err(error) = discard(app, &key).await {
+            result = Err(error);
+        }
     }
-    Ok(())
+    result
+}
+
+// Advance past failed or still-referenced keys, even if a whole page is stuck.
+// Retry on the next scheduled sweep. Never change created_at to defer a failed
+// deletion: that would make an expired key eligible for attachment again.
+async fn sweep_pending(app: &App) -> Result<()> {
+    let cutoff: DateTime<Utc> = sqlx::query_scalar("SELECT now()-interval '24 hours'")
+        .fetch_one(&app.db)
+        .await?;
+    let mut cursor = None;
+    loop {
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT key FROM pending_cleanup WHERE created_at<$1
+             AND ($2::text IS NULL OR key>$2) ORDER BY key LIMIT 100",
+        )
+        .bind(cutoff)
+        .bind(&cursor)
+        .fetch_all(&app.db)
+        .await?;
+        cursor = keys.last().cloned();
+        if cursor.is_none() {
+            return Ok(());
+        }
+        if discard_batch(app, keys).await.is_err() {
+            tracing::warn!("staged object cleanup deferred until next sweep");
+        }
+    }
 }
 
 async fn orphans(app: &App) -> Result<()> {
-    let keys:Vec<String>=sqlx::query_scalar("SELECT key FROM pending_cleanup WHERE created_at<now()-interval '24 hours' ORDER BY created_at LIMIT 100").fetch_all(&app.db).await?;
-    for key in keys {
-        if discard(app, &key).await.is_err() {
-            tracing::warn!("staged object cleanup will retry");
-        }
-    }
     if !guest_root().is_dir() {
         return Ok(());
     }
@@ -494,6 +557,9 @@ pub async fn cleanup(app: &App) -> Result<()> {
         .bind(Utc::now().timestamp() / 60 - 2)
         .execute(&app.db)
         .await?;
+    // Sweep old requests before issuing new ones, so failures in clean()
+    // are not retried twice in the same cron pass.
+    sweep_pending(app).await?;
     let mut cursor = 0i32;
     loop {
         let ids:Vec<i32>=sqlx::query_scalar(&format!("SELECT id FROM common_resourceuploadrequest WHERE id>$1 AND {CLEAN} ORDER BY id LIMIT 100")).bind(cursor).fetch_all(&app.db).await?;
@@ -512,6 +578,9 @@ pub async fn cleanup(app: &App) -> Result<()> {
 
 #[cfg(test)]
 mod delivery_tests;
+
+#[cfg(test)]
+mod cleanup_tests;
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]

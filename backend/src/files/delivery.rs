@@ -175,7 +175,14 @@ pub async fn authorize(
             },
         } && inline_type(p).is_some();
         gate(&app, &a, p).await?;
-        let (url, ttl) = local_url(&app, &a, p, inline)?;
+        let (mut url, ttl) = local_url(&app, &a, p, inline)?;
+        // A native attachment may be fetched (or resumed) after a replacement.
+        // Inline images can be served as thumbnails with their own digest.
+        if !inline {
+            let version = open_transfer(&e).await?.version;
+            url.push_str("&v=");
+            url.push_str(&version);
+        }
         return Ok(ok(
             json!({"url":url,"expires_in":ttl,"gate_enabled":gate_enabled()}),
         ));
@@ -256,11 +263,7 @@ fn client(app: &App, a: &Actor) -> Result<String> {
     client_key(app, a, "r2-download")
 }
 fn client_key(app: &App, a: &Actor, purpose: &str) -> Result<String> {
-    let ip = match a.ip.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(addr)) => format!("{:x}", u128::from(addr) >> 64),
-        Ok(std::net::IpAddr::V4(addr)) => addr.to_string(),
-        Err(_) => "unknown".to_string(),
-    };
+    let ip = crate::network::quota_address(&a.ip);
     mac(app, purpose, &ip)
 }
 async fn limit(app: &App, client: &str, length: i64) -> Result<()> {
@@ -594,7 +597,7 @@ pub async fn serve(
     } else {
         None
     };
-    // A versioned Worker transfer must never reopen a mutable path in Nginx.
+    // A versioned transfer must never reopen a mutable path in Nginx.
     let accel = !q.contains_key("v")
         && trial.is_none()
         && !remote()

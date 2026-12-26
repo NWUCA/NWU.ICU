@@ -129,6 +129,7 @@ class Lifecycle(unittest.TestCase):
         app.check_db = Mock()
         app.run = Mock(return_value=b"[X] 001")
         app.healthy = Mock()
+        app.capabilities = Mock(return_value=set())
         self.running = False
         self.shutdown = "success"
         self.actions = []
@@ -184,6 +185,123 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(self.snapshot.call_args.kwargs["online"])
         self.state(self.new, True)
         self.assertEqual(self.actions, ["stop", "start"])
+
+    def test_database_probe_required_only_when_advertised_by_verified_release(self):
+        del self.app.capabilities
+        csrf = Mock(status=200)
+        csrf.read.return_value = b'{"contents":{"csrf_token":"ok"}}'
+        headers = {"Host": "test.invalid", "X-Forwarded-Proto": "https"}
+        for status in (None, 200, 404, 503):
+            with self.subTest(status=status), patch.object(site.http.client, "HTTPConnection") as client:
+                self.app.run.return_value = b"NWU.ICU Rust 0.1.0\n"
+                if status is not None:
+                    self.app.run.return_value += b"readyz publication-drain\n"
+                conn = client.return_value
+                conn.getresponse.side_effect = [csrf, Mock(status=status)]
+                if status in (404, 503):
+                    with self.assertRaisesRegex(ValueError, "database readiness"):
+                        self.app.probe(self.old)
+                else:
+                    self.app.probe(self.old)
+                self.app.run.assert_called_with(self.old, ["version", "--capabilities"])
+                conn.request.assert_any_call("GET", "/api/user/csrf/", headers=headers)
+                self.assertEqual(conn.request.call_count, 1 if status is None else 2)
+                if status is not None:
+                    conn.request.assert_called_with("GET", "/readyz", headers=headers)
+                client.assert_called_with("127.0.0.1", self.app.port, timeout=3)
+
+    def test_busy_legacy_release_stays_online_until_publication_drains(self):
+        self.live()
+        del self.app.capabilities
+        self.app.cfg["NWU_MODE"] = "serve"
+        old = b"NWU.ICU Rust 0.1.0\n"
+        active = b'{"publish":{"active":1,"due":0}}'
+        due = b'{"publish":{"active":0,"due":1}}'
+        idle = b'{"publish":{"active":0,"due":0}}'
+        self.app.run.side_effect = [old] + [active, due] * 8
+        with self.assertRaisesRegex(RuntimeError, "still busy"):
+            self.operate("backup", offline=True)
+        self.state(self.old, True)
+        self.assertEqual(self.actions, [])
+        self.snapshot.assert_not_called()
+        self.app.run.side_effect = [old, active, due, idle]
+        self.operate("pause")
+        self.state(self.old, False)
+        self.assertEqual(self.actions, ["stop"])
+
+    def test_current_release_can_requeue_inflight_publication_on_stop(self):
+        self.live()
+        del self.app.capabilities
+        self.app.cfg["NWU_MODE"] = "serve"
+        self.app.run.return_value = b"NWU.ICU Rust 0.1.0\nreadyz publication-drain upload-drain\n"
+        statuses = iter((503, 204, 503, 204, 204))
+
+        def drain():
+            self.assertTrue(self.app.gate.is_file())
+            self.assertFalse(self.app.pause.exists())
+            self.assertTrue(self.running)
+            return Mock(status=next(statuses))
+
+        with patch.object(site.http.client, "HTTPConnection") as client:
+            conn = client.return_value
+            conn.getresponse.side_effect = drain
+            self.operate("pause")
+            conn.request.assert_called_with("GET", "/readyz/uploads", headers={
+                "Host": "test.invalid", "X-Forwarded-Proto": "https"})
+            self.assertEqual(conn.request.call_count, 5)
+        self.state(self.old, False)
+        self.app.run.assert_called_once_with(self.old, ["version", "--capabilities"])
+        self.assertEqual(self.actions, ["stop"])
+
+    def test_upload_timeout_removes_only_our_gate_without_stopping_or_backing_up(self):
+        self.live()
+        self.app.capabilities.return_value = {b"upload-drain"}
+        with patch.object(site.http.client, "HTTPConnection") as client:
+            client.return_value.getresponse.return_value.status = 503
+            with self.assertRaisesRegex(RuntimeError, "uploads still active"):
+                self.operate()
+            self.assertEqual(client.call_count, 31)
+        self.state(self.old, True)
+        self.assertEqual(self.actions, [])
+        self.snapshot.assert_not_called()
+
+    def test_drain_never_clears_replaced_marker_or_restarted_site(self):
+        self.live()
+        self.app.capabilities.return_value = {b"upload-drain"}
+
+        def replace_gate():
+            self.app.gate.unlink()
+            self.app.gate.write_text("another operation")
+            return False
+
+        with patch.object(self.app, "uploads_idle", side_effect=replace_gate), \
+                self.assertRaisesRegex(ValueError, "site changed"):
+            self.operate("pause")
+        self.assertEqual(self.app.gate.read_text(), "another operation")
+        self.app.gate.unlink()
+        self.app.healthy.side_effect = [100, 101]
+        with patch.object(self.app, "uploads_idle", return_value=True), \
+                self.assertRaisesRegex(ValueError, "site changed"):
+            self.operate("pause")
+        self.assertTrue(self.app.gate.is_file())
+        self.assertFalse(self.app.pause.exists())
+        self.assertEqual(self.actions, [])
+
+    def test_failed_checks_report_only_the_stage_and_known_error_class(self):
+        del self.app.run
+        secret = "private-key-do-not-log"
+        for args, text, expected in (
+                (["storage", "verify", "--verify-staging"], "staged file 23 failed verification",
+                 "storage verify failed (exit 1): upload staging verification failed"),
+                (["storage", "save-staging", "--snapshot", secret], "no space left on device",
+                 "storage save-staging failed (exit 1): disk full"),
+                (["check"], "invalid FRONTEND_URL", "check failed (exit 1): invalid site URL configuration"),
+                (["migrate", "--plan"], "unknown", "migration plan failed (exit 1): check service logs")):
+            result = SimpleNamespace(returncode=1, stderr=f"Error: {text} {secret}".encode())
+            with self.subTest(args=args[:1]), patch.object(site.subprocess, "run", return_value=result), \
+                    self.assertRaises(RuntimeError) as error:
+                self.app.run(self.new, args)
+            self.assertEqual(str(error.exception), expected)
 
     def test_capture_failed_resumes_old_release(self):
         self.live()
@@ -456,9 +574,19 @@ class Lifecycle(unittest.TestCase):
             self.state(self.old, True)
             self.snapshot.assert_not_called()
 
+    def test_invalid_config_before_migration_keeps_old_release_running(self):
+        self.live()
+        self.app.run.side_effect = [b"[ ] upload edit receipts", RuntimeError("invalid site URL")]
+        with self.assertRaisesRegex(RuntimeError, "invalid site URL"):
+            self.operate(migrate=True)
+        self.app.run.assert_called_with(self.new, ["site-config"])
+        self.snapshot.assert_not_called()
+        self.state(self.old, True)
+        self.assertEqual(self.actions, [])
+
     def test_migration_error_keeps_site_frozen(self):
         self.live()
-        self.app.run.side_effect = [b"[ ] 002", RuntimeError("migration failed")]
+        self.app.run.side_effect = [b"[ ] 002", b"config", RuntimeError("migration failed")]
         with self.assertRaisesRegex(RuntimeError, "migration failed"):
             self.operate(migrate=True)
         self.snapshot.assert_called_once()

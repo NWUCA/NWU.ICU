@@ -103,6 +103,8 @@ release_done backup
 
 ## 4. 迁移和切换
 
+若计划中有 `[ ] upload edit receipts`，按[投稿编辑回执升级](rust-migration.md#投稿编辑回执升级)检查恢复点。下面的迁移会创建编辑回执表，检查通过后再切换 Web 和前端。
+
 若计划中有 `[ ] resource index changes`，按[资料索引升级](rust-migration.md#资料索引升级)确认恢复点和迁移条件。切换期间暂缓目录改名，直到新版 Web、投稿 worker 和 cron 全部就绪且旧进程已退出。
 
 逐步记录开始和成功。迁移失败时核对数据库实际状态，不自动恢复数据库，不重复执行首装初始化。

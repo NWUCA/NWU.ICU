@@ -44,20 +44,68 @@ pub fn site_config() -> Value {
 }
 pub fn validate_site() -> anyhow::Result<url::Url> {
     crate::auth::validate_rates()?;
-    let site = site_config();
-    let origin = url::Url::parse(site["site_origin"].as_str().unwrap_or(""))?;
+    let (origin, _) = site_origins()?;
+    validate_links(&site_config())?;
+    Ok(origin)
+}
+
+fn parse_origin(raw: &str, debug: bool, setting: &str) -> anyhow::Result<url::Url> {
+    let origin = url::Url::parse(raw).map_err(|_| anyhow::anyhow!("invalid {setting}"))?;
+    // Check the input as well: URL parsing normalizes dot segments and backslashes.
     anyhow::ensure!(
-        origin.has_host()
+        !raw.chars().any(|c| c.is_whitespace() || c.is_control())
+            && raw.split_once("://").is_some_and(|(_, rest)| {
+                !rest
+                    .strip_suffix('/')
+                    .unwrap_or(rest)
+                    .contains(['/', '\\', '@'])
+            })
+            && origin.has_host()
             && origin.username().is_empty()
             && origin.password().is_none()
             && origin.query().is_none()
             && origin.fragment().is_none()
             && origin.path() == "/"
-            && (origin.scheme() == "https" || flag("DEBUG", false) && origin.scheme() == "http"),
-        "invalid SITE_ORIGIN"
+            && (origin.scheme() == "https" || debug && origin.scheme() == "http"),
+        "invalid {setting}"
     );
-    validate_links(&site)?;
     Ok(origin)
+}
+
+fn checked_origins(
+    site: &str,
+    frontend: &str,
+    debug: bool,
+    hosts: &str,
+    trusted: &str,
+) -> anyhow::Result<(url::Url, String)> {
+    let origin = parse_origin(site, debug, "SITE_ORIGIN")?;
+    let link = parse_origin(frontend, debug, "FRONTEND_URL")?;
+    let same_site = link.origin() == origin.origin();
+    let trusted_origin = trusted.split(',').any(|v| {
+        parse_origin(v.trim(), debug, "CSRF_TRUSTED_ORIGINS")
+            .is_ok_and(|u| u.origin() == link.origin())
+    });
+    let allowed_host = hosts.split(',').any(|h| {
+        h.trim()
+            .eq_ignore_ascii_case(link.host_str().unwrap_or_default())
+    });
+    anyhow::ensure!(
+        trusted_origin || (same_site && (debug || allowed_host)),
+        "FRONTEND_URL must match the site and an explicit ALLOWED_HOSTS entry or a trusted CSRF origin"
+    );
+    Ok((origin, link.origin().ascii_serialization()))
+}
+
+pub(crate) fn site_origins() -> anyhow::Result<(url::Url, String)> {
+    let frontend = env("FRONTEND_URL", "http://localhost:5173");
+    checked_origins(
+        &env("SITE_ORIGIN", &frontend),
+        &frontend,
+        flag("DEBUG", false),
+        &env("ALLOWED_HOSTS", "localhost,127.0.0.1"),
+        &env("CSRF_TRUSTED_ORIGINS", ""),
+    )
 }
 fn validate_links(site: &Value) -> anyhow::Result<()> {
     for item in site["navigation_links"]
@@ -91,6 +139,33 @@ fn bootstrap_html(config: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn email_origin_is_validated_independently_of_canonical_origin() -> anyhow::Result<()> {
+        let site = "https://site.test";
+        let validate = |raw| checked_origins(site, raw, false, "site.test", "https://app.test");
+        assert_eq!(validate("https://SITE.test:443/")?.1, site);
+        assert_eq!(validate("https://app.test/")?.1, "https://app.test");
+        for bad in [
+            "",
+            "http://site.test",
+            "https://other.test",
+            "https://app.test:8443",
+            "https://a@site.test",
+            "https://site.test/path",
+            "https://site.test/?query",
+            "https://site.test#token",
+            "https://site.test/../",
+            "https://site.test\\",
+            "https://site.test\n",
+        ] {
+            assert!(validate(bad).is_err(), "{bad:?}");
+        }
+        assert!(checked_origins(site, site, false, "*", "").is_err());
+        let local = "http://localhost:5173";
+        assert!(checked_origins(local, local, true, "", "").is_ok());
+        assert!(checked_origins(local, site, false, "site.test", "").is_err());
+        Ok(())
+    }
     #[test]
     fn public_navigation_is_strict_and_cannot_end_script() {
         let link = json!({"label":"</script>&","url":"https://example.com/"});

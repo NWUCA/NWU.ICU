@@ -75,7 +75,7 @@ async fn claim_publication(app: &App) -> Result<Step<(Publication, DateTime<Utc>
     )))
 }
 
-pub(super) async fn publish(app: &App) -> Result<bool> {
+pub(super) async fn publish(app: &App, mut stop: tokio::sync::watch::Receiver<()>) -> Result<bool> {
     let (claim, mut stamp) = match claim_publication(app).await? {
         Step::Idle => return Ok(false),
         Step::Handled => return Ok(true),
@@ -83,22 +83,47 @@ pub(super) async fn publish(app: &App) -> Result<bool> {
     };
     // Several large transfers may outlive the crash recovery interval. Each
     // renewal is a single conditional statement. Losing the lease cancels I/O.
-    let work = prepare(app, &claim);
-    tokio::pin!(work);
-    let prepared = loop {
-        tokio::select! {
-            prepared = &mut work => break prepared,
-            _ = tokio::time::sleep(Duration::from_secs(60)) => {
-                let next = sqlx::query_scalar("UPDATE common_resourcepublishjob
-                    SET locked_at=clock_timestamp(),updated_at=now()
-                    WHERE id=$1 AND status='processing' AND locked_at=$2 RETURNING locked_at")
-                    .bind(claim.job).bind(stamp).fetch_optional(&app.db).await?;
-                let Some(next) = next else { return Ok(true) };
-                stamp = next;
+    let prepared = {
+        let work = prepare(app, &claim);
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break None,
+                prepared = &mut work => break Some(prepared),
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                    let next = sqlx::query_scalar("UPDATE common_resourcepublishjob
+                        SET locked_at=clock_timestamp(),updated_at=now()
+                        WHERE id=$1 AND status='processing' AND locked_at=$2 RETURNING locked_at")
+                        .bind(claim.job).bind(stamp).fetch_optional(&app.db).await?;
+                    let Some(next) = next else { return Ok(true) };
+                    stamp = next;
+                }
             }
         }
     };
-    finish_publication(app, &claim, stamp, prepared).await
+    let Some(prepared) = prepared else {
+        // Preparation was dropped before reacquiring a connection. A completed
+        // PUT is immutable and reusable. No visible paths have been installed.
+        let released = sqlx::query(
+            "UPDATE common_resourcepublishjob SET status='retry',locked_at=NULL,
+             available_at=now(),updated_at=now()
+             WHERE id=$1 AND status='processing' AND locked_at=$2",
+        )
+        .bind(claim.job)
+        .bind(stamp)
+        .execute(&app.db)
+        .await?;
+        if released.rows_affected() == 1 {
+            tracing::info!(
+                job = claim.job,
+                "publication returned to queue for shutdown"
+            );
+        }
+        return Ok(true);
+    };
+    // Once installation starts, always finish the commit or rollback.
+    finish_publication(app, &claim, stamp, prepared, &mut stop).await
 }
 
 async fn finish_publication(
@@ -106,6 +131,7 @@ async fn finish_publication(
     claim: &Publication,
     stamp: DateTime<Utc>,
     prepared: std::result::Result<Vec<Prepared>, PublishIssue>,
+    stop: &mut tokio::sync::watch::Receiver<()>,
 ) -> Result<bool> {
     let (job, id, rev) = (claim.job, claim.id, claim.revision);
     let target = &claim.target;
@@ -209,8 +235,16 @@ async fn finish_publication(
     // on rollback this job can resume, on commit cleanup removes the links.
     changes.commit();
     tx.commit().await?;
-    if clean(app, id).await.is_err() {
-        tracing::warn!(id, "staged source cleanup deferred")
+    // After commit, either the approved request or its persistent deletion
+    // journal is enough for cron to resume cleanup.
+    tokio::select! {
+        biased;
+        _ = stop.changed() => tracing::info!(id, "staged source cleanup deferred on shutdown"),
+        result = clean(app, id) => {
+            if result.is_err() {
+                tracing::warn!(id, "staged source cleanup deferred")
+            }
+        }
     }
     Ok(true)
 }
