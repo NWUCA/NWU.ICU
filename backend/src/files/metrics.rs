@@ -406,6 +406,10 @@ pub(super) async fn dashboard(
         .filter(|n| (1..=retention_hours(&app)).contains(n))
         .ok_or_else(|| invalid("hours"))?;
     let page = page_number(&q)?;
+    let kind = param(&q, "kind", "all");
+    if !matches!(kind, "all" | "download" | "preview") {
+        return Err(invalid("kind"));
+    }
     let path = param(&q, "path", "").trim();
     if !path.is_empty() && (path == "/" || check_path(path, false).is_err()) {
         return Err(ApiError::new(
@@ -433,6 +437,7 @@ pub(super) async fn dashboard(
         .bind(network)
         .bind(page)
         .bind(app.download_stats_retention_days)
+        .bind(kind)
         .fetch_one(&app.db)
         .await?;
     app.ip_locations.annotate(&mut result, network).await;

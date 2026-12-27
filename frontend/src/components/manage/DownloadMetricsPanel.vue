@@ -6,10 +6,17 @@
     </div>
     <template v-else>
       <form class="flex flex-wrap items-end gap-3" @submit.prevent="load(draft)">
-        <div class="w-full sm:w-36">
-          <label for="metrics-hours" class="font-medium">时间范围</label>
-          <ShadcnSelect id="metrics-hours" :value="draft.hours" :options="ranges" :disabled="busy"
-            aria-label="测速时间范围" class="mt-2 w-full" @update:value="changeHours" />
+        <div class="grid w-full grid-cols-2 gap-3 sm:w-[17rem]">
+          <div>
+            <label for="metrics-kind" class="font-medium">传输类型</label>
+            <ShadcnSelect id="metrics-kind" :value="draft.kind" :options="kinds" :disabled="busy"
+              aria-label="传输类型" class="mt-2 w-full" @update:value="changeKind" />
+          </div>
+          <div>
+            <label for="metrics-hours" class="font-medium">时间范围</label>
+            <ShadcnSelect id="metrics-hours" :value="draft.hours" :options="ranges" :disabled="busy"
+              aria-label="测速时间范围" class="mt-2 w-full" @update:value="changeHours" />
+          </div>
         </div>
         <label class="w-full font-medium sm:min-w-48 sm:flex-1">用户 IP 或网段
           <input v-model.trim="draft.network" type="search" autocomplete="off" maxlength="64" :disabled="busy"
@@ -19,18 +26,20 @@
           <input v-model.trim="draft.path" type="search" autocomplete="off" maxlength="4096" :disabled="busy"
             placeholder="完整路径，如 /课程/讲义.pdf" :class="inputClass" />
         </label>
-        <button type="submit" class="btn-primary" :disabled="busy">
-          <LoaderCircle v-if="busy" class="h-4 w-4 animate-spin" aria-hidden="true" />
-          <Search v-else-if="changed" class="h-4 w-4" aria-hidden="true" />
-          <RefreshCw v-else class="h-4 w-4" aria-hidden="true" />
-          {{ busy ? '查询中…' : changed ? '查询' : '刷新' }}
-        </button>
-        <button type="button" class="btn-secondary" :disabled="busy" @click="load(defaults)">重置</button>
+        <div class="flex gap-3">
+          <button type="submit" class="btn-primary" :disabled="busy">
+            <LoaderCircle v-if="busy" class="h-4 w-4 animate-spin" aria-hidden="true" />
+            <Search v-else-if="changed" class="h-4 w-4" aria-hidden="true" />
+            <RefreshCw v-else class="h-4 w-4" aria-hidden="true" />
+            {{ busy ? '查询中…' : changed ? '查询' : '刷新' }}
+          </button>
+          <button type="button" class="btn-secondary" :disabled="busy" @click="load(defaults)">重置</button>
+        </div>
       </form>
       <p v-if="error" role="alert" class="rounded-lg border border-red-200 bg-red-50 p-3 text-red-700">{{ error }}</p>
       <template v-if="report?.enabled">
         <p v-if="changed || applied.network" class="break-all text-xs leading-5 text-zinc-600">
-          当前结果为近 {{ applied.hours }} 小时 · {{ applied.network || '全部 IP' }}
+          当前结果为近 {{ applied.hours }} 小时 · {{ kindLabels[applied.kind] }} · {{ applied.network || '全部 IP' }}
           <IpLocation :address="applied.network" :locations="report.ip_locations" class="ml-1" />
           · {{ applied.path || '全部文件' }}
         </p>
@@ -41,7 +50,7 @@
           </div>
         </dl>
         <p class="text-xs leading-5 text-zinc-500">
-          测速记录保留 {{ report.retention_days }} 天。均速按浏览器上报的各线路总字节数除以对应总耗时计算。未上报的下载不计入均速。用户 IP 取自首次授权，归属地和运营商可能对应代理或 CDN 出口。
+          测速记录保留 {{ report.retention_days }} 天。均速按筛选范围内各线路的总字节数除以对应总耗时计算。未上报的记录不计入均速。原生预览没有浏览器测速数据。用户 IP 取自首次授权，归属地和运营商可能对应代理或 CDN 出口。
         </p>
         <section aria-label="测速明细" class="overflow-hidden rounded-lg border border-zinc-200">
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-4 py-3">
@@ -50,13 +59,17 @@
           </div>
           <template v-if="report.results.length">
             <div class="hidden bg-zinc-50 py-2 text-xs font-medium text-zinc-600 lg:grid" :class="rowClass" aria-hidden="true">
-              <span>文件 / 开始时间</span><span>用户 IP</span><span>R2 直连</span><span>中继</span><span>下载状态</span>
+              <span>类型 / 文件 / 开始时间</span><span>用户 IP</span><span>R2 直连</span><span>中继</span><span>传输状态</span>
             </div>
             <ul class="divide-y divide-zinc-100">
               <li v-for="(row, index) in report.results" :key="index" class="grid grid-cols-2 gap-y-3 py-4 hover:bg-zinc-50/60" :class="rowClass">
                 <div class="col-span-2 min-w-0 lg:col-span-1">
-                  <button v-if="row.path" type="button" :class="filterClass" :disabled="busy" :aria-label="`筛选文件 ${row.path}`" @click="load({ ...applied, path: row.path })">{{ row.path }}</button>
-                  <span v-else class="break-all text-zinc-600">路径摘要 {{ row.file_key }}</span>
+                  <div class="flex items-start gap-2">
+                    <span class="shrink-0 rounded px-1.5 text-xs font-medium leading-5"
+                      :class="row.kind === 'preview' ? 'bg-blue-50 text-blue-800' : 'bg-zinc-100 text-zinc-700'">{{ kindLabels[row.kind] }}</span>
+                    <button v-if="row.path" type="button" :class="filterClass" :disabled="busy" :aria-label="`筛选文件 ${row.path}`" @click="load({ ...applied, path: row.path })">{{ row.path }}</button>
+                    <span v-else class="break-all text-zinc-600">路径摘要 {{ row.file_key }}</span>
+                  </div>
                   <p class="mt-1 text-xs leading-5 text-zinc-500"><time :datetime="row.started_at">{{ new Date(row.started_at).toLocaleString('zh-CN') }}</time> · {{ formatResourceSize(row.size) }}</p>
                 </div>
                 <div class="col-span-2 min-w-0 lg:col-span-1">
@@ -97,7 +110,7 @@ import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import IpLocation from './IpLocation.vue'
 import { api } from '@/lib/requests'
 import { formatResourceSize } from '@/lib/resourceBrowser'
-import type { DownloadMetric, DownloadMetrics } from '@/types/api/resourceTools'
+import type { DownloadMetric, DownloadMetrics, MetricKind } from '@/types/api/resourceTools'
 
 const emit = defineEmits<{ (event: 'session-expired'): void }>()
 const inputClass = 'mt-2 block h-10 w-full rounded-md border border-zinc-200 px-3 font-normal shadow-sm placeholder:text-zinc-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50'
@@ -118,7 +131,10 @@ function routeLabel(row: DownloadMetric) {
   return row.reason ? '尝试切换' : 'R2 直连'
 }
 
-const defaults = { hours: 24, network: '', path: '' }
+type Filters = { kind: 'all' | MetricKind; hours: number; network: string; path: string }
+const kindLabels = { all: '全部', download: '普通下载', preview: '预览' }
+const kinds = Object.entries(kindLabels).map(([value, label]) => ({ value, label }))
+const defaults: Filters = { kind: 'all', hours: 24, network: '', path: '' }
 const draft = ref({ ...defaults })
 const applied = ref({ ...defaults })
 const changed = computed(() => draft.value.hours !== applied.value.hours || draft.value.network !== applied.value.network || draft.value.path !== applied.value.path)
@@ -143,15 +159,15 @@ const summary = computed(() => {
 })
 
 const controller = new AbortController()
-async function load(filters: typeof defaults, page = 1) {
+async function load(filters: Filters, page = 1) {
   if (busy.value) return
   busy.value = true
   error.value = ''
-  const { hours, network, path } = filters
+  const { kind, hours, network, path } = filters
   try {
     const response = await api.get({
       url: '/api/management/resources/download-metrics/',
-      query: { hours, page, ...(network && { network }), ...(path && { path }) },
+      query: { hours, page, ...(kind !== 'all' && { kind }), ...(network && { network }), ...(path && { path }) },
       options: { signal: controller.signal },
     })
     if (controller.signal.aborted) return
@@ -166,13 +182,16 @@ async function load(filters: typeof defaults, page = 1) {
       throw new Error(response.errors?.[0]?.err_msg || '加载下载测速记录失败，请重试。')
     }
     report.value = response.content
-    applied.value = { hours, network, path }
+    applied.value = { kind, hours, network, path }
     draft.value = { ...applied.value }
   } catch (cause) {
     if (!controller.signal.aborted) error.value = cause instanceof Error ? cause.message : '加载下载测速记录失败，请重试。'
   } finally {
     busy.value = false
   }
+}
+function changeKind(kind: string | number | null) {
+  if (kind === 'all' || kind === 'download' || kind === 'preview') void load({ ...draft.value, kind })
 }
 function changeHours(hours: string | number | null) {
   if (typeof hours === 'number') void load({ ...draft.value, hours })

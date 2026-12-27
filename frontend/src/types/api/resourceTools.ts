@@ -38,9 +38,10 @@ export type APIAudit = API<'audit', MethodMap.GET, AuditData, { page: number; ac
 export type APIStatistics = API<'statistics', MethodMap.GET, StatisticsData, StatisticsQuery>
 
 type TransferSpeeds = { direct_bytes_per_sec: number | null; relay_bytes_per_sec: number | null }
+export type MetricKind = 'download' | 'preview'
 export type DownloadMetric = TransferSpeeds & {
   started_at: string; client_ip: string | null; path: string | null; file_key: string; size: number
-  initial: 'r2' | 'relay'; reason: TransferReport['reason']; status: TransferReport['status'] | null
+  kind: MetricKind; initial: 'r2' | 'relay' | 'preview'; reason: TransferReport['reason']; status: TransferReport['status'] | null
   direct_bytes: number | null; direct_ms: number | null; relay_bytes: number | null; relay_ms: number | null
 }
 export type DownloadMetrics = { enabled: false } | (TransferSpeeds & {
@@ -49,4 +50,4 @@ export type DownloadMetrics = { enabled: false } | (TransferSpeeds & {
   grants: number; reports: number; completed: number; switched: number; results: DownloadMetric[]
 })
 export type APIDownloadMetrics = API<'download-metrics', MethodMap.GET, DownloadMetrics,
-  { hours: number; page: number; network?: string; path?: string }>
+  { hours: number; page: number; kind?: 'all' | MetricKind; network?: string; path?: string }>

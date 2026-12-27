@@ -257,7 +257,7 @@ describe('download metrics', () => {
   const client = '2001:db8:1234:5678::1'
   const record: DownloadMetric = {
     started_at: '2026-09-07T00:00:00Z', path: '/课程/讲义.pdf', file_key: 'abcdef012345', client_ip: client,
-    size: 1049600, initial: 'r2', status: 'complete', reason: 'slow',
+    size: 1049600, kind: 'download', initial: 'r2', status: 'complete', reason: 'slow',
     direct_bytes: 1024, direct_ms: 2000, direct_bytes_per_sec: 512,
     relay_bytes: 1048576, relay_ms: 500, relay_bytes_per_sec: 2097152,
   }
@@ -267,6 +267,7 @@ describe('download metrics', () => {
   }
   const result = (content: DownloadMetrics) => ({ status: 200, content }) as never
   const lastRequest = () => vi.mocked(api.get).mock.calls.at(-1)?.[0]
+  const metricRows = () => [...host.querySelectorAll('[aria-label="测速明细"] > ul > li')].map(row => row.textContent)
   it('loads only on selection, shows full IPs, and distinguishes zero speed, missing data and handoff attempts', async () => {
     await mount()
     expect(api.get).not.toHaveBeenCalled()
@@ -281,7 +282,7 @@ describe('download metrics', () => {
     expect(api.get).toHaveBeenCalledOnce()
     expect(lastRequest()).toMatchObject({ url, query: { hours: 24, page: 1 } })
     expect(host.querySelector('dl')?.textContent).toContain('1 KB/s')
-    const rows = [...host.querySelectorAll('[aria-label="测速明细"] ul:first-of-type > li')].map(row => row.textContent)
+    const rows = metricRows()
     for (const label of [client, record.path, '512 B/s', '2 MB/s', '500 ms', '已完成', '直连转中继', '低速']) expect(rows[0]).toContain(label)
     expect(rows[0]).toContain('归属地未知')
     for (const label of [record.file_key, '未上报', '未记录', '—']) expect(rows[1]).toContain(label)
@@ -289,6 +290,42 @@ describe('download metrics', () => {
     expect(rows[1]).not.toContain('0 B/s')
     for (const label of ['192.0.2.1', '0 B/s', '尝试切换', '连接失败']) expect(rows[2]).toContain(label)
     expect(rows[2]).not.toContain('直连转中继')
+  })
+  it('labels previews and downloads and keeps the selected kind across other filters and pages', async () => {
+    const preview: DownloadMetric = { ...record, initial: 'preview', kind: 'preview' }
+    vi.mocked(api.get).mockResolvedValueOnce(result({ ...report, results: [record, preview] }))
+      .mockResolvedValue(result({ ...report, results: [preview], ip_locations: { [client]: { region: '上海', isp: '中国移动' } },
+        direct_bytes_per_sec: 512 }))
+    await mount({}, '/manage/files?view=maintenance&tool=metrics')
+    const selected = () => host.querySelector('#metrics-kind')?.textContent?.trim()
+    expect(selected()).toBe('全部')
+    expect(metricRows()[0]).toContain('普通下载')
+    expect(metricRows()[1]).toContain('预览')
+    await chooseOption('传输类型', '预览')
+    expect(selected()).toBe('预览')
+    expect(lastRequest()?.query).toEqual({ hours: 24, page: 1, kind: 'preview' })
+    expect(host.querySelector('dl')?.textContent).toContain('512 B/s')
+    expect(metricRows()).toHaveLength(1)
+    for (const label of ['预览', '512 B/s', '2 MB/s', '直连转中继', '上海', '中国移动']) expect(metricRows()[0]).toContain(label)
+    await click(client)
+    await click('/课程/讲义.pdf')
+    await chooseOption('测速时间范围', '近 6 小时')
+    const filters = { hours: 6, network: client, path: record.path }
+    expect(lastRequest()?.query).toEqual({ ...filters, kind: 'preview', page: 1 })
+    host.querySelector<HTMLButtonElement>('[aria-label="下一页"]')!.click(); await flush()
+    expect(lastRequest()?.query).toEqual({ ...filters, kind: 'preview', page: 2 })
+    vi.mocked(api.get).mockResolvedValue(result(report))
+    await chooseOption('传输类型', '普通下载')
+    expect(lastRequest()?.query).toEqual({ ...filters, kind: 'download', page: 1 })
+    expect(metricRows()[0]).toContain('普通下载')
+    expect(metricRows()[0]).not.toContain('预览')
+    await chooseOption('传输类型', '全部')
+    expect(lastRequest()?.query).toEqual({ ...filters, page: 1 })
+    await chooseOption('传输类型', '普通下载')
+    await click('重置')
+    expect(selected()).toBe('全部')
+    expect(lastRequest()?.query).toEqual({ hours: 24, page: 1 })
+    expect(router!.currentRoute.value.query).toEqual({ view: 'maintenance', tool: 'metrics' })
   })
   it('shows the available details for each IP and skips location for a CIDR filter', async () => {
     const subnet = '2001:db8::/32'
@@ -301,7 +338,7 @@ describe('download metrics', () => {
       results: [record, { ...record, client_ip: '192.0.2.1' }, { ...record, client_ip: '203.0.113.1' }],
     }))
     await mount(); await click('下载测速')
-    const rows = [...host.querySelectorAll('[aria-label="测速明细"] ul > li')].map(row => row.textContent)
+    const rows = metricRows()
     expect(rows[0]).toContain('上海')
     expect(rows[0]).toContain('中国移动')
     expect(rows[1]).toContain('归属地未知')

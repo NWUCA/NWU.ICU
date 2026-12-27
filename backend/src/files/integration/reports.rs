@@ -108,7 +108,8 @@ async fn unavailable_metrics_still_require_management_access() -> Result<()> {
     Ok(())
 }
 
-// The isolated R2 test has two real handoff reports and a pg_temp-only search path.
+// The isolated R2 test has two downloads and two previews, including a
+// preview handoff. The CLI continues to count only downloads in its totals.
 pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> {
     sqlx::raw_sql(
         "INSERT INTO user_user SELECT * FROM public.user_user WHERE is_superuser AND is_active LIMIT 1;
@@ -154,6 +155,8 @@ pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> 
         "network=::1/129",
         "page=0",
         "path=bad",
+        "kind=relay",
+        "kind=",
     ] {
         call(
             &staff,
@@ -166,26 +169,62 @@ pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> 
     assert_eq!(result["enabled"], true);
     assert_eq!(result["retention_days"], 10);
     assert_eq!(result["hours"], 24);
-    assert_eq!(result["grants"], 2);
-    assert_eq!(result["switched"], 2);
-    assert_eq!(result["completed"], 2);
-    assert_eq!(result["direct_bytes_per_sec"], 38);
-    assert_eq!(result["relay_bytes_per_sec"], 350);
-    let row = &result["results"][1];
+    assert_eq!(result, get(&staff, &format!("{METRICS}?kind=all")).await?);
+    assert_eq!(result["grants"], 4);
+    assert_eq!(result["reports"], 4);
+    assert_eq!(result["switched"], 3);
+    assert_eq!(result["completed"], 4);
+    assert_eq!(result["direct_bytes_per_sec"], 43);
+    assert_eq!(result["relay_bytes_per_sec"], 400);
+
+    let previews = get(&staff, &format!("{METRICS}?kind=preview")).await?;
+    assert_eq!(previews["grants"], 2);
+    assert_eq!(previews["reports"], 2);
+    assert_eq!(previews["completed"], 2);
+    assert_eq!(previews["switched"], 1);
+    assert_eq!(previews["direct_bytes_per_sec"], 50);
+    assert_eq!(previews["relay_bytes_per_sec"], 500);
+    assert_eq!(previews["ip_locations"]["127.0.0.1"]["region"], "本机回环");
+    let direct = &previews["results"][0];
+    assert_eq!(direct["kind"], "preview");
+    assert_eq!(direct["initial"], "preview");
+    assert_eq!(direct["direct_bytes_per_sec"], 80);
+    assert!(direct["relay_bytes_per_sec"].is_null());
+    let handoff = &previews["results"][1];
+    assert_eq!(handoff["kind"], "preview");
+    assert_eq!(handoff["path"], path);
+    assert_eq!(handoff["reason"], "interrupted");
+    assert_eq!(handoff["direct_bytes_per_sec"], 25);
+    assert_eq!(handoff["relay_bytes_per_sec"], 500);
+
+    let downloads = get(&staff, &format!("{METRICS}?kind=download")).await?;
+    assert_eq!(downloads["grants"], 2);
+    assert_eq!(downloads["switched"], 2);
+    assert_eq!(downloads["completed"], 2);
+    assert_eq!(downloads["direct_bytes_per_sec"], 38);
+    assert_eq!(downloads["relay_bytes_per_sec"], 350);
+    let row = &downloads["results"][1];
+    assert_eq!(row["kind"], "download");
+    assert_eq!(row["initial"], "r2");
     assert_eq!(row["client_ip"], "127.0.0.1");
-    assert_eq!(result["ip_locations"]["127.0.0.1"]["region"], "本机回环");
+    assert_eq!(downloads["ip_locations"]["127.0.0.1"]["region"], "本机回环");
     assert_eq!(row["path"], path);
     assert_eq!(row["direct_bytes_per_sec"], 25);
     assert_eq!(row["relay_bytes_per_sec"], 500);
     assert_eq!(row["reason"], "interrupted");
     assert!(row.get("id").is_none() && row.get("resource_key").is_none());
 
+    // Keep both pending browser previews (direct and linked handoff), but
+    // ignore server-only ranges, which cannot submit a browser report.
     sqlx::raw_sql(
         "INSERT INTO nwu_download_metrics(id,resource_key,size,initial,client_ip,started_at)
          SELECT gen_random_uuid(),resource_key,size,'relay','2001:db8::1',now()-interval '1 minute'
          FROM (SELECT resource_key,size FROM nwu_download_metrics LIMIT 1) s, generate_series(1,21);
-         INSERT INTO nwu_download_metrics(id,resource_key,size,initial,client_ip,started_at)
-         SELECT gen_random_uuid(),resource_key,size,'preview','2001:db8::1',now() FROM nwu_download_metrics LIMIT 1;
+         INSERT INTO nwu_download_metrics(id,resource_key,size,initial,client_ip,server_requests,reason)
+         SELECT gen_random_uuid(),resource_key,size,route,'2001:db8::1',requests,why
+         FROM (SELECT resource_key,size FROM nwu_download_metrics LIMIT 1) s,
+              (VALUES ('preview',0,NULL), ('preview',1,'slow'), ('preview',1,NULL),
+                      ('native',1,NULL), ('handoff',1,NULL)) AS v(route,requests,why);
          INSERT INTO nwu_download_metrics(id,resource_key,size,initial,client_ip,started_at)
          VALUES (gen_random_uuid(),sha256('missing'),12,'r2',NULL,now()-interval '2 hours');",
     )
@@ -195,28 +234,43 @@ pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> 
         "{METRICS}?hours=1&network=2001:db8::/32&path={}",
         encoded(path)
     );
-    let page = get(&staff, &format!("{query}&page=2")).await?;
+    let pending = get(&staff, &format!("{query}&kind=preview")).await?;
+    assert_eq!(pending["grants"], 2);
+    assert_eq!(pending["reports"], 0);
+    assert_eq!(pending["switched"], 0);
+    assert!(pending["direct_bytes_per_sec"].is_null());
+    assert!(pending["relay_bytes_per_sec"].is_null());
+    let pending_rows = pending["results"].as_array().context("preview grants")?;
+    assert_eq!(pending_rows.len(), 2);
+    assert!(pending_rows.iter().any(|row| row["reason"] == "slow"));
+    assert!(pending_rows.iter().all(|row| {
+        row["kind"] == "preview" && row["status"].is_null() && row["relay_bytes_per_sec"].is_null()
+    }));
+    let page = get(&staff, &format!("{query}&kind=download&page=2")).await?;
     assert_eq!(page["grants"], 21);
     assert_eq!(page["reports"], 0);
     assert_eq!(page["page_size"], 20);
     assert_eq!(page["results"].as_array().context("metrics")?.len(), 1);
+    assert_eq!(page["results"][0]["kind"], "download");
+    assert_eq!(page["results"][0]["initial"], "relay");
     assert_eq!(page["results"][0]["client_ip"], "2001:db8::1");
     assert_eq!(page["ip_locations"], json!({}));
     assert!(page["direct_bytes_per_sec"].is_null());
     assert!(page["results"][0]["relay_bytes_per_sec"].is_null());
     for (filter, expected) in [
-        ("network=127.0.0.1", 2),
+        ("network=127.0.0.1", 4),
         ("network=2001:db8::2", 0),
-        ("hours=1", 23),
+        ("hours=1", 27),
         ("path=/unknown", 0),
-        ("hours=240", 24),
+        ("hours=240", 28),
+        ("kind=preview&path=/unknown", 0),
     ] {
         assert_eq!(
             get(&staff, &format!("{METRICS}?{filter}")).await?["grants"],
             expected
         );
     }
-    let last = get(&staff, &format!("{METRICS}?page=2")).await?;
+    let last = get(&staff, &format!("{METRICS}?page=2&kind=download")).await?;
     let missing = &last["results"][3];
     assert!(missing["path"].is_null() && missing["client_ip"].is_null());
     assert_eq!(text(&missing["file_key"]).len(), 12);
@@ -230,7 +284,7 @@ pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> 
     )
     .execute(&app.db)
     .await?;
-    let full = get(&staff, &format!("{METRICS}?hours=240")).await?;
+    let full = get(&staff, &format!("{METRICS}?hours=240&kind=download")).await?;
     assert_eq!(full["grants"], 25);
     let cli = metrics::stats(app, &["--hours".into(), "240".into()]).await?;
     assert_eq!(cli["grants"], full["grants"]);

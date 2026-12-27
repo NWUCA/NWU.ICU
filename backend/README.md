@@ -66,7 +66,7 @@ python3 -B -m scripts.recovery_smoke
 | `update-semester`、`recalculate`、`reindex` | 更新学期、重算评分和有效评价统计（`recount-reviews` 只修正评价数和最近评价时间）、按主键每批 128 行重建课程、教师及评价的拼音与向量和评价显示文字。 |
 | `crawl-course-list` | [离线教务导入和旧课合并](deploy/course-import.md)。 |
 | `index`、`storage`、`download-node` | 资料索引、[存储迁移](deploy/recovery.md)和可选只读下载节点。 |
-| `download-stats` | 查看 [R2 下载测速记录](deploy/single/README.md#可选的下载线路统计)。启用后，通过 Passkey 验证的资料管理员也可在「资料管理 → 资料维护 → 下载测速」查看速度与完整来源 IP。 |
+| `download-stats` | 查看 [R2 下载测速记录](deploy/single/README.md#可选的下载线路统计)。启用后，通过 Passkey 验证的资料管理员也可在「资料管理 → 资料维护 → 下载测速」按普通下载或预览筛选，查看速度与完整来源 IP。 |
 | `storage verify`、`storage prepare` | [R2 核验](deploy/native/backup.md#r2-核验)。`verify` 默认只核对清单，`--sample` 追加随机抽样，`--full` 按需回读全部引用，`--catalog-only` 供日常备份检查库内目录并跳过主桶访问。`prepare` 在 R2 恢复时默认抽样。`--verify-staging` 另查暂存正文。 |
 | `clean-auth`、`clean-uploads`、`clean-unused-file` | 清理到期认证记录和投稿暂存。无引用附件默认仅预览，核对结果和备份后才能给最后一项传 `--yes`。 |
 | `recover-publication-receipts` | [原生维护工具](deploy/native/README.md)在本地或镜像站点停机时调用。仅清理能与已批准投稿及目标文件核对的发布硬链接，保留暂存原件。单次限时 30 秒，可重复执行。 |
