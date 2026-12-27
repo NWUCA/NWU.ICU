@@ -50,6 +50,7 @@ const openEditor = async (status = 'pending') => {
   app.mount(host)
   await settle()
   button('编辑投稿').click()
+  await vi.dynamicImportSettled()
   await settle()
   return router
 }

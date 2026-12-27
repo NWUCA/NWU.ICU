@@ -26,6 +26,8 @@ pnpm dev
 
 ## 构建与部署
 
+生产构建的可选 Sentry 采样、目录加载指标和验证方式见[前端页面性能](docs/performance.md)。
+
 [首次安装](../backend/deploy/first-install.md) · [日常更新](../backend/deploy/quick-update.md) · [镜像发布](../backend/deploy/registry-images.md)
 
 前端 Docker 镜像以本目录为构建上下文，内含 Nginx gateway。gateway 提供页面和同源 `/api/`，按后端授权从只读挂载发送资料。批量下载时，浏览器从 `/api/resources/archives/config/` 获取数量和大小上限，逐个申请文件授权并在本地生成 ZIP。宿主机 Nginx 或 OpenResty 负责 HTTPS，代理至 gateway 回环端口。外层代理接入见[站点代理](../backend/deploy/production-runbook.md#站点代理)。

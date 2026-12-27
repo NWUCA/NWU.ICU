@@ -188,23 +188,18 @@ async fn document_rows(
     ctx: &mut Value,
 ) -> Option<i32> {
     let rows = content["entries"].as_array()?;
-    let folders = rows
-        .iter()
-        .filter(|item| item["type"] == "directory")
-        .count();
+    let total = content["total_count"].as_u64().map(|n| n as usize);
+    let folders = content["directory_count"].as_u64().map_or_else(
+        || {
+            rows.iter()
+                .filter(|item| item["type"] == "directory")
+                .count()
+        },
+        |n| n as usize,
+    );
     ctx["folders"] = json!(folders);
-    ctx["files"] = json!(rows.len() - folders);
-    let by = match param(q, "sort", "name") {
-        "size" => "size",
-        "modified" => "modified",
-        _ => "name",
-    };
-    let direction = match param(q, "direction", "") {
-        "asc" => "asc",
-        "desc" => "desc",
-        _ if by == "name" => "asc",
-        _ => "desc",
-    };
+    ctx["files"] = json!(total.unwrap_or(rows.len()) - folders);
+    let (by, direction) = browse::listing_order(q);
     let keyword = param(q, "q", "")
         .trim()
         .chars()
@@ -256,9 +251,11 @@ async fn document_rows(
             })
             .collect::<Vec<_>>();
         ctx["search_bootstrap"] = json!({"query":query,"contents":hits});
+    } else if let Some(total) = total {
+        count = total;
+        entries = rows.iter().map(row).collect();
     } else {
         count = rows.len();
-        page = page.min(count.div_ceil(100).max(1));
         let mut sorted = rows.iter().collect::<Vec<_>>();
         let desc = direction == "desc";
         if by == "name" && desc {
@@ -274,14 +271,9 @@ async fn document_rows(
                 if desc { ord.reverse() } else { ord }
             })
         });
-        entries = sorted
-            .into_iter()
-            .skip((page - 1) * 100)
-            .take(100)
-            .map(row)
-            .collect();
+        entries = sorted.into_iter().map(row).collect();
     }
-    let pages = count.div_ceil(100).max(1);
+    let pages = count.div_ceil(browse::PAGE_SIZE).max(1);
     page = page.min(pages);
     ctx["entries"] = Value::Array(entries);
     ctx["page"] = json!(page);
@@ -321,7 +313,7 @@ pub async fn page(
         "css":include_str!("document.css"),"readme_collapsed":header_value(&h,"cookie").split(';').any(|part|part.trim()=="resource_readme_collapsed=true")});
     let mut code = StatusCode::OK;
     let mut retry_after = None;
-    match browse::folder(&app, &a, path).await {
+    match browse::folder(&app, &a, path, &q).await {
         Err(error) => {
             let (status, title, reason) = match error.status {
                 StatusCode::UNAUTHORIZED => (401, "资料需要登录", "此目录需要登录后访问。"),

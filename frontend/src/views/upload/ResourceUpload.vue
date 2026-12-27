@@ -51,13 +51,7 @@
               <h3 class="text-sm font-medium">已选择的文件</h3>
               <button type="button" class="inline-flex h-8 items-center justify-center rounded-md px-2 text-xs text-zinc-500 hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50" :disabled="selectionLocked" @click="clearFiles">清空全部</button>
             </div>
-            <ul class="max-h-80 divide-y divide-zinc-100 overflow-y-auto overscroll-contain rounded-lg border border-zinc-200" aria-label="已选择的文件">
-              <li v-for="item in selectedFiles" :key="item.id" class="flex items-center gap-3 px-3 py-3">
-                <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-zinc-100 text-zinc-500"><component :is="getFileIcon(item.file.name)" class="h-4 w-4" aria-hidden="true" /></span>
-                <div class="min-w-0 flex-1"><p class="truncate text-sm font-medium" :title="item.relativePath">{{ item.relativePath }}</p><p class="mt-0.5 text-xs tabular-nums text-zinc-500">{{ formatBytes(item.file.size) }}</p></div>
-                <button type="button" class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50" :disabled="selectionLocked" :aria-label="`移除 ${item.relativePath}`" @click="removeFile(item.id)"><X class="h-4 w-4" aria-hidden="true" /></button>
-              </li>
-            </ul>
+            <UploadSelectionList :files="selectedFiles" :disabled="selectionLocked" @remove="removeFile" />
           </div>
         </div>
       </section>
@@ -177,263 +171,44 @@
         </div>
       </ShadcnModal>
 
-      <ShadcnModal
-        :show="Boolean(editingRequest)"
-        :mask-closable="!editSubmitting"
-        :close-on-esc="!editSubmitting"
-        title="编辑投稿"
-        @update:show="show => { if (!show) closeEditDialog() }"
-      >
-        <div v-if="editingRequest" class="flex max-h-[calc(100dvh-0.75rem)] w-[calc(100vw-0.75rem)] max-w-4xl flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-lg sm:max-h-[calc(100dvh-3rem)] sm:w-[calc(100vw-3rem)]" :aria-busy="editSubmitting">
-          <div class="flex shrink-0 items-start justify-between gap-4 border-b border-zinc-200 bg-white px-4 py-4 sm:px-6">
-            <div>
-              <p class="text-xs text-zinc-500">投稿 #{{ editingRequest.id }}</p>
-              <h2 id="edit-upload-title" class="mt-1 text-lg font-semibold tracking-tight text-zinc-950">编辑投稿</h2>
-              <p class="mt-1 text-sm text-zinc-500">
-                {{ editingRequest.status === 'rejected' ? '保存后将重新进入待审核状态。' : '保存后会更新当前待审核内容。' }}
-              </p>
-            </div>
-            <button
-              type="button"
-              class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50"
-              aria-label="关闭编辑窗口"
-              :disabled="editSubmitting"
-              @click="closeEditDialog"
-            >
-              <X class="h-5 w-5" />
-            </button>
-          </div>
-
-          <div v-if="editConflict" role="alert" class="max-h-[35dvh] shrink-0 overflow-y-auto border-b border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950 sm:px-6">
-            <p v-if="editConflict.failed">暂时无法核对最新投稿。已保留当前修改，请重新检查。</p>
-            <p v-else-if="!editConflict.latest?.can_edit">这份投稿已无法编辑，当前修改未提交。</p>
-            <p v-else-if="canKeepEdits">管理员已退回投稿。退回原因：{{ editConflict.latest.rejection_reason }}</p>
-            <p v-else>其他窗口已提交新版。请先核对文件，载入新版会放弃本窗口选择的文件和目录修改。</p>
-            <p class="mt-1 break-all">本窗口拟提交 {{ editResultFileCount }} 个文件（新增 {{ editSelectedFiles.length }} 个，删除 {{ removedExistingFileIds.length }} 个），共 {{ editTotalSizeDisplay }}，目录 {{ editFinalTargetPath }}。</p>
-            <button v-if="editConflict.failed" type="button" class="mt-2 underline" :disabled="historyLoading" @click="checkEditConflict(editingRequest.id)">重新检查</button>
-            <button v-else-if="canKeepEdits" type="button" class="mt-2 underline" @click="keepEdits">已阅读退回原因，保留修改继续编辑</button>
-            <button v-else-if="editConflict.latest?.can_edit" type="button" class="mt-2 underline" @click="openEditDialog(editConflict.latest)">放弃本地修改并载入新版</button>
-          </div>
-          <div v-else-if="editUnconfirmed && !editSubmitting" role="alert" class="shrink-0 border-b border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950 sm:px-6">
-            暂时无法确认是否保存成功。已保留修改，可直接核对，无需重新上传。
-            <button type="button" class="underline" @click="recheckEdit">核对保存结果</button>
-          </div>
-          <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-6"><fieldset :disabled="editSubmitting || !!editConflict" class="grid min-w-0 gap-6 lg:grid-cols-2 disabled:opacity-70">
-            <section>
-              <div class="flex items-center justify-between gap-3">
-                <div>
-                  <h3 class="text-sm font-medium text-zinc-950">之前上传的文件</h3>
-                  <p class="mt-1 text-xs text-zinc-500">点击删除可将文件标记为移除，再次点击可以撤销。</p>
-                </div>
-                <span class="shrink-0 rounded-md border border-zinc-200 px-2 py-0.5 text-xs tabular-nums text-zinc-500">
-                  保留 {{ keptExistingFileCount }}
-                </span>
-              </div>
-
-              <ul class="mt-4 max-h-64 space-y-2 overflow-y-auto pr-1">
-                <li
-                  v-for="file in editingRequest.files"
-                  :key="file.id"
-                  class="flex items-center gap-3 rounded-md border px-3 py-3 transition"
-                  :class="removedExistingFileIds.includes(file.id)
-                    ? 'border-red-100 bg-red-50/70 opacity-65'
-                    : 'border-zinc-200 bg-white'"
-                >
-                  <component :is="getFileIcon(file.original_name)" class="h-5 w-5 shrink-0 text-zinc-500" />
-                  <div class="min-w-0 flex-1">
-                    <p
-                      class="truncate text-sm font-medium"
-                      :class="removedExistingFileIds.includes(file.id) ? 'text-red-500 line-through' : 'text-zinc-800'"
-                      :title="file.relative_path"
-                    >
-                      {{ file.relative_path }}
-                    </p>
-                    <p class="mt-0.5 text-xs text-zinc-400">{{ file.size_display }}</p>
-                  </div>
-                  <button
-                    type="button"
-                    class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50"
-                    :class="removedExistingFileIds.includes(file.id)
-                      ? 'text-zinc-500 hover:bg-white hover:text-zinc-800'
-                      : 'text-zinc-400 hover:bg-red-50 hover:text-red-600'"
-                    :aria-label="removedExistingFileIds.includes(file.id) ? `撤销删除 ${file.relative_path}` : `删除 ${file.relative_path}`"
-                    @click="toggleExistingFileRemoval(file.id)"
-                  >
-                    <RotateCcw v-if="removedExistingFileIds.includes(file.id)" class="h-4 w-4" />
-                    <Trash2 v-else class="h-4 w-4" />
-                  </button>
-                </li>
-              </ul>
-
-              <div class="mt-6 flex items-center justify-between gap-3">
-                <div>
-                  <h3 class="text-sm font-medium text-zinc-950">追加新文件</h3>
-                  <p class="mt-1 text-xs text-zinc-500">可选择文件或整个文件夹。</p>
-                </div>
-                <span class="text-xs font-semibold text-zinc-500">{{ editResultFileCount }} / {{ maxFileCount }}</span>
-              </div>
-
-              <input
-                ref="editFileInput"
-                class="hidden"
-                type="file"
-                multiple
-                :accept="acceptExtensions"
-                @change="handleEditFileInput"
-              />
-              <input
-                ref="editFolderInput"
-                class="hidden"
-                type="file"
-                multiple
-                webkitdirectory
-                @change="handleEditFileInput"
-              />
-              <div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <button
-                  type="button"
-                  :class="secondaryButtonClass"
-                  @click="chooseEditFiles()"
-                >
-                  <Plus class="h-4 w-4" />
-                  添加文件
-                </button>
-                <button
-                  type="button"
-                  :class="secondaryButtonClass"
-                  @click="chooseEditFiles(true)"
-                >
-                  <FolderPlus class="h-4 w-4" />
-                  添加文件夹
-                </button>
-              </div>
-
-              <ul v-if="editSelectedFiles.length" class="mt-3 max-h-52 space-y-2 overflow-y-auto pr-1">
-                <li
-                  v-for="item in editSelectedFiles"
-                  :key="item.id"
-                  class="flex items-center gap-3 rounded-md border border-zinc-100 bg-zinc-50/50 px-3 py-2.5"
-                >
-                  <component :is="getFileIcon(item.file.name)" class="h-4 w-4 shrink-0 text-zinc-800" />
-                  <div class="min-w-0 flex-1">
-                    <p class="truncate text-sm font-medium text-zinc-800" :title="item.relativePath">{{ item.relativePath }}</p>
-                    <p class="text-xs text-zinc-400">{{ formatBytes(item.file.size) }}</p>
-                  </div>
-                  <button
-                    type="button"
-                    class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-400 hover:bg-white hover:text-red-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50" :aria-label="`移除 ${item.relativePath}`"
-                    @click="removeEditFile(item.id)"
-                  >
-                    <X class="h-4 w-4" />
-                  </button>
-                </li>
-              </ul>
-              <p v-if="editFileError" role="alert" class="mt-3 rounded-md border border-red-200 px-3 py-2 text-sm leading-5 text-red-600">{{ editFileError }}</p>
-            </section>
-
-            <section>
-              <h3 class="text-sm font-medium text-zinc-950">修改上传目录</h3>
-              <p class="mt-1 text-xs text-zinc-500">请选择资料审核通过后要归档的位置。</p>
-              <div class="mt-4">
-                <ResourceDirectoryPicker
-                  v-model:path="editCurrentPath"
-                  v-model:create-new-folder="editCreateNewFolder"
-                  v-model:new-folder-name="editNewFolderName" :disabled="editSubmitting"
-                  compact
-                  input-id="edit-new-folder-name"
-                />
-              </div>
-
-              <div class="mt-5 rounded-md border border-zinc-200 bg-zinc-50/50 px-4 py-3 text-sm">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <span class="text-zinc-500">保存后文件</span>
-                  <span class="font-medium tabular-nums text-zinc-950">{{ editResultFileCount }} 个 · {{ editTotalSizeDisplay }}</span>
-                </div>
-                <div class="mt-2 grid grid-cols-2 gap-2 border-t border-zinc-200 pt-2 text-xs">
-                  <span class="text-zinc-500">删除 {{ removedExistingFileIds.length }} 个</span>
-                  <span class="text-right text-zinc-500">新增 {{ editSelectedFiles.length }} 个</span>
-                </div>
-                <div v-if="editDirectoryChanged" class="mt-2 border-t border-zinc-200 pt-2 text-xs">
-                  <p class="text-zinc-400">目录变更</p>
-                  <p class="mt-1 break-all text-zinc-600">{{ editingRequest.target_path }}</p>
-                  <p class="my-1 text-zinc-400">↓</p>
-                  <p class="break-all font-medium text-zinc-950">{{ editFinalTargetPath }}</p>
-                </div>
-                <p v-if="!editChanged && editingRequest.status === 'pending'" class="mt-2 text-xs text-zinc-500">尚未修改</p>
-                <p v-if="editingRequest.status === 'rejected'" class="mt-2 border-t border-zinc-200 pt-2 text-xs font-medium text-amber-700">
-                  保存后将清除原退回原因，并重新进入待审核状态。
-                </p>
-              </div>
-              <p v-if="configState === 'loading'" role="status" class="mt-3 text-sm text-zinc-600">正在刷新上传额度，刷新后可保存。</p>
-              <p v-else-if="configState === 'error'" role="alert" class="mt-3 text-sm text-red-700">暂时无法获取上传额度。<button type="button" class="underline" @click="loadUploadConfig">重试</button></p>
-              <p v-else-if="!editUnconfirmed && editTotalSize > editQuotaRemaining" role="alert" class="mt-3 rounded-md border border-red-200 px-3 py-2 text-sm leading-5 text-red-600">修改后文件超过可用上传额度，请减少文件后重试。</p>
-              <p v-if="editSubmitError" role="alert" class="mt-3 rounded-md border border-red-200 px-3 py-2 text-sm leading-5 text-red-600">{{ editSubmitError }}</p>
-            </section>
-          </fieldset>
-          </div>
-
-          <div class="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-zinc-200 bg-white px-4 py-3 sm:px-6 sm:py-4">
-            <button
-              type="button"
-              :class="secondaryButtonClass"
-              :disabled="editSubmitting"
-              @click="closeEditDialog"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              :class="[primaryButtonClass, 'min-h-10 h-auto py-2']"
-              :disabled="!canSaveEdit"
-              @click="saveEdit"
-            >
-              <Loader2 v-if="editSubmitting" class="h-4 w-4 animate-spin" />
-              <Save v-else class="h-4 w-4" />
-              {{ editSubmitButtonText }}
-            </button>
-          </div>
-        </div>
-      </ShadcnModal>
+    <div v-if="editingRequest && !editDialog" role="status" class="fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-3 whitespace-nowrap rounded-lg border bg-white px-4 py-3 text-sm shadow-md">
+      <Loader2 class="h-4 w-4 animate-spin" aria-hidden="true" />
+      正在加载投稿 #{{ editingRequest.id }} 的编辑窗口
+      <button type="button" class="underline" @click="editingRequest = null">取消加载</button>
+    </div>
+    <component :is="editDialog" v-if="editingRequest && editDialog"
+      :record="editingRequest"
+      :creating="isSubmitting"
+      :limits="limits"
+      :config-state="configState"
+      :quota-remaining="quotaRemaining"
+      :history-loading="historyLoading"
+      :load-history="loadUploadHistory"
+      @refresh="loadUploadConfig"
+      @saved="finishEdit"
+      @close="editingRequest = null"
+    />
   </AppPageLayout>
 </template>
 
 <script setup lang="ts">
-import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { matchedRouteKey, onBeforeRouteLeave } from 'vue-router'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { AlertCircle, ArrowUpRight, CheckCircle2, Folder, Loader2, Upload, X } from 'lucide-vue-next'
 import ShadcnModal from '@/components/common/ShadcnModal.vue'
-import { useShadcnDialog } from '@/lib/useShadcnDialog'
 import { useShadcnToast } from '@/lib/useShadcnToast'
-import {
-  AlertCircle,
-  ArrowUpRight,
-  CheckCircle2,
-  FileArchive,
-  FileImage,
-  FileSpreadsheet,
-  FileText,
-  Folder,
-  FolderPlus,
-  Loader2,
-  Plus,
-  RotateCcw,
-  Save,
-  Trash2,
-  Upload,
-  X,
-} from 'lucide-vue-next'
 import { api } from '@/lib/requests'
 import { identityRevision, requestIdentity } from '@/lib/requestIdentity'
 import { requestCaptchaProof } from '@/lib/captchaChallenge'
-import type { ResourceUploadRequest, ResourceUploadFile } from '@/types/api/resourceUpload'
+import type { ResourceUploadRequest } from '@/types/api/resourceUpload'
 import AppPageLayout from '@/components/layout/AppPageLayout.vue'
 import ResourceDirectoryPicker from '@/components/upload/ResourceDirectoryPicker.vue'
 import ResourceUploadHistory from '@/components/upload/ResourceUploadHistory.vue'
-import { conflictingPath, formatBytes, getExtension, uploadTarget, useUploadFiles } from './useUploadFiles'
+import UploadSelectionList from './UploadSelectionList.vue'
+import { primaryButtonClass, secondaryButtonClass } from './uploadControls'
+import { createUploadRequestId, getErrorMessage, uploadFormData, useUploadProgress } from './uploadForm'
+import { formatBytes, uploadTarget, useUploadFiles } from './useUploadFiles'
 
 const message = useShadcnToast()
-const dialog = useShadcnDialog()
-const primaryButtonClass = 'inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50'
-const secondaryButtonClass = 'inline-flex h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 text-sm font-medium text-zinc-950 shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50'
 const DEFAULT_MAX_FILE_COUNT = 20
 const DEFAULT_MAX_FILE_SIZE = 100 * 1024 * 1024
 const DEFAULT_ALLOWED_EXTENSIONS = new Set([
@@ -443,7 +218,6 @@ const DEFAULT_ALLOWED_EXTENSIONS = new Set([
   '.tiff', '.txt', '.webp', '.xls', '.xlsx', '.xz', '.zip',
 ])
 
-type UploadStage = 'idle' | 'verifying' | 'uploading' | 'confirming'
 type UploadHistoryFilter = 'all' | 'processing' | 'approved' | 'issues'
 
 const continueAfterLogin = ref(false)
@@ -457,9 +231,7 @@ const directoryModalOpen = ref(false)
 const directoryDraftPath = ref('/')
 const directoryDraftCreateNewFolder = ref(false)
 const directoryDraftNewFolderName = ref('')
-const isSubmitting = ref(false)
-const uploadProgress = ref(0)
-const uploadStage = ref<UploadStage>('idle')
+const { busy: isSubmitting, progress: uploadProgress, stage: uploadStage, start, onUploadProgress } = useUploadProgress()
 const submitError = ref('')
 const uploadHistory = ref<ResourceUploadRequest[]>([])
 const historyLoading = ref(false)
@@ -473,29 +245,7 @@ let historyVersion = 0
 const highlightedRequestId = ref<number | null>(null)
 
 const editingRequest = ref<ResourceUploadRequest | null>(null)
-const editConflict = ref<{ latest?: ResourceUploadRequest; failed: boolean }>()
-const canKeepEdits = computed(() => {
-  const latest = editConflict.value?.latest
-  const original = editingRequest.value
-  return original?.status === 'pending' && latest?.status === 'rejected' && latest.can_edit
-    && latest.id === original.id && latest.revision === original.revision
-    && latest.target_path === original.target_path && latest.creates_new_folder === original.creates_new_folder
-    && latest.files.length === original.files.length
-    && latest.files.every(file => original.files.some(old => old.id === file.id && old.relative_path === file.relative_path && old.size === file.size))
-})
-const keepEdits = () => {
-  if (!canKeepEdits.value || !editConflict.value?.latest) return
-  editingRequest.value = editConflict.value.latest
-  editConflict.value = undefined
-}
-const removedExistingFileIds = ref<number[]>([])
-const editCurrentPath = ref('/')
-const editCreateNewFolder = ref(false)
-const editNewFolderName = ref('')
-const editSubmitting = ref(false)
-const editUploadProgress = ref(0)
-const editUploadStage = ref<UploadStage | 'checking'>('idle')
-const editSubmitError = ref('')
+const editDialog = shallowRef<typeof import('./ResourceUploadEditDialog.vue')['default']>()
 const maxFileCount = ref(DEFAULT_MAX_FILE_COUNT)
 const maxFileSize = ref(DEFAULT_MAX_FILE_SIZE)
 const allowedExtensions = ref(DEFAULT_ALLOWED_EXTENSIONS)
@@ -512,21 +262,12 @@ let uploadHistoryRefreshTimer: ReturnType<typeof setInterval> | undefined
 let highlightTimer: ReturnType<typeof setTimeout> | undefined
 const limits = { maxFileCount, maxFileSize, allowedExtensions }
 const {
-  files: selectedFiles, error: fileError, chooseFiles, handleFileInput,
+  files: selectedFiles, error: fileError, chooseFiles, handleFileInput, totalSize, acceptExtensions,
   remove: removeSelected, clear: clearSelection, locked: selectionLocked,
   scanning, cancelScan, handleDrop: scanDrop,
 } = useUploadFiles(limits, {
-  inputs: ['fileInput', 'folderInput'],
   disabled: () => isSubmitting.value || !!editingRequest.value,
   onAdded: () => { if (!targetConfirmed.value && !directoryModalOpen.value) openDirectoryModal() },
-})
-const {
-  files: editSelectedFiles, error: editFileError,
-  chooseFiles: chooseEditFiles, handleFileInput: handleEditFileInput, remove: removeEditFile, clear: clearEditFiles,
-} = useUploadFiles(limits, {
-  inputs: ['editFileInput', 'editFolderInput'],
-  disabled: () => !editingRequest.value || editSubmitting.value || !!editConflict.value,
-  retainedPaths: () => keptExistingFiles.value.map(file => file.relative_path),
 })
 watch(identityRevision, cancelScan, { flush: 'sync' })
 
@@ -537,13 +278,6 @@ watch(selectedFiles, () => {
   continueAfterLogin.value = false
   requestIdsByTarget.clear()
 }, { flush: 'sync' })
-let editRequestId: string | undefined
-const editUnconfirmed = ref(false)
-watch([editingRequest, editSelectedFiles, removedExistingFileIds, editCurrentPath, editCreateNewFolder, () => editNewFolderName.value.trim()],
-  () => {
-    editRequestId = undefined
-    editUnconfirmed.value = false
-  }, { flush: 'sync' })
 
 // The server normally grants 120 seconds. Count the upload itself against this shorter window.
 const GUEST_PROOF_RETRY_MS = 30_000
@@ -559,8 +293,6 @@ const clearGuestRetryProof = () => {
 }
 watch([anonymous, selectedFiles, currentPath, createNewFolder, newFolderName], clearGuestRetryProof, { flush: 'sync' })
 
-const acceptExtensions = computed(() => [...allowedExtensions.value].join(','))
-const totalSize = computed(() => selectedFiles.value.reduce((sum, item) => sum + item.file.size, 0))
 const guestLimit = computed(() => {
   if (!configReady.value || !anonymous.value) return ''
   if (serverFull.value || quotaRemaining.value <= 0 || totalSize.value > quotaRemaining.value) return '匿名投稿空间不足。'
@@ -576,7 +308,7 @@ const directoryDraft = computed(() => uploadTarget(
 const canConfirmDirectory = computed(() => !scanning.value && selectedFiles.value.length > 0
   && !directoryDraft.value.invalidName && !directoryDraft.value.rootBlocked)
 const canSubmit = computed(
-  () => !selectionLocked.value && !editSubmitting.value
+  () => !selectionLocked.value
     && configReady.value
     && !guestLimit.value
     && selectedFiles.value.length > 0
@@ -590,54 +322,6 @@ const submitButtonText = computed(() => {
   if (uploadStage.value === 'confirming') return '文件已上传，正在创建投稿记录…'
   return `正在上传 ${uploadProgress.value}%`
 })
-const editTarget = computed(() => uploadTarget(editCurrentPath.value, editCreateNewFolder.value, editNewFolderName.value))
-const editFinalTargetPath = computed(() => editTarget.value.path)
-const keptExistingFiles = computed<ResourceUploadFile[]>(() =>
-  editingRequest.value?.files.filter((file) => !removedExistingFileIds.value.includes(file.id)) || [],
-)
-const keptExistingFileCount = computed(() => keptExistingFiles.value.length)
-const editResultFileCount = computed(() => keptExistingFileCount.value + editSelectedFiles.value.length)
-const editTotalSize = computed(() =>
-  keptExistingFiles.value.reduce((total, file) => total + file.size, 0)
-  + editSelectedFiles.value.reduce((total, item) => total + item.file.size, 0),
-)
-const editQuotaRemaining = computed(() => quotaRemaining.value + (editingRequest.value?.total_size || 0))
-const editDirectoryChanged = computed(() => !!editingRequest.value && (
-  editingRequest.value.target_path !== editFinalTargetPath.value
-  || editingRequest.value.creates_new_folder !== editCreateNewFolder.value
-))
-const editChanged = computed(() => editDirectoryChanged.value || editSelectedFiles.value.length > 0 || removedExistingFileIds.value.length > 0)
-const canSaveEdit = computed(
-  () => !editSubmitting.value && !isSubmitting.value && !editConflict.value && configReady.value
-    && (editChanged.value || editingRequest.value?.status === 'rejected')
-    && editResultFileCount.value > 0
-    && editResultFileCount.value <= maxFileCount.value
-    && !editTarget.value.invalidName
-    && !editTarget.value.rootBlocked
-    && editTotalSize.value <= editQuotaRemaining.value,
-)
-const editSubmitButtonText = computed(() => {
-  if (!editSubmitting.value) return '保存修改'
-  if (editUploadStage.value === 'checking') return '正在核对保存结果…'
-  if (editUploadStage.value === 'confirming') return '文件已上传，正在保存修改…'
-  return `正在上传 ${editUploadProgress.value}%`
-})
-
-const editTotalSizeDisplay = computed(() => formatBytes(editTotalSize.value))
-
-const getFileIcon = (name: string) => {
-  const extension = getExtension(name)
-  if (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.tif', '.tiff', '.heic', '.heif', '.avif'].includes(extension)) {
-    return FileImage
-  }
-  if (['.xls', '.xlsx', '.ods', '.csv'].includes(extension)) return FileSpreadsheet
-  if (['.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz'].includes(extension)) return FileArchive
-  return FileText
-}
-
-const getErrorMessage = (errors: { err_msg: string }[] | undefined, fallback: string) =>
-  errors?.map((error) => error.err_msg).filter(Boolean).join('；') || fallback
-
 const openDirectoryModal = () => {
   if (!selectedFiles.value.length || selectionLocked.value) return
   directoryDraftPath.value = currentPath.value
@@ -697,95 +381,48 @@ const clearFiles = () => {
   if (!selectionLocked.value) resetSelectedFiles()
 }
 
-
 const toggleRecordFiles = (requestId: number) => {
   expandedRecordIds.value = expandedRecordIds.value.includes(requestId)
     ? expandedRecordIds.value.filter((id) => id !== requestId)
     : [...expandedRecordIds.value, requestId]
 }
 
-const resetEditDialog = () => {
-  editConflict.value = undefined
-  editingRequest.value = null
-  removedExistingFileIds.value = []
-  clearEditFiles()
-  editCreateNewFolder.value = false
-  editNewFolderName.value = ''
-  editSubmitError.value = ''
-  editUploadProgress.value = 0
-  editUploadStage.value = 'idle'
-}
-
-let discardDecision: Promise<boolean> | undefined
-const canLeaveEdit = () => {
-  if (editSubmitting.value) return false
-  const original = editingRequest.value
-  if (!original || !editChanged.value) return true
-  discardDecision ??= dialog.confirm({
-    title: '放弃投稿修改？',
-    description: '关闭后，本次选择的文件、删除标记和目录修改将丢失。',
-    confirmText: '放弃修改',
-    cancelText: '继续编辑',
-    destructive: true,
-  }).then(accepted => accepted && editingRequest.value === original && !editSubmitting.value)
-    .finally(() => { discardDecision = undefined })
-  return discardDecision
-}
-const closeEditDialog = async () => {
-  if (await canLeaveEdit()) resetEditDialog()
-}
-const warnUnsavedEdit = (event: BeforeUnloadEvent) => {
-  if (!editChanged.value) return
-  event.preventDefault()
-  event.returnValue = true
-}
-if (inject(matchedRouteKey, undefined)?.value) onBeforeRouteLeave(canLeaveEdit)
-
 const openEditDialog = (record: ResourceUploadRequest) => {
-  if (editSubmitting.value) return
+  if (editingRequest.value || formOwner.signal.aborted) return
   if (scanning.value) {
     message.warning('请先等待扫描结束或取消扫描。')
     return
   }
-  editConflict.value = undefined
   editingRequest.value = record
-  removedExistingFileIds.value = []
-  clearEditFiles()
-  editSubmitError.value = ''
-  editUploadProgress.value = 0
-
-  if (record.creates_new_folder) {
-    const parts = record.target_path.split('/').filter(Boolean)
-    editNewFolderName.value = parts.pop() || ''
-    editCurrentPath.value = parts.length ? `/${parts.join('/')}` : '/'
-    editCreateNewFolder.value = true
-  } else {
-    editCurrentPath.value = record.target_path
-    editCreateNewFolder.value = false
-    editNewFolderName.value = ''
-  }
 }
 
-const toggleExistingFileRemoval = (fileId: number) => {
-  if (editSubmitting.value) return
-  if (removedExistingFileIds.value.includes(fileId)) {
-    const original = editingRequest.value?.files.find(file => file.id === fileId)
-    if (!original) return
-    const conflict = editSelectedFiles.value.find(item => conflictingPath(item.relativePath, original.relative_path))
-    if (conflict) {
-      editFileError.value = `请先移除与原文件路径冲突的新增文件「${conflict.relativePath}」，再撤销删除。`
-      return
-    }
-    if (keptExistingFileCount.value + editSelectedFiles.value.length >= maxFileCount.value) {
-      editFileError.value = `每次最多保留和上传 ${maxFileCount.value} 个文件`
-      return
-    }
-    removedExistingFileIds.value = removedExistingFileIds.value.filter(id => id !== fileId)
-  } else {
-    removedExistingFileIds.value = [...removedExistingFileIds.value, fileId]
+watch(editingRequest, (record, _, onCleanup) => {
+  if (!record || editDialog.value) return
+  const { signal } = formOwner
+  let cancelled = false
+  const fail = () => {
+    if (cancelled || signal.aborted) return
+    editingRequest.value = null
+    message.error('编辑窗口加载失败，请再次点击“编辑投稿”重试。')
   }
-  editFileError.value = ''
-}
+  const timeout = setTimeout(fail, 15_000)
+  onCleanup(() => {
+    cancelled = true
+    clearTimeout(timeout)
+  })
+  void import('./ResourceUploadEditDialog.vue').then(({ default: dialog }) => {
+    if (cancelled || signal.aborted) return
+    clearTimeout(timeout)
+    const current = uploadHistory.value.find(item => item.id === record.id)
+    if (!current?.can_edit) {
+      editingRequest.value = null
+      message.warning('此投稿已无法编辑，请查看最新的投稿记录。')
+      return
+    }
+    editDialog.value = dialog
+    editingRequest.value = current
+  }, fail)
+}, { flush: 'sync' })
 
 const loadUploadConfig = async () => {
   const { signal } = requestIdentity()
@@ -802,7 +439,7 @@ const loadUploadConfig = async () => {
       lastSubmittedId.value = undefined
       submitError.value = ''
       requestIdsByTarget.clear()
-      resetEditDialog()
+      editingRequest.value = null
       void loadUploadHistory()
     }
     anonymous.value = guest
@@ -851,7 +488,7 @@ watch(identityRevision, () => {
   continueAfterLogin.value = false
   requestIdsByTarget.clear()
   clearGuestRetryProof()
-  resetEditDialog()
+  editingRequest.value = null
   uploadHistory.value = []
   lastSubmittedId.value = undefined
   expandedRecordIds.value = []
@@ -894,18 +531,6 @@ const completeSubmission = async (uploadRequest: ResourceUploadRequest) => {
   })
 }
 
-const createUploadRequestId = () => {
-  const webCrypto = globalThis.crypto
-  if (typeof webCrypto?.randomUUID === 'function') return webCrypto.randomUUID()
-  if (typeof webCrypto?.getRandomValues !== 'function') return
-  // Older browsers expose getRandomValues without randomUUID. Set UUIDv4 version and variant.
-  const bytes = webCrypto.getRandomValues(new Uint8Array(16))
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80
-  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
-  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
-}
-
 const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
   const { signal } = requestIdentity()
   try {
@@ -931,12 +556,7 @@ const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
       url: '/api/upload/request/',
       query: formData,
       options: { headers },
-      onUploadProgress: ({ loaded, total }) => {
-        if (total) {
-          uploadProgress.value = Math.min(100, Math.round((loaded / total) * 100))
-          if (loaded >= total) uploadStage.value = 'confirming'
-        }
-      },
+      onUploadProgress,
     })
     if (signal.aborted) return
     if (response.status >= 400 && response.status < 500) {
@@ -980,7 +600,7 @@ const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
 }
 
 const submitUpload = async () => {
-  if (selectionLocked.value || editSubmitting.value || formOwner.signal.aborted) return
+  if (selectionLocked.value || formOwner.signal.aborted) return
   submitError.value = ''
   if (!selectedFiles.value.length) {
     submitError.value = '请先选择要投稿的文件'
@@ -1017,18 +637,9 @@ const submitUpload = async () => {
     return
   }
   requestIdsByTarget.set(targetKey, clientRequestId)
-  const formData = new FormData()
-  formData.append('client_request_id', clientRequestId)
-  formData.append('target_path', currentPath.value)
-  if (createNewFolder.value) formData.append('new_folder_name', newFolderName.value)
-  selectedFiles.value.forEach((item) => {
-    formData.append('files', item.file, item.file.name)
-    formData.append('relative_paths', item.relativePath)
-  })
+  const formData = uploadFormData({ clientRequestId }, target.value, selectedFiles.value)
 
-  isSubmitting.value = true
-  uploadProgress.value = 0
-  uploadStage.value = 'uploading'
+  start()
   lastSubmittedId.value = undefined
   const { signal } = formOwner
   try {
@@ -1041,145 +652,15 @@ const submitUpload = async () => {
     message.success(`投稿 #${submitted.id} 已提交，请等待管理员审核`)
     void loadUploadConfig()
   } finally {
-    isSubmitting.value = false
     uploadStage.value = 'idle'
   }
 }
 
-const checkEditConflict = async (id: number) => {
-  const original = editingRequest.value
-  const records = await loadUploadHistory()
-  if (original && editingRequest.value === original) {
-    editConflict.value = { latest: records?.find(record => record.id === id), failed: !records }
-    // Approval of the last pending upload stops polling and releases quota.
-    void loadUploadConfig()
-  }
-}
-
 const finishEdit = (record: ResourceUploadRequest) => {
-  editUploadProgress.value = 100
   recordSubmission(record)
-  resetEditDialog()
+  editingRequest.value = null
   message.success(`投稿 #${record.id} 已更新${record.status === 'pending' ? '，当前为待审核状态' : ''}`)
   void loadUploadConfig()
-}
-
-const recoverEdit = async (requestId: number, token: string, signal: AbortSignal) => {
-  // The version alone cannot distinguish this edit from another window's.
-  editUploadStage.value = 'checking'
-  const response = await api.get({
-    url: '/api/upload/request/', query: { edit_request_id: token },
-  }).catch(() => undefined)
-  if (signal.aborted || editRequestId !== token) return
-  const receipt = response?.status === 200 ? response.content?.confirmed_edit : undefined
-  if (receipt?.edit_request_id === token && receipt.upload_request_id === requestId) {
-    const latest = response?.content.upload_requests?.find(row => row.id === requestId)
-    if (latest && latest.revision >= receipt.revision) {
-      finishEdit(latest)
-      return
-    }
-  }
-  editUnconfirmed.value = true
-}
-
-// A committed edit may have used the last free bytes. A read-only check
-// must remain available even when the quota now blocks a second upload.
-const recheckEdit = async () => {
-  if (!editingRequest.value || !editRequestId || !editUnconfirmed.value
-    || editSubmitting.value || isSubmitting.value || formOwner.signal.aborted) return
-  editSubmitting.value = true
-  try {
-    await recoverEdit(editingRequest.value.id, editRequestId, formOwner.signal)
-  } finally {
-    editSubmitting.value = false
-    editUploadStage.value = 'idle'
-  }
-}
-
-const saveEdit = async () => {
-  if (!editingRequest.value || editSubmitting.value || isSubmitting.value || !configReady.value || formOwner.signal.aborted || editConflict.value) return
-  if (!editChanged.value && editingRequest.value.status === 'pending') return
-  editSubmitError.value = ''
-  if (!editResultFileCount.value) {
-    editSubmitError.value = '请至少保留或新上传一个文件'
-    return
-  }
-  if (editResultFileCount.value > maxFileCount.value) {
-    editSubmitError.value = `每次最多保留和上传 ${maxFileCount.value} 个文件`
-    return
-  }
-  if (editTarget.value.invalidName) {
-    editSubmitError.value = '请输入合法的新文件夹名称，名称不能是 .、.. 或包含斜杠'
-    return
-  }
-  if (editTarget.value.rootBlocked) {
-    editSubmitError.value = '禁止直接投稿到根目录，请选择子目录或新建文件夹'
-    return
-  }
-  if (editTotalSize.value > editQuotaRemaining.value) {
-    editSubmitError.value = '修改后文件超过可用上传额度，请减少文件后重试。'
-    return
-  }
-
-  const requestId = editingRequest.value.id
-  editRequestId ??= createUploadRequestId()
-  const token = editRequestId
-  if (!token) {
-    editSubmitError.value = '请升级或更换浏览器后重试。'
-    return
-  }
-  const formData = new FormData()
-  formData.append('edit_request_id', token)
-  formData.append('expected_revision', String(editingRequest.value.revision))
-  formData.append('expected_status', editingRequest.value.status)
-  formData.append('target_path', editCurrentPath.value)
-  if (editCreateNewFolder.value) formData.append('new_folder_name', editTarget.value.name)
-  removedExistingFileIds.value.forEach((fileId) => {
-    formData.append('remove_file_ids', String(fileId))
-  })
-  editSelectedFiles.value.forEach((item) => {
-    formData.append('files', item.file, item.file.name)
-    formData.append('relative_paths', item.relativePath)
-  })
-
-  const { signal } = formOwner
-  editSubmitting.value = true
-  editUploadProgress.value = 0
-  editUploadStage.value = 'uploading'
-  try {
-    const response = await api.put({
-      url: '/api/upload/request/:requestId/',
-      params: { requestId },
-      query: formData,
-      onUploadProgress: ({ loaded, total }) => {
-        if (total) {
-          editUploadProgress.value = Math.min(100, Math.round((loaded / total) * 100))
-          if (loaded >= total) editUploadStage.value = 'confirming'
-        }
-      },
-    })
-    if (signal.aborted) return
-    if (response.status >= 500 || (response.status === 200 && response.content?.upload_request?.id !== requestId)) {
-      await recoverEdit(requestId, token, signal)
-      return
-    }
-    if (response.status !== 200) {
-      if (response.status === 409) {
-        editUnconfirmed.value = false
-        await checkEditConflict(requestId)
-        return
-      }
-      editSubmitError.value = getErrorMessage(response.errors, '保存失败，请检查文件和目录后重试')
-      return
-    }
-
-    finishEdit(response.content.upload_request)
-  } catch {
-    if (!signal.aborted) await recoverEdit(requestId, token, signal)
-  } finally {
-    editSubmitting.value = false
-    editUploadStage.value = 'idle'
-  }
 }
 
 const refreshUploadData = () => {
@@ -1214,7 +695,6 @@ const refreshOnReturn = () => {
 onMounted(() => {
   loadUploadConfig()
   loadUploadHistory()
-  window.addEventListener('beforeunload', warnUnsavedEdit)
   window.addEventListener('focus', refreshOnReturn)
   document.addEventListener('visibilitychange', refreshOnReturn)
   uploadHistoryRefreshTimer = setInterval(refreshUploadHistoryWhenVisible, 60_000)
@@ -1222,7 +702,6 @@ onMounted(() => {
 
 onUnmounted(() => {
   clearGuestRetryProof()
-  window.removeEventListener('beforeunload', warnUnsavedEdit)
   window.removeEventListener('focus', refreshOnReturn)
   document.removeEventListener('visibilitychange', refreshOnReturn)
   if (uploadHistoryRefreshTimer) clearInterval(uploadHistoryRefreshTimer)

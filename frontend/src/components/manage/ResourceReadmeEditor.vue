@@ -38,7 +38,7 @@ import { matchedRouteKey, onBeforeRouteLeave, onBeforeRouteUpdate, routeLocation
 import { AlertCircle, CheckCircle2, LoaderCircle, X } from 'lucide-vue-next'
 import ShadcnModal from '@/components/common/ShadcnModal.vue'
 import { api } from '@/lib/requests'
-import { renderResourceReadme } from '@/lib/resourceBrowser'
+import { renderResourceReadme } from '@/lib/resourceReadme'
 import type { ReadmeData } from '@/types/api/resourceTools'
 
 const props = defineProps<{ path: string }>()

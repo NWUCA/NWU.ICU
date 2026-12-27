@@ -14,8 +14,8 @@
           <RouterLink v-else :to="resourcePageUrl(crumb.path)" class="break-all rounded-sm text-zinc-500 transition-colors hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">{{ crumb.name }}</RouterLink>
         </li>
       </ol>
-      <button type="button" class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-zinc-200 bg-white text-zinc-500 shadow-sm transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50" aria-label="刷新目录" :disabled="loading" @click="loadContents">
-        <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': loading }" />
+      <button type="button" class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-zinc-200 bg-white text-zinc-500 shadow-sm transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50" aria-label="刷新目录" :disabled="loading || pageLoading" @click="loadContents()">
+        <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': loading || pageLoading }" />
       </button>
     </nav>
     <div v-if="loading" role="status" class="flex min-h-64 flex-col items-center justify-center gap-3 rounded-xl border border-zinc-200 bg-white text-sm text-zinc-500">
@@ -26,7 +26,7 @@
       <p class="mt-4 text-sm font-medium text-zinc-950">{{ error }}</p>
       <div class="mt-6 flex flex-wrap justify-center gap-2 text-sm">
         <RouterLink v-if="loginRequired" :to="{ path: '/login', query: { redirect: route.fullPath } }" class="inline-flex h-10 items-center justify-center rounded-md bg-zinc-950 px-4 font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2">登录后访问</RouterLink>
-        <button type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 font-medium shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="loadContents"><RefreshCw class="h-4 w-4" aria-hidden="true" />重新加载</button>
+        <button type="button" class="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-zinc-200 bg-white px-4 font-medium shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2" @click="loadContents()"><RefreshCw class="h-4 w-4" aria-hidden="true" />重新加载</button>
         <RouterLink to="/disk" class="inline-flex h-10 items-center justify-center rounded-md border border-zinc-200 bg-white px-4 font-medium shadow-sm transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2">返回全部资料</RouterLink>
       </div>
     </section>
@@ -52,9 +52,9 @@
             <ChevronDown aria-hidden="true" class="h-4 w-4 transition-transform" :class="{ 'rotate-180': !readmeCollapsed }" />
           </button>
         </div>
-        <div v-show="!readmeCollapsed" id="resource-readme-content" ref="readmeContent" class="resource-readme prose prose-sm prose-zinc mt-4 max-w-none prose-headings:font-semibold prose-a:text-zinc-900 prose-a:underline-offset-4" v-html="readmeHtml" @click="followReadmeLink" @error.capture="readmeImageUnavailable" />
+        <div v-show="!readmeCollapsed" id="resource-readme-content" :key="readmeHtml" ref="readmeContent" class="resource-readme prose prose-sm prose-zinc mt-4 max-w-none prose-headings:font-semibold prose-a:text-zinc-900 prose-a:underline-offset-4" v-html="readmeHtml" @click="followReadmeLink" @error.capture="readmeImageUnavailable" />
       </section>
-      <p v-if="contents.readme_warning" role="status" class="mb-4 rounded-md border border-amber-200 bg-amber-50/50 px-4 py-3 text-sm text-amber-700">{{ contents.readme_warning }}</p>
+      <p v-if="contents.readme_warning || readmeError" role="status" class="mb-4 rounded-md border border-amber-200 bg-amber-50/50 px-4 py-3 text-sm text-amber-700">{{ contents.readme_warning || readmeError }}</p>
       <section v-if="contents.type === 'directory'" ref="listing" aria-label="文件列表" class="scroll-mt-20 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm">
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 p-4 sm:px-5">
           <div class="flex flex-wrap items-center gap-3 text-sm">
@@ -83,7 +83,8 @@
         <RouterLink v-if="currentPath !== '/'" :to="resourcePageUrl(parentPath)" class="flex items-center gap-3 border-b border-zinc-100 px-4 py-3 text-sm text-zinc-500 transition-colors hover:bg-zinc-50 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-zinc-400 sm:px-5">
           <CornerLeftUp class="h-5 w-5" />返回上一级
         </RouterLink>
-        <p v-if="searching && searchLoading" role="status" class="px-5 py-8 text-center text-sm text-zinc-500">正在搜索全部资料…</p>
+        <p v-if="pageLoading" role="status" class="px-5 py-8 text-center text-sm text-zinc-500">正在加载本页…</p>
+        <p v-else-if="searching && searchLoading" role="status" class="px-5 py-8 text-center text-sm text-zinc-500">正在搜索全部资料…</p>
         <div v-else-if="searching && searchError" role="alert" class="px-5 py-8 text-center text-sm text-red-600">{{ searchError }} <button type="button" class="ml-2 rounded-sm font-medium text-zinc-700 underline underline-offset-4 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="queueSearch(0)">重试搜索</button></div>
         <ul v-else>
           <li v-for="entry in pagedEntries" :key="entry.path" class="resource-row resource-entry group relative border-b border-zinc-100 px-4 py-3 transition-colors last:border-b-0 hover:bg-zinc-50 sm:px-5">
@@ -110,15 +111,18 @@
           <span>{{ searching ? (searchLoading ? '搜索中…' : searchError ? '搜索未完成' : `全局找到 ${totalEntries} 项`) : '资料仅供学习交流，请勿用于商业用途。' }}</span>
         </div>
       </section>
-      <div v-if="contents.type === 'directory' && pageCount > 1" class="mt-8 flex justify-center"><ReviewPagination :page="page" :page-count="pageCount" @update:page="changePage" /></div>
+      <div v-if="contents.type === 'directory' && pageCount > 1" class="mt-8 flex justify-center"><ReviewPagination :page="displayPage" :page-count="pageCount" @update:page="changePage" /></div>
     </template>
-    <ResourceArchivePanel :control="archives" :hide-selection="contents?.type !== 'directory'" :selection-pending="searchLoading || !!searchError" @refresh="loadContents" />
+    <ResourceArchivePanel :control="archives" :hide-selection="contents?.type !== 'directory'" :selection-pending="pageLoading || searchLoading || !!searchError" @refresh="loadContents()" />
   </AppPageLayout>
 </template>
 
 <script setup lang="ts">
 import { requestErrorMessage } from '@/lib/requestSignal'
-import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { startDirectoryRender } from '@/lib/pagePerformance'
+import { useDirectoryListing, type SortKey } from './useDirectoryListing'
+import { useReadmeImages } from './useReadmeImages'
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowDown, ArrowUp, ArrowUpDown, BookOpen, ChevronDown, ChevronRight, CircleAlert, CornerLeftUp, Download, ExternalLink, FileText, Folder, FolderOpen, House, Link, LoaderCircle, RefreshCw, Search, Upload, X } from 'lucide-vue-next'
 import AppPageLayout from '@/components/layout/AppPageLayout.vue'
@@ -126,7 +130,7 @@ import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import ResourceArchivePanel from '@/components/disk/ResourceArchivePanel.vue'
 import { useResourceArchives } from '@/lib/useResourceArchives'
 import {
-  formatResourceSize, isResourceImage, newResourceTransferUrl, renderResourceReadme, resourcePageUrl, resourceMetadata, resourceThumbnailUrl,
+  formatResourceSize, isResourceImage, newResourceTransferUrl, resourcePageUrl, resourceMetadata, resourceThumbnailUrl,
   takeResourceBootstrap, takeResourceSearchBootstrap, type ResourceContents, type ResourceEntry, type ResourceSearchPage,
 } from '@/lib/resourceBrowser'
 import { setPageMetadata } from '@/lib/pageMetadata'
@@ -147,7 +151,13 @@ const breadcrumbs = computed(() => {
   return parts.map((name, index) => ({ name, path: '/' + parts.slice(0, index + 1).join('/') }))
 })
 const listing = ref<HTMLElement>()
-const contents = ref<ResourceContents | null>(null)
+const contents = shallowRef<ResourceContents | null>(null)
+const {
+  sort, sortDirection, page, params, browseUrl, serverPaged, entries,
+  directoryCount, fileCount, total, pageSize, currentEntries,
+} = useDirectoryListing(contents, currentPath)
+const pageLoading = ref(false)
+let loadedUrl = ''
 let returnTarget: { location: string; path: string } | undefined
 function rememberEntry(path: string, event: MouseEvent) {
   if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
@@ -164,9 +174,11 @@ async function restoreEntry() {
   row?.scrollIntoView?.({ block: 'center' })
 }
 const readmeHtml = ref('')
+const readmeError = ref('')
 const readmeContent = ref<HTMLElement>()
 const initialDocument = inject(resourceDocumentKey, undefined)
 const readmeCollapsed = ref(readReadmePreference())
+useReadmeImages(readmeContent, readmeCollapsed, computed(() => !!contents.value?.download_gate_enabled), authorizedResourceUrl)
 function toggleReadme() {
   readmeCollapsed.value = !readmeCollapsed.value
   saveReadmePreference(readmeCollapsed.value)
@@ -175,10 +187,7 @@ const error = ref('')
 const loginRequired = ref(false)
 const loading = ref(true)
 const filter = ref('')
-type SortKey = 'name' | 'modified' | 'size'
 const sortColumns: { key: SortKey; label: string }[] = [{ key: 'name', label: '名称' }, { key: 'modified', label: '修改时间' }, { key: 'size', label: '大小' }]
-const sort = ref<SortKey>('name')
-const sortDirection = ref<'asc' | 'desc'>('asc')
 function toggleSort(key: SortKey) {
   sortDirection.value = sort.value === key ? (sortDirection.value === 'asc' ? 'desc' : 'asc') : (key === 'name' ? 'asc' : 'desc')
   sort.value = key
@@ -188,7 +197,6 @@ function toggleSort(key: SortKey) {
 function sortLabel(key: SortKey, label: string) {
   return sort.value === key ? `${label}，当前${sortDirection.value === 'asc' ? '正序' : '倒序'}，点击切换` : `按${label}排序`
 }
-const page = ref(1)
 function saveListingLocation() {
   const query = { ...route.query }
   for (const key of ['q', 'sort', 'direction', 'page']) delete query[key]
@@ -213,7 +221,7 @@ const previewError = ref('')
 const imagePreviewUrl = ref('')
 let controller: AbortController | undefined
 const searching = computed(() => !!filter.value.trim())
-const searchEntries = ref<ResourceEntry[]>([])
+const searchEntries = shallowRef<ResourceEntry[]>([])
 const searchTotal = ref(0)
 const searchLoading = ref(false)
 const searchError = ref('')
@@ -226,7 +234,7 @@ function entryActionLabel(action: string, entry: ResourceEntry) {
 }
 
 function searchParams() {
-  return { q: filter.value.trim(), path: currentPath.value, page: String(page.value), sort: sort.value, direction: sortDirection.value }
+  return { q: filter.value.trim(), ...params.value }
 }
 function searchLimitMessage(seconds: number) {
   return Number.isSafeInteger(seconds) && seconds > 0
@@ -251,7 +259,7 @@ function resetSearch() {
 function queueSearch(delay = 600) {
   const version = resetSearch()
   if (!searching.value) {
-    if (contents.value?.type === 'directory') archives.reconcile(entries.value, true, '')
+    if (contents.value?.type === 'directory') archives.reconcile(entries.value, !serverPaged.value, '')
     return
   }
   searchTimer = setTimeout(async () => {
@@ -270,7 +278,9 @@ function queueSearch(delay = 600) {
   }, delay)
 }
 
-async function loadContents() {
+async function loadContents(keepListing = false) {
+  const finishDirectoryRender = startDirectoryRender()
+  const url = browseUrl.value
   resetSearch()
   const bootstrap = takeResourceBootstrap(currentPath.value)
   const firstView = bootstrap && initialDocument
@@ -279,18 +289,21 @@ async function loadContents() {
   controller?.abort()
   controller = new AbortController()
   const { signal } = controller
-  loading.value = true
+  loading.value = !keepListing
+  pageLoading.value = keepListing
   error.value = ''
   loginRequired.value = false
-  readmeHtml.value = ''
-  previewError.value = ''
-  imagePreviewUrl.value = ''
-  contents.value = null
-  setPageMetadata({ title: '资料下载' })
+  if (!keepListing) {
+    readmeHtml.value = ''
+    previewError.value = ''
+    imagePreviewUrl.value = ''
+    contents.value = null
+    setPageMetadata({ title: '资料下载' })
+  }
   try {
     let data = bootstrap
     if (!data) {
-      const response = await fetch(`/api/resources/browse/?${new URLSearchParams({ path: currentPath.value })}`, { signal })
+      const response = await fetch(url, { signal })
       if (signal.aborted) return
       if (!response.ok) {
         noindex = [400, 401, 403, 404, 410].includes(response.status)
@@ -299,20 +312,36 @@ async function loadContents() {
       }
       data = (await response.json()).contents as ResourceContents
     }
-    const html = await renderResourceReadme(data.readme || '', data.type === 'directory' ? data.path : parentPath.value, data.download_gate_enabled)
     if (signal.aborted) return
+    const reuseReadme = keepListing && !readmeError.value && contents.value?.readme === data.readme
+      && contents.value.download_gate_enabled === data.download_gate_enabled && contents.value.type === data.type
+    if (!reuseReadme) {
+      let html = '', warning = ''
+      if (data.readme) {
+        try {
+          const { renderResourceReadme } = await import('@/lib/resourceReadme')
+          if (signal.aborted) return
+          html = await renderResourceReadme(data.readme, data.type === 'directory' ? data.path : parentPath.value, data.download_gate_enabled)
+        } catch {
+          warning = '目录说明暂时无法显示，请刷新目录重试。'
+        }
+      }
+      if (signal.aborted) return
+      readmeHtml.value = html
+      readmeError.value = warning
+    }
+    loadedUrl = url
     contents.value = data
     if (data.type === 'directory') {
       archiveDirectory.value = data.path
       if (!searching.value) {
-        archives.reconcile(entries.value, true, '')
+        archives.reconcile(entries.value, !serverPaged.value, '')
         void restoreEntry()
       }
     } else {
       archives.reconcile([data], false)
     }
     setPageMetadata(resourceMetadata(data))
-    readmeHtml.value = html
     const search = takeResourceSearchBootstrap(searchParams())
     if (data.type === 'directory' && searching.value) {
       if (!bootstrap || !search) queueSearch(0)
@@ -327,50 +356,30 @@ async function loadContents() {
     }
   } catch (reason) {
     if (!signal.aborted) {
+      contents.value = null
       error.value = requestErrorMessage(reason, '加载资料失败。')
       setPageMetadata({ title: loginRequired.value ? '资料需要登录' : '资料暂不可用', noindex })
     }
   } finally {
-    if (!signal.aborted) loading.value = false
+    if (!signal.aborted) {
+      loading.value = false
+      pageLoading.value = false
+    }
   }
   await nextTick()
   if (signal.aborted) return
   if (firstView?.scrollTop) window.scrollTo(0, firstView.scrollTop)
-  if (contents.value?.download_gate_enabled && readmeContent.value) {
-    void authorizeReadmeImages(readmeContent.value, signal)
+  if (contents.value?.type === 'directory' && !searching.value) {
+    finishDirectoryRender(bootstrap ? 'bootstrap' : 'api')
   }
 }
 
-const entries = computed(() => (contents.value?.entries || []).filter(entry => entry.name.toLowerCase() !== 'readme.md'))
-const directoryCount = computed(() => entries.value.filter(entry => entry.type === 'directory').length)
-const fileCount = computed(() => entries.value.length - directoryCount.value)
-const filteredEntries = computed(() => {
-  // The full bootstrap and refreshed listings share the server's natural name order.
-  const ordered = [...entries.value]
-  if (!contents.value?.page_size) {
-    // Older browse responses used lexicographic order.
-    const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
-    ordered.sort((a, b) => collator.compare(a.name, b.name))
-  }
-  const direction = sortDirection.value === 'asc' ? 1 : -1
-  if (sort.value === 'name' && direction === -1) ordered.reverse()
-  return ordered.sort((a, b) => {
-    if (a.type !== b.type) return a.type === 'directory' ? -1 : 1
-    if (sort.value === 'modified') {
-      const left = a.modified_at || '', right = b.modified_at || ''
-      return direction * (left < right ? -1 : left > right ? 1 : 0)
-    }
-    if (sort.value === 'size') return direction * ((a.size ?? 0) - (b.size ?? 0))
-    return 0
-  })
-})
-const totalEntries = computed(() => searching.value ? searchTotal.value : filteredEntries.value.length)
-const pageSize = computed(() => contents.value?.page_size || 100)
+const totalEntries = computed(() => searching.value ? searchTotal.value : total.value)
 const pageCount = computed(() => Math.max(1, Math.ceil(totalEntries.value / pageSize.value)))
+const displayPage = computed(() => searching.value || pageLoading.value ? page.value : contents.value?.page ?? page.value)
 const pagedEntries = computed(() => {
   if (searching.value) return searchEntries.value
-  const start = (Math.min(page.value, pageCount.value) - 1) * pageSize.value
-  return filteredEntries.value.slice(start, start + pageSize.value)
+  return pageLoading.value ? [] : currentEntries.value
 })
 // File details share this route. Only a loaded directory changes the selection scope.
 const archiveDirectory = ref('')
@@ -426,16 +435,6 @@ async function authorizeImagePreview(path: string, signal: AbortSignal) {
   }
 }
 
-async function authorizeReadmeImages(root: HTMLElement, signal: AbortSignal) {
-  for (const image of root.querySelectorAll<HTMLImageElement>('img[data-resource-path]')) {
-    if (signal.aborted) return
-    try {
-      const url = await authorizedResourceUrl(image.dataset.resourcePath!, true, signal)
-      if (!signal.aborted) image.src = resourceThumbnailUrl(image.dataset.resourcePath!, url)
-    } catch { /* Keep the alt text and continue with the remaining images. */ }
-  }
-}
-
 async function openPreview(path: string) {
   const previewWindow = window.open('', '_blank')
   if (previewWindow) previewWindow.opener = null
@@ -481,7 +480,17 @@ watch(() => route.fullPath, (_fullPath, previous) => {
     const prior = router.resolve(previous).query
     const keywordChanged = filter.value.trim() !== String(prior.q ?? '').trim()
     if (keywordChanged || ['sort', 'direction', 'page'].some(key => prior[key] !== route.query[key])) {
-      queueSearch(keywordChanged ? 600 : 0)
+      if (!contents.value) {
+        void loadContents()
+      } else if (!searching.value && serverPaged.value && loadedUrl !== browseUrl.value) {
+        void loadContents(true)
+      } else {
+        if (pageLoading.value) {
+          controller?.abort()
+          pageLoading.value = false
+        }
+        queueSearch(keywordChanged ? 600 : 0)
+      }
     }
   }
 }, { immediate: true })

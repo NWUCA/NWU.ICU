@@ -1,13 +1,13 @@
 import { computed, onBeforeUnmount, ref, shallowRef, useTemplateRef, watch, type Ref } from 'vue'
 import { scanUploadDrop } from './scanUploadDrop'
 
-interface SelectedFile {
+export interface SelectedFile {
   id: string
   file: File
   relativePath: string
 }
 
-interface UploadLimits {
+export interface UploadLimits {
   maxFileCount: Ref<number>
   maxFileSize: Ref<number>
   allowedExtensions: Ref<Set<string>>
@@ -40,6 +40,7 @@ export function conflictingPath(a: string, b: string) {
 export function uploadTarget(path: string, create: boolean, input: string) {
   const name = create ? input.trim() : ''
   return {
+    parent: path,
     name,
     path: name ? (path === '/' ? '' : path) + '/' + name : path,
     invalidName: create && (!name || name === '.' || name === '..' || /[\\/]/.test(name)),
@@ -48,15 +49,16 @@ export function uploadTarget(path: string, create: boolean, input: string) {
 }
 
 export function useUploadFiles(limits: UploadLimits, options: {
-  inputs: [string, string]
   disabled: () => boolean
   retainedPaths?: () => string[]
   onAdded?: () => void
 }) {
   const files = shallowRef<SelectedFile[]>([])
   const error = ref('')
-  const fileInput = useTemplateRef<HTMLInputElement>(options.inputs[0])
-  const folderInput = useTemplateRef<HTMLInputElement>(options.inputs[1])
+  const fileInput = useTemplateRef<HTMLInputElement>('fileInput')
+  const folderInput = useTemplateRef<HTMLInputElement>('folderInput')
+  const acceptExtensions = computed(() => [...limits.allowedExtensions.value].join(','))
+  const totalSize = computed(() => files.value.reduce((sum, item) => sum + item.file.size, 0))
   const scan = shallowRef<AbortController>()
   const scanning = computed(() => !!scan.value)
   const locked = computed(() => scanning.value || options.disabled())
@@ -160,5 +162,8 @@ export function useUploadFiles(limits: UploadLimits, options: {
     error.value = ''
   }
 
-  return { files, error, locked, scanning, cancelScan, chooseFiles, handleFileInput, handleDrop, clear, remove }
+  return {
+    files, error, totalSize, acceptExtensions, locked, chooseFiles, handleFileInput, clear, remove,
+    scanning, cancelScan, handleDrop,
+  }
 }

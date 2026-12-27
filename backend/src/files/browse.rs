@@ -8,8 +8,9 @@ pub async fn browse(
     Extension(a): Extension<Actor>,
     Query(q): Query<Params>,
 ) -> Result {
+    let paging = (param(&q, "paged", "") == "1").then_some(&q);
     Ok(crate::success(
-        folder_data(&app, &a, param(&q, "path", "/")).await?,
+        folder_data(&app, &a, param(&q, "path", "/"), paging).await?,
         "",
     ))
 }
@@ -61,10 +62,64 @@ impl Serialize for Entries {
     }
 }
 
-pub async fn folder(app: &App, a: &Actor, path: &str) -> Result<Value> {
-    Ok(json!(folder_data(app, a, path).await?))
+pub(super) const PAGE_SIZE: usize = 100;
+
+pub(super) fn listing_order(q: &Params) -> (&'static str, &'static str) {
+    let by = match param(q, "sort", "name") {
+        "size" => "size",
+        "modified" => "modified",
+        _ => "name",
+    };
+    let direction = match param(q, "direction", "") {
+        "asc" => "asc",
+        "desc" => "desc",
+        _ if by == "name" => "asc",
+        _ => "desc",
+    };
+    (by, direction)
 }
-async fn folder_data(app: &App, a: &Actor, path: &str) -> Result<Folder> {
+
+// Called after ACL filtering and natural ordering. Small directories keep their
+// original order so that the browser can change sort without another request.
+fn directory_page(files: &mut Vec<Entry>, info: &mut Value, q: &Params) {
+    let count = files.len();
+    if count <= PAGE_SIZE {
+        return;
+    }
+    let folders = files.partition_point(|e| e.dir);
+    let page = (page_number(q).unwrap_or(1) as usize).min(count.div_ceil(PAGE_SIZE));
+    let (by, direction) = listing_order(q);
+    let desc = direction == "desc";
+    let (dirs, docs) = files.split_at_mut(folders);
+    for group in [dirs, docs] {
+        if by == "name" {
+            if desc {
+                group.reverse();
+            }
+        } else {
+            // Stable ties retain natural name order, including equal timestamps
+            // at the microsecond precision used by FileView.
+            group.sort_by(|a, b| {
+                let cmp = if by == "modified" {
+                    a.ns.div_euclid(1000).cmp(&b.ns.div_euclid(1000))
+                } else {
+                    a.size.cmp(&b.size)
+                };
+                if desc { cmp.reverse() } else { cmp }
+            });
+        }
+    }
+    files.truncate(page * PAGE_SIZE);
+    files.drain(..(page - 1) * PAGE_SIZE);
+    info["total_count"] = json!(count);
+    info["directory_count"] = json!(folders);
+    info["page"] = json!(page);
+}
+
+pub async fn folder(app: &App, a: &Actor, path: &str, q: &Params) -> Result<Value> {
+    Ok(json!(folder_data(app, a, path, Some(q)).await?))
+}
+async fn folder_data(app: &App, a: &Actor, path: &str, paging: Option<&Params>) -> Result<Folder> {
     check_path(path, false)?;
     let rules = Rules::load(app, a).await?;
     rules.require(path)?;
@@ -80,7 +135,10 @@ async fn folder_data(app: &App, a: &Actor, path: &str) -> Result<Folder> {
     if e.dir {
         files.retain(|f| check_path(&f.path, false).is_ok() && rules.mode(&f.path) <= rules.level);
         order(&mut files);
-        v["page_size"] = json!(100);
+        v["page_size"] = json!(PAGE_SIZE);
+        if let Some(q) = paging {
+            directory_page(&mut files, &mut v, q);
+        }
     }
     Ok(Folder {
         info: v,

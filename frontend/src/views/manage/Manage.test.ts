@@ -90,6 +90,10 @@ const flush = async () => {
     await Promise.resolve()
     await nextTick()
   }
+  if (container.querySelector('[aria-label="正在加载管理面板"]')) {
+    await vi.dynamicImportSettled()
+    await nextTick()
+  }
 }
 
 let app: App | undefined
@@ -556,6 +560,70 @@ describe('management section routes', () => {
     if (section === 'reports') expect(filter('举报状态')).not.toBeNull()
     if (section === 'about') expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="公告正文"]')?.value).toBe('<p>本站介绍</p>')
   }
+
+  it('loads the editor panel only when requested and retries a failed import in place', async () => {
+    const fail = vi.fn(() => { throw new Error('panel unavailable') })
+    vi.doMock('./AboutPanel.vue', fail)
+    try {
+      const router = await mountManage('/uploads')
+      assertSection('uploads', '文件审核')
+      expect(fail).not.toHaveBeenCalled()
+      await router.push('/manage/about')
+      await flush()
+      expect(fail).toHaveBeenCalledOnce()
+      expect(container.textContent).toContain('管理面板加载失败')
+      expect(vi.mocked(api.get).mock.calls.some(([arg]) => arg.url === '/api/management/about/')).toBe(false)
+    } finally {
+      vi.doUnmock('./AboutPanel.vue')
+    }
+    findExactButton('重试').click()
+    await flush()
+    assertSection('about', '关于本站')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('ignores a late panel import after navigating back to the current review list', async () => {
+    const moduleReady = deferred<void>()
+    const setup = vi.fn(() => () => h('p', '过期面板'))
+    vi.doMock('./NotificationPanel.vue', async () => {
+      await moduleReady.promise
+      return { default: { setup } }
+    })
+    try {
+      const router = await mountManage('/reports')
+      await router.push('/manage/notifications')
+      await nextTick()
+      expect(container.querySelector('[aria-label="正在加载管理面板"]')).not.toBeNull()
+      await router.push('/manage/reports')
+      moduleReady.resolve()
+      await vi.dynamicImportSettled()
+      await flush()
+      expect(setup).not.toHaveBeenCalled()
+      assertSection('reports', '举报处理')
+    } finally {
+      moduleReady.resolve()
+      vi.doUnmock('./NotificationPanel.vue')
+    }
+  })
+
+  it('keeps the announcement draft and its leave guard when the editor is hidden', async () => {
+    const router = await mountManage('/announcements')
+    router.addRoute({ path: '/other', component: { render: () => null } })
+    const editor = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="公告正文"]')
+    editor()!.value = '保留草稿'
+    editor()!.dispatchEvent(new Event('input', { bubbles: true }))
+    await router.push('/manage/uploads')
+    await flush()
+    expect(editor()).toBeNull()
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false)
+    const leave = router.push('/other')
+    await confirmAction('放弃公告草稿？', '继续编辑')
+    await leave
+    expect(router.currentRoute.value.path).toBe('/manage/uploads')
+    await router.push('/manage/announcements')
+    await flush()
+    expect(editor()?.value).toBe('保留草稿')
+  })
 
   it.each([
     ['uploads', '文件审核'], ['announcements', '公告管理'], ['files', '资料管理'],

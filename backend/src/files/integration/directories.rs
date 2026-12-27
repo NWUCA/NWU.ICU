@@ -5,6 +5,72 @@ const ACTION: &str = "/api/management/resources/action/";
 const ACCESS: &str = "/api/management/resources/access/";
 const BLACKLIST: &str = "/api/management/uploads/blacklist/";
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn directory_pages_and_document_share_visible_sorted_entries() -> Result<()> {
+    let app = crate::testing::app().await?;
+    let guest = router(&app, &Actor::default());
+    let staff = router(&app, &admin(&app).await?);
+    let base = tempfile::Builder::new()
+        .prefix("pages-")
+        .tempdir_in(storage_root())?;
+    let root = format!(
+        "/{}",
+        base.path().file_name().context("folder")?.to_string_lossy()
+    );
+    let url = format!("/api/resources/browse/?path={}", encoded(&root));
+    for dir in ["第10章", "第2章", "私有", ".internal"] {
+        std::fs::create_dir(base.path().join(dir))?;
+    }
+    std::fs::write(base.path().join("README.md"), "说明")?;
+    post(
+        &staff,
+        ACCESS,
+        json!({"path":join(&root, "私有"),"mode":"admin"}),
+        200,
+    )
+    .await?;
+    let small = get(&guest, &format!("{url}&paged=1&direction=desc")).await?;
+    assert!(small.get("total_count").is_none());
+    assert_eq!(small["entries"][0]["name"], "第2章");
+
+    for i in 1..=999 {
+        std::fs::write(base.path().join(format!("doc{i}.txt")), vec![0; i])?;
+    }
+    let all = get(&guest, &url).await?;
+    let first = get(&guest, &format!("{url}&paged=1")).await?;
+    assert_eq!(all["entries"].as_array().context("full")?.len(), 1001);
+    assert_eq!(first["total_count"], 1001);
+    assert_eq!(first["directory_count"], 2);
+    assert_eq!(first["entries"].as_array().context("page")?.len(), 100);
+    assert_eq!(first["entries"][99]["name"], "doc98.txt");
+    let full_bytes = serde_json::to_vec(&all)?.len();
+    let page_bytes = serde_json::to_vec(&first)?.len();
+    println!("directory JSON bytes: {full_bytes} full, {page_bytes} paged");
+    assert!(page_bytes * 8 < full_bytes);
+    let reverse = get(&guest, &format!("{url}&paged=1&direction=desc")).await?;
+    assert_eq!(reverse["entries"][0]["name"], "第10章");
+    assert_eq!(reverse["entries"][2]["name"], "doc999.txt");
+    let query = "sort=size&page=999";
+    let last = get(&guest, &format!("{url}&paged=1&{query}")).await?;
+    assert_eq!(last["page"], 11);
+    assert_eq!(last["entries"].as_array().context("last")?.len(), 1);
+    assert_eq!(last["entries"][0]["name"], "doc1.txt");
+
+    let req = request(&format!("{}?{query}", disk_url(&root))).body(Body::empty())?;
+    let response = guest.oneshot(req).await?;
+    assert_eq!(response.status(), 200);
+    let html = String::from_utf8(to_bytes(response.into_body(), 1 << 20).await?.to_vec())?;
+    assert!(html.contains("rel=\"prev\"") && !html.contains("rel=\"next\""));
+    assert!(html.contains("doc1.txt") && !html.contains("doc2.txt"));
+    let (_, script) = html
+        .split_once(r#"id="resource-bootstrap" type="application/json">"#)
+        .context("bootstrap")?;
+    let (bootstrap, _) = script.split_once("</script>").context("script")?;
+    assert_eq!(serde_json::from_str::<Value>(bootstrap)?, last);
+    Ok(())
+}
+
 async fn listing(r: &Router, path: &str, admin: bool) -> Result<Vec<String>> {
     let url = if admin {
         "/api/management/uploads/directories/"
@@ -403,7 +469,7 @@ async fn r2_catalog_rename_and_media_isolation() -> Result<()> {
     assert_eq!(listing(&staff, &dst, false).await?, ["课件"]);
     let current = join(&dst, "课件");
     assert_eq!(
-        browse::folder(&app, &Actor::default(), &current).await?["readme"],
+        browse::folder(&app, &Actor::default(), &current, &Params::new()).await?["readme"],
         "text"
     );
     let after = browse::snapshot(&app, false).await?;

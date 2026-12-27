@@ -4,6 +4,7 @@ import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-
 import Disk from './Disk.vue'
 import { resourcePageUrl, type ResourceContents, type ResourceEntry } from '@/lib/resourceBrowser'
 import { captureResourceDocument, resourceDocumentKey } from '@/lib/resourceDocument'
+import { observeDirectoryRender } from '@/lib/pagePerformance'
 
 const toast = vi.hoisted(() => ({ warning: vi.fn(), success: vi.fn(), error: vi.fn() }))
 vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => toast }))
@@ -18,7 +19,13 @@ const folder = (path = '/', readme = '# 目录说明'): ResourceContents => ({
 })
 const response = (data: ResourceContents) => ({ ok: true, json: async () => ({ contents: data }) })
 const searchResponse = (entries: ResourceEntry[], total_count = entries.length) => ({ ok: true, json: async () => ({ contents: { entries, total_count } }) })
-const flush = async () => { for (let i = 0; i < 20; i++) { await Promise.resolve(); await nextTick() } }
+const flush = async () => {
+  for (let i = 0; i < 20; i++) { await Promise.resolve(); await nextTick() }
+  if (host?.textContent?.includes('正在加载资料')) {
+    await vi.dynamicImportSettled()
+    await nextTick()
+  }
+}
 let app: App
 let host: HTMLDivElement
 let router: Router
@@ -204,6 +211,106 @@ describe('resource search selections', () => {
       document.querySelector<HTMLButtonElement>('[aria-label="关闭下载窗口"]')!.click(); await flush()
       if (batch) expect(selectPage().checked).toBe(true)
     }
+  })
+})
+
+describe('server-paged directories', () => {
+  const data = (page: number, names: string[]): ResourceContents => ({
+    ...folder('/', ''), page, page_size: 2, total_count: 5, directory_count: 1,
+    entries: names.map(name => ({
+      name, path: '/' + name, size: 100, type: 'file', modified_at: null,
+    })),
+  })
+  const names = () => [...host.querySelectorAll('.resource-entry-name')].map(a => a.textContent)
+
+  it('uses the document page directly and requests the global order on sort and page changes', async () => {
+    const timing = vi.fn()
+    const stop = observeDirectoryRender(() => timing)
+    try {
+      addBootstrap('resource-bootstrap', data(2, ['c', 'b']))
+      await mount('/disk?page=2&direction=desc')
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(names()).toEqual(['c', 'b'])
+      expect(host.textContent).toContain('1 个文件夹 · 4 个文件')
+      expect(timing).toHaveBeenCalledWith('bootstrap', expect.any(Number))
+      fetchMock.mockResolvedValueOnce(response(data(3, ['a'])))
+      host.querySelector<HTMLButtonElement>('[aria-label="下一页"]')!.click(); await flush()
+      expect(names()).toEqual(['a'])
+      expect(fetchMock.mock.calls[0][0]).toContain('page=3&sort=name&direction=desc&paged=1')
+      expect(timing).toHaveBeenCalledWith('api', expect.any(Number))
+      fetchMock.mockResolvedValueOnce(response(data(1, ['d', 'a'])))
+      host.querySelector<HTMLButtonElement>('[data-sort="size"]')!.click(); await flush()
+      expect(fetchMock.mock.calls[1][0]).toContain('page=1&sort=size&direction=desc&paged=1')
+      expect(names()).toEqual(['d', 'a'])
+    } finally { stop() }
+  })
+
+  it('shows the actual page when the server normalizes an out-of-range page number', async () => {
+    addBootstrap('resource-bootstrap', data(1, ['first']))
+    await mount('/disk?page=1000000000000000')
+    expect(host.querySelector('[aria-label="分页"] [aria-current="page"]')?.textContent?.trim()).toBe('1')
+    expect(names()).toEqual(['first'])
+  })
+
+  it('retains archive selections across pages and rechecks revisions when they reappear', async () => {
+    addBootstrap('resource-bootstrap', data(2, ['b', 'c']))
+    await mount('/disk?page=2')
+    await startBatch()
+    selectPage().click(); await flush()
+    fetchMock.mockResolvedValueOnce(response(data(3, ['d'])))
+    await router.push('/disk?page=3'); await flush()
+    expect(host.textContent).toContain('含其他页 2 个')
+    expect(toast.warning).not.toHaveBeenCalled()
+    const changed = data(2, ['b', 'c'])
+    changed.entries![0].revision = 'new'
+    fetchMock.mockResolvedValueOnce(response(changed))
+    await router.push('/disk?page=2'); await flush()
+    expect(host.textContent).toContain('已选 1 个')
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining('/b'))
+  })
+
+  it('cancels a page request when a search begins and restores the correct page after clearing it', async () => {
+    vi.useFakeTimers()
+    addBootstrap('resource-bootstrap', data(2, ['b', 'c']))
+    await mount('/disk?page=2')
+    let resolve!: (value: unknown) => void
+    fetchMock.mockReturnValueOnce(new Promise(done => { resolve = done }))
+    await router.push('/disk?page=3'); await flush()
+    expect(host.textContent).toContain('正在加载本页')
+    fetchMock.mockResolvedValueOnce(searchResponse(data(1, ['hit']).entries!))
+    await editQuery('hit')
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(600); await flush()
+    resolve(response(data(3, ['old']))); await flush()
+    expect(host.textContent).toContain('hit')
+    expect(host.textContent).not.toContain('old')
+    fetchMock.mockResolvedValueOnce(response(data(1, ['a'])))
+    await editQuery('')
+    expect(names()).toEqual(['a'])
+    expect(fetchMock.mock.calls[2][0]).toContain('page=1')
+  })
+
+  it('defers gated thumbnails until the README is expanded', async () => {
+    localStorage.setItem('nwuicu:resource-readme-collapsed', 'true')
+    addBootstrap('resource-bootstrap', { ...folder('/', '![图片](a.png)'), download_gate_enabled: true })
+    const authorize = holdAuthorization()
+    await mount()
+    expect(fetchMock).not.toHaveBeenCalled()
+    button('展开').click(); await flush()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    authorize('/api/resources/file/?access=signed'); await flush()
+    expect(host.querySelector('.resource-readme img')?.getAttribute('src')).toContain('thumbnail=1')
+  })
+
+  it('keeps downloads available if the Markdown chunk fails and retries on refresh', async () => {
+    vi.doMock('@/lib/resourceReadme', () => { throw new Error('failed chunk') })
+    try {
+      await mount()
+      expect(host.textContent).toContain('目录说明暂时无法显示')
+      expect(host.querySelectorAll('.resource-entry')).toHaveLength(2)
+    } finally { vi.doUnmock('@/lib/resourceReadme') }
+    host.querySelector<HTMLButtonElement>('[aria-label="刷新目录"]')!.click(); await flush()
+    expect(host.querySelector('.resource-readme h1')?.textContent).toBe('目录说明')
   })
 })
 

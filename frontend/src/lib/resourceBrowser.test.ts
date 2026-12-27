@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { isResourceImage, newResourceTransferUrl, renderResourceReadme, resourceFileUrl, resourcePageUrl } from './resourceBrowser'
+import { isResourceImage, newResourceTransferUrl, resourceFileUrl, resourcePageUrl } from './resourceBrowser'
+import { renderResourceReadme } from './resourceReadme'
 
 describe('resource URLs and Markdown', () => {
   it('keeps each native download action separate without changing the shared resource URL', () => {

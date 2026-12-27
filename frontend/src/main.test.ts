@@ -68,6 +68,8 @@ describe('optional Sentry startup', () => {
     for (const hook of [options.beforeSend, options.beforeSendTransaction]) {
       const url = '/api/user/mail-reset/secret/?token=secret#token=secret'
       const event = { request: { url }, transaction: url, breadcrumbs: [{ data: { url } }], spans: [{ description: url, data: { url } }] }
+      // The SDK processes transaction children before the root event.
+      if (hook === options.beforeSendTransaction) event.spans = event.spans.map(options.beforeSendSpan)
       expect(hook(event)).toBe(event)
       expect(JSON.stringify(event)).not.toContain('secret')
     }

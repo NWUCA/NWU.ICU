@@ -1,5 +1,7 @@
 import { onScopeDispose, ref } from 'vue'
 
+export const errorMessage = (errors: Array<{ err_msg: string }> | undefined, fallback: string) => errors?.[0]?.err_msg || fallback
+
 type ReadResponse<T> = {
   status: number
   errors?: { err_msg: string }[]
@@ -39,7 +41,7 @@ export function useSectionLoader(onExpired: () => Promise<void>) {
         await onExpired()
         return
       }
-      if (response.status !== 200) throw new Error(response.errors?.[0]?.err_msg || fallback)
+      if (response.status !== 200) throw new Error(errorMessage(response.errors, fallback))
       return apply(response.content)
     } catch (reason) {
       if (signal.aborted) return
