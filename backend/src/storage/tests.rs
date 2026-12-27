@@ -25,13 +25,52 @@ async fn app() -> Result<App> {
     Ok(a)
 }
 
+async fn close_fresh_pool(pool: &sqlx::PgPool) {
+    pool.close().await;
+    // SQLx 0.8.6 scans idle connections before waiting for the last permits.
+    // An in-flight release can finish its ping and enqueue a connection after
+    // that scan. All permits are back now, so one final drain is sufficient.
+    if pool.size() != 0 {
+        pool.close().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn fresh_pool_drains_a_connection_returned_during_close() -> Result<()> {
+    let a = app().await?;
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let release = gate.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_release(move |_, _| {
+            let release = release.clone();
+            Box::pin(async move {
+                release.wait().await;
+                release.wait().await;
+                Ok(true)
+            })
+        })
+        .connect_lazy_with(a.db.connect_options().as_ref().clone());
+    drop(pool.acquire().await?);
+    // Pause SQLx after its closed check, then start closing before allowing
+    // the connection to finish returning. No timing assumptions or sleeps.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        gate.wait().await;
+        tokio::join!(biased; close_fresh_pool(&pool), gate.wait());
+    })
+    .await?;
+    assert_eq!(pool.size(), 0);
+    Ok(())
+}
+
 // Use a distinct template0 database: initialization must inspect the entire
 // database, including non-public schemas, and commit its own transaction.
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn fresh_r2_install_rolls_back_and_cannot_adopt_existing_data() -> Result<()> {
     let mut a = app().await?;
-    let admin = a.db.clone();
+    let admin = a.db;
     let name = format!("fresh_test_{}", Uuid::new_v4().simple());
     let tmp = tempfile::tempdir()?;
     for dir in ["media", "resources", "guest-uploads"] {
@@ -40,12 +79,12 @@ async fn fresh_r2_install_rolls_back_and_cannot_adopt_existing_data() -> Result<
     query(&format!("CREATE DATABASE {name} TEMPLATE template0"))
         .execute(&admin)
         .await?;
+    // Keep the admin pool available for cleanup even if the first connection fails.
+    a.db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_lazy_with(admin.connect_options().as_ref().clone().database(&name));
     let result: Result<()> = tree::TEST_ROOT
         .scope(tmp.path().to_owned(), async {
-            a.db = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(2)
-                .connect_with(admin.connect_options().as_ref().clone().database(&name))
-                .await?;
             query("CREATE EXTENSION pg_trgm WITH SCHEMA public")
                 .execute(&a.db)
                 .await?;
@@ -119,7 +158,7 @@ async fn fresh_r2_install_rolls_back_and_cannot_adopt_existing_data() -> Result<
             .await?
         })
         .await;
-    a.db.close().await;
+    close_fresh_pool(&a.db).await;
     query(&format!("DROP DATABASE {name}"))
         .execute(&admin)
         .await?;
