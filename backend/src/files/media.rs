@@ -426,8 +426,23 @@ pub async fn download(
                     return Err(missing());
                 }
                 delivery::limit_read(&app, &a).await?;
+                let object = format!("blobs/v1/{hash}");
+                if !app.traffic.stage().allows_raw()
+                    || app.network.direct_only(a.route_ip, &h).await
+                {
+                    if !flag("R2_BROWSER_DIRECT_ENABLED", true) {
+                        return Err(delivery::denied());
+                    }
+                    let url = r2::signed(&object, 300)?;
+                    // The local S3 rehearsal endpoint is never a public target.
+                    if url.scheme() != "https" {
+                        return Err(delivery::denied());
+                    }
+                    r2::usage(&app, 0, 0, 1).await;
+                    return Ok(crate::network::direct_redirect(url.as_str()));
+                }
                 Body::from_stream(
-                    r2::get(&app, &format!("blobs/v1/{hash}"), size, 0, size, false)
+                    r2::get(&app, &object, size, 0, size, false)
                         .await?
                         .bytes_stream(),
                 )
@@ -454,6 +469,102 @@ pub async fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+    async fn crawler_attachment_redirect_requires_an_authorized_remote_file() -> anyhow::Result<()>
+    {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        crate::testing::require_integration()?;
+        if !remote() {
+            for enabled in ["true", "false"] {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--include-ignored","--exact",
+                        "files::media::tests::crawler_attachment_redirect_requires_an_authorized_remote_file"])
+                    .env("FILE_STORAGE_MODE", "r2")
+                    .env("R2_ACCOUNT_ID", "0".repeat(32))
+                    .env("R2_BUCKET", "fixture")
+                    .env("R2_ACCESS_KEY_ID", "fixture")
+                    .env("R2_SECRET_ACCESS_KEY", "fixture")
+                    .env("R2_ENDPOINT", "")
+                    .env("R2_BROWSER_DIRECT_ENABLED", enabled)
+                    .env("R2_CRAWLER_DIRECT_ONLY", "true")
+                    .env("R2_MAINLAND_RELAY_ONLY", "false")
+                    .status()?;
+                anyhow::ensure!(status.success(), "remote attachment test failed");
+            }
+            return Ok(());
+        }
+        let mut app = crate::testing::with_temp_tables(&[
+            "common_storagestate",
+            "common_storageentry",
+            "common_uploadedfile",
+            "common_r2downloadwindow",
+            "common_r2dailyusage",
+        ])
+        .await?;
+        // Sign locally. Even an accidental read must never reach an object service.
+        app.client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1")?)
+            .build()?;
+        let id = Uuid::new_v4();
+        let hash = digest("text");
+        sqlx::query("INSERT INTO common_storagestate VALUES(1,'r2','{}',gen_random_uuid(),gen_random_uuid())")
+            .execute(&app.db).await?;
+        sqlx::query(
+            "INSERT INTO common_uploadedfile(id,file,uploaded_at,file_type,ref_count)
+                     VALUES($1,'guide.txt',now(),'file',1)",
+        )
+        .bind(id)
+        .execute(&app.db)
+        .await?;
+        sqlx::query("INSERT INTO common_storageentry(token,name,parent,directory,size,modified_ns,digest,source)
+                     VALUES($1,'media/guide.txt','',false,4,1,$2,'')")
+            .bind(digest("media/guide.txt")).bind(&hash).execute(&app.db).await?;
+        let client = routes()
+            .layer(Extension(Actor::default()))
+            .with_state(app.clone());
+        let get = || {
+            Request::get(format!("/api/download/{id}/")).header(header::USER_AGENT, "ClaudeBot/1.0")
+        };
+        for (req, status) in [
+            (get().method(Method::HEAD), 200),
+            (get().header("sec-fetch-dest", "image"), 404),
+        ] {
+            let res = client.clone().oneshot(req.body(Body::empty())?).await?;
+            assert_eq!(res.status(), status);
+            assert!(!res.headers().contains_key(header::LOCATION));
+        }
+        let res = client.clone().oneshot(get().body(Body::empty())?).await?;
+        if flag("R2_BROWSER_DIRECT_ENABLED", true) {
+            assert_eq!(res.status(), 307);
+            let url = url::Url::parse(res.headers()[header::LOCATION].to_str()?)?;
+            assert_eq!(url.scheme(), "https");
+            assert_eq!(url.path(), format!("/fixture/blobs/v1/{hash}"));
+            assert!(url.query_pairs().any(|(name, _)| name == "X-Amz-Signature"));
+        } else {
+            assert_eq!(res.status(), 403);
+            assert!(!res.headers().contains_key(header::LOCATION));
+        }
+        app.traffic.set_enabled(true);
+        app.traffic.set_stage(crate::traffic::Stage::FailureOnly);
+        let req = Request::get(format!("/api/download/{id}/")).body(Body::empty())?;
+        let res = client.clone().oneshot(req).await?;
+        if flag("R2_BROWSER_DIRECT_ENABLED", true) {
+            assert_eq!(res.status(), 307);
+            assert!(res.headers()[header::LOCATION].is_sensitive());
+        } else {
+            assert_eq!(res.status(), 403);
+            assert!(!res.headers().contains_key(header::LOCATION));
+        }
+        let res = r2::mock(client.oneshot(get().body(Body::empty())?)).await??;
+        assert_eq!(res.status(), 403);
+        assert!(!res.headers().contains_key(header::LOCATION));
+        Ok(())
+    }
+
     #[test]
     fn only_exact_references_count() {
         let id = Uuid::new_v4();

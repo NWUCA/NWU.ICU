@@ -3,21 +3,10 @@ import { useShadcnToast } from '@/lib/useShadcnToast'
 import { api } from '@/lib/requests'
 import type { ResourceEntry } from './resourceBrowser'
 import type { ArchiveConfig } from '@/types/api/resourceArchives'
-import { temporaryDirectory, type DownloadJob, type WorkerReply, type WorkerRequest } from './resourceDownload'
+import type { DownloadJob, WorkerReply } from './resourceDownload'
+import { removeTemporary, staleGrant, startResourceTransfer } from './resourceTransferClient'
 
 type Output = Extract<WorkerReply, { type: 'ready' }>
-
-// A 404 on a resume request can also mean the relay is no longer available.
-const staleGrant = (status: number, resume?: string) => status === 412 || (status === 404 && !resume)
-
-async function removeTemporary(name?: string) {
-  if (!name) return
-  try {
-    const root = await navigator.storage.getDirectory()
-    const dir = await root.getDirectoryHandle(temporaryDirectory)
-    await dir.removeEntry(name)
-  } catch { /* The next job also prunes old files. */ }
-}
 
 function saveLink(url: string, name: string) {
   const link = document.createElement('a')
@@ -163,68 +152,13 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, directory: Re
       error: '', changedPath: '', panel: true, busy: true, relayed: false, saved: false,
       progress: { index: 0, received: 0, totalReceived: 0 },
     })
-    if (typeof ReadableStream === 'undefined' || typeof Response === 'undefined' ||
-        !('body' in Response.prototype) || !signal.throwIfAborted) {
-      void nativeDownload(signal)
-      return
-    }
-    let worker: Worker
-    try {
-      worker = new Worker(new URL('./resourceDownload.worker.ts', import.meta.url), { type: 'module' })
-    } catch {
-      void nativeDownload(signal)
-      return
-    }
-    const send = (message: WorkerRequest) => worker.postMessage(message)
-    const stop = () => send({ type: 'cancel' })
-    signal.addEventListener('abort', stop, { once: true })
-    function finish() {
-      signal.removeEventListener('abort', stop)
-      worker.terminate()
-    }
-    worker.onerror = () => {
-      finish()
-      if (!signal.aborted) void nativeDownload(signal)
-    }
-    worker.onmessage = async ({ data }: MessageEvent<WorkerReply>) => {
-      if (data.type === 'report') {
-        // Reports may arrive after cancellation. Keep them independent of the job's signal.
-        void api.post({
-          url: '/api/resources/file/report/', query: data.data, background: true,
-          options: { keepalive: true, referrerPolicy: 'origin', redirect: 'error' },
-        }).catch(() => {})
-        return
-      }
+    startResourceTransfer(task, signal, data => {
       if (data.type === 'relayed') {
-        if (!signal.aborted) state.relayed = true
-        return
-      }
-      if (data.type === 'authorize') {
-        if (signal.aborted) return
-        const { id, index, resume, refresh, stats_token, reason, trigger_at, trigger_ms } = data
-        try {
-          const response = await api.post({
-            url: '/api/resources/file/transfer/',
-            query: { path: task.files[index].path, revision: task.files[index].revision, resume, refresh, stats_token, reason, trigger_at, trigger_ms },
-            options: { signal },
-          })
-          if (signal.aborted) return
-          if (staleGrant(response.status, resume)) return send({ type: 'grant', id, changed: true })
-          send(response.status === 200
-            ? { type: 'grant', id, data: response.content }
-            : { type: 'grant', id, error: response.errors?.[0]?.err_msg || '无法读取资料，请刷新后重试。' })
-        } catch {
-          if (!signal.aborted) send({ type: 'grant', id, error: '无法连接网站，请稍后重试。' })
-        }
+        state.relayed = true
         return
       }
       if (data.type === 'progress') {
-        if (!signal.aborted) state.progress = data.data
-        return
-      }
-      finish()
-      if (signal.aborted) {
-        if (data.type === 'ready') void removeTemporary(data.temporary)
+        state.progress = data.data
         return
       }
       if (data.type === 'native') return nativeDownload(signal)
@@ -239,8 +173,7 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, directory: Re
         if (data.changed) markOutdated(task.files[data.index ?? state.progress.index].path)
         else state.error = data.error
       }
-    }
-    send({ type: 'start', job: task })
+    })
   }
 
   function submit(single?: ResourceEntry) {

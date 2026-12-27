@@ -1,5 +1,6 @@
 <template>
-  <AppPageLayout title="资料下载" appearance="shadcn" :class="{ 'pb-28': archives.state.selecting }">
+  <ResourcePreview v-if="previewing && contents && !loading" :key="contents.path" :file="contents" />
+  <AppPageLayout v-else title="资料下载" appearance="shadcn" :class="{ 'pb-28': archives.state.selecting }">
     <template #actions>
       <RouterLink to="/upload" class="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2">
         <Upload class="h-4 w-4" aria-hidden="true" />分享资料
@@ -128,6 +129,9 @@ import { ArrowDown, ArrowUp, ArrowUpDown, BookOpen, ChevronDown, ChevronRight, C
 import AppPageLayout from '@/components/layout/AppPageLayout.vue'
 import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import ResourceArchivePanel from '@/components/disk/ResourceArchivePanel.vue'
+import ResourcePreview from './ResourcePreview.vue'
+import { previewMime } from './previewMime'
+import { supportsResourceTransfer } from '@/lib/resourceTransferClient'
 import { useResourceArchives } from '@/lib/useResourceArchives'
 import {
   formatResourceSize, isResourceImage, newResourceTransferUrl, resourcePageUrl, resourceMetadata, resourceThumbnailUrl,
@@ -152,6 +156,8 @@ const breadcrumbs = computed(() => {
 })
 const listing = ref<HTMLElement>()
 const contents = shallowRef<ResourceContents | null>(null)
+const canPreview = computed(() => !!previewMime(contents.value?.name || ''))
+const previewing = computed(() => contents.value?.type === 'file' && canPreview.value && route.query.preview === '1')
 const {
   sort, sortDirection, page, params, browseUrl, serverPaged, entries,
   directoryCount, fileCount, total, pageSize, currentEntries,
@@ -178,9 +184,10 @@ const readmeError = ref('')
 const readmeContent = ref<HTMLElement>()
 const initialDocument = inject(resourceDocumentKey, undefined)
 const readmeCollapsed = ref(readReadmePreference())
+const readmeSource = computed(() => previewing.value ? null : contents.value)
 // The listing and downloads are usable while the optional renderer loads.
 // Preserve a rendered README on pagination, but discard late work on navigation.
-watch([contents, readmeCollapsed], async ([data, collapsed], [previous], onCleanup) => {
+watch([readmeSource, readmeCollapsed], async ([data, collapsed], [previous], onCleanup) => {
   if (!data || !previous || data.path !== previous.path || data.type !== previous.type ||
       data.readme !== previous.readme || data.download_gate_enabled !== previous.download_gate_enabled) {
     readmeHtml.value = undefined
@@ -345,6 +352,11 @@ async function loadContents(keepListing = false) {
     } else {
       archives.reconcile([data], false)
     }
+    if (previewing.value) {
+      // The preview loads the original. Avoid a second thumbnail or README request.
+      setPageMetadata({ ...resourceMetadata(data), noindex: true })
+      return
+    }
     setPageMetadata(resourceMetadata(data))
     const search = takeResourceSearchBootstrap(searchParams())
     if (data.type === 'directory' && searching.value) {
@@ -399,7 +411,6 @@ function toggleArchiveFile(event: Event, entry: ResourceEntry) {
   // Restore the native checkbox when a size/count limit rejects the selection.
   ;(event.target as HTMLInputElement).checked = archives.state.selected.some(item => item.path === entry.path)
 }
-const canPreview = computed(() => /\.(pdf|png|jpe?g|gif|webp|txt)$/i.test(contents.value?.name || ''))
 const isImage = computed(() => isResourceImage(contents.value?.name || ''))
 const resourceDate = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: 'Asia/Shanghai' })
 function formatDate(date: string | null) {
@@ -442,12 +453,17 @@ async function authorizeImagePreview(path: string, signal: AbortSignal) {
 async function openPreview(path: string) {
   const previewWindow = window.open('', '_blank')
   if (previewWindow) previewWindow.opener = null
+  function navigate(url: string) {
+    if (previewWindow) previewWindow.location.href = url
+    else window.location.assign(url)
+  }
   try {
+    // Use a full navigation so the preview document has its own scoped CSP.
+    if (supportsResourceTransfer()) return navigate(resourcePageUrl(path) + '?preview=1')
     const url = contents.value?.download_gate_enabled
       ? (await authorizeResource(path, true)).url
       : newResourceTransferUrl(path, true)
-    if (previewWindow) previewWindow.location.href = url
-    else window.location.assign(url)
+    navigate(url)
   } catch (cause) {
     previewWindow?.close()
     toast.error(requestErrorMessage(cause, '资料访问失败，请稍后重试'))

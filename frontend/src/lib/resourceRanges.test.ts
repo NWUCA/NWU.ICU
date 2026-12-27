@@ -212,6 +212,26 @@ describe('parallel R2 ranges', () => {
     expect(fetchFile.mock.calls.map(([url]) => url)).toEqual([renewed.url, renewed.url, renewed.url])
   })
 
+  it.each([true, false])('uses the refreshed policy without minting a new proof (failures allowed %s)', async allowed => {
+    const renewed = { ...grant, resume: null, relay_min_bps: 0, relay_failure_only: allowed }
+    accelerate.mockResolvedValueOnce(renewed)
+    const first = delayedResponse()
+    fetchFile.mockReturnValueOnce(first.promise).mockResolvedValueOnce(part(1)).mockResolvedValueOnce(part(2))
+      .mockResolvedValueOnce(new Response(bytes.subarray(0, grant.size), { headers: { ETag: '"version"' } }))
+    const result = collect(fileBytes({ ...grant, expires_in: 60 }, accelerate, controller.signal))
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(accelerate).toHaveBeenNthCalledWith(1, 'proof', { refresh: true })
+    if (allowed) {
+      expect(accelerate).toHaveBeenNthCalledWith(2, 'proof', {
+        stats_token: 'token', reason: 'stall', trigger_at: 0, trigger_ms: 3000,
+      })
+    } else {
+      expect(accelerate).toHaveBeenCalledOnce()
+      first.resolve(part(0))
+    }
+    checkContents(await result)
+  })
+
   it('opens a single full tail before expiry without a refresh proof', async () => {
     const size = 6 * mib
     const first = delayedResponse()
@@ -377,7 +397,7 @@ describe('parallel R2 ranges', () => {
       first.writer.close()
     } else {
       expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', expect.objectContaining({
-        reason: 'slow', trigger_at: cursor, trigger_ms: 5000,
+        reason: 'slow', trigger_at: cursor, trigger_ms: 5000, window_bytes: 2_500_000 + delta, window_ms: 5000,
       }))
       expect(ranges().slice(3)).toEqual([`bytes=${cursor}-1048575`])
     }

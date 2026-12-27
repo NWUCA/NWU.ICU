@@ -1,4 +1,4 @@
--- Native requests, previews and unlinked handoffs only have server counters.
+-- Preview reports are tracked separately from the download dashboard.
 -- A speed sample needs a browser report, which may arrive after the grant.
 WITH downloads AS NOT MATERIALIZED (
     SELECT id, started_at, resource_key, client_ip, size, initial, status, reason,

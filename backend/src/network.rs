@@ -1,15 +1,84 @@
 //! A forwarded address only participates in download routing after checking the
 //! actual socket peer. Fixed-depth installations may still use it for quotas.
-use crate::env;
+use crate::{env, flag};
 use anyhow::{Context, Result, ensure};
-use axum::extract::{ConnectInfo, Request};
+use axum::{
+    extract::{ConnectInfo, Request},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+};
 use ipnet::IpNet;
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::{LazyLock, RwLock as SyncRwLock},
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::RwLock;
+
+mod crawlers;
+pub(crate) mod refresh;
+pub(crate) use crawlers::is_crawler;
+
+// The local S3 rehearsal endpoint is not reachable from a client.
+pub(crate) fn mainland_only() -> bool {
+    flag("R2_MAINLAND_RELAY_ONLY", true) && env("R2_ACCOUNT_ID", "") != "local"
+}
+
+// An explicit operator-managed file always wins over the bundled BGP list.
+static MAINLAND: LazyLock<SyncRwLock<Subnets>> = LazyLock::new(|| {
+    SyncRwLock::new(
+        mainland_snapshot(include_bytes!("../assets/mainland.txt"))
+            .expect("invalid bundled mainland networks"),
+    )
+});
+
+fn mainland_snapshot(data: &[u8]) -> Result<Subnets> {
+    ensure!(data.len() <= 1024 * 1024, "mainland list too large");
+    let list = Subnets::parse(std::str::from_utf8(data)?)?;
+    let v4 = list.0.iter().filter(|n| n.addr().is_ipv4()).count();
+    // Reject a truncated family or an accidentally published default route.
+    ensure!(
+        v4 >= 1000 && list.0.len() - v4 >= 100,
+        "incomplete mainland networks"
+    );
+    ensure!(
+        list.0
+            .iter()
+            .all(|n| n.prefix_len() >= if n.addr().is_ipv4() { 8 } else { 16 }),
+        "overbroad mainland network"
+    );
+    Ok(list)
+}
+
+fn replace_mainland(data: &[u8]) -> Result<()> {
+    let next = mainland_snapshot(data)?;
+    *MAINLAND.write().unwrap_or_else(|e| e.into_inner()) = next;
+    Ok(())
+}
+
+/// The caller supplies a freshly signed object URL, never a client parameter.
+pub(crate) fn direct_redirect(url: &str) -> Response {
+    let private = [
+        (header::CACHE_CONTROL, "private, no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ];
+    let Some(mut location) = url
+        .parse::<Uri>()
+        .ok()
+        .filter(|uri| matches!(uri.scheme_str(), Some("https" | "http")) && uri.host().is_some())
+        .and_then(|_| HeaderValue::from_str(url).ok())
+    else {
+        return (StatusCode::BAD_GATEWAY, private).into_response();
+    };
+    location.set_sensitive(true);
+    (
+        StatusCode::TEMPORARY_REDIRECT,
+        private,
+        [(header::LOCATION, location)],
+    )
+        .into_response()
+}
 
 // Keep a campus IPv4 NAT on a generous shared budget. IPv6 clients can
 // rotate the host part of their address without changing networks.
@@ -107,25 +176,45 @@ impl Network {
         (peer.to_string(), None)
     }
 
+    pub async fn direct_only(&self, client: Option<IpAddr>, headers: &HeaderMap) -> bool {
+        is_crawler(client, headers) || (mainland_only() && !self.in_mainland(client).await)
+    }
+
+    // When the geographic limit is disabled, only an explicit operator
+    // configuration changes the historical origin-node selection.
     pub async fn mainland(&self, client: Option<IpAddr>) -> bool {
-        let Some(ip) = client.filter(|_| !self.mainland.as_os_str().is_empty()) else {
-            return false;
-        };
+        (!self.mainland.as_os_str().is_empty() || mainland_only()) && self.in_mainland(client).await
+    }
+
+    pub async fn in_mainland(&self, client: Option<IpAddr>) -> bool {
+        self.mainland_region(client).await == Some(true)
+    }
+
+    pub async fn mainland_region(&self, client: Option<IpAddr>) -> Option<bool> {
+        let ip = client?;
+        if self.mainland.as_os_str().is_empty() {
+            return Some(
+                MAINLAND
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(ip),
+            );
+        }
         {
             let cache = self.cache.read().await;
             if cache.fresh() {
-                return cache.contains(ip);
+                return cache.stamp.map(|_| cache.subnets.contains(ip));
             }
         }
         let mut cache = self.cache.write().await;
         if !cache.fresh() {
             if cache.reload(&self.mainland).await.is_err() {
-                tracing::warn!("cannot load DOWNLOAD_CN_NETWORKS, using origin");
+                tracing::warn!("cannot load DOWNLOAD_CN_NETWORKS, client region unknown");
                 *cache = Regions::default();
             }
             cache.checked = Some(Instant::now());
         }
-        cache.contains(ip)
+        cache.stamp.map(|_| cache.subnets.contains(ip))
     }
 }
 
@@ -133,7 +222,7 @@ impl Network {
 struct Regions {
     checked: Option<Instant>,
     stamp: Option<(SystemTime, u64)>,
-    subnets: Vec<IpNet>,
+    subnets: Subnets,
 }
 impl Regions {
     fn fresh(&self) -> bool {
@@ -150,28 +239,42 @@ impl Regions {
         let stamp = (meta.modified()?, meta.len());
         if self.stamp != Some(stamp) {
             let path = path.to_owned();
-            self.subnets = tokio::task::spawn_blocking(move || -> Result<_> {
-                let input = std::fs::read_to_string(path)?;
-                let ranges = input
-                    .lines()
-                    .map(|line| line.split('#').next().unwrap_or("").trim())
-                    .filter(|s| !s.is_empty())
-                    .map(network)
-                    .collect::<Result<Vec<_>>>()?;
-                // Disjoint contiguous ranges allow a binary search on both address families.
-                let mut subnets = IpNet::aggregate(&ranges);
-                subnets.sort_unstable_by_key(IpNet::network);
-                Ok(subnets)
+            self.subnets = tokio::task::spawn_blocking(move || {
+                Subnets::parse(&std::fs::read_to_string(path)?)
             })
             .await??;
+            ensure!(!self.subnets.0.is_empty(), "empty networks file");
             self.stamp = Some(stamp);
         }
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct Subnets(Vec<IpNet>);
+
+impl Subnets {
+    fn parse(input: &str) -> Result<Self> {
+        let ranges = input
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or("").trim())
+            .filter(|s| !s.is_empty())
+            .map(network)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self::from_ranges(ranges))
+    }
+
+    fn from_ranges(ranges: Vec<IpNet>) -> Self {
+        // Disjoint contiguous ranges allow a binary search on both address families.
+        let mut subnets = IpNet::aggregate(&ranges);
+        subnets.sort_unstable_by_key(IpNet::network);
+        Self(subnets)
+    }
 
     fn contains(&self, ip: IpAddr) -> bool {
-        let i = self.subnets.partition_point(|net| net.network() <= ip);
-        i > 0 && self.subnets[i - 1].contains(&ip)
+        let ip = ip.to_canonical();
+        let i = self.0.partition_point(|net| net.network() <= ip);
+        i > 0 && self.0[i - 1].contains(&ip)
     }
 }
 
@@ -179,6 +282,43 @@ impl Regions {
 mod tests {
     use super::*;
     use axum::{body::Body, http::HeaderValue};
+
+    #[test]
+    fn mainland_snapshot_includes_both_families_and_rejects_bad_updates() -> Result<()> {
+        for bad in ["", "invalid", "202.112.0.0/13\n2001:da8::/32"] {
+            assert!(mainland_snapshot(bad.as_bytes()).is_err());
+        }
+        let mut corrupted = include_str!("../assets/mainland.txt").to_string();
+        corrupted.push_str("\n0.0.0.0/0\n");
+        assert!(mainland_snapshot(corrupted.as_bytes()).is_err());
+        let list = MAINLAND.read().unwrap();
+        for ip in ["202.112.0.10", "::ffff:202.112.0.10", "2001:da8::1"] {
+            assert!(list.contains(ip.parse()?));
+        }
+        for ip in ["192.0.2.11", "2001:db8::1", "127.0.0.1"] {
+            assert!(!list.contains(ip.parse()?));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn crawler_redirects_keep_the_signed_location_private() {
+        let target = "https://bucket.invalid/object?X-Amz-Signature=test%2Bvalue";
+        let response = direct_redirect(target);
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(response.headers()[header::LOCATION], target);
+        assert!(response.headers()[header::LOCATION].is_sensitive());
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+        for invalid in ["", "/relative", "https://bucket.invalid/\r\nX-Test: 1"] {
+            let response = direct_redirect(invalid);
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert!(!response.headers().contains_key(header::LOCATION));
+        }
+    }
 
     fn request(peer: &str, xff: &str) -> Result<Request> {
         let mut req = Request::new(Body::empty());
@@ -249,11 +389,20 @@ mod tests {
         assert!(cfg.mainland(ip).await);
         assert!(cfg.mainland(Some("2001:db8::1".parse()?)).await);
         assert!(!cfg.mainland(Some("192.0.3.1".parse()?)).await);
+        assert_eq!(
+            cfg.mainland_region(Some("192.0.3.1".parse()?)).await,
+            Some(false)
+        );
+        assert_eq!(cfg.mainland_region(None).await, None);
         assert!(!cfg.mainland(None).await);
         std::fs::write(&file, "192.0.2.0/24\ninvalid")?;
         assert!(cfg.mainland(ip).await);
         cfg.cache.write().await.checked = None;
         assert!(!cfg.mainland(ip).await);
+        assert_eq!(cfg.mainland_region(ip).await, None);
+        std::fs::write(&file, "# empty")?;
+        cfg.cache.write().await.checked = None;
+        assert_eq!(cfg.mainland_region(ip).await, None);
         std::fs::write(&file, "192.0.2.0/24")?;
         cfg.cache.write().await.checked = None;
         assert!(cfg.mainland(ip).await);
