@@ -18,6 +18,12 @@ function stalled() {
   fetchFile.mockResolvedValueOnce(new Response(stream))
   return writer
 }
+async function slowPrefix(writer: ReadableStreamDefaultController<Uint8Array>) {
+  await vi.advanceTimersByTimeAsync(2000)
+  writer.enqueue(encode('a'))
+  await vi.advanceTimersByTimeAsync(2000)
+  writer.enqueue(encode('b'))
+}
 function resumed(start = 2, tag = '"same"', status = 206, content = 'cdef') {
   return new Response(content, { status, headers: { ETag: tag, 'Content-Range': `bytes ${start}-5/6` } })
 }
@@ -49,16 +55,14 @@ describe('resource streaming', () => {
     fetchFile.mockResolvedValueOnce(resumed())
     const notify = vi.fn()
     const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
-    await vi.advanceTimersByTimeAsync(2000)
-    writer.enqueue(encode('a'))
-    await vi.advanceTimersByTimeAsync(2000)
-    writer.enqueue(encode('b'))
+    await slowPrefix(writer)
     await vi.advanceTimersByTimeAsync(999)
     expect(accelerate).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
     expect(await result).toBe('abcdef')
     expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', {
       stats_token: 'ticket', reason: 'slow', trigger_ms: 5000, trigger_at: 2,
+      window_bytes: 2, window_ms: 5000,
     })
     expect(notify.mock.calls).toEqual([
       [{ type: 'relayed' }],
@@ -90,25 +94,114 @@ describe('resource streaming', () => {
     }) })
     expect(fetchFile.mock.calls[1][1].headers).toEqual({})
   })
-  it('stays direct at 500 KB/s when the file takes longer than the sample window', async () => {
+  it.each([undefined, 500_000, 200_000])('stays direct exactly at the configured threshold (%s B/s)', async rate => {
     const writer = stalled()
+    const size = (rate ?? 500_000) * 5 + 1
     const result = (async () => {
       let bytes = 0
-      for await (const chunk of fileBytes({ ...direct, size: 2_500_001 }, accelerate, controller.signal)) {
+      for await (const chunk of fileBytes({ ...direct, size, relay_min_bps: rate }, accelerate, controller.signal)) {
         bytes += chunk.length
       }
       return bytes
     })()
     for (let i = 0; i < 2; i++) {
       await vi.advanceTimersByTimeAsync(2000)
-      writer.enqueue(new Uint8Array(1_250_000))
+      writer.enqueue(new Uint8Array((size - 1) / 2))
     }
     await vi.advanceTimersByTimeAsync(1500)
     writer.enqueue(encode('a'))
     writer.close()
-    expect(await result).toBe(2_500_001)
+    expect(await result).toBe(size)
     expect(fetchFile).toHaveBeenCalledOnce()
     expect(accelerate).not.toHaveBeenCalled()
+  })
+  it.each([
+    { relay_min_bps: 0 },
+    { relay_min_bps: 0, relay_failure_only: true },
+    { relay_min_bps: 500_000, relay_failure_only: true },
+  ])('ignores slow progress but still hands off a stall without a stats token for %o', async policy => {
+    const writer = stalled()
+    fetchFile.mockResolvedValueOnce(resumed())
+    const result = read(fileBytes({ ...direct, ...policy }, accelerate, controller.signal))
+    await slowPrefix(writer)
+    await vi.advanceTimersByTimeAsync(2999)
+    expect(accelerate).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await result).toBe('abcdef')
+    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', {
+      reason: 'stall', trigger_at: 2, trigger_ms: 7000,
+    })
+  })
+  it.each([
+    { resume: null, relay_min_bps: 500_000 },
+    { relay_min_bps: 0, relay_failure_only: false },
+  ])('does not request a handoff even during a stall for %o', async policy => {
+    const writer = stalled()
+    const result = read(fileBytes({ ...direct, ...policy }, accelerate, controller.signal))
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(accelerate).not.toHaveBeenCalled()
+    writer.enqueue(encode('abcdef'))
+    writer.close()
+    expect(await result).toBe('abcdef')
+  })
+  it('keeps receiving direct bytes when the server rejects a slow handoff', async () => {
+    const writer = stalled()
+    accelerate.mockRejectedValueOnce(new Error('relay denied'))
+    const result = read(fileBytes({ ...direct, relay_min_bps: 200_000 }, accelerate, controller.signal))
+    await slowPrefix(writer)
+    await vi.advanceTimersByTimeAsync(1100)
+    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', {
+      reason: 'slow', trigger_at: 2, trigger_ms: 5000, window_bytes: 2, window_ms: 5000,
+    })
+    expect(fetchFile.mock.calls[0][1].signal.aborted).toBe(false)
+    writer.enqueue(encode('cdef'))
+    writer.close()
+    expect(await result).toBe('abcdef')
+    expect(fetchFile).toHaveBeenCalledOnce()
+  })
+  it.each(['stall', 'interrupted'])('allows one %s handoff after a slow request is denied', async failure => {
+    const writer = stalled()
+    const notify = vi.fn()
+    fetchFile.mockResolvedValueOnce(resumed())
+    let deny!: (reason: Error) => void
+    accelerate.mockReturnValueOnce(new Promise((_, reject) => { deny = reject }))
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
+    await slowPrefix(writer)
+    await vi.advanceTimersByTimeAsync(1100)
+    // The current direct read can fail before the policy response arrives.
+    if (failure === 'interrupted') writer.error(new Error('offline'))
+    await vi.advanceTimersByTimeAsync(100)
+    deny(new Error('relay denied'))
+    if (failure === 'stall') await vi.advanceTimersByTimeAsync(1800)
+    expect(await result).toBe('abcdef')
+    expect(accelerate.mock.calls).toEqual([
+      ['proof', { stats_token: 'ticket', reason: 'slow', trigger_at: 2, trigger_ms: 5000, window_bytes: 2, window_ms: 5000 }],
+      ['proof', { stats_token: 'ticket', reason: failure, trigger_at: 2, trigger_ms: failure === 'stall' ? 7000 : 5200 }],
+    ])
+    expect(fetchFile.mock.calls[1][1].headers).toEqual({ Range: 'bytes=2-' })
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: expect.objectContaining({
+      status: 'complete', reason: failure, direct_bytes: 2, relay_bytes: 4, resume_at: 2,
+    }) })
+  })
+  it('skips further slow samples and keeps R2 after the one failure retry is also denied', async () => {
+    const writer = stalled()
+    accelerate.mockRejectedValue(new Error('relay denied'))
+    const result = read()
+    await slowPrefix(writer)
+    for (const c of 'cde') {
+      await vi.advanceTimersByTimeAsync(2000)
+      writer.enqueue(encode(c))
+    }
+    await vi.advanceTimersByTimeAsync(2999)
+    expect(accelerate).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(6001)
+    expect(accelerate).toHaveBeenCalledTimes(2)
+    expect(accelerate).toHaveBeenLastCalledWith('proof', { reason: 'stall', trigger_at: 5, trigger_ms: 13_000 })
+    expect(fetchFile.mock.calls[0][1].signal.aborted).toBe(false)
+    writer.enqueue(encode('f'))
+    writer.close()
+    expect(await result).toBe('abcdef')
+    expect(fetchFile).toHaveBeenCalledOnce()
   })
   it('resumes once when a fast first window is followed by continuous slow progress', async () => {
     const writer = stalled()
@@ -119,7 +212,7 @@ describe('resource streaming', () => {
       status: 206, headers: { ETag: '"same"', 'Content-Range': 'bytes 2500002-2500005/2500006' },
     }))
     accelerate.mockResolvedValueOnce({ ...node, size })
-    const source = fileBytes({ ...direct, size }, accelerate, controller.signal)
+    const source = fileBytes({ ...direct, size, relay_min_bps: 200_000 }, accelerate, controller.signal)
     for (let i = 0; i < 2; i++) {
       const part = source.next()
       await vi.advanceTimersByTimeAsync(2000)
@@ -141,7 +234,9 @@ describe('resource streaming', () => {
     handoff.enqueue(encode('def'))
     handoff.close()
     expect(await tail).toBe('abcdef')
-    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof')
+    expect(accelerate).toHaveBeenCalledExactlyOnceWith('proof', {
+      reason: 'slow', trigger_at: 2_500_002, trigger_ms: 10_000, window_bytes: 2, window_ms: 5000,
+    })
     expect(fetchFile).toHaveBeenCalledTimes(2)
   })
   it.each([
@@ -418,7 +513,9 @@ describe('resource streaming', () => {
     })()
     await vi.advanceTimersByTimeAsync(3100)
     await result
-    expect(authorize.mock.calls).toEqual([[0], [1], [1, 'proof']])
+    expect(authorize.mock.calls).toEqual([[0], [1], [1, 'proof', {
+      reason: 'stall', trigger_at: 2, trigger_ms: 3000,
+    }]])
     expect(fetchFile.mock.calls[2][1].headers).toEqual({ Range: 'bytes=2-' })
     expect(progress).toHaveBeenLastCalledWith({ index: 1, received: 6, totalReceived: 9 })
 

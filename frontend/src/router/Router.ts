@@ -319,6 +319,13 @@ Router.beforeEach(async (to, from) => {
   if (to.name === 'disk' && to.path.endsWith('/')) {
     return { path: to.path.replace(/\/+$/, ''), query: to.query, hash: to.hash, replace: true }
   }
+  // Only the server-rendered preview document permits Blob frames. In
+  // particular a login redirect cannot reuse the login page's frame policy.
+  if (from !== START_LOCATION && to.name === 'disk' && to.query.preview === '1') {
+    if (from.name === 'login') window.location.replace(to.fullPath)
+    else window.location.assign(to.fullPath)
+    return false
+  }
   // Enter management through a clean document so analytics/error tracking
   // initialized by the public application cannot observe the admin surface.
   if (to.meta?.isManagement && managementNavigationNeedsReload(window.location.pathname, to.path)) {

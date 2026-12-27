@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https:; media-src 'self' blob: https:; worker-src 'self' blob:">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; frame-src {% if preview %}blob:{% else %}'none'{% endif %}; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https:; media-src 'self' blob: https:; worker-src 'self' blob:">
   <title>{{ title }}</title>
   {% if description %}<meta name="description" content="{{ description }}">{% endif %}
   {% if canonical %}<link rel="canonical" href="{{ canonical }}">{% endif %}
@@ -17,6 +17,19 @@
 <body>
   <div id="app">
     <div class="resource-document">
+      {% if preview %}
+      <main class="doc-width doc-detail">
+        <h1>{{ file.name }}</h1>
+        <p class="doc-pending" role="status">正在打开预览…</p>
+        <noscript>
+          {% if fallback_url %}
+            <div class="doc-actions"><a class="doc-button" href="{{ fallback_url }}" rel="nofollow noreferrer">通过服务器预览</a></div>
+          {% else %}
+            <p>请启用 JavaScript 后预览此资料。</p>
+          {% endif %}
+        </noscript>
+      </main>
+      {% else %}
       <svg width="0" height="0" aria-hidden="true" style="position:absolute">
         <symbol id="doc-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h8M8 9h2"/></symbol>
         <symbol id="doc-directory" viewBox="0 0 24 24"><path d="M3 5a2 2 0 0 1 2-2h5l3 4h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
@@ -162,6 +175,7 @@
           {% endif %}
         {% endif %}
       </main>
+      {% endif %}
     </div>
   </div>
   {% if contents %}<script id="resource-bootstrap" type="application/json">{{ contents|tojson }}</script>{% endif %}

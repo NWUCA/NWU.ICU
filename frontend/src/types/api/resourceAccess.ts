@@ -18,6 +18,8 @@ export interface TransferGrant {
   url: string
   expires_in: number | null
   resume: string | null
+  relay_min_bps?: number
+  relay_failure_only?: boolean
   range_bytes?: number
   route?: 'r2' | 'relay' | 'local'
   stats_token?: string
@@ -31,6 +33,8 @@ export type TransferTrigger = {
   reason?: TransferReason
   trigger_at?: number
   trigger_ms?: number
+  window_bytes?: number
+  window_ms?: number
 }
 
 export type TransferReport = {
@@ -48,7 +52,7 @@ export type TransferReport = {
 export type APIResourceTransfer = {
   endpoint: '/api/resources/file/transfer/'
   method: MethodMap.POST
-  query: { path: string; resume?: string; revision?: string } & TransferTrigger
+  query: { path: string; resume?: string; revision?: string; inline?: boolean; single?: true } & TransferTrigger
   response: TransferGrant
   errors: ErrorFactory<string>[]
 }
