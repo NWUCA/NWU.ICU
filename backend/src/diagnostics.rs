@@ -92,6 +92,26 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use tower::ServiceExt;
 
+        // Callsite interest is process-wide. Another test can first hit
+        // record() without this thread's subscriber and disable the event
+        // for both requests. Isolate the subscriber, not the requests.
+        const CHILD: &str = "NWU_DIAGNOSTICS_TEST_CHILD";
+        const TEST: &str = "diagnostics::tests::warn_filter_links_each_failure_to_its_own_response";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST, "--format", "pretty"])
+                .env(CHILD, "1")
+                .output()?;
+            // An outdated --exact filter also exits successfully with zero tests.
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            anyhow::ensure!(
+                result.status.success() && stdout.contains(TEST),
+                "isolated diagnostics test did not pass: {stdout}{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return Ok(());
+        }
+
         #[derive(Clone, Default)]
         struct Log(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Log {

@@ -1,6 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, type App, type Component } from 'vue'
-import type { Router } from 'vue-router'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createApp, type App } from 'vue'
+import { loadRouteLocation, START_LOCATION } from 'vue-router'
+import Root from '@/App.vue'
+import { useUser } from '@/lib/useUser'
+import router from './Router'
+
+// Resolve the real lazy views once during collection. This imports components
+// without navigating, so guards, requests and mounting still run in each test.
+const protectedPaths = ['/message', '/user/settings']
+await Promise.all([...protectedPaths, '/login', '/connection-error'].map(path => loadRouteLocation(router.resolve(path))))
 
 const profileUrl = '/api/user/profile/'
 const unreadUrl = '/api/message/unread/'
@@ -12,12 +20,9 @@ const fetch = vi.fn(async (url: string) => {
 })
 const requests = (path: string) => fetch.mock.calls.filter(([url]) => url === path).length
 let app: App | undefined
-let Root: Component
-let router: Router
 let host: HTMLDivElement
 
-beforeEach(async () => {
-  vi.resetModules()
+beforeEach(() => {
   vi.stubEnv('VITE_FRONTEND_COMMIT', 'unknown')
   vi.stubEnv('VITE_BACKEND_COMMIT', 'unknown')
   vi.stubGlobal('fetch', fetch)
@@ -25,36 +30,34 @@ beforeEach(async () => {
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
   host = document.createElement('div')
   document.body.append(host)
-  // The first run transforms the real app and route graph under full-suite load.
-  // Keep this allowance local to setup, not the request or assertion timeouts.
-  const [routes, root] = await Promise.all([import('./Router'), import('@/App.vue')])
-  router = routes.default
-  Root = root.default
-}, 30_000)
+})
 
 afterEach(() => {
   app?.unmount()
   app = undefined
-  router.options.history.destroy()
+  // Redirect-only cases never install the router, so unmount cannot reset it.
+  router.currentRoute.value = START_LOCATION
+  router.options.history.replace('/')
+  useUser(false).logout()
   host.remove()
-  window.history.replaceState({}, '', '/')
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   fetch.mockClear()
 })
+afterAll(() => router.options.history.destroy())
 
 describe('protected page startup', () => {
-  it.each(['/message', '/user/settings'])('shares a profile across the guard and first mount of %s', async path => {
+  it.each(protectedPaths)('shares a profile across the guard and first mount of %s', async path => {
     await router.push(path)
     app = createApp(Root).use(router)
     await router.isReady()
     app.mount(host)
     await vi.waitFor(() => expect(requests(unreadUrl)).toBe(1))
     expect(router.currentRoute.value.path).toBe(path)
+    expect(host.querySelector(path === '/message' ? '[data-message-shell]' : 'nav[aria-label="用户设置"]')).not.toBeNull()
     expect(requests(profileUrl)).toBe(1)
 
-    const { useUser } = await import('@/lib/useUser')
     const user = useUser(false)
     expect(user.userInfo.value?.id).toBe(1)
     fetch.mockResolvedValueOnce(profile(2))
@@ -66,7 +69,6 @@ describe('protected page startup', () => {
 
   it('rechecks after a logout between route resolution and mounting', async () => {
     await router.push('/message')
-    const { useUser } = await import('@/lib/useUser')
     const user = useUser(false)
     user.logout()
     fetch.mockResolvedValueOnce(new Response(null, { status: 401 }))

@@ -47,6 +47,16 @@ vi.mock('@/components/guestbook/GuestbookEditor.vue', () => ({
   },
 }))
 
+// Compile the real panels once during collection. Manage still imports them
+// on demand, and vi.doMock can intercept those imports in the loading tests.
+await Promise.all([
+  import('./ReportPanel.vue'),
+  import('./UploadReviewPanel.vue'),
+  import('./NotificationPanel.vue'),
+  import('./AnnouncementPanel.vue'),
+  import('./AboutPanel.vue'),
+])
+
 const baseSession = {
   passkey_enrolled: true,
   passkey_count: 1,
@@ -585,10 +595,11 @@ describe('management section routes', () => {
   it('ignores a late panel import after navigating back to the current review list', async () => {
     const moduleReady = deferred<void>()
     const setup = vi.fn(() => () => h('p', '过期面板'))
-    vi.doMock('./NotificationPanel.vue', async () => {
+    const load = vi.fn(async () => {
       await moduleReady.promise
       return { default: { setup } }
     })
+    vi.doMock('./NotificationPanel.vue', load)
     try {
       const router = await mountManage('/reports')
       await router.push('/manage/notifications')
@@ -598,6 +609,7 @@ describe('management section routes', () => {
       moduleReady.resolve()
       await vi.dynamicImportSettled()
       await flush()
+      expect(load).toHaveBeenCalledOnce()
       expect(setup).not.toHaveBeenCalled()
       assertSection('reports', '举报处理')
     } finally {
