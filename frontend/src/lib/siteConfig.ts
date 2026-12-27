@@ -11,7 +11,6 @@ const configSchema = z.object({
   registration_blocked_email_domains: z.array(z.string().min(1)),
   navigation_links: z.array(z.object({ label: z.string().min(1), url: httpUrl })),
   analytics: z.object({ website_id: z.string(), domains: z.array(z.string()) }),
-  sentry_dsn: z.union([z.literal(''), httpUrl]),
   footer_start_year: z.number().int().nonnegative(),
   frontend_repository_url: z.union([z.literal(''), httpUrl]),
   backend_repository_url: z.union([z.literal(''), httpUrl]),
@@ -22,7 +21,7 @@ export const siteConfig = reactive<SiteConfig>({
   site_name: '本站', site_origin: window.location.origin,
   university_name: '学校', university_short_name: '学校',
   college_email_domains: [], registration_blocked_email_domains: [],
-  navigation_links: [], analytics: { website_id: '', domains: [] }, sentry_dsn: '',
+  navigation_links: [], analytics: { website_id: '', domains: [] },
   footer_start_year: 0, frontend_repository_url: '', backend_repository_url: '',
 })
 

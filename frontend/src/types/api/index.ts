@@ -44,6 +44,7 @@ import type {
   APIManagementReportList,
   APIManagementReportResolve,
   APIManagementSession,
+  APIManagementMonitoring,
   APIManagementUploadDetail,
   APIManagementUploadList,
   APIManagementUploadReview,
@@ -69,6 +70,7 @@ export type RequestEndpoints = {
     '/api/management/resources/': APIManagementResourceFiles
     '/api/management/resources/trash/': APIManagementResourceTrash
     '/api/management/session/': APIManagementSession
+    '/api/management/monitoring/': APIManagementMonitoring
     '/api/management/notifications/channels/': APIManagementNotificationChannels
     '/api/management/notifications/telegram/': APIManagementTelegramNotificationSettings
     '/api/management/reports/': APIManagementReportList
@@ -138,6 +140,7 @@ export type RequestEndpoints = {
     // Since Alist's API format is not same as present, so another method is used for it.
   }
   [MethodMap.POST]: {
+    '/api/monitoring/': import('./monitorEvents').APIMonitorEvents
     '/api/resources/file/transfer/': APIResourceTransfer
     '/api/resources/file/report/': APIResourceFileReport
     '/api/resources/file/authorize/': APIResourceFileAuthorize

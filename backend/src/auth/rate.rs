@@ -150,6 +150,44 @@ pub(crate) async fn limit_notification_test(app: &App, actor: &Actor, channel: &
     .await
 }
 
+/// Charge new events, not HTTP requests. Like nwu_admit, retain only the N
+/// latest timestamps, but admit the whole batch under one lock per quota.
+/// The caller rolls back both the inserts and all counters on any rejection.
+pub(crate) async fn limit_monitoring(
+    db: &mut PgConnection,
+    actor: &Actor,
+    count: i32,
+) -> Result<()> {
+    let address = crate::network::quota_address(&actor.ip);
+    for (policy, subject, quota, seconds) in [
+        ("monitor:browser", actor.browser.as_str(), 40, 60),
+        ("monitor:ip", address.as_str(), 90, 60),
+        ("monitor:minute", "all", 180, 60),
+        ("monitor:hour", "all", 840, 3600),
+    ] {
+        let hit = sqlx::query(
+            "INSERT INTO nwu_limit AS l(id,hits,expires_at)
+             VALUES($1,array_fill(statement_timestamp(), ARRAY[$2::int]),
+                    statement_timestamp()+make_interval(secs=>$3::int))
+             ON CONFLICT (id) DO UPDATE
+             SET hits=excluded.hits || l.hits[1:$4], expires_at=excluded.expires_at
+             WHERE l.hits[$4+1] IS NULL OR
+                   l.hits[$4+1] <= statement_timestamp()-make_interval(secs=>$3::int)
+             RETURNING true",
+        )
+        .bind(key(policy, subject))
+        .bind(count)
+        .bind(seconds)
+        .bind(quota - count)
+        .fetch_optional(&mut *db)
+        .await?;
+        if hit.is_none() {
+            return Err(limited(60));
+        }
+    }
+    Ok(())
+}
+
 pub async fn limit(app: &App, actor: &Actor, kind: &str) -> Result<()> {
     if (kind == "search" && actor.user == 0)
         || matches!(

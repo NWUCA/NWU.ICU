@@ -55,7 +55,6 @@ export const siteConfigFixture = {
     "website_id": "",
     "domains": []
   },
-  "sentry_dsn": "",
   "footer_start_year": 2019,
   "frontend_repository_url": "",
   "backend_repository_url": ""

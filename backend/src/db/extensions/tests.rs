@@ -48,7 +48,7 @@ async fn adopts_legacy_extensions_once_and_leaves_v1_readable() -> Result<()> {
     let before: Vec<(i32, String, String)> = sqlx::query_as(rows).fetch_all(&mut *tx).await?;
     assert_eq!(
         before.iter().map(|r| r.0).collect::<Vec<_>>(),
-        [3, 4, 5, 6, 7, 8]
+        [3, 4, 5, 6, 7, 8, 9]
     );
     assert!(migrate(&mut tx, Mode::Check, false, true).await.is_err());
     migrate(&mut tx, Mode::Apply, false, true).await?;
@@ -63,6 +63,41 @@ async fn adopts_legacy_extensions_once_and_leaves_v1_readable() -> Result<()> {
             .fetch_all(&mut *tx)
             .await?;
     assert_eq!(marker, [(1, fingerprint())]);
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn monitoring_upgrades_v8_without_rewriting_prior_steps_or_events() -> Result<()> {
+    let app = crate::testing::app().await?;
+    let mut tx = app.db.begin().await?;
+    tx.execute(
+        "DELETE FROM public.nwu_rust_migrations WHERE version=9;
+         DROP TABLE public.nwu_frontend_events",
+    )
+    .await?;
+    let old = ledger(&mut tx).await?;
+    run(&mut tx, Mode::Plan, false).await?;
+    assert!(run(&mut tx, Mode::Check, false).await.is_err());
+    assert!(!schema::FRONTEND_EVENTS.present(&mut tx).await?);
+    run(&mut tx, Mode::Apply, false).await?;
+    let installed = ledger(&mut tx).await?;
+    assert_eq!(installed.len(), old.len() + 1);
+    assert!(installed.starts_with(&old));
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO public.nwu_frontend_events (id, occurred_at, release, page, browser, kind, ms)
+         VALUES (gen_random_uuid(), now(), 'unknown', '/', 'Other', 'load', 10) RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    run(&mut tx, Mode::Apply, false).await?;
+    run(&mut tx, Mode::Check, false).await?;
+    assert_eq!(ledger(&mut tx).await?, installed);
+    sqlx::query("SELECT id FROM public.nwu_frontend_events WHERE id=$1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
     tx.rollback().await?;
     Ok(())
 }
@@ -136,6 +171,7 @@ async fn missing_recorded_tables_are_not_recreated() -> Result<()> {
         ("nwu_submission_receipts", 4, ""),
         ("nwu_upload_edit_receipts", 5, ""),
         ("nwu_resource_index_change", 8, ""),
+        ("nwu_frontend_events", 9, ""),
         ("nwu_download_metrics", 2, ""),
         (
             "nwu_course_classification_requests",
@@ -227,6 +263,10 @@ async fn malformed_tables_fail_before_and_after_adoption() -> Result<()> {
         (
             "ALTER TABLE public.nwu_download_metrics ALTER COLUMN server_requests TYPE bigint",
             "server_requests integer",
+        ),
+        (
+            "ALTER TABLE public.nwu_frontend_events DROP CONSTRAINT nwu_frontend_events_pkey",
+            "PRIMARY KEY (id)",
         ),
     ] {
         let mut tx = app.db.begin().await?;

@@ -26,7 +26,7 @@ pnpm dev
 
 ## 构建与部署
 
-生产构建的可选 Sentry 采样、目录加载指标和验证方式见[前端页面性能](docs/performance.md)。
+生产构建将脱敏的异常和性能样本发往本站，离线补报、后台查看和验证方式见[前端监控](docs/performance.md)。
 
 [首次安装](../backend/deploy/first-install.md) · [日常更新](../backend/deploy/quick-update.md) · [镜像发布](../backend/deploy/registry-images.md)
 

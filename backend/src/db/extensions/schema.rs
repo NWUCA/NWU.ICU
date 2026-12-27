@@ -151,6 +151,28 @@ pub(super) const REVISION: Table = Table {
     constraints: &["PRIMARY KEY (id)", "CHECK (id)"],
 };
 
+pub(super) const FRONTEND_EVENTS: Table = Table {
+    name: "public.nwu_frontend_events",
+    columns: &[
+        "id uuid NOT NULL",
+        "occurred_at timestamp with time zone NOT NULL",
+        "release text NOT NULL",
+        "page text NOT NULL",
+        "browser text NOT NULL",
+        "kind text NOT NULL",
+        "error_type text",
+        "chunk text",
+        "line integer",
+        "col integer",
+        "ms integer",
+    ],
+    constraints: &[
+        "PRIMARY KEY (id)",
+        "CHECK ((kind = ANY (ARRAY['error'::text, 'load'::text, 'route'::text, 'directory'::text])))",
+        "CHECK (((ms >= 0) AND (ms <= 600000)))",
+    ],
+};
+
 pub(super) const METRICS: Table = Table {
     name: "public.nwu_download_metrics",
     columns: &[

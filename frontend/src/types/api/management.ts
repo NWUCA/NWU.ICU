@@ -70,6 +70,7 @@ export type ManagementPermissions = {
   review_resource_uploads: boolean
   manage_resource_files?: boolean
   manage_telegram_notifications: boolean
+  view_monitoring?: boolean
 }
 
 export type TelegramNotificationSettings = {
@@ -116,6 +117,38 @@ export type APIManagementSession = {
   endpoint: '/api/management/session/'
   method: MethodMap.GET
   response: ManagementSession
+  errors: ManagementErrors
+}
+
+type PerformanceMetric = { samples: number; p75_ms: number | null }
+
+export type MonitoringReport = {
+  today_errors: number
+  errors: Array<{
+    release: string
+    page: string
+    browser: string
+    error_type: string
+    chunk: string
+    line: number
+    col: number
+    count: number
+    last_at: string
+  }>
+  releases: Array<{
+    release: string
+    errors: number
+    load: PerformanceMetric
+    route: PerformanceMetric
+    directory: PerformanceMetric
+    last_at: string
+  }>
+}
+
+export type APIManagementMonitoring = {
+  endpoint: '/api/management/monitoring/'
+  method: MethodMap.GET
+  response: MonitoringReport
   errors: ManagementErrors
 }
 

@@ -263,7 +263,7 @@ const routes = [
     meta: { pageTitle: '连接失败' },
   },
   {
-    path: '/manage/:section(uploads|announcements|files|notifications|reports|about)?',
+    path: '/manage/:section(uploads|announcements|files|notifications|reports|monitoring|about)?',
     name: 'manage',
     component: () => import('@/views/manage/Manage.vue'),
     meta: { pageTitle: '管理员面板', isManagement: true },

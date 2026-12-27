@@ -10,7 +10,7 @@ type ReadResponse<T> = {
 
 // Only the visible tab's latest read owns its loading, retry and error state.
 // Writes have their own lifetimes and must not be aborted with the view.
-export function useSectionLoader(onExpired: () => Promise<void>) {
+export function useSectionLoader(onExpired: () => Promise<void>, expiredStatuses = [403]) {
   const loading = ref(false)
   const failed = ref(false)
   const error = ref('')
@@ -37,7 +37,7 @@ export function useSectionLoader(onExpired: () => Promise<void>) {
     try {
       const response = await request(signal)
       if (signal.aborted) return
-      if (response.status === 403) {
+      if (expiredStatuses.includes(response.status)) {
         await onExpired()
         return
       }

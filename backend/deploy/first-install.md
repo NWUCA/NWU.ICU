@@ -95,7 +95,6 @@ install -d -o "$UPLOAD_UID" -g "$UPLOAD_GID" -m 0750 \
 | `UNIVERSITY_*_MAIL_SUFFIX` | 注册和校邮绑定规则，前后端共同使用 |
 | `SITE_NAVIGATION_LINKS` | 首页导航，格式为单引号包裹的 JSON 数组，例如 `'[{"label":"校园门户","url":"https://portal.example.com"}]'` |
 | `ANALYTICS_WEBSITE_ID`、`ANALYTICS_DOMAINS` | 统计站点 ID 与允许统计的域名列表。ID 留空则关闭统计 |
-| `SENTRY_DSN` | 错误上报地址，留空则关闭 |
 | `FRONTEND_GITHUB_URL`、`BACKEND_GITHUB_URL` | 两者均为 `https://github.com/NWUCA/NWU.ICU`，供版本链接和镜像来源校验使用 |
 | `BACKEND_IMAGE_REPOSITORY`、`GATEWAY_IMAGE_REPOSITORY` | 两个不同的[镜像包名](registry-images.md#自定义仓库和运行配置) |
 | `DEPLOY_ROOT` | 首次安装的单仓根目录绝对路径 |

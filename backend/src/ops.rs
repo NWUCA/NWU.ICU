@@ -113,6 +113,21 @@ pub(crate) async fn cleanup_counts(db: &mut sqlx::PgConnection) -> Result<serde_
     .await?)
 }
 
+// Bound the work per cleanup slot even after a long shutdown. Use the event
+// time so offline delivery does not extend the retention period.
+async fn prune_frontend_events(c: &mut sqlx::PgConnection) -> Result<u64> {
+    Ok(sqlx::query(
+        "DELETE FROM nwu_frontend_events WHERE id IN (
+            SELECT id FROM nwu_frontend_events
+            WHERE occurred_at < now() - interval '30 days'
+            ORDER BY occurred_at LIMIT 2000
+        )",
+    )
+    .execute(c)
+    .await?
+    .rows_affected())
+}
+
 /// Persist the last successful UTC slot, so restarting cron catches up missed work.
 /// The dedicated connection closes on cancellation, releasing its advisory lock.
 pub async fn scheduled(app: &App, force: bool) -> Result<()> {
@@ -162,6 +177,7 @@ pub async fn scheduled(app: &App, force: bool) -> Result<()> {
                     }
                     sqlx::query("DELETE FROM resource_gate WHERE accepted_at < now()-$1::bigint*interval '1 second'").bind(number("RESOURCE_DOWNLOAD_DEDUPE_TTL",300)).execute(&mut *c).await?;
                     sqlx::query("DELETE FROM common_r2downloadwindow WHERE minute < floor(extract(epoch from now())/60)-5").execute(&mut *c).await?;
+                    prune_frontend_events(&mut c).await?;
                 }
             }
             Ok(())
@@ -174,5 +190,31 @@ pub async fn scheduled(app: &App, force: bool) -> Result<()> {
         sqlx::query("INSERT INTO nwu_schedule(name,slot) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET slot=excluded.slot").bind(job).bind(slot).execute(&mut *c).await?;
     }
     ensure!(!failed, "scheduled job failed");
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn monitoring_cleanup_is_bounded_and_preserves_the_cutoff() -> Result<()> {
+    let app = crate::testing::with_temp_tables(&["nwu_frontend_events"]).await?;
+    let mut tx = app.db.begin().await?;
+    sqlx::query(
+        "INSERT INTO nwu_frontend_events (id, occurred_at, release, page, browser, kind, ms)
+         SELECT gen_random_uuid(), now() - interval '30 days' - n * interval '1 second',
+                'unknown', '/', 'Other', 'load', 20 FROM generate_series(-1, 2001) n",
+    )
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(prune_frontend_events(&mut tx).await?, 2000);
+    assert_eq!(prune_frontend_events(&mut tx).await?, 1);
+    assert_eq!(prune_frontend_events(&mut tx).await?, 0);
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM nwu_frontend_events WHERE occurred_at >= now() - interval '30 days'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(kept, 2);
+    tx.rollback().await?;
     Ok(())
 }

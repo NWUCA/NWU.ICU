@@ -76,10 +76,10 @@ async function request<T extends APIBase>({
 }> {
   let fullUrl = `${url}`
   const writing = method !== MethodMap.GET
-  // Downloads (including worker renewals), search and email-link checks
+  // Downloads (including worker renewals), monitoring, search and email-link checks
   // can start before the first profile response. They do not edit an account.
   const bound = writing ? !url.startsWith('/api/resources/') && ![
-    '/api/search/', '/api/captcha/', '/api/user/reset/', '/api/user/mail-reset/',
+    '/api/monitoring/', '/api/search/', '/api/captcha/', '/api/user/reset/', '/api/user/mail-reset/',
     '/api/user/mail-reset/verify/', '/api/user/register/activate/', '/api/user/username/',
   ].includes(url) : options?.credentials !== 'omit' && /^\/api\/(management|upload|message|guestbook|announcements|user\/private|user\/profile\/\d+|assessment\/course\/\d+|assessment\/user\/activities)\//.test(url)
   const signal = !bound ? options?.signal : options?.signal
@@ -88,7 +88,10 @@ async function request<T extends APIBase>({
   if (signal?.aborted) throw signal.reason
 
   if (writing && !getCsrfToken()) {
-    const csrf = await fetch('/api/user/csrf/', { credentials: 'include', signal: requestSignal(signal) }).catch(requestFailure)
+    const csrf = await fetch('/api/user/csrf/', {
+      credentials: 'include', signal: requestSignal(signal),
+      ...(options?.referrerPolicy && { referrerPolicy: options.referrerPolicy }),
+    }).catch(requestFailure)
     if (signal?.aborted) throw signal.reason
     if (!csrf.ok) throw new Error('暂时无法提交，请重试')
   }

@@ -24,6 +24,7 @@ pub mod db;
 mod diagnostics;
 pub mod files;
 pub mod import;
+mod monitoring;
 mod network;
 pub mod ops;
 pub mod storage;
@@ -547,6 +548,7 @@ pub fn router(app: App) -> Router {
         .merge(files::other_routes())
         .route("/api/resources/archives/config/", get(batch_limits))
         .merge(admin::routes())
+        .merge(monitoring::routes())
         .merge(console::routes())
         .route("/api/site-config/", get(|| async { Json(site_config()) }))
         .route(

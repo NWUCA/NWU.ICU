@@ -4,7 +4,7 @@ import Router from './router/Router'
 import '@/style/style.css'
 import { captureActionTokenFromUrl } from '@/lib/actionTokens'
 import { isManagementPath } from '@/lib/managementRoute'
-import { siteConfig } from '@/lib/siteConfig'
+import { initializeMonitoring } from '@/lib/monitoring'
 import { loadSiteConfigWithRetry } from '@/lib/siteStartup'
 import { captureResourceDocument, resourceDocumentKey } from '@/lib/resourceDocument'
 import { initializeStatistics } from '@/lib/analytics'
@@ -15,22 +15,17 @@ async function start() {
   await loadSiteConfigWithRetry(document.querySelector('#app'))
   const app = createApp(App)
   app.use(Router)
-  let sentryReady
+  let recordLoad
   if (import.meta.env.PROD && !isManagementPath(window.location.pathname)) {
     initializeStatistics()
-    const dsn = siteConfig.sentry_dsn
-    if (dsn) {
-      sentryReady = import('@/lib/sentry')
-        .then(({ initializeSentry }) => initializeSentry(app, dsn))
-        .catch(() => console.warn('Sentry 初始化失败。'))
-    }
+    try { recordLoad = initializeMonitoring(app, Router) } catch { /* Optional diagnostics. */ }
   }
 
-  // Load the initial route in parallel with Vue error handling, before mounting.
-  await Promise.all([Router.isReady(), sentryReady])
+  await Router.isReady()
   const resourceDocument = captureResourceDocument()
   if (resourceDocument) app.provide(resourceDocumentKey, resourceDocument)
   app.mount('#app')
+  recordLoad?.()
 }
 
 start().catch(() => {

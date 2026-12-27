@@ -73,12 +73,14 @@
           <button v-if="session.permissions.manage_resource_files || session.permissions.review_resource_uploads" :aria-pressed="tab === 'files'" :class="tabClass('files')" @click="selectTab('files')">资料管理</button>
           <button v-if="session.permissions.manage_telegram_notifications" :aria-pressed="tab === 'notifications'" :class="tabClass('notifications')" @click="selectTab('notifications')">通知设置</button>
           <button v-if="session.permissions.moderate_reports" :aria-pressed="tab === 'reports'" :class="tabClass('reports')" @click="selectTab('reports')">举报处理<span v-if="hasPendingReports" data-pending-dot="reports" role="img" aria-label="有待处理举报" class="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-red-500" /></button>
+          <button v-if="session.permissions.view_monitoring" :aria-pressed="tab === 'monitoring'" :class="tabClass('monitoring')" @click="selectTab('monitoring')">前端监控</button>
           <button v-if="session.permissions.publish_announcements" :aria-pressed="tab === 'about'" :class="tabClass('about')" @click="selectTab('about')">关于本站</button>
         </nav>
 
         <section v-if="!availableTabs.length" class="surface-card p-8 text-center text-zinc-500">当前账号没有管理功能权限。</section>
         <LoadError v-else-if="panelError" message="管理面板加载失败，请重试。" @retry="loadPanel" />
         <LoadingSkeleton v-else-if="panelKey && !panels[panelKey]" label="正在加载管理面板" />
+        <component v-else-if="activeTab === 'monitoring'" :is="panels.monitoring" :load-session="loadSession" />
         <section v-else-if="activeTab === 'files'" class="space-y-4">
           <component v-if="panelKey === 'files'" :is="panels.files" :can-review-uploads="session.permissions.review_resource_uploads" @session-expired="loadSession" />
           <component v-else :is="panels.tools" path="/" :can-manage-files="false" :can-review-uploads="true" @session-expired="loadSession" />
@@ -108,7 +110,8 @@ import { api } from '@/lib/requests'
 import { errorMessage } from './useSectionLoader'
 import type { ManagementSession } from '@/types/api/management'
 
-type Tab = 'about' | 'reports' | 'announcements' | 'uploads' | 'files' | 'notifications'
+const tabNames = ['uploads', 'announcements', 'files', 'notifications', 'reports', 'monitoring', 'about'] as const
+type Tab = typeof tabNames[number]
 
 const route = useRoute()
 const router = useRouter()
@@ -121,7 +124,6 @@ const webAuthnSupported = browserSupportsWebAuthn()
 const enrollmentCode = ref('')
 const deviceName = ref('')
 const showEnrollmentForm = ref(false)
-const tabNames: Tab[] = ['uploads', 'announcements', 'files', 'notifications', 'reports', 'about']
 const requestedTab = () => {
   const value = route.params.section || route.query.tab
   return typeof value === 'string' && tabNames.includes(value as Tab) ? value as Tab : undefined
@@ -146,6 +148,7 @@ const availableTabs = computed<Tab[]>(() => {
     (permissions.manage_resource_files || permissions.review_resource_uploads) && 'files',
     permissions.manage_telegram_notifications && 'notifications',
     permissions.moderate_reports && 'reports',
+    permissions.view_monitoring && 'monitoring',
     permissions.publish_announcements && 'about',
   ].filter((value): value is Tab => Boolean(value))
 })
@@ -155,6 +158,7 @@ const activeTab = computed(() => !sessionError.value && !notFound.value && sessi
 const panelLoaders = {
   uploads: () => import('./UploadReviewPanel.vue'),
   reports: () => import('./ReportPanel.vue'),
+  monitoring: () => import('./MonitoringPanel.vue'),
   notifications: () => import('./NotificationPanel.vue'),
   announcements: () => import('./AnnouncementPanel.vue'),
   about: () => import('./AboutPanel.vue'),

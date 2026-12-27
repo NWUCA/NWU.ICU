@@ -1,0 +1,39 @@
+WITH events AS NOT MATERIALIZED (
+    SELECT *
+      FROM nwu_frontend_events
+     WHERE occurred_at >= now() - interval '30 days'
+), errors AS (
+    SELECT release, page, error_type, chunk, line, col,
+           (array_agg(browser ORDER BY occurred_at DESC, id DESC))[1] AS browser,
+           count(*) AS count, max(occurred_at) AS last_at
+      FROM events
+     WHERE kind = 'error'
+     GROUP BY release, page, error_type, chunk, line, col
+     ORDER BY last_at DESC, release, page, error_type, chunk, line, col
+     LIMIT 50
+), releases AS (
+    SELECT release, max(occurred_at) AS last_at,
+           count(*) FILTER (WHERE kind = 'error') AS errors,
+           jsonb_build_object(
+               'samples', count(*) FILTER (WHERE kind = 'load'),
+               'p75_ms', percentile_disc(0.75) WITHIN GROUP (ORDER BY ms) FILTER (WHERE kind = 'load')
+           ) AS load,
+           jsonb_build_object(
+               'samples', count(*) FILTER (WHERE kind = 'route'),
+               'p75_ms', percentile_disc(0.75) WITHIN GROUP (ORDER BY ms) FILTER (WHERE kind = 'route')
+           ) AS route,
+           jsonb_build_object(
+               'samples', count(*) FILTER (WHERE kind = 'directory'),
+               'p75_ms', percentile_disc(0.75) WITHIN GROUP (ORDER BY ms) FILTER (WHERE kind = 'directory')
+           ) AS directory
+      FROM events
+     GROUP BY release
+     ORDER BY last_at DESC, release
+     LIMIT 10
+)
+SELECT jsonb_build_object(
+    'today_errors', (SELECT count(*) FROM events WHERE kind = 'error'
+                        AND occurred_at >= date_trunc('day', now(), 'Asia/Shanghai')),
+    'errors', (SELECT coalesce(jsonb_agg(e), '[]') FROM errors e),
+    'releases', (SELECT coalesce(jsonb_agg(r), '[]') FROM releases r)
+)

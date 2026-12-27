@@ -39,7 +39,7 @@ pub fn site_config() -> Value {
         "college_email_domains":email,"registration_blocked_email_domains":[env("UNIVERSITY_MAIL_SUFFIX","nwu.edu.cn").to_lowercase()],
         "navigation_links":serde_json::from_str::<Value>(&env("SITE_NAVIGATION_LINKS","[]")).unwrap_or_default(),
         "analytics":{"website_id":env("ANALYTICS_WEBSITE_ID",""),"domains":csv(&env("ANALYTICS_DOMAINS",&host))},
-        "sentry_dsn":env("SENTRY_DSN",""),"footer_start_year":number("SITE_START_YEAR",0),
+        "footer_start_year":number("SITE_START_YEAR",0),
         "frontend_repository_url":env("FRONTEND_GITHUB_URL",""),"backend_repository_url":env("BACKEND_GITHUB_URL","")})
 }
 pub fn validate_site() -> anyhow::Result<url::Url> {

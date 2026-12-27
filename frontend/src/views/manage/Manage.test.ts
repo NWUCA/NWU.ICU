@@ -6,6 +6,7 @@ import Manage from './Manage.vue'
 import ResourceTools from '@/components/manage/ResourceTools.vue'
 import ShadcnFeedbackProvider from '@/components/common/ShadcnFeedbackProvider.vue'
 import { api } from '@/lib/requests'
+import type { MonitoringReport } from '@/types/api/management'
 import {
   browserSupportsWebAuthn,
   startAuthentication,
@@ -51,6 +52,7 @@ vi.mock('@/components/guestbook/GuestbookEditor.vue', () => ({
 // on demand, and vi.doMock can intercept those imports in the loading tests.
 await Promise.all([
   import('./ReportPanel.vue'),
+  import('./MonitoringPanel.vue'),
   import('./UploadReviewPanel.vue'),
   import('./NotificationPanel.vue'),
   import('./AnnouncementPanel.vue'),
@@ -115,7 +117,7 @@ const mountManage = async (location = '', previousLocation?: string) => {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{
-      path: '/manage/:section(uploads|announcements|files|notifications|reports|about)?',
+      path: '/manage/:section(uploads|announcements|files|notifications|reports|monitoring|about)?',
       name: 'manage', component: Manage, meta: { pageTitle: '管理员面板', isManagement: true },
     }],
   })
@@ -541,6 +543,97 @@ describe('management navigation and pending indicators', () => {
   })
 })
 
+describe('frontend monitoring', () => {
+  const session = { ...baseSession, elevated: true, permissions: { view_monitoring: true, moderate_reports: true } }
+  const empty = { today_errors: 0, releases: [], errors: [] }
+  const last_at = '2026-12-26T18:24:10Z'
+  const release = '8cb12ade52bb0000000000000000000000000000'
+  const report: MonitoringReport = {
+    today_errors: 4,
+    releases: [
+      { release, last_at, errors: 8, load: { samples: 23, p75_ms: 713 }, route: { samples: 15, p75_ms: 0 }, directory: { samples: 0, p75_ms: null } },
+      { release: 'unknown', last_at, errors: 0, load: { samples: 0, p75_ms: null }, route: { samples: 0, p75_ms: null }, directory: { samples: 11, p75_ms: 42 } },
+    ],
+    errors: [{ release, last_at, page: '/disk', browser: 'Firefox/130', error_type: 'TypeError', chunk: 'xY123456', line: 12, col: 219, count: 7 }],
+  }
+  const monitorReads = () => vi.mocked(api.get).mock.calls.filter(([arg]) => arg.url === '/api/management/monitoring/')
+  beforeEach(() => {
+    vi.mocked(api.get).mockImplementation(async ({ url }) => {
+      if (url === '/api/management/session/') return { status: 200, content: session } as never
+      if (url === '/api/management/monitoring/') return { status: 200, content: report } as never
+      return { status: 200, content: { count: 0, results: [], page: 1, max_page: 1 } } as never
+    })
+  })
+
+  it('loads on demand and distinguishes missing samples from a zero duration', async () => {
+    const router = await mountManage('/reports')
+    expect(monitorReads()).toHaveLength(0)
+    findExactButton('前端监控').click()
+    await flush()
+    expect(router.currentRoute.value.path).toBe('/manage/monitoring')
+    expect(monitorReads()).toHaveLength(1)
+    expect(container.textContent).toContain('今日报错 4 次')
+    const versions = container.querySelector('[aria-label="版本对比"]')!
+    expect(versions.querySelectorAll('li')).toHaveLength(2)
+    expect(versions.querySelector('code')?.title).toBe(release)
+    for (const value of ['未标记', '713 ms', '23 个样本', '0 ms', '—', '42 ms']) expect(versions.textContent).toContain(value)
+    const issue = container.querySelector('[aria-label="错误详情"] li')!
+    for (const value of ['TypeError', '/disk', 'Firefox 130', '7 次', 'xY123456', '第 12 行', '第 219 列', '8cb12ade52bb']) {
+      expect(issue.textContent).toContain(value)
+    }
+    expect(issue.querySelector('time')?.dateTime).toBe(last_at)
+    expect(issue.querySelector('time')?.textContent).toContain('02:24:10')
+  })
+
+  it('retries a failed load, shows empty data and cancels refresh after switching sections', async () => {
+    const first = deferred<{ status: number }>()
+    vi.mocked(api.get).mockImplementation(async ({ url }) => {
+      if (url === '/api/management/session/') return { status: 200, content: session } as never
+      if (url === '/api/management/monitoring/') return first.promise as never
+      return { status: 200, content: { count: 0, results: [], page: 1, max_page: 1 } } as never
+    })
+    const router = await mountManage('/monitoring')
+    expect(container.querySelector('[aria-label="正在加载前端监控"]')).not.toBeNull()
+    first.resolve({ status: 500 })
+    await flush()
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('前端监控加载失败')
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 200, content: empty } as never)
+    findExactButton('重试').click()
+    await flush()
+    expect(container.textContent).toContain('暂无版本数据')
+    expect(container.textContent).toContain('近 30 天未收到前端报错')
+    const late = deferred<{ status: number }>()
+    vi.mocked(api.get).mockReturnValueOnce(late.promise as never)
+    findExactButton('刷新').click()
+    await flush()
+    const signal = monitorReads().at(-1)![0].options?.signal
+    expect(signal?.aborted).toBe(false)
+    await router.push('/manage/reports')
+    await flush()
+    expect(signal?.aborted).toBe(true)
+    late.resolve({ status: 403 })
+    await flush()
+    expect(vi.mocked(api.get).mock.calls.filter(([arg]) => arg.url === '/api/management/session/')).toHaveLength(1)
+  })
+
+  it('requires a verified Passkey and removes results on expiry', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 200, content: { ...session, elevated: false } } as never)
+    await mountManage('/monitoring')
+    expect(monitorReads()).toHaveLength(0)
+    vi.mocked(startAuthentication).mockResolvedValueOnce({ id: 'credential' } as never)
+    vi.mocked(api.post).mockResolvedValue({ status: 200, content: {} } as never)
+    findExactButton('验证 Passkey').click()
+    await flush()
+    expect(container.textContent).toContain('TypeError')
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 403 } as never)
+      .mockResolvedValueOnce({ status: 200, content: { ...session, elevated: false } } as never)
+    findExactButton('刷新').click()
+    await flush()
+    expect(container.textContent).toContain('使用 Passkey 继续')
+    expect(container.textContent).not.toContain('TypeError')
+  })
+})
+
 describe('management section routes', () => {
   beforeEach(() => {
     vi.mocked(api.get).mockImplementation(async ({ url }) => {
@@ -770,7 +863,7 @@ describe('management section routes', () => {
     expect(container.textContent).not.toContain('通知测试')
   })
 
-  it.each(['/files?next=%2Fadmin%2F&context=mail', '?tab=files&next=%2Fadmin%2F&context=mail', '/notifications?next=%2Fadmin%2F&context=mail'])('replaces unauthorized %s with the first permitted section', async location => {
+  it.each(['/files?next=%2Fadmin%2F&context=mail', '?tab=files&next=%2Fadmin%2F&context=mail', '/notifications?next=%2Fadmin%2F&context=mail', '/monitoring?next=%2Fadmin%2F&context=mail'])('replaces unauthorized %s with the first permitted section', async location => {
     vi.mocked(api.get).mockImplementation(async ({ url }) => (url === '/api/management/session/'
       ? { status: 200, content: { ...baseSession, elevated: true, permissions: {
         ...baseSession.permissions, review_resource_uploads: false, manage_resource_files: false, manage_telegram_notifications: false,
@@ -781,6 +874,8 @@ describe('management section routes', () => {
     assertSection('announcements', '公告管理')
     expect(findExactButton('资料管理')).toBeUndefined()
     expect(findExactButton('通知设置')).toBeUndefined()
+    expect(findExactButton('前端监控')).toBeUndefined()
+    expect(vi.mocked(api.get).mock.calls.some(([request]) => request.url === '/api/management/monitoring/')).toBe(false)
     expect(vi.mocked(api.get).mock.calls.some(([request]) => request.url.startsWith('/api/management/notifications/'))).toBe(false)
     expect(fileManagerSetup).not.toHaveBeenCalled()
     expect(vi.mocked(api.get).mock.calls.some(([request]) => request.url.startsWith('/api/management/resources/'))).toBe(false)

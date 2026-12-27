@@ -13,7 +13,6 @@
     "check": "pnpm typecheck && pnpm lint && node --test scripts/dev-proxy.test.mjs && pnpm test && pnpm build"
   },
   "dependencies": {
-    "@sentry/vue": "^8.48.0",
     "@simplewebauthn/browser": "^14.0.0",
     "@tailwindcss/typography": "^0.5.14",
     "@tiptap/core": "^3.33.1",
@@ -48,6 +47,7 @@
     "autoprefixer": "^10.4.19",
     "eslint": "^9.39.5",
     "eslint-plugin-vue": "^10.10.0",
+    "fake-indexeddb": "^6.2.9",
     "globals": "^16.5.0",
     "jsdom": "^26.1.0",
     "postcss": "8.5.23",

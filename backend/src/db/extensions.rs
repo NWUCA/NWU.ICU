@@ -95,6 +95,15 @@ const MIGRATIONS: &[Migration] = &[
         requires_metrics: false,
         change: ResourceIndex,
     },
+    Migration {
+        version: 9,
+        name: "frontend monitoring",
+        requires_metrics: false,
+        change: Table {
+            schema: schema::FRONTEND_EVENTS,
+            ddl: include_str!("../../migrations/frontend_monitoring.ddl"),
+        },
+    },
 ];
 const CLASSIFICATION: &str = include_str!("../../migrations/course_classification.ddl");
 const INDEXES: &str = include_str!("../../migrations/course_indexes.ddl");

@@ -45,6 +45,7 @@
 /api/management/announcements/ GET POST
 /api/management/announcements/1/ PUT DELETE
 /api/management/announcements/1/visibility/ POST
+/api/management/monitoring/ GET
 /api/management/notifications/channels/ GET
 /api/management/notifications/telegram/ GET POST
 /api/management/notifications/test/ POST
@@ -80,6 +81,7 @@
 /api/message/user/ GET
 /api/message/user/1 GET
 /api/message/user/1/read/ POST
+/api/monitoring/ POST
 /api/resources/archives/config/ GET
 /api/resources/browse/ GET
 /api/resources/delivery/ POST

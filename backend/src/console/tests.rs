@@ -6,6 +6,7 @@ use axum::{
 };
 use tower::ServiceExt;
 
+mod monitoring;
 mod offerings;
 mod semesters;
 

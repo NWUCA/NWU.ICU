@@ -101,7 +101,8 @@ pub(super) async fn session(State(app): State<App>, Extension(actor): Extension<
         (SELECT count(*) FROM management_panel_adminpasskeycredential WHERE user_id=$1 AND revoked_at IS NULL),
         ARRAY(SELECT permission FROM nwu_permissions WHERE user_id=$1)")
         .bind(actor.user).fetch_one(&app.db).await?;
-    let mut flags = json!({});
+    // Monitoring is a site-wide view, never delegated to a staff permission.
+    let mut flags = json!({"view_monitoring": actor.superuser});
     for (key, permission) in PERMISSIONS {
         flags[key] = json!(actor.superuser || permissions.iter().any(|p| p == permission));
     }

@@ -150,6 +150,8 @@ python3 -B "$TOOLS/site.py" --root "$ROOT" run storage verify --verify-staging
 
 ## 日常升级与回滚
 
+若预检显示 `[ ] frontend monitoring`，按[前端监控升级](../rust-migration.md#前端监控升级)确认回退版本能识别 v9 账本，再用 `upgrade "$REV" --migrate` 升级。
+
 若预检显示 `[ ] upload edit receipts`，按[投稿编辑回执升级](../rust-migration.md#投稿编辑回执升级)检查恢复点，使用 `python3 -B "$TOOLS/site.py" --root "$ROOT" upgrade "$REV" --migrate` 停服升级。启动后核对投稿编辑记录，兼容回退时保留回执表。
 
 若预检显示 `[ ] resource index changes`，按[资料索引升级](../rust-migration.md#资料索引升级)核对恢复点，将下方升级命令改为 `python3 -B "$TOOLS/site.py" --root "$ROOT" upgrade "$REV" --migrate`。停服切换且无其他写入者时，无需额外重建。启动后检查投稿选目录和资料搜索。
