@@ -122,6 +122,12 @@ fn local_url(app: &App, a: &Actor, p: &str, inline: bool) -> Result<(String, Opt
 
 const HANDOFF_TTL: i64 = 90;
 
+// The local rehearsal endpoint is only reachable from the server. Never
+// publish it in a redirect, even if its operator enables browser downloads.
+fn crawler_direct_allowed() -> bool {
+    flag("R2_BROWSER_DIRECT_ENABLED", true) && env("R2_ACCOUNT_ID", "") != "local"
+}
+
 fn resume_claim(e: &Entry) -> String {
     format!("{}\n{}\n{}\n{}", gate_enabled(), e.hash, e.ns, e.path)
 }
@@ -203,14 +209,21 @@ pub async fn authorize(
     result["version"] = json!(version);
     result["resume"] = Value::Null;
     let direct = remote() && flag("R2_BROWSER_DIRECT_ENABLED", true);
+    let direct_only = remote() && crate::network::is_crawler(a.route_ip, &h);
+    if direct_only && !crawler_direct_allowed() {
+        return Err(denied());
+    }
     if direct {
         let claim = resume_claim(&e);
-        // Previews can always resume at the origin, including installations
-        // without a separate download node. Keep the two capabilities distinct.
-        let (target, purpose) = if inline {
-            (Some(Accelerator::Local), "preview-resume")
+        // An existing proof may still refresh a signed R2 URL. Never exchange
+        // it for a relay URL once the request is classified as a crawler.
+        let purpose = if inline { "preview-resume" } else { "resume" };
+        let target = if direct_only {
+            None
+        } else if inline {
+            Some(Accelerator::Local)
         } else {
-            (accelerator(), "resume")
+            accelerator()
         };
         if let Some(t) = resume {
             verify(&app, &a, purpose, &claim, text(t)).map_err(|_| denied())?;
@@ -580,9 +593,32 @@ pub async fn serve(
         (0, size)
     };
     let track = method == Method::GET && !requested && start == 0 && handoff.is_none();
+    // Check the final request too. Native URLs, legacy links and previously
+    // granted handoffs do not necessarily pass through /transfer/ first.
+    let trial = if !remote() && !auto && method == Method::GET {
+        trial_digest(&app, &e, &source.stamp).await?
+    } else {
+        None
+    };
+    let direct_only =
+        !auto && (remote() || trial.is_some()) && crate::network::is_crawler(a.route_ip, &h);
+    if direct_only && method == Method::GET {
+        if !crawler_direct_allowed() {
+            return Err(denied());
+        }
+        limit(&app, &client(&app, &a)?, if ranged { len } else { -1 }).await?;
+        let hash = trial.as_deref().unwrap_or(&e.hash);
+        let url = r2::signed(&format!("blobs/v1/{hash}"), 300)?;
+        if track {
+            record(&app, a.user, &a.ip, header_value(&h, "user-agent"), p).await;
+        }
+        r2::usage(&app, 0, 0, 1).await;
+        return Ok(crate::network::crawler_redirect(url.as_str()));
+    }
     if public
         && remote()
         && !auto
+        && !direct_only
         && !q.contains_key("v")
         && let Some(node) = select_node(&app, &a, size, inline).await
     {
@@ -613,11 +649,6 @@ pub async fn serve(
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_DISPOSITION, disposition(name(p), inline))
         .header("Content-Security-Policy", "sandbox; default-src 'none'");
-    let trial = if !remote() && !auto && method == Method::GET {
-        trial_digest(&app, &e, &source.stamp).await?
-    } else {
-        None
-    };
     // A versioned transfer must never reopen a mutable path in Nginx.
     let accel = !q.contains_key("v")
         && trial.is_none()
@@ -869,7 +900,13 @@ pub async fn redeem(State(app): State<App>, h: HeaderMap, raw: bytes::Bytes) -> 
     } else {
         "application/octet-stream"
     };
-    Ok(axum::Json(json!({"url":url,"type":mime,"disposition":disposition(name(&e.path),g.inline),"etag":etag,"size":e.size,"modified":stamp,"trace":g.trace,"track":track})).into_response())
+    Ok(axum::Json(json!({
+        "url": url, "type": mime, "disposition": disposition(name(&e.path),g.inline),
+        "etag": etag, "size": e.size, "modified": stamp, "trace": g.trace, "track": track,
+        "crawler_direct_only": flag("R2_CRAWLER_DIRECT_ONLY", true),
+        "direct_allowed": crawler_direct_allowed(),
+    }))
+    .into_response())
 }
 #[cfg(test)]
 mod tests {

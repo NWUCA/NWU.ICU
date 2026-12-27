@@ -2,7 +2,11 @@
 //! actual socket peer. Fixed-depth installations may still use it for quotas.
 use crate::env;
 use anyhow::{Context, Result, ensure};
-use axum::extract::{ConnectInfo, Request};
+use axum::{
+    extract::{ConnectInfo, Request},
+    http::{HeaderValue, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+};
 use ipnet::IpNet;
 use std::{
     net::{IpAddr, SocketAddr},
@@ -10,6 +14,33 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::RwLock;
+
+mod crawlers;
+pub(crate) mod refresh;
+pub(crate) use crawlers::is_crawler;
+
+/// The caller supplies a freshly signed object URL, never a client parameter.
+pub(crate) fn crawler_redirect(url: &str) -> Response {
+    let private = [
+        (header::CACHE_CONTROL, "private, no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ];
+    let Some(mut location) = url
+        .parse::<Uri>()
+        .ok()
+        .filter(|uri| matches!(uri.scheme_str(), Some("https" | "http")) && uri.host().is_some())
+        .and_then(|_| HeaderValue::from_str(url).ok())
+    else {
+        return (StatusCode::BAD_GATEWAY, private).into_response();
+    };
+    location.set_sensitive(true);
+    (
+        StatusCode::TEMPORARY_REDIRECT,
+        private,
+        [(header::LOCATION, location)],
+    )
+        .into_response()
+}
 
 // Keep a campus IPv4 NAT on a generous shared budget. IPv6 clients can
 // rotate the host part of their address without changing networks.
@@ -114,7 +145,7 @@ impl Network {
         {
             let cache = self.cache.read().await;
             if cache.fresh() {
-                return cache.contains(ip);
+                return cache.subnets.contains(ip);
             }
         }
         let mut cache = self.cache.write().await;
@@ -125,7 +156,7 @@ impl Network {
             }
             cache.checked = Some(Instant::now());
         }
-        cache.contains(ip)
+        cache.subnets.contains(ip)
     }
 }
 
@@ -133,7 +164,7 @@ impl Network {
 struct Regions {
     checked: Option<Instant>,
     stamp: Option<(SystemTime, u64)>,
-    subnets: Vec<IpNet>,
+    subnets: Subnets,
 }
 impl Regions {
     fn fresh(&self) -> bool {
@@ -150,28 +181,41 @@ impl Regions {
         let stamp = (meta.modified()?, meta.len());
         if self.stamp != Some(stamp) {
             let path = path.to_owned();
-            self.subnets = tokio::task::spawn_blocking(move || -> Result<_> {
-                let input = std::fs::read_to_string(path)?;
-                let ranges = input
-                    .lines()
-                    .map(|line| line.split('#').next().unwrap_or("").trim())
-                    .filter(|s| !s.is_empty())
-                    .map(network)
-                    .collect::<Result<Vec<_>>>()?;
-                // Disjoint contiguous ranges allow a binary search on both address families.
-                let mut subnets = IpNet::aggregate(&ranges);
-                subnets.sort_unstable_by_key(IpNet::network);
-                Ok(subnets)
+            self.subnets = tokio::task::spawn_blocking(move || {
+                Subnets::parse(&std::fs::read_to_string(path)?)
             })
             .await??;
             self.stamp = Some(stamp);
         }
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct Subnets(Vec<IpNet>);
+
+impl Subnets {
+    fn parse(input: &str) -> Result<Self> {
+        let ranges = input
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or("").trim())
+            .filter(|s| !s.is_empty())
+            .map(network)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self::from_ranges(ranges))
+    }
+
+    fn from_ranges(ranges: Vec<IpNet>) -> Self {
+        // Disjoint contiguous ranges allow a binary search on both address families.
+        let mut subnets = IpNet::aggregate(&ranges);
+        subnets.sort_unstable_by_key(IpNet::network);
+        Self(subnets)
+    }
 
     fn contains(&self, ip: IpAddr) -> bool {
-        let i = self.subnets.partition_point(|net| net.network() <= ip);
-        i > 0 && self.subnets[i - 1].contains(&ip)
+        let ip = ip.to_canonical();
+        let i = self.0.partition_point(|net| net.network() <= ip);
+        i > 0 && self.0[i - 1].contains(&ip)
     }
 }
 
@@ -179,6 +223,25 @@ impl Regions {
 mod tests {
     use super::*;
     use axum::{body::Body, http::HeaderValue};
+
+    #[test]
+    fn crawler_redirects_keep_the_signed_location_private() {
+        let target = "https://bucket.invalid/object?X-Amz-Signature=test%2Bvalue";
+        let response = crawler_redirect(target);
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(response.headers()[header::LOCATION], target);
+        assert!(response.headers()[header::LOCATION].is_sensitive());
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+        for invalid in ["", "/relative", "https://bucket.invalid/\r\nX-Test: 1"] {
+            let response = crawler_redirect(invalid);
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert!(!response.headers().contains_key(header::LOCATION));
+        }
+    }
 
     fn request(peer: &str, xff: &str) -> Result<Request> {
         let mut req = Request::new(Body::empty());

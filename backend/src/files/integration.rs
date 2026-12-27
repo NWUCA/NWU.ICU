@@ -6,6 +6,7 @@ use axum::{body::to_bytes, http::Request};
 use tower::ServiceExt;
 
 mod avatars;
+mod crawlers;
 mod directories;
 mod edits;
 mod publication;
@@ -112,8 +113,14 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
     // in a running test binary would affect concurrent tests.
     if !remote() {
         crate::testing::app().await?.db.close().await;
-        for direct in ["true", "false"] {
-            let status = std::process::Command::new(std::env::current_exe()?)
+        for (direct, opt_out) in [("true", false), ("false", false), ("true", true)] {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            // Exercise the default independently of the developer's environment.
+            command.env_remove("R2_CRAWLER_DIRECT_ONLY");
+            if opt_out {
+                command.env("R2_CRAWLER_DIRECT_ONLY", "false");
+            }
+            let status = command
                 .args([
                     "--include-ignored",
                     "--exact",
@@ -182,6 +189,9 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         let tmp = tempfile::NamedTempFile::new()?;
         std::fs::write(tmp.path(), b"abcdefgh")?;
         r2::put(&app, &format!("blobs/v1/{hash}"), 8, tmp.path()).await?;
+        if !flag("R2_CRAWLER_DIRECT_ONLY", true) {
+            return crawlers::opt_out(&client, path).await;
+        }
         let endpoint = "/api/resources/file/transfer/";
         let current = store::stat(&app.db, path).await?;
         if !flag("R2_BROWSER_DIRECT_ENABLED", true) {
@@ -199,7 +209,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
             let stats = metrics::stats(&app,&[]).await?;
             assert_eq!(stats["preview_bytes"], 8);
             assert_eq!(stats["grants"], 0);
-            return Ok(());
+            return crawlers::check(&app, &client).await;
         }
         let mut old = current.clone();
         old.hash = digest("ABCDEFGH");
@@ -470,7 +480,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         post(&client, endpoint, json!({"path":path,"inline":true}), 401).await?;
         call(&client, request(preview_url).body(Body::empty())?, 401).await?;
         reports::check_download_metrics(&app, path).await?;
-        Ok(())
+        crawlers::check(&app, &client).await
     })
     .await?
 }

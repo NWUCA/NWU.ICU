@@ -22,6 +22,10 @@ async fn main() -> Result<()> {
     match command {
         "version" => {
             println!("NWU.ICU Rust {}", env!("CARGO_PKG_VERSION"));
+            if flags == ["--crawler-sources"] {
+                print!("{}", include_str!("../assets/crawler-sources.txt"));
+                print!("{}", include_str!("../assets/crawler-patterns.LICENSE"));
+            }
             // Older binaries ignore this flag and print just the version.
             if flags == ["--capabilities"] {
                 println!(
@@ -33,7 +37,9 @@ async fn main() -> Result<()> {
         "download-node" => {
             let addr: SocketAddr = env("NODE_LISTEN_ADDR", "127.0.0.1:18081").parse()?;
             ensure!(addr.port() == 18081, "node port must be 18081");
-            return serve(&addr.to_string(), transfer::node_routes()?, None).await;
+            let router = transfer::node_routes()?;
+            nwuicu::start_crawler_updates();
+            return serve(&addr.to_string(), router, None).await;
         }
         "node-healthcheck" => {
             return ops::health("http://127.0.0.1:18081/healthz", None).await;
@@ -163,6 +169,10 @@ async fn main() -> Result<()> {
                     tokio::fs::read_dir(env("RESOURCE_STORAGE_ROOT", "/resource-storage")).await?;
             }
             let cleanup = tokio::spawn(files::metrics::prune(app.clone()));
+            let storage = env("FILE_STORAGE_MODE", "local");
+            if storage == "r2" || (storage == "mirror" && !env("R2_TRIAL_PATH", "").is_empty()) {
+                nwuicu::start_crawler_updates();
+            }
             let http = router(app.clone());
             serve(
                 &env("LISTEN_ADDR", "0.0.0.0:8000"),

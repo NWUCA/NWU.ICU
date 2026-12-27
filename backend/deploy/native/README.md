@@ -28,6 +28,8 @@ Rust 限 236 MiB、128 个线程或任务、4,096 个文件描述符。数据库
 
 R2 模式下已发布资料以主桶为唯一在线权威存储。PostgreSQL 保存目录、权限、摘要、预览和说明。本地保留用户图片、匿名暂存及短期工作文件。登录投稿使用独立的私有暂存桶。`resources` 是约定的工作目录，无需同步整套课件。恢复时[核对主桶清单并随机抽样](backup.md#r2-核验)。按[对象存储说明](../recovery.md)配置只读浏览器 CORS。`R2_BROWSER_DIRECT_ENABLED=true` 与 `DOWNLOAD_ACCELERATOR=local` 让浏览器优先分片直连，连接失败或过慢时通过同源 Rust 续传。ZIP 由浏览器组装。详见[传输策略](../single/README.md#浏览器直连与单机续传)。
 
+已识别的爬虫默认只能直连 R2。站点配置中的 `R2_CRAWLER_DIRECT_ONLY=true` 控制这项策略，`R2_CRAWLER_UPDATE_INTERVAL_SECONDS=86400` 控制两个识别库的刷新周期。详见[爬虫直连与规则更新](../recovery.md#爬虫直连与规则更新)。
+
 ## 安装管理工具
 
 在受信任的构建机按[一键构建](release.md)同时生成应用包和运维包。独立保存两个包的 SHA-256 和提交号。全新主机按[首次安装](fresh.md)完成依赖检查和安装。已有主机只执行对应的升级或迁入步骤。

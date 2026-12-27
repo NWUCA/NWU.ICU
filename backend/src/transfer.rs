@@ -1,15 +1,15 @@
 //! Optional download node behind a loopback proxy. No database or long-lived R2 credentials.
-use crate::{ApiError, Result, env, files::delivery::range};
+use crate::{ApiError, Result, env, files::delivery::range, network};
 use axum::{
     Router,
     body::Body,
-    extract::{Query, State},
+    extract::{Query, Request, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Deserialize;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 // Share one outbound budget across all proxied bodies. A short burst avoids
 // rounding every small read up to a separate timer tick. No lock spans an await.
@@ -89,6 +89,7 @@ async fn private(mut res: Response) -> Response {
 #[derive(Clone)]
 struct Node {
     client: reqwest::Client,
+    network: Arc<network::Network>,
     endpoint: String,
     name: String,
     secret: String,
@@ -108,6 +109,10 @@ struct Grant {
     disposition: String,
     r#type: String,
     track: bool,
+    // A pre-upgrade origin only authorized this URL for internal reads.
+    #[serde(default)]
+    direct_allowed: bool,
+    crawler_direct_only: Option<bool>,
 }
 impl Node {
     fn authorize(&self, method: &Method, t: &str) -> reqwest::RequestBuilder {
@@ -135,8 +140,12 @@ impl Node {
                 || u.port().is_some()
                 || !u.username().is_empty()
                 || u.password().is_some()
+                || u.fragment().is_some()
+                || u.as_str() != g.url
                 || u.path() != format!("/{}/blobs/v1/{hash}", self.bucket)
-                || !u.query_pairs().any(|(k, _)| k == "X-Amz-Signature")
+                || !u
+                    .query_pairs()
+                    .any(|(k, v)| k == "X-Amz-Signature" && !v.is_empty())
             {
                 return Err(fail(403));
             }
@@ -144,12 +153,22 @@ impl Node {
         Ok(())
     }
 }
+fn acknowledge(req: reqwest::RequestBuilder) {
+    tokio::spawn(async move {
+        if !req.send().await.is_ok_and(|res| res.status() == 204) {
+            tracing::warn!("transfer acknowledgement failed")
+        }
+    });
+}
 async fn fetch(
     State(n): State<Node>,
-    method: Method,
-    h: HeaderMap,
     Query(Ticket { t }): Query<Ticket>,
+    request: Request,
 ) -> Result {
+    let (_, route_ip) = n.network.addresses(&request);
+    let (parts, _) = request.into_parts();
+    let method = parts.method;
+    let h = parts.headers;
     if t.is_empty() || t.len() > 16384 || h.get_all("range").iter().count() > 1 {
         return Err(fail(400));
     }
@@ -225,6 +244,21 @@ async fn fetch(
     if g.url.is_empty() {
         return Err(fail(502));
     }
+    let mut ack = (g.track && off == 0).then(|| {
+        n.authorize(&method, &t)
+            .header("x-transfer-event", "started")
+    });
+    // Tickets can outlive a routing change or be opened by a different agent.
+    // Recheck at the last hop, after origin authorization and URL validation.
+    if g.crawler_direct_only.unwrap_or(true) && network::is_crawler(route_ip, &h) {
+        if !g.direct_allowed || !crate::flag("R2_BROWSER_DIRECT_ENABLED", true) {
+            return Err(fail(403));
+        }
+        if let Some(req) = ack {
+            acknowledge(req);
+        }
+        return Ok(network::crawler_redirect(&g.url));
+    }
     let mut req = n
         .client
         .get(g.url)
@@ -242,10 +276,6 @@ async fn fetch(
     {
         return Err(fail(502));
     }
-    let mut ack = (g.track && off == 0).then(|| {
-        n.authorize(&method, &t)
-            .header("x-transfer-event", "started")
-    });
     use futures_util::StreamExt;
     let stream = res
         .bytes_stream()
@@ -261,11 +291,7 @@ async fn fetch(
             if chunk.is_ok()
                 && let Some(req) = ack.take()
             {
-                tokio::spawn(async move {
-                    if !req.send().await.is_ok_and(|res| res.status() == 204) {
-                        tracing::warn!("transfer acknowledgement failed")
-                    }
-                });
+                acknowledge(req);
             }
         });
     out.body(Body::from_stream(stream)).map_err(|_| fail(502))
@@ -274,6 +300,7 @@ pub fn node_routes() -> anyhow::Result<Router> {
     let host = env("AUTH_HOST", "");
     let account = env("R2_ACCOUNT_ID", "");
     let n = Node {
+        network: Arc::new(network::Network::from_env()?),
         endpoint: format!("https://{host}/api/resources/delivery/"),
         name: env("NODE", ""),
         secret: env("NODE_TOKEN", ""),
@@ -306,6 +333,81 @@ pub fn node_routes() -> anyhow::Result<Router> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn crawler_node_rechecks_origin_grants_before_redirecting() -> anyhow::Result<()> {
+        use axum::{Json, routing::post};
+        use tower::ServiceExt;
+
+        const HOST: &str = "fixture.r2.cloudflarestorage.com";
+        let authorize = |key: String| async move {
+            let hash = "a".repeat(64);
+            let host = if key == "bad" { "other.invalid" } else { HOST };
+            let mut grant = serde_json::json!({
+                "url":format!("https://{host}/bucket/blobs/v1/{hash}?X-Amz-Signature=test"),
+                "etag":format!("\"{hash}\""), "modified":"", "size":8,
+                "type":"application/pdf", "disposition":"inline", "track":false
+            });
+            if key != "old" {
+                grant["direct_allowed"] = (key != "blocked").into();
+                grant["crawler_direct_only"] = true.into();
+            }
+            Json(grant)
+        };
+        let addr = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/authorize", addr.local_addr()?);
+        let server = tokio::spawn(async move {
+            axum::serve(addr, Router::new().route("/authorize", post(authorize))).await
+        });
+        let node = Node {
+            network: Arc::new(network::Network::from_env()?),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .resolve(HOST, "127.0.0.1:1".parse()?)
+                .resolve("other.invalid", "127.0.0.1:1".parse()?)
+                .build()?,
+            endpoint,
+            name: "hk".into(),
+            secret: "test".into(),
+            host: HOST.into(),
+            bucket: "bucket".into(),
+        };
+        let client = Router::new().route("/fetch", get(fetch)).with_state(node);
+        let get = |key: &str| {
+            Request::get(format!("/fetch?t={key}"))
+                .header(header::USER_AGENT, "meta-externalagent/1.1")
+        };
+        for (req, status) in [
+            (get("ok").method(Method::HEAD), 200),
+            (get("ok").header(header::RANGE, "bytes=99-"), 416),
+            (
+                get("ok").header(header::IF_NONE_MATCH, format!("\"{}\"", "a".repeat(64))),
+                304,
+            ),
+            (get("bad"), 403),
+            (get("old"), 403),
+            (get("blocked"), 403),
+        ] {
+            let res = client.clone().oneshot(req.body(Body::empty())?).await?;
+            assert_eq!(res.status(), status);
+            assert!(!res.headers().contains_key(header::LOCATION));
+        }
+        let res = client
+            .oneshot(
+                get("ok")
+                    .header(header::RANGE, "bytes=2-")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        server.abort();
+        assert_eq!(res.status(), 307);
+        assert!(res.headers()[header::LOCATION].is_sensitive());
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(res.headers()[header::REFERRER_POLICY], "no-referrer");
+        assert!(!res.headers().contains_key(header::CONTENT_RANGE));
+        assert!(axum::body::to_bytes(res.into_body(), 0).await?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn proxy_budget_is_shared_and_idle_credit_is_bounded() {
         use tokio::time::Instant;
