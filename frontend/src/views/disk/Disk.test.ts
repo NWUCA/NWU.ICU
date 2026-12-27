@@ -664,6 +664,39 @@ describe('resource browser page', () => {
     expect(retryPreview.opener).toBeNull()
     expect(retryPreview.close).not.toHaveBeenCalled()
   })
+  it.each([true, false])('opens a separate preview page without exposing the file URL (gate=%s)', async gated => {
+    vi.stubGlobal('Worker', class {})
+    const preview = { opener: window, location: { href: '' }, close: vi.fn() }
+    vi.spyOn(window, 'open').mockReturnValue(preview as unknown as Window)
+    const path = '/试卷 #1%.pdf'
+    fetchMock.mockResolvedValueOnce(response({
+      ...folder(path), name: '试卷 #1%.pdf', type: 'file', size: 20, download_gate_enabled: gated,
+    }))
+    await mount(resourcePageUrl(path))
+    button('打开预览').click()
+    expect(preview.location.href).toBe(resourcePageUrl(path) + '?preview=1')
+    expect(preview.opener).toBeNull()
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+  it('does not prefetch the thumbnail in a full image preview and keeps blocked previews gated', async () => {
+    document.cookie = 'csrftoken=test-token; path=/'
+    vi.stubGlobal('Worker', undefined)
+    const path = '/课件.png'
+    addBootstrap('resource-bootstrap', {
+      ...folder(path, ''), name: '课件.png', type: 'file', size: 20, revision: 'rev', download_gate_enabled: true,
+    })
+    fetchMock.mockResolvedValueOnce({
+      status: 403, statusText: 'Forbidden',
+      text: async () => JSON.stringify({ errors: [{ err_msg: '资料授权暂时不可用' }], contents: {} }),
+    })
+    await mount(resourcePageUrl(path) + '?preview=1')
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/resources/file/authorize/')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ path, inline: true, revision: 'rev' })
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('资料授权暂时不可用')
+    expect(host.querySelector('img, iframe')).toBeNull()
+    expect(document.head.querySelector('meta[name="robots"]')?.getAttribute('content')).toContain('noindex')
+  })
   it.each([true, false])('reports clipboard success=%s in a toast while retaining the file details', async (succeeds) => {
     const writeText = vi.fn()
     if (succeeds) writeText.mockResolvedValue(undefined)

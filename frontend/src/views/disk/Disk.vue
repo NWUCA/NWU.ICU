@@ -1,5 +1,6 @@
 <template>
-  <AppPageLayout title="资料下载" appearance="shadcn" :class="{ 'pb-28': archives.state.selecting }">
+  <ResourcePreview v-if="previewing && contents && !loading" :key="contents.path" :file="contents" />
+  <AppPageLayout v-else title="资料下载" appearance="shadcn" :class="{ 'pb-28': archives.state.selecting }">
     <template #actions>
       <RouterLink to="/upload" class="inline-flex h-10 items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2">
         <Upload class="h-4 w-4" aria-hidden="true" />分享资料
@@ -124,6 +125,9 @@ import { ArrowDown, ArrowUp, ArrowUpDown, BookOpen, ChevronDown, ChevronRight, C
 import AppPageLayout from '@/components/layout/AppPageLayout.vue'
 import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import ResourceArchivePanel from '@/components/disk/ResourceArchivePanel.vue'
+import ResourcePreview from './ResourcePreview.vue'
+import { previewMime } from './previewMime'
+import { supportsResourceTransfer } from '@/lib/resourceTransferClient'
 import { useResourceArchives } from '@/lib/useResourceArchives'
 import {
   formatResourceSize, isResourceImage, newResourceTransferUrl, renderResourceReadme, resourcePageUrl, resourceMetadata, resourceThumbnailUrl,
@@ -311,6 +315,11 @@ async function loadContents() {
     } else {
       archives.reconcile([data], false)
     }
+    if (previewing.value) {
+      // The preview loads the original. Avoid a second thumbnail or README request.
+      setPageMetadata({ ...resourceMetadata(data), noindex: true })
+      return
+    }
     setPageMetadata(resourceMetadata(data))
     readmeHtml.value = html
     const search = takeResourceSearchBootstrap(searchParams())
@@ -386,7 +395,8 @@ function toggleArchiveFile(event: Event, entry: ResourceEntry) {
   // Restore the native checkbox when a size/count limit rejects the selection.
   ;(event.target as HTMLInputElement).checked = archives.state.selected.some(item => item.path === entry.path)
 }
-const canPreview = computed(() => /\.(pdf|png|jpe?g|gif|webp|txt)$/i.test(contents.value?.name || ''))
+const canPreview = computed(() => !!previewMime(contents.value?.name || ''))
+const previewing = computed(() => contents.value?.type === 'file' && canPreview.value && route.query.preview === '1')
 const isImage = computed(() => isResourceImage(contents.value?.name || ''))
 const resourceDate = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: 'Asia/Shanghai' })
 function formatDate(date: string | null) {
@@ -440,9 +450,12 @@ async function openPreview(path: string) {
   const previewWindow = window.open('', '_blank')
   if (previewWindow) previewWindow.opener = null
   try {
-    const url = contents.value?.download_gate_enabled
-      ? await authorizedResourceUrl(path, true)
-      : newResourceTransferUrl(path, true)
+    // Use a full navigation so the preview document has its own scoped CSP.
+    const url = supportsResourceTransfer()
+      ? resourcePageUrl(path) + '?preview=1'
+      : contents.value?.download_gate_enabled
+        ? await authorizedResourceUrl(path, true)
+        : newResourceTransferUrl(path, true)
     if (previewWindow) previewWindow.location.href = url
     else window.location.assign(url)
   } catch (cause) {

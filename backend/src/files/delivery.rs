@@ -164,16 +164,17 @@ pub async fn authorize(
     {
         return Err(changed());
     }
+    let requested = match &data["inline"] {
+        Value::Null => false,
+        Value::Bool(v) => *v,
+        _ => match text(&data["inline"]) {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => return Err(invalid("inline")),
+        },
+    };
+    let inline = requested && inline_type(p).is_some();
     if uri.path().ends_with("/authorize/") {
-        let inline = match &data["inline"] {
-            Value::Null => false,
-            Value::Bool(v) => *v,
-            _ => match text(&data["inline"]) {
-                "true" | "1" => true,
-                "false" | "0" => false,
-                _ => return Err(invalid("inline")),
-            },
-        } && inline_type(p).is_some();
         gate(&app, &a, p).await?;
         let (mut url, ttl) = local_url(&app, &a, p, inline)?;
         // A native attachment may be fetched (or resumed) after a replacement.
@@ -186,6 +187,10 @@ pub async fn authorize(
         return Ok(ok(
             json!({"url":url,"expires_in":ttl,"gate_enabled":gate_enabled()}),
         ));
+    }
+    // Never issue a preview transfer for a download-only file.
+    if requested && !inline {
+        return Err(invalid("inline"));
     }
     let resume = data.get("resume");
     let refresh = match &data["refresh"] {
@@ -200,9 +205,15 @@ pub async fn authorize(
     let direct = remote() && flag("R2_BROWSER_DIRECT_ENABLED", true);
     if direct {
         let claim = resume_claim(&e);
-        let target = accelerator();
+        // Previews can always resume at the origin, including installations
+        // without a separate download node. Keep the two capabilities distinct.
+        let (target, purpose) = if inline {
+            (Some(Accelerator::Local), "preview-resume")
+        } else {
+            (accelerator(), "resume")
+        };
         if let Some(t) = resume {
-            verify(&app, &a, "resume", &claim, text(t)).map_err(|_| denied())?;
+            verify(&app, &a, purpose, &claim, text(t)).map_err(|_| denied())?;
             if refresh {
                 // The original proof already binds the actor, ACL gate and file
                 // version. Renew only the short GET URL, never the proof or job.
@@ -214,10 +225,10 @@ pub async fn authorize(
                 Accelerator::Local => {
                     // Keep the long-lived resume proof out of URLs. The short-lived
                     // handoff also distinguishes retries from new downloads at byte 0.
-                    let (url, ttl) = local_url(&app, &a, p, false)?;
+                    let (url, ttl) = local_url(&app, &a, p, inline)?;
                     let ttl = ttl.unwrap_or(HANDOFF_TTL).min(HANDOFF_TTL);
                     let until = Utc::now().timestamp() + ttl;
-                    let proof = sign(&app, &a, "handoff", &claim, until)?;
+                    let proof = sign(&app, &a, handoff_purpose(inline), &claim, until)?;
                     (format!("{url}&v={version}&handoff={proof}"), ttl)
                 }
                 Accelerator::Node(node) => (
@@ -227,7 +238,7 @@ pub async fn authorize(
             };
             result["url"] = json!(url);
             result["expires_in"] = json!(ttl);
-            metrics::attempt(&app, &a, &e, &data, same_origin, &mut result).await;
+            metrics::attempt(&app, &a, &e, &data, same_origin, inline, &mut result).await;
         } else {
             gate(&app, &a, p).await?;
             sign_direct(&app, &a, &e, &mut result).await?;
@@ -235,14 +246,16 @@ pub async fn authorize(
                 result["resume"] = json!(sign(
                     &app,
                     &a,
-                    "resume",
+                    purpose,
                     &claim,
                     Utc::now().timestamp() + number("DOWNLOAD_RESUME_TTL", 86400)
                 )?)
             }
             let (part, requests) = direct_plan(e.size);
             result["range_bytes"] = json!(part);
-            record(&app, a.user, &a.ip, header_value(&h, "user-agent"), p).await;
+            if !inline {
+                record(&app, a.user, &a.ip, header_value(&h, "user-agent"), p).await;
+            }
             r2::usage(&app, 0, 0, requests).await;
         }
     } else {
@@ -250,14 +263,17 @@ pub async fn authorize(
             return Err(missing());
         }
         gate(&app, &a, p).await?;
-        let (url, ttl) = local_url(&app, &a, p, false)?;
+        let (url, ttl) = local_url(&app, &a, p, inline)?;
         result["url"] = json!(format!("{url}&v={version}"));
         result["expires_in"] = json!(ttl);
     }
     if resume.is_none() {
-        metrics::begin(&app, &a, &e, direct, &mut result).await;
+        metrics::begin(&app, &a, &e, direct, inline, &mut result).await;
     }
     Ok(ok(result))
+}
+fn handoff_purpose(inline: bool) -> &'static str {
+    if inline { "preview-handoff" } else { "handoff" }
 }
 fn client(app: &App, a: &Actor) -> Result<String> {
     client_key(app, a, "r2-download")
@@ -506,10 +522,15 @@ pub async fn serve(
     }
     let handoff = q.get("handoff");
     if let Some(proof) = handoff {
-        if !remote() || requested || !q.contains_key("v") || uri.path().ends_with("/legacy/") {
+        if !remote()
+            || requested != inline
+            || !q.contains_key("v")
+            || uri.path().ends_with("/legacy/")
+        {
             return Err(denied());
         }
-        verify(&app, &a, "handoff", &resume_claim(&e), proof).map_err(|_| denied())?;
+        verify(&app, &a, handoff_purpose(inline), &resume_claim(&e), proof)
+            .map_err(|_| denied())?;
     }
     let etag = format!("\"{version}\"");
     let changed = modified(&e);

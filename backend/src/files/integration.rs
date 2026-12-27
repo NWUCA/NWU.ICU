@@ -112,21 +112,23 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
     // in a running test binary would affect concurrent tests.
     if !remote() {
         crate::testing::app().await?.db.close().await;
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--include-ignored",
-                "--exact",
-                "files::integration::direct_r2_handoff_to_local_range",
-            ])
-            .env("FILE_STORAGE_MODE", "r2")
-            .env("R2_BROWSER_DIRECT_ENABLED", "true")
-            .env("DOWNLOAD_STATS_ENABLED", "true")
-            .env("DOWNLOAD_STATS_RETENTION_DAYS", "10")
-            .env("DOWNLOAD_ACCELERATOR", "local")
-            .env("DOWNLOAD_HK_HOST", "node.invalid")
-            .env("DOWNLOAD_HK_TOKEN", random())
-            .status()?;
-        anyhow::ensure!(status.success(), "isolated handoff test failed");
+        for direct in ["true", "false"] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--include-ignored",
+                    "--exact",
+                    "files::integration::direct_r2_handoff_to_local_range",
+                ])
+                .env("FILE_STORAGE_MODE", "r2")
+                .env("R2_BROWSER_DIRECT_ENABLED", direct)
+                .env("DOWNLOAD_STATS_ENABLED", "true")
+                .env("DOWNLOAD_STATS_RETENTION_DAYS", "10")
+                .env("DOWNLOAD_ACCELERATOR", "local")
+                .env("DOWNLOAD_HK_HOST", "node.invalid")
+                .env("DOWNLOAD_HK_TOKEN", random())
+                .status()?;
+            anyhow::ensure!(status.success(), "isolated handoff test failed");
+        }
         return Ok(());
     }
     crate::testing::require_integration()?;
@@ -182,6 +184,23 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         r2::put(&app, &format!("blobs/v1/{hash}"), 8, tmp.path()).await?;
         let endpoint = "/api/resources/file/transfer/";
         let current = store::stat(&app.db, path).await?;
+        if !flag("R2_BROWSER_DIRECT_ENABLED", true) {
+            let preview = post(&client, endpoint, json!({"path":path,"inline":true}), 200).await?;
+            assert_eq!(preview["route"], "relay");
+            assert!(preview["resume"].is_null() && preview["stats_token"].is_null());
+            let url = text(&preview["url"]);
+            assert!(url.starts_with("/api/resources/file/?") && url.contains("&inline=1"));
+            assert!(url.contains(&format!("&v={hash}")));
+            let res = client.clone().oneshot(request(url).body(Body::empty())?).await?;
+            assert_eq!(res.status(), 200);
+            assert_eq!(res.headers()["content-type"], "application/pdf");
+            assert_eq!(to_bytes(res.into_body(), 8).await?, "abcdefgh");
+            metrics::drain().await;
+            let stats = metrics::stats(&app,&[]).await?;
+            assert_eq!(stats["preview_bytes"], 8);
+            assert_eq!(stats["grants"], 0);
+            return Ok(());
+        }
         let mut old = current.clone();
         old.hash = digest("ABCDEFGH");
         // Same path, size and timestamp, different R2 object.
@@ -345,6 +364,68 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         assert_eq!(stats["reused_tail_bytes"],3);
         assert_eq!(stats["server_bytes"],15);
         assert_eq!(stats["client_relay_bytes"],7);
+        // Clear the deduplication slot so a spurious preview download event is visible.
+        sqlx::query("DELETE FROM pg_temp.common_resourcedownloadevent").execute(&app.db).await?;
+        let preview = post(&client, endpoint, json!({"path":path,"inline":true}), 200).await?;
+        assert_eq!(preview["route"], "r2");
+        assert!(text(&preview["url"]).contains("X-Amz-Signature="));
+        let preview_proof = preview["resume"].as_str().context("preview resume")?;
+        let preview_refresh = json!({"path":path,"inline":true,"resume":preview_proof,"refresh":true});
+        post(&client,endpoint,json!({"path":path,"resume":preview_proof}),403).await?;
+        post(&client,endpoint,json!({"path":path,"resume":proof,"inline":true}),403).await?;
+        post(&guest(),endpoint,preview_refresh.clone(),403).await?;
+        let fresh = post(&client,endpoint,preview_refresh.clone(),200).await?;
+        assert_eq!(fresh["route"], "r2");
+        assert!(fresh["stats_token"].is_null());
+        // A valid download proof must not be able to attach the preview meter.
+        let mut mixed = resume.clone();
+        mixed["stats_token"] = preview["stats_token"].clone();
+        let separate = post(&client,endpoint,mixed,200).await?;
+        assert!(!text(&separate["url"]).contains("&meter="));
+        let mut takeover = resume.clone();
+        takeover["inline"] = json!(true);
+        takeover["resume"] = preview["resume"].clone();
+        takeover["stats_token"] = preview["stats_token"].clone();
+        let relay = post(&client,endpoint,takeover.clone(),200).await?;
+        assert_eq!(relay["route"], "relay");
+        let preview_url = relay["url"].as_str().context("preview handoff")?;
+        assert!(preview_url.starts_with("/api/resources/file/?"));
+        assert!(preview_url.contains("&inline=1") && preview_url.contains("&handoff="));
+        assert!(preview_url.contains("&meter="));
+        call(&client,request(&preview_url.replace("&inline=1","")).body(Body::empty())?,403).await?;
+        call(&client,request(&format!("{url}&inline=1")).body(Body::empty())?,403).await?;
+        let req = request(preview_url).header("Range","bytes=3-").body(Body::empty())?;
+        let partial = client.clone().oneshot(req).await?;
+        assert_eq!(partial.status(), 206);
+        assert_eq!(partial.headers()["content-range"], "bytes 3-7/8");
+        assert_eq!(partial.headers()["etag"], format!("\"{hash}\""));
+        assert_eq!(partial.headers()["content-type"], "application/pdf");
+        assert_eq!(to_bytes(partial.into_body(),8).await?, "defgh");
+        metrics::drain().await;
+        let mut outcome = report.clone();
+        outcome["stats_token"] = preview["stats_token"].clone();
+        assert_eq!(post(&client,report_api,outcome,200).await?["accepted"],true);
+        let after = metrics::stats(&app,&[]).await?;
+        for key in ["grants","reports","attempted","switched","relay_completed","reasons",
+                    "reused_tail_bytes","direct_bytes","client_relay_bytes"] {
+            assert_eq!(after[key],stats[key],"{key}");
+        }
+        assert_eq!(after["server_bytes"],20);
+        assert_eq!(after["preview_bytes"],5);
+        assert_eq!(after["preview_direct_bytes"],3);
+        assert_eq!(after["preview_client_relay_bytes"],5);
+        let direct = post(&client,endpoint,json!({"path":path,"inline":true}),200).await?;
+        let outcome = json!({
+            "stats_token":direct["stats_token"], "status":"complete",
+            "direct_bytes":8, "relay_bytes":0, "direct_ms":100, "relay_ms":0
+        });
+        assert_eq!(post(&client,report_api,outcome,200).await?["accepted"],true);
+        let complete = metrics::stats(&app,&[]).await?;
+        assert_eq!(complete["preview_direct_bytes"],11);
+        assert_eq!(complete["preview_bytes"],5);
+        assert_eq!(complete["r2_completed"],stats["r2_completed"]);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM common_resourcedownloadevent")
+            .fetch_one(&app.db).await?,0);
         // A direct renewal at the relay limit must leave the last Range
         // available. Cover both minutes if the clock ticks during this test.
         let minute = Utc::now().timestamp()/60;
@@ -364,6 +445,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         sqlx::query("UPDATE common_r2downloadwindow SET requests=240")
             .execute(&app.db).await?;
         post(&client,endpoint,renewal.clone(),429).await?;
+        post(&client,endpoint,preview_refresh.clone(),429).await?;
         assert_eq!(client.clone().oneshot(suffix()?).await?.status(),429);
         metrics::drain().await;
         sqlx::query("DELETE FROM common_r2downloadwindow").execute(&app.db).await?;
@@ -375,6 +457,8 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         call(&client, request(native_url).body(Body::empty())?, 412).await?;
         post(&client, endpoint, resume.clone(), 403).await?;
         post(&client, endpoint, renewal.clone(), 403).await?;
+        post(&client, endpoint, preview_refresh, 403).await?;
+        call(&client, request(preview_url).body(Body::empty())?, 412).await?;
         sqlx::query("INSERT INTO common_resourceaccessrule(path,mode) VALUES($1,'login')")
             .bind(path)
             .execute(&app.db)
@@ -382,6 +466,9 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         call(&client, read()?, 401).await?;
         post(&client, endpoint, resume, 401).await?;
         post(&client, endpoint, renewal, 401).await?;
+        post(&client, endpoint, takeover, 401).await?;
+        post(&client, endpoint, json!({"path":path,"inline":true}), 401).await?;
+        call(&client, request(preview_url).body(Body::empty())?, 401).await?;
         reports::check_download_metrics(&app, path).await?;
         Ok(())
     })
@@ -592,6 +679,15 @@ async fn idempotent_submission_publication_and_management() -> anyhow::Result<()
     assert_eq!(row["upload_request"]["status"], "approved");
     assert!(!row["upload_request"]["files_deleted_at"].is_null());
     assert_eq!(row["upload_request"]["files"][0]["published_path"], path);
+    // AVIF is a download-only type. A caller cannot opt it out of the
+    // download counters by labelling its grant as a preview.
+    post(
+        &guest,
+        "/api/resources/file/transfer/",
+        json!({"path":path,"inline":true}),
+        400,
+    )
+    .await?;
     let grant = post(
         &guest,
         "/api/resources/file/transfer/",
@@ -1116,6 +1212,16 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
     )
     .await?;
     let url = grant["url"].as_str().context("no url")?;
+    let preview = post(
+        &r,
+        "/api/resources/file/transfer/",
+        json!({"path":logical,"revision":revision,"inline":true}),
+        200,
+    )
+    .await?;
+    assert_eq!(preview["route"], "local");
+    let inline = preview["url"].as_str().context("no preview URL")?;
+    assert!(inline.contains("&inline=1") && inline.contains("&v="));
     let native = post(
         &r,
         "/api/resources/file/authorize/",
@@ -1159,6 +1265,7 @@ async fn edit_checks_before_staging_and_nested_index_refresh() -> anyhow::Result
     .await?;
     assert_eq!(to_bytes(opened.into_body(), 32).await?, "data");
     call(&r, request(native_url).body(Body::empty())?, 412).await?;
+    call(&r, request(inline).body(Body::empty())?, 412).await?;
     call(
         &r,
         request(native_url)

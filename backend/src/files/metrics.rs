@@ -71,7 +71,14 @@ async fn recorded(
     }
 }
 
-pub(super) async fn begin(app: &App, actor: &Actor, e: &Entry, direct: bool, result: &mut Value) {
+pub(super) async fn begin(
+    app: &App,
+    actor: &Actor,
+    e: &Entry,
+    direct: bool,
+    preview: bool,
+    result: &mut Value,
+) {
     result["route"] = json!(if direct {
         "r2"
     } else if remote() {
@@ -79,9 +86,18 @@ pub(super) async fn begin(app: &App, actor: &Actor, e: &Entry, direct: bool, res
     } else {
         "local"
     });
-    if !available() {
+    // Native inline transfers are metered on GET. Only a browser-managed
+    // preview needs a grant for its direct bytes and potential handoff.
+    if !available() || (preview && !direct) {
         return;
     }
+    let initial = if preview {
+        "preview"
+    } else if direct {
+        "r2"
+    } else {
+        "relay"
+    };
     let id = Uuid::new_v4();
     let insert = sqlx::query(
         "INSERT INTO nwu_download_metrics(id, resource_key, size, initial, client_ip)
@@ -90,7 +106,7 @@ pub(super) async fn begin(app: &App, actor: &Actor, e: &Entry, direct: bool, res
     .bind(id)
     .bind(key(&e.path))
     .bind(e.size)
-    .bind(if direct { "r2" } else { "relay" })
+    .bind(initial)
     .bind(client_ip(actor));
     if !recorded(insert.execute(&app.db)).await {
         return;
@@ -99,13 +115,18 @@ pub(super) async fn begin(app: &App, actor: &Actor, e: &Entry, direct: bool, res
         result["stats_token"] = json!(token);
     }
     if !direct {
-        attach(app, actor, id, e, result);
+        attach(app, actor, id, e, preview, result);
     }
 }
 
-fn attach(app: &App, actor: &Actor, id: Uuid, e: &Entry, result: &mut Value) {
+fn stream_purpose(e: &Entry, preview: bool) -> String {
+    let kind = if preview { "preview" } else { "download" };
+    format!("{kind}-stream:{}", e.path)
+}
+
+fn attach(app: &App, actor: &Actor, id: Uuid, e: &Entry, preview: bool, result: &mut Value) {
     if let (Ok(tag), Value::String(url)) = (
-        proof(app, actor, id, &format!("download-stream:{}", e.path)),
+        proof(app, actor, id, &stream_purpose(e, preview)),
         &mut result["url"],
     ) {
         url.push_str("&meter=");
@@ -123,6 +144,7 @@ pub(super) async fn attempt(
     e: &Entry,
     data: &Value,
     same_origin: bool,
+    preview: bool,
     result: &mut Value,
 ) {
     result["route"] = json!("relay");
@@ -147,11 +169,12 @@ pub(super) async fn attempt(
     }
     let update = sqlx::query(
         "UPDATE nwu_download_metrics SET reason=$2,trigger_at=$3,trigger_ms=$4
-        WHERE id=$1 AND resource_key=$5 AND size=$6 AND initial='r2' AND reason IS NULL AND status IS NULL
+        WHERE id=$1 AND resource_key=$5 AND size=$6 AND initial=$7 AND reason IS NULL AND status IS NULL
         AND started_at > now()-interval '1 day'")
-        .bind(id).bind(why).bind(at).bind(ms).bind(key(&e.path)).bind(e.size);
+        .bind(id).bind(why).bind(at).bind(ms).bind(key(&e.path)).bind(e.size)
+        .bind(if preview { "preview" } else { "r2" });
     if recorded(update.execute(&app.db)).await && same_origin {
-        attach(app, actor, id, e, result);
+        attach(app, actor, id, e, preview, result);
     }
 }
 
@@ -214,7 +237,7 @@ pub(super) async fn report(
         WHERE id=$1 AND status IS NULL AND started_at > now()-interval '1 day'
         AND ($10 <= size AND ($2 <> 'complete' OR $10=size))
         AND (reason IS NULL OR reason=$3)
-        AND ((initial='r2' AND ($6=0 OR (reason IS NOT NULL AND $8 IS NOT NULL)))
+        AND ((initial IN ('r2','preview') AND ($6=0 OR (reason IS NOT NULL AND $8 IS NOT NULL)))
           OR (initial='relay' AND $4=0 AND $3 IS NULL))",
         )
         .bind(id)
@@ -288,14 +311,15 @@ pub(super) fn body(
     if !enabled() {
         return Body::from_stream(stream);
     }
+    let preview = q.get("inline").is_some_and(|s| s == "1");
     let id = q
         .get("meter")
-        .and_then(|tag| verify(app, actor, tag, &format!("download-stream:{}", e.path)))
+        .and_then(|tag| verify(app, actor, tag, &stream_purpose(e, preview)))
         .unwrap_or_else(Uuid::new_v4);
-    let kind = if q.contains_key("handoff") {
-        "handoff"
-    } else if q.get("inline").is_some_and(|s| s == "1") {
+    let kind = if preview {
         "preview"
+    } else if q.contains_key("handoff") {
+        "handoff"
     } else {
         "native"
     };
@@ -448,7 +472,7 @@ pub async fn stats(app: &App, args: &[String]) -> anyhow::Result<Value> {
     );
     let result:Value=sqlx::query_scalar(r#"
         WITH recent AS NOT MATERIALIZED (
-            SELECT * FROM nwu_download_metrics
+            SELECT *, initial IN ('r2','relay') AS download FROM nwu_download_metrics
             WHERE started_at >= now()-make_interval(hours=>$1)
             AND ($2::bytea IS NULL OR resource_key=$2)
             AND ($3::text IS NULL OR client_ip <<= $3::text::inet)
@@ -463,18 +487,21 @@ pub async fn stats(app: &App, args: &[String]) -> anyhow::Result<Value> {
             FROM recent ORDER BY started_at DESC LIMIT $4
         )
         SELECT jsonb_build_object(
-            'hours',$1,'grants',count(*) FILTER (WHERE initial IN ('r2','relay')),
-            'reports',count(status),'r2_completed',count(*) FILTER (WHERE initial='r2' AND status='complete' AND relay_bytes=0),
-            'attempted',count(reason),'switched',count(*) FILTER (WHERE initial='r2' AND relay_bytes>0),
-            'relay_completed',count(*) FILTER (WHERE relay_bytes>0 AND status='complete'),
+            'hours',$1,'grants',count(*) FILTER (WHERE download),
+            'reports',count(status) FILTER (WHERE download),'r2_completed',count(*) FILTER (WHERE initial='r2' AND status='complete' AND relay_bytes=0),
+            'attempted',count(reason) FILTER (WHERE download),'switched',count(*) FILTER (WHERE initial='r2' AND relay_bytes>0),
+            'relay_completed',count(*) FILTER (WHERE download AND relay_bytes>0 AND status='complete'),
             'reasons',(SELECT coalesce(jsonb_object_agg(reason,n),'{}') FROM
-                (SELECT reason,count(*) n FROM recent WHERE reason IS NOT NULL GROUP BY reason) g),
+                (SELECT reason,count(*) n FROM recent WHERE download AND reason IS NOT NULL GROUP BY reason) g),
             'ips_present',count(client_ip),'server_requests',coalesce(sum(server_requests),0),
             'server_incomplete',coalesce(sum(server_incomplete),0),
             'server_bytes',coalesce(sum(server_bytes),0),
             'preview_bytes',coalesce(sum(server_bytes) FILTER (WHERE initial='preview'),0),
-            'reused_tail_bytes',coalesce(sum(direct_bytes-resume_at),0),
-            'direct_bytes',coalesce(sum(direct_bytes),0),'client_relay_bytes',coalesce(sum(relay_bytes),0),
+            'preview_direct_bytes',coalesce(sum(direct_bytes) FILTER (WHERE initial='preview'),0),
+            'preview_client_relay_bytes',coalesce(sum(relay_bytes) FILTER (WHERE initial='preview'),0),
+            'reused_tail_bytes',coalesce(sum(direct_bytes-resume_at) FILTER (WHERE download),0),
+            'direct_bytes',coalesce(sum(direct_bytes) FILTER (WHERE download),0),
+            'client_relay_bytes',coalesce(sum(relay_bytes) FILTER (WHERE download),0),
             'recent',(SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY started_at DESC),'[]') FROM detail d))
         FROM recent"#)
         .bind(hours).bind(file).bind(cidr).bind(limit).bind(show_ip).fetch_one(&app.db).await?;

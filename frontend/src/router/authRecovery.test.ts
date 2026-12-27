@@ -20,6 +20,16 @@ beforeEach(async () => {
 })
 afterEach(() => { app?.unmount(); app = undefined; router.options.history.destroy(); container.remove(); vi.restoreAllMocks() })
 describe('authentication navigation recovery', () => {
+  it('loads the preview document with its own frame policy after login', async () => {
+    await router.push('/login')
+    const replace = vi.fn()
+    vi.stubGlobal('window', { history: window.history, scrollTo: window.scrollTo, location: { replace } })
+    try {
+      await router.replace('/disk/book%20one.pdf?preview=1')
+      expect(replace).toHaveBeenCalledWith('/disk/book%20one.pdf?preview=1')
+      expect(router.currentRoute.value.name).toBe('login')
+    } finally { vi.unstubAllGlobals() }
+  })
   it('keeps the requested destination on connection failure and retries without a login detour', async () => {
     mocks.check.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(true)
     await router.push('/message?source=course#draft')

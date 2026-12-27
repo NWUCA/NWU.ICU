@@ -48,7 +48,7 @@ export type TransferReport = {
 export type APIResourceTransfer = {
   endpoint: '/api/resources/file/transfer/'
   method: MethodMap.POST
-  query: { path: string; resume?: string; revision?: string } & TransferTrigger
+  query: { path: string; resume?: string; revision?: string; inline?: boolean } & TransferTrigger
   response: TransferGrant
   errors: ErrorFactory<string>[]
 }

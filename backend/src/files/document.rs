@@ -179,6 +179,28 @@ fn row(e: &Value) -> Value {
         .unwrap_or_else(|| "—".into());
     json!({"name":e["name"],"url":disk_url(p),"type":e["type"],"size_label":e["size"].as_i64().map(display_size).unwrap_or_else(||"—".into()),"modified_at":e["modified_at"],"date":day})
 }
+fn file_actions(ctx: &mut Value, content: &Value, path: &str, q: &Params) {
+    let supported = delivery::inline_type(path).is_some();
+    let preview = supported && param(q, "preview", "") == "1";
+    if preview {
+        ctx["preview"] = json!(true);
+        ctx["noindex"] = json!(true);
+    }
+    if content["download_gate_enabled"] != false {
+        return;
+    }
+    let download = format!("/api/resources/file/?path={}", encoded(path));
+    if preview {
+        if content["indexable"] == true {
+            ctx["fallback_url"] = json!(format!("{download}&inline=1"));
+        }
+    } else {
+        ctx["download_url"] = json!(download);
+        if supported {
+            ctx["preview_url"] = json!(format!("{}?preview=1", disk_url(path)));
+        }
+    }
+}
 async fn document_rows(
     app: &App,
     a: &Actor,
@@ -378,13 +400,7 @@ pub async fn page(
                     "{title}，所属目录：{folder}。查看文件信息与下载入口。"
                 ));
                 ctx["file"] = row(&content);
-                if !gate_enabled() {
-                    let download = format!("/api/resources/file/?path={}", encoded(path));
-                    ctx["download_url"] = json!(download);
-                    if delivery::inline_type(path).is_some() {
-                        ctx["preview_url"] = json!(format!("{download}&inline=1"))
-                    }
-                }
+                file_actions(&mut ctx, &content, path, &q);
             }
             ctx["contents"] = content;
         }
@@ -410,6 +426,56 @@ pub async fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file_page(path: &str, preview: &str, gated: bool, public: bool) -> Result<String> {
+        let content = json!({"path":path,"name":name(path),"type":"file",
+            "download_gate_enabled":gated,"indexable":public});
+        let mut ctx = json!({"site_config":{},"contents":content,"file":row(&content)});
+        let q = Params::from([("preview".into(), preview.into())]);
+        file_actions(&mut ctx, &content, path, &q);
+        render(&ctx)
+    }
+
+    #[test]
+    fn preview_uses_the_document_entry_and_scopes_blob_frames() -> Result<()> {
+        let path = "/course/a #1%.PDF";
+        let detail = file_page(path, "", false, true)?;
+        assert!(detail.contains("a%20%231%25.PDF?preview=1"));
+        assert!(detail.contains(r#"rel="nofollow noopener noreferrer" target="_blank""#));
+        assert!(!detail.contains("inline=1"));
+        assert!(detail.contains("frame-src 'none';"));
+
+        let preview = file_page(path, "1", false, true)?;
+        assert!(preview.contains("frame-src blob:;"));
+        assert!(preview.contains("object-src 'none';"));
+        assert!(preview.contains("noindex, follow"));
+        assert!(preview.contains("正在打开预览"));
+        assert!(preview.contains("resource-bootstrap"));
+        assert!(preview.contains("site-config-bootstrap"));
+        assert!(preview.contains("/resource-entry.js"));
+        assert!(!preview.contains("下载文件"));
+        let (before, rest) = preview.split_once("<noscript>").unwrap();
+        let (fallback, after) = rest.split_once("</noscript>").unwrap();
+        assert!(fallback.contains("path=%2Fcourse%2Fa%20%231%25.PDF&amp;inline=1"));
+        assert!(!before.contains("inline=1") && !after.contains("inline=1"));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_respects_access_and_format_checks() -> Result<()> {
+        for (gated, public) in [(true, true), (false, false)] {
+            let page = file_page("/example.txt", "1", gated, public)?;
+            assert!(page.contains("正在打开预览"));
+            assert!(!page.contains("inline=1"));
+        }
+        for (path, value) in [("/test.html", "1"), ("/test.pdf", "0")] {
+            let page = file_page(path, value, false, true)?;
+            assert!(page.contains("frame-src 'none';"));
+            assert!(!page.contains("正在打开预览"));
+        }
+        Ok(())
+    }
+
     #[test]
     fn sitemap_paginates_public_entries_only_in_path_order() -> Result<()> {
         let entries: Vec<Entry> = (0..=10_000)
