@@ -2,6 +2,28 @@
 
 原生站点交付两份制品。应用包包含 Rust 程序、同一提交的 Vue 前端和清单。运维包包含安装、初始化、升级、备份、恢复工具和配置示例。构建机负责编译，部署机无需安装 Docker、Rust、Node.js 或 pnpm。新站、升级和回退均使用固定 Git 提交的制品，独立保存提交号和两个 SHA-256。
 
+## 从 GitHub Actions 获取制品
+
+Linux x86_64 站点优先使用 [Publish native release](../../../.github/workflows/release-native.yml)。工作流只需仓库读取权限，使用临时构建机。它不连接服务器，也不执行迁移、备份或服务切换。arm64 站点和离线演练请使用下方的[同架构构建机](#构建机要求)。
+
+1. 在 Actions 选择 **Publish native release → Run workflow**，选定受信任的分支或标签。目标提交必须已推送且仍可从远端分支到达。核对本次运行的完整提交号。
+2. 等待整次运行成功。工作流复用 [CI](../../../.github/workflows/ci.yml)，在其他检查通过后执行 `Native Linux release`，校验真实打包结果并运行包内程序的 `version --capabilities`。日常推送、PR 和 [Compose 镜像发布](../registry-images.md)也验证原生包，只有手动原生发布会上传它。
+3. 从 **Summary** 记录运行链接、40 位提交号 `REV`、应用包摘要 `ARCHIVE_SHA256` 和运维包摘要 `TOOLS_SHA256`。点击该摘要内的下载链接，制品名为 `nwuicu-native-linux-amd64-<提交号>-<运行 ID>-<尝试次数>`。重跑后以对应成功尝试为准。独立留存原包和摘要，Actions 制品有保留期限。
+4. 将下载的 ZIP 解到新的私有目录，将 `BUILD` 设为其中三个文件所在目录的绝对路径。在受信任的 Linux 工作站核对两份**原包**与独立记录，保留原包供[服务器复验](#服务器安装与复验)。
+
+```bash
+set -euo pipefail
+[[ "$REV" =~ ^[0-9a-f]{40}$ && "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ && "$TOOLS_SHA256" =~ ^[0-9a-f]{64}$ ]]
+ARCHIVE="$BUILD/$REV.tar.gz"
+TOOLS_ARCHIVE="$BUILD/tools.tar"
+(
+  cd "$BUILD"
+  printf '%s  %s\n' "$ARCHIVE_SHA256" "$REV.tar.gz" "$TOOLS_SHA256" tools.tar | cmp - SHA256SUMS
+  sha256sum -c SHA256SUMS
+  test "$(git get-tar-commit-id < tools.tar)" = "$REV"
+)
+```
+
 ## 构建
 
 ### 构建机要求
@@ -22,18 +44,21 @@ git switch --detach "$REV"
 OUT=$(mktemp -d)
 bash backend/deploy/native/build.sh --output "$OUT" --commit "$REV"
 BUILD="$OUT/$REV"
+python3 -IB backend/deploy/native/verify_ci.py --directory "$BUILD" --commit "$REV"
 ARCHIVE="$BUILD/$REV.tar.gz"
 TOOLS_ARCHIVE="$BUILD/tools.tar"
 (cd "$BUILD" && sha256sum -c SHA256SUMS)
 test "$(git get-tar-commit-id < "$TOOLS_ARCHIVE")" = "$REV"
 ```
 
-脚本检查工作树和提交号，默认要求本地 `origin/*` 引用包含该提交。脚本本身不访问 Git 远端。对尚未推送的本地验收提交，可在干净检出中使用下列命令。该参数只放宽远端可达性检查，正式发布前仍须核对已推送的提交和验收状态。
+构建脚本检查工作树和提交号，默认要求本地 `origin/*` 引用包含该提交。脚本本身不访问 Git 远端。`verify_ci.py` 会执行程序，只用于同一检出刚构建的可信制品。对尚未推送的本地验收提交，可在干净检出中使用下列命令。该参数只放宽远端可达性检查，正式发布前仍须核对已推送的提交和验收状态。
 
 ```bash
 REV=$(git rev-parse HEAD)
 OUT=$(mktemp -d)
 bash backend/deploy/native/build.sh --output "$OUT" --commit "$REV" --allow-local
+BUILD="$OUT/$REV"
+python3 -IB backend/deploy/native/verify_ci.py --directory "$BUILD" --commit "$REV"
 ```
 
 - 选用宿主工具链时在构建命令末尾加 `--builder host`。需要代理时，构建支持无用户名、密码或令牌的 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 及其小写形式。Docker 通过预定义代理变量名传递，不将代理地址拼入 Dockerfile。镜像拉取使用 Docker 守护进程自身的网络和代理配置。若 WSL 中的代理只在该 Linux 实例的回环地址监听，且已确认构建输入可信，可在 Docker 构建命令末尾加 `--host-network`。请勿把令牌放入代理 URL、构建参数或日志。

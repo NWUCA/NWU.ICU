@@ -1,5 +1,6 @@
 """Exercise the two release paths offline, with fake compilers and a temporary Git repository."""
 
+import gzip
 import json
 from pathlib import Path
 import shutil
@@ -8,12 +9,17 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify_ci
 
 DEPLOY = Path(__file__).resolve().parents[1]
 SCRIPT = "backend/deploy/native/build.sh"
 FAKE = r'''#!/usr/bin/python3
 import os
 from pathlib import Path
+import platform
 import sys
 
 cmd, *args = sys.argv
@@ -33,7 +39,9 @@ def frontend(rev):
 
 def backend():
     root.mkdir(parents=True, exist_ok=True)
-    (root / "nwuicu").write_bytes(b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\0\x3e\0" + bytes(120))
+    arch = 183 if platform.machine().lower() in ("aarch64", "arm64") else 62
+    (root / "nwuicu").write_bytes(b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\0" +
+                                 arch.to_bytes(2, "little") + bytes(120))
 
 if tool == "docker":
     context = Path(args[-1])
@@ -90,6 +98,7 @@ class BuildTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(DEPLOY / name, target)
         (self.repo / "frontend").mkdir()
+        (self.repo / "backend/Cargo.toml").write_text('[package]\nversion = "1.2.3"\n')
         for folder in ("backend", "frontend"):
             (self.repo / folder / "Dockerfile").write_text("FROM scratch AS build\n")
             (self.repo / folder / ".env.local").write_text("secret\n")
@@ -128,6 +137,52 @@ class BuildTests(unittest.TestCase):
 
     def test_explicit_local_host(self):
         self.build("--builder", "host", *self.local, success=True)
+
+    def test_ci_checks_packaged_binary(self):
+        self.build("--host-network", *self.local, success=True)
+        dest = self.out / self.rev
+        version = "NWU.ICU Rust 1.2.3\nreadyz publication-drain publication-receipts upload-drain download-drain\n"
+        with patch.object(verify_ci, "DEPLOY", self.repo / "backend/deploy"), \
+                patch.object(subprocess, "check_output", return_value=version) as run:
+            self.assertRegex(verify_ci.verify(dest, self.rev), r"^[0-9a-f]{64}$")
+            stage = run.call_args.kwargs["cwd"]
+            self.assertEqual(run.call_args.args[0], [stage / "nwuicu", "version", "--capabilities"])
+            self.assertEqual(run.call_args.kwargs["env"], {})
+            self.assertFalse(stage.exists())
+            for output in (version.replace("1.2.3", "0.1.0"), version.replace("download-drain", "")):
+                run.return_value = output
+                with self.assertRaises(ValueError):
+                    verify_ci.verify(dest, self.rev)
+
+    def test_ci_rejects_bad_output_before_execution(self):
+        self.build("--host-network", *self.local, success=True)
+        dest = self.out / self.rev
+        archive = dest / f"{self.rev}.tar.gz"
+        tools = dest / "tools.tar"
+        sums = dest / "SHA256SUMS"
+
+        def rehash():
+            with sums.open("wb") as output:
+                subprocess.run(["sha256sum", archive.name, tools.name], cwd=dest, stdout=output, check=True)
+
+        with patch.object(verify_ci, "DEPLOY", self.repo / "backend/deploy"), \
+                patch.object(subprocess, "check_output") as run:
+            with self.assertRaisesRegex(ValueError, "HEAD"):
+                verify_ci.verify(dest, "0" * 40)
+            sums.write_bytes(sums.read_bytes() + b"extra\n")
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+                verify_ci.verify(dest, self.rev)
+            original = archive.read_bytes()
+            archive.write_bytes(gzip.compress(gzip.decompress(original).replace(self.rev.encode(), b"0" * 40, 1)))
+            rehash()
+            with self.assertRaisesRegex(ValueError, "revision mismatch"):
+                verify_ci.verify(dest, self.rev)
+            archive.write_bytes(original)
+            tools.write_bytes(tools.read_bytes() + b"extra")
+            rehash()
+            with self.assertRaisesRegex(ValueError, "tools.tar"):
+                verify_ci.verify(dest, self.rev)
+            run.assert_not_called()
 
     def test_fail_closed(self):
         self.assertIn("requires --commit", self.build("--allow-local"))

@@ -1,6 +1,6 @@
 # GitHub 构建镜像，服务器主动拉取
 
-GitHub Actions 从同一提交构建、推送并核验后端和 gateway 两个 Linux 镜像。服务器按固定摘要拉取后单独执行迁移和服务切换，CI 无需服务器 SSH 密钥。
+本手册适用于 Compose + 独立 gateway 站点。systemd 站点使用[原生制品](native/release.md)。GitHub Actions 从同一提交构建、推送并核验后端和 gateway 两个 Linux 镜像。服务器按固定摘要拉取后单独执行迁移和服务切换，CI 无需服务器 SSH 密钥。
 
 ## 1. 首次配置 GitHub
 

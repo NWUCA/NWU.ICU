@@ -60,7 +60,10 @@ src="$work/src"
 mkdir "$src"
 # Export only committed input, including the packers. Never send a developer
 # checkout, node_modules, target, a private .env or Git credentials to builders.
-git -c core.autocrlf=false archive --format=tar "$rev" backend frontend | tar -xf - -C "$src"
+# Match checkout modes for BuildKit's COPY cache. The enclosing work directory
+# stays private and the packages below still use the restrictive umask.
+git -c core.autocrlf=false archive --format=tar "$rev" backend frontend |
+    (umask 022; tar --no-same-permissions -xf - -C "$src")
 tools="$src/backend/deploy"
 
 docker_args=(--network "$network")

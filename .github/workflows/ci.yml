@@ -5,6 +5,11 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      publish_native:
+        description: Upload verified native packages for a manual release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -156,3 +161,68 @@ jobs:
         env:
           NWU_EDGE_DOWNLOAD_CONF: ${{ github.workspace }}/backend/deploy/openresty-downloads.locations.conf
         run: python3 scripts/test_download_observation.py
+
+  native:
+    name: Native Linux release
+    needs: [lint, rust-audit, runtime, test, frontend]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        id: buildx
+      - name: Restore the Rust build layers from the runtime check
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ./backend
+          target: build
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=ci-rust-runtime
+      - name: Build native packages from the checked commit
+        env:
+          BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
+          PUBLISH_NATIVE: ${{ inputs.publish_native }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == x86_64 && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          args=()
+          if [[ "$PUBLISH_NATIVE" == true ]]; then
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_REF_TYPE" == tag ]]; then
+            # Synthetic merge refs and tag-only commits can be tested, never released here.
+            args+=(--allow-local)
+          fi
+          bash backend/deploy/native/build.sh --output "$RUNNER_TEMP/native" --commit "$GITHUB_SHA" "${args[@]}"
+      - name: Verify both packages and run the packaged binary
+        run: python3 -IB backend/deploy/native/verify_ci.py --directory "$RUNNER_TEMP/native/$GITHUB_SHA" --commit "$GITHUB_SHA"
+      - name: Upload verified native release
+        if: inputs.publish_native && github.event_name == 'workflow_dispatch'
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nwuicu-native-linux-amd64-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/native/${{ github.sha }}/${{ github.sha }}.tar.gz
+            ${{ runner.temp }}/native/${{ github.sha }}/tools.tar
+            ${{ runner.temp }}/native/${{ github.sha }}/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+      - name: Record the native release and independent checksums
+        if: inputs.publish_native && github.event_name == 'workflow_dispatch'
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          {
+            echo '### Native release (Linux x86_64)'
+            printf '\n[Download packages](%s) for commit `%s`\n\n' "$ARTIFACT_URL" "$GITHUB_SHA"
+            echo '```'
+            cat "$RUNNER_TEMP/native/$GITHUB_SHA/SHA256SUMS"
+            echo '```'
+            echo 'No production deployment was performed.'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -23,6 +23,8 @@ python -B scripts/test_start_windows.py -v
 python3 -IB -m unittest discover -s backend/deploy/native
 ```
 
+[Native Linux release](../.github/workflows/ci.yml) 还会在 Linux x86_64 上运行[真实构建与校验](../backend/deploy/native/release.md#一键生成应用包和运维包)。验证脚本从同一提交重新生成运维包比对内容，核对两份 SHA-256，解包并复验前端、清单和 ELF 架构，最后执行包内程序的 `version --capabilities`。这一步无需生产配置或数据库。服务启动、反代和升级回退仍需在隔离站点演练。
+
 验证新站从[全新安装](../backend/deploy/native/fresh.md)开始。需要无上下文复验时，只提供受信任的仓库检出、干净虚拟机访问方式、测试域名和三个空桶的本地模拟地址与合成凭据。禁止复用生产密钥或业务目录。核对制品、登录、重启、维护、异地备份取回、空实例还原和拒绝二次初始化。记录真实可见的 CPU、内存、交换和磁盘容量，单次记录放在 Git 之外。
 
 存量站点的真实演练按[主手册](../backend/deploy/native/README.md)和[恢复说明](../backend/deploy/native/backup.md)使用独立站点、回环地址、空 PG17 集群和新目录。保留旧服务和原始恢复点。记录目标机器配置、提交号、二进制摘要、数据清单及 PostgreSQL 补丁版本。验证从备份恢复到暂停状态、显式启动、兼容版本回滚与再次升级。每轮验证搜索、目录、预览、直连、断流续传和统计。恢复后按[迁入说明](../backend/deploy/native/migration.md)核对内容差异，验收结束停止演练专用实例并核实启动策略。
@@ -151,7 +153,7 @@ python3 -B scripts/recovery_smoke.py
 
 第一条还会构建正式运行镜像并解析编排。主机侧 Python 标准库测试负责发布检查、快照、回滚、网关和恢复工具。检查跳过原因，部分主机用例需要 Linux 下的 root 权限、Docker CLI 或 restic。最后一条使用另一个独立项目验证双库备份恢复，不要与占用同一测试端口的任务并行执行。
 
-[CI](../.github/workflows/ci.yml) 并行构建运行镜像和测试镜像。两项任务分别缓存编译好的依赖，PR 仅读取缓存。即使命中缓存，`runtime` 仍执行版本自检，`checks` 仍执行格式检查、Clippy 和单元测试。发布工具测试在 `Privacy and pre-commit` 中运行。配置分支保护时，除原有检查外，还要将 `Rust runtime image` 列为必需检查。发布工作流等待整个 CI 通过。
+[CI](../.github/workflows/ci.yml) 并行构建运行镜像和测试镜像。两项任务分别缓存编译好的依赖，PR 仅读取缓存。即使命中缓存，`runtime` 仍执行版本自检，`checks` 仍执行格式检查、Clippy 和单元测试。发布工具测试在 `Privacy and pre-commit` 中运行。配置分支保护时，保留 `Rust runtime image` 等原有检查，增加 `Native Linux release`。原生和容器两种发布都要求完整 CI 通过。
 
 要在本地复现 CI 复用测试镜像的步骤，在 `backend/` 执行以下命令。只使用本次构建并载入本机的镜像，`--test-image` 跳过构建，镜像缺失时直接失败。日常开发仍使用 `bash scripts/test.sh`。
 

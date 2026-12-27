@@ -39,13 +39,13 @@ pnpm dev
 
 ## 服务器部署
 
-根据反向代理和服务管理方式选择部署方案。使用容器时，请按服务器所用 Linux 发行版的说明安装 Docker Engine 和 Compose。
+新建 Debian 单机站点推荐使用 systemd + Caddy。Linux x86_64 可通过 [GitHub Actions 获取原生制品](backend/deploy/native/release.md#从-github-actions-获取制品)，在服务器上核验后安装。使用容器时，请按服务器所用 Linux 发行版的说明安装 Docker Engine 和 Compose。
 
 | 部署方式 | 服务分工 | 操作手册 |
 | --- | --- | --- |
+| systemd + Caddy | Rust 服务和 PostgreSQL 直接在宿主机上运行。新站手册针对 Debian 13，需为资料、投稿和备份各准备一个空的 R2 桶。 | [首次安装](backend/deploy/native/fresh.md) · [升级与回滚](backend/deploy/native/README.md#升级和回滚) · [备份与恢复](backend/deploy/native/backup.md) |
 | Docker Compose + 独立网关 | Nginx 或 OpenResty 将请求转发到网关。API、投稿处理和定时任务分别运行，可以分阶段更新。 | [首次安装](backend/deploy/first-install.md) · [日常更新](backend/deploy/quick-update.md) · [备份与恢复](backend/deploy/recovery.md) |
 | Docker Compose + Caddy | Caddy 提供前端页面并转发 API。一个 Rust 容器同时处理请求和后台任务，PostgreSQL 独立运行在另一个容器中。 | [安装与升级](backend/deploy/single/README.md) · [备份与恢复](backend/deploy/single/backup.md) |
-| systemd + Caddy | Rust 服务和 PostgreSQL 直接在宿主机上运行。新站手册针对 Debian 13，需为资料、投稿和备份各准备一个空的 R2 桶。 | [首次安装](backend/deploy/native/fresh.md) · [升级与回滚](backend/deploy/native/README.md#升级和回滚) · [备份与恢复](backend/deploy/native/backup.md) |
 
 ### 站点配置与数据
 
@@ -57,4 +57,4 @@ pnpm dev
 
 前后端共用一个仓库，可以在同一个 PR 中修改。按[开发指南](docs/development.md)配置环境，提交前完成[测试](docs/testing.md)和[隐私检查](docs/privacy-check.md)。私有配置、凭据和备份请保留在 Git 之外。
 
-[Rust 架构与命令](backend/README.md) · [前端开发](frontend/README.md#本地开发) · [性能测试](backend/bench/README.md) · [镜像发布](backend/deploy/registry-images.md)
+[Rust 架构与命令](backend/README.md) · [前端开发](frontend/README.md#本地开发) · [性能测试](backend/bench/README.md) · [原生制品](backend/deploy/native/release.md) · [容器镜像](backend/deploy/registry-images.md)
