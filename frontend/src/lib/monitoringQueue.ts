@@ -63,13 +63,16 @@ export function monitoringQueue() {
     try {
       const events = (await update()).slice(0, 20)
       if (!events.length || stopped || isManagementPath(location.pathname)) return
-      const { status, retryAfter } = await api.post({
+      const { status, content, retryAfter } = await api.post({
         url: '/api/monitoring/', query: { events }, background: true,
         options: { referrerPolicy: 'origin', credentials: 'same-origin', redirect: 'error', keepalive: true },
       })
-      // An invalid batch must not block the queue. A lost acknowledgement
-      // retries with the same UUIDs so the server can deduplicate it.
-      if ((status >= 200 && status < 300) || [400, 413, 422].includes(status)) {
+      // A proxy can return HTML with a 200. Retry unconfirmed events with the
+      // same UUIDs. The server counts only new rows, so zero is a valid ack.
+      const accepted = content?.accepted
+      const acknowledged = status >= 200 && status < 300
+        && Number.isInteger(accepted) && accepted >= 0 && accepted <= events.length
+      if (acknowledged || [400, 413, 422].includes(status)) {
         backoff = 10
         if ((await update(undefined, events)).length) schedule()
         return

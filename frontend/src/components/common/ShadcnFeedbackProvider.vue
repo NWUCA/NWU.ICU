@@ -43,7 +43,8 @@ const resumeAfterBlur = (event: FocusEvent, message: MessageReactive) => {
 .toast-wrapper :deep(:is(button, a, [role="button"])) {
   pointer-events: auto;
 }
-@media (hover: hover) and (pointer: fine) {
+/* Only bottom-anchored toasts can capture hover without covering the top navigation. */
+@media (min-width: 640px) and (hover: hover) and (pointer: fine) {
   .toast-wrapper { pointer-events: auto; }
 }
 </style>

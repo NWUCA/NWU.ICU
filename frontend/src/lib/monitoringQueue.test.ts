@@ -13,7 +13,7 @@ const tab = () => {
 const sample = (ms: number): MonitorEvent => ({
   kind: 'route', ms, id: crypto.randomUUID(), at: Date.now(), release: 'unknown', page: '/', browser: 'Other',
 })
-const ack = (status = 200) => new Response('{}', { status, headers: { 'Retry-After': '60' } })
+const ack = (accepted = 1) => Response.json({ contents: { accepted } })
 const waitForPost = async (index: number) => {
   if (fetchMock.mock.calls.length <= index) {
     await vi.waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(index), { timeout: 3000 })
@@ -80,10 +80,45 @@ it('skips expired events, preserves a concurrent write from a different tab and 
   expect(await waitForPost(2)).toEqual([later])
 })
 
+it.each([
+  '<html>Proxy error</html>', '', '{}', '{"contents":{}}',
+  '{"contents":{"accepted":"1"}}', '{"contents":{"accepted":-1}}',
+  '{"contents":{"accepted":0.5}}', '{"contents":{"accepted":2}}',
+])('retries the same event after a 200 without a valid acknowledgement: %j', async (body) => {
+  vi.stubGlobal('indexedDB', undefined)
+  fetchMock.mockResolvedValueOnce(new Response(body))
+  const event = sample(1)
+  await tab().push(event)
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(await waitForPost(0)).toEqual([event])
+  await vi.advanceTimersByTimeAsync(9999)
+  expect(fetchMock).toHaveBeenCalledOnce()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+  expect(await waitForPost(1)).toEqual([event])
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+it.each([0, 1, 2])('drains the whole batch when the server inserts %i of 2 events after deduplication', async (accepted) => {
+  vi.stubGlobal('indexedDB', undefined)
+  fetchMock.mockResolvedValueOnce(ack(accepted))
+  const queue = tab()
+  const events = [sample(1), sample(2)]
+  await Promise.all(events.map(queue.push))
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(await waitForPost(0)).toEqual(events)
+  const next = sample(3)
+  await queue.push(next)
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(await waitForPost(1)).toEqual([next])
+})
+
 it('respects Retry-After in memory when storage is unavailable and drops a rejected batch', async () => {
   vi.stubGlobal('indexedDB', undefined)
   const queue = tab()
-  fetchMock.mockResolvedValueOnce(ack(429)).mockResolvedValueOnce(ack(400))
+  fetchMock.mockResolvedValueOnce(new Response('{}', { status: 429, headers: { 'Retry-After': '60' } }))
+    .mockResolvedValueOnce(new Response('{}', { status: 400 }))
   const event = sample(20)
   await queue.push(event)
   await vi.advanceTimersByTimeAsync(5000)

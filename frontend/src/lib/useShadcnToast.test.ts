@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, defineComponent, h, nextTick, type App } from 'vue'
+import { parse } from 'postcss'
 import ShadcnFeedbackProvider from '@/components/common/ShadcnFeedbackProvider.vue'
+import providerSource from '@/components/common/ShadcnFeedbackProvider.vue?raw'
 import type { MessageApi } from './useShadcnToast'
 import { useShadcnToast } from './useShadcnToast'
 
@@ -49,6 +51,29 @@ afterEach(() => {
 })
 
 describe('useShadcnToast', () => {
+  it('keeps top toasts transparent to breadcrumb clicks even with a mouse on a narrow screen', async () => {
+    const toast = await mountProvider()
+    toast.success(() => h('a', { href: '/upload' }, '查看投稿'))
+    await flush()
+    const message = notification('查看投稿')!
+    const wrapper = message.parentElement!
+    expect(wrapper.parentElement!.classList).toContain('pointer-events-none')
+    expect(wrapper.classList).not.toContain('pointer-events-auto')
+
+    // jsdom cannot hit-test media queries. Match each pointer rule against the rendered toast instead.
+    const style = new DOMParser().parseFromString(providerSource, 'text/html').querySelector('style')!
+    const targets = new Map<string, Element[]>()
+    parse(style.textContent!).walkDecls('pointer-events', decl => {
+      const rule = decl.parent
+      if (rule?.type !== 'rule' || decl.value !== 'auto') return
+      const media = rule.parent?.type === 'atrule' ? rule.parent.params : 'all'
+      const selector = rule.selector.replace(/:deep\((.+)\)/, '$1')
+      targets.set(media, [...(targets.get(media) ?? []), ...document.querySelectorAll(selector)])
+    })
+    expect(targets.get('all')).toEqual([message.querySelector('a'), message.querySelector('[aria-label="关闭通知"]')])
+    expect(targets.get('(min-width: 640px) and (hover: hover) and (pointer: fine)')).toEqual([wrapper])
+  })
+
   it('pauses expiry until both hover and keyboard focus leave the toast', async () => {
     const toast = await mountProvider()
     toast.info('交互中的通知', { duration: 1000 })

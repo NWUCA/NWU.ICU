@@ -10,7 +10,6 @@ let app: App
 let router: Router
 const fetchMock = vi.fn()
 const container = document.createElement('div')
-const response = (status: number) => new Response('{}', { status, headers: { 'Retry-After': '60' } })
 
 async function mount(sampled = false) {
   router = createRouter({
@@ -48,7 +47,8 @@ async function sent(index = 0): Promise<MonitorEvent[]> {
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
   vi.stubGlobal('indexedDB', new IDBFactory())
-  vi.stubGlobal('fetch', fetchMock.mockReset().mockImplementation(async () => response(200)))
+  vi.stubGlobal('fetch', fetchMock.mockReset().mockImplementation(async (_, options) =>
+    Response.json({ contents: { accepted: JSON.parse(options.body).events.length } })))
   vi.spyOn(console, 'error').mockImplementation(() => {})
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
   vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('secret Chrome/128.0.1.1 Edg/134.0')
@@ -69,7 +69,7 @@ describe('private frontend monitoring', () => {
     document.cookie = 'csrftoken=; Max-Age=0; path=/'
     fetchMock.mockImplementationOnce(async () => {
       document.cookie = 'csrftoken=fresh; path=/'
-      return response(200)
+      return Response.json({})
     })
     await mount()
     click()
