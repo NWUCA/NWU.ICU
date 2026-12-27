@@ -14,7 +14,9 @@ export type IndexData = { updated_at: string | null; summary: { directory_count:
 export type AuditData = { count: number; page: number; results: { id: number; actor: string; action: string; path: string; destination: string; detail: Record<string, unknown>; created_at: string }[] }
 export type DownloadRecord = { id: number; path: string; created_at: string; ip_address: string | null; user_id: number | null; username: string; user_agent: string; authenticated: boolean }
 export type StatisticsQuery = { days: number; page?: number; ip?: string; user_id?: number; ua?: string; search?: string }
+export type IpLocations = Record<string, { region: string; isp: string }>
 export type StatisticsData = {
+  ip_locations?: IpLocations
   total: number; authenticated: number; guest: number; days: number
   unique_ips: number; unique_users: number; unique_uas: number
   unknown_ip: number; unknown_ua: number; unknown_user: number
@@ -42,6 +44,7 @@ export type DownloadMetric = TransferSpeeds & {
   direct_bytes: number | null; direct_ms: number | null; relay_bytes: number | null; relay_ms: number | null
 }
 export type DownloadMetrics = { enabled: false } | (TransferSpeeds & {
+  ip_locations?: IpLocations
   enabled: true; retention_days: number; hours: number; page: number; page_size: number
   grants: number; reports: number; completed: number; switched: number; results: DownloadMetric[]
 })

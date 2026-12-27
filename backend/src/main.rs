@@ -174,6 +174,7 @@ async fn main() -> Result<()> {
                     tokio::fs::read_dir(env("RESOURCE_STORAGE_ROOT", "/resource-storage")).await?;
             }
             let monitor = nwuicu::traffic::start(&app)?;
+            let locations = app.start_ip_location_updates();
             let cleanup = tokio::spawn(files::metrics::prune(app.clone()));
             let storage = env("FILE_STORAGE_MODE", "local");
             if storage == "r2" || (storage == "mirror" && !env("R2_TRIAL_PATH", "").is_empty()) {
@@ -187,6 +188,7 @@ async fn main() -> Result<()> {
             )
             .await?;
             cleanup.abort();
+            locations.abort();
             if let Some(monitor) = monitor {
                 monitor.abort();
             }

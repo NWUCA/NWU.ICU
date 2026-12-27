@@ -47,6 +47,7 @@ beforeEach(() => {
     if (url === '/api/management/uploads/directories/') return { status: 200, content: { path, directories: [{ name: 'public', path: '/public' }] } } as never
     return { status: 200, content: { days: 7, total: 3, guest: 2, authenticated: 1,
       unique_ips: 1, unique_users: 1, unique_uas: 1, unknown_ip: 0, unknown_ua: 0, unknown_user: 0,
+      ip_locations: { '203.0.113.7': { region: '陕西 西安', isp: '中国电信' } },
       ips: [{ ip_address: '203.0.113.7', count: 3 }], users: [{ user_id: 42, username: '学生', count: 1 }], uas: [{ user_agent: 'ExampleBrowser/1', count: 3 }],
       events: { count: 51, page: 1, page_size: 50, results: [{ id: 1, path: '/资料.pdf', created_at: '2026-09-07T00:00:00Z', authenticated: true, user_id: 42, username: '学生', ip_address: '203.0.113.7', user_agent: 'ExampleBrowser/1' }] },
       daily: [{ date: '2026-09-07', count: 3 }], files: [{ path: '/资料.pdf', count: 3 }] } } as never
@@ -110,7 +111,16 @@ describe('resource maintenance tools', () => {
     expect(host.textContent).toContain('独立 IP'); expect(host.textContent).toContain('登录用户排行')
     expect(host.querySelector('[aria-label="下载记录明细"]')?.textContent).toContain('学生 #42')
     expect(host.querySelector('[aria-label="下载记录明细"]')?.textContent).toContain('ExampleBrowser/1')
-    ;(host.querySelector('[aria-label="筛选 IP 203.0.113.7"]') as HTMLButtonElement).click(); await flush()
+    const filter = host.querySelector<HTMLButtonElement>('[aria-label="筛选 IP 203.0.113.7"]')!
+    expect(filter.textContent).toBe('203.0.113.7')
+    for (const label of ['陕西 西安', '中国电信']) {
+      expect(filter.closest('td')?.textContent).toContain(label)
+      expect(host.querySelector('[aria-label="下载记录明细"] li')?.textContent).toContain(label)
+    }
+    filter.click(); await flush()
+    const applied = [...host.querySelectorAll('p')].find(p => p.textContent?.includes('当前报表筛选'))
+    expect(applied?.textContent).toContain('陕西 西安')
+    expect(applied?.textContent).toContain('中国电信')
     expect(api.get).toHaveBeenLastCalledWith({ url: '/api/management/resources/statistics/', query: { days: 30, ip: '203.0.113.7' } })
     host.querySelector<HTMLButtonElement>('[aria-label="下一页"]')!.click(); await flush()
     expect(api.get).toHaveBeenLastCalledWith({ url: '/api/management/resources/statistics/', query: { days: 30, ip: '203.0.113.7', page: 2 } })
@@ -120,6 +130,25 @@ describe('resource maintenance tools', () => {
     expect(api.get).toHaveBeenLastCalledWith({ url: '/api/management/resources/statistics/', query: { days: 30, ip: '203.0.113.7', user_id: 42, ua: 'ExampleBrowser/1' } })
     await click('重置筛选')
     expect(api.get).toHaveBeenLastCalledWith({ url: '/api/management/resources/statistics/', query: { days: 30 } })
+    expect(host.textContent).not.toContain('当前报表筛选')
+  })
+  it('looks up the submitted IP spelling even with no matching download records', async () => {
+    await mount(); await click('下载统计')
+    const address = '2001:0DB8::2'
+    const input = host.querySelector<HTMLInputElement>('input[placeholder*="精确匹配"]')!
+    input.value = address
+    input.dispatchEvent(new Event('input')); await flush()
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 200, content: {
+      total: 0, guest: 0, authenticated: 0, unique_ips: 0, unique_users: 0, unique_uas: 0,
+      ips: [], daily: [], users: [], files: [], uas: [], events: { count: 0, results: [] },
+      ip_locations: { [address]: { region: 'Singapore', isp: '' } },
+    } } as never)
+    await click('筛选统计')
+    expect(host.textContent).toContain(address)
+    expect(host.textContent).toContain('Singapore')
+    expect(host.textContent).toContain('运营商未知')
+    expect(host.textContent).not.toContain('陕西 西安')
+    expect(host.textContent).not.toContain('中国电信')
   })
   it('retains the last successful report when a filter request fails', async () => {
     await mount(); await click('下载统计')
@@ -254,10 +283,43 @@ describe('download metrics', () => {
     expect(host.querySelector('dl')?.textContent).toContain('1 KB/s')
     const rows = [...host.querySelectorAll('[aria-label="测速明细"] ul:first-of-type > li')].map(row => row.textContent)
     for (const label of [client, record.path, '512 B/s', '2 MB/s', '500 ms', '已完成', '直连转中继', '低速']) expect(rows[0]).toContain(label)
+    expect(rows[0]).toContain('归属地未知')
     for (const label of [record.file_key, '未上报', '未记录', '—']) expect(rows[1]).toContain(label)
+    expect(rows[1]).not.toContain('归属地未知')
     expect(rows[1]).not.toContain('0 B/s')
     for (const label of ['192.0.2.1', '0 B/s', '尝试切换', '连接失败']) expect(rows[2]).toContain(label)
     expect(rows[2]).not.toContain('直连转中继')
+  })
+  it('shows the available details for each IP and skips location for a CIDR filter', async () => {
+    const subnet = '2001:db8::/32'
+    vi.mocked(api.get).mockResolvedValue(result({
+      ...report, ip_locations: {
+        [client]: { region: '上海', isp: '中国移动' },
+        '192.0.2.1': { region: ' ', isp: '校园网' },
+        [subnet]: { region: '忽略网段', isp: '忽略运营商' },
+      },
+      results: [record, { ...record, client_ip: '192.0.2.1' }, { ...record, client_ip: '203.0.113.1' }],
+    }))
+    await mount(); await click('下载测速')
+    const rows = [...host.querySelectorAll('[aria-label="测速明细"] ul > li')].map(row => row.textContent)
+    expect(rows[0]).toContain('上海')
+    expect(rows[0]).toContain('中国移动')
+    expect(rows[1]).toContain('归属地未知')
+    expect(rows[1]).toContain('校园网')
+    expect(rows[2]).toContain('归属地未知')
+    expect(rows[2]).toContain('运营商未知')
+    await click(client)
+    const applied = () => [...host.querySelectorAll('p')].find(p => p.textContent?.includes('当前结果'))?.textContent
+    expect(applied()).toContain('上海')
+    expect(applied()).toContain('中国移动')
+    const network = host.querySelector<HTMLInputElement>('input[type="search"]')!
+    network.value = subnet
+    network.dispatchEvent(new Event('input')); await flush()
+    expect(applied()).toContain('上海')
+    await click('查询')
+    expect(applied()).toContain(subnet)
+    expect(applied()).not.toMatch(/上海|中国移动|忽略|未知/)
+    expect(api.get).toHaveBeenCalledTimes(3)
   })
   it('filters by IP, network, time and path and paginates without writing them into the page URL', async () => {
     vi.mocked(api.get).mockResolvedValue(result(report))

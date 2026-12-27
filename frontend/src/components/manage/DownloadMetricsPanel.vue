@@ -29,7 +29,11 @@
       </form>
       <p v-if="error" role="alert" class="rounded-lg border border-red-200 bg-red-50 p-3 text-red-700">{{ error }}</p>
       <template v-if="report?.enabled">
-        <p v-if="changed" class="break-all text-xs text-zinc-600">当前结果为近 {{ applied.hours }} 小时 · {{ applied.network || '全部 IP' }} · {{ applied.path || '全部文件' }}</p>
+        <p v-if="changed || applied.network" class="break-all text-xs leading-5 text-zinc-600">
+          当前结果为近 {{ applied.hours }} 小时 · {{ applied.network || '全部 IP' }}
+          <IpLocation :address="applied.network" :locations="report.ip_locations" class="ml-1" />
+          · {{ applied.path || '全部文件' }}
+        </p>
         <dl class="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <div v-for="item in summary" :key="item.label" class="rounded-lg border border-zinc-200 p-3 sm:p-4">
             <dt class="text-xs text-zinc-600">{{ item.label }}</dt>
@@ -37,7 +41,7 @@
           </div>
         </dl>
         <p class="text-xs leading-5 text-zinc-500">
-          测速记录保留 {{ report.retention_days }} 天。均速按浏览器上报的各线路总字节数除以对应总耗时计算。未上报的下载不计入均速。用户 IP 取自首次授权，可能是代理或 CDN 出口。
+          测速记录保留 {{ report.retention_days }} 天。均速按浏览器上报的各线路总字节数除以对应总耗时计算。未上报的下载不计入均速。用户 IP 取自首次授权，归属地和运营商可能对应代理或 CDN 出口。
         </p>
         <section aria-label="测速明细" class="overflow-hidden rounded-lg border border-zinc-200">
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-4 py-3">
@@ -60,6 +64,7 @@
                   <button v-if="row.client_ip" type="button" :disabled="busy" :class="filterClass" class="font-mono text-[13px]"
                     :aria-label="`筛选 IP ${row.client_ip}`" @click="load({ ...applied, network: row.client_ip })">{{ row.client_ip }}</button>
                   <span v-else class="text-zinc-500">未记录</span>
+                  <IpLocation :address="row.client_ip" :locations="report.ip_locations" class="mt-1 block" />
                 </div>
                 <div v-for="leg in legs(row)" :key="leg.label" class="tabular-nums">
                   <span class="mb-1 block text-xs text-zinc-500 lg:sr-only">{{ leg.label }}</span>
@@ -89,6 +94,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { LoaderCircle, RefreshCw, Search } from 'lucide-vue-next'
 import ShadcnSelect from '@/components/common/ShadcnSelect.vue'
 import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
+import IpLocation from './IpLocation.vue'
 import { api } from '@/lib/requests'
 import { formatResourceSize } from '@/lib/resourceBrowser'
 import type { DownloadMetric, DownloadMetrics } from '@/types/api/resourceTools'

@@ -173,6 +173,7 @@ pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> 
     assert_eq!(result["relay_bytes_per_sec"], 350);
     let row = &result["results"][1];
     assert_eq!(row["client_ip"], "127.0.0.1");
+    assert_eq!(result["ip_locations"]["127.0.0.1"]["region"], "本机回环");
     assert_eq!(row["path"], path);
     assert_eq!(row["direct_bytes_per_sec"], 25);
     assert_eq!(row["relay_bytes_per_sec"], 500);
@@ -200,6 +201,7 @@ pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> 
     assert_eq!(page["page_size"], 20);
     assert_eq!(page["results"].as_array().context("metrics")?.len(), 1);
     assert_eq!(page["results"][0]["client_ip"], "2001:db8::1");
+    assert_eq!(page["ip_locations"], json!({}));
     assert!(page["direct_bytes_per_sec"].is_null());
     assert!(page["results"][0]["relay_bytes_per_sec"].is_null());
     for (filter, expected) in [
@@ -297,6 +299,10 @@ async fn download_statistics_filter_history_group_renames_and_paginate() -> Resu
     .execute(&app.db)
     .await?;
     let report = get(&client, &format!("{STATS}?days=7")).await?;
+    assert_eq!(report["ip_locations"], json!({}));
+    let empty = get(&client, &format!("{STATS}?ip=10.0.0.2")).await?;
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["ip_locations"]["10.0.0.2"]["region"], "内网");
     assert_eq!(report["total"], 52);
     for field in [
         "unknown_ip",

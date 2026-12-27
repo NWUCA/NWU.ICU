@@ -59,19 +59,37 @@
             <label class="text-sm font-medium">文件路径<input v-model="statsPath" maxlength="200" placeholder="按路径关键词筛选" :class="inputClass" class="mt-2 block h-10 w-full font-normal" /></label>
             <div class="flex flex-wrap gap-2 sm:col-span-2"><button :class="primaryButtonClass">筛选统计</button><button type="button" :class="outlineButtonClass" @click="resetStatisticsFilters">重置筛选</button></div>
           </form>
-          <p v-if="statisticsFilterLabel" class="break-all rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-sm text-zinc-700">当前报表筛选：{{ statisticsFilterLabel }}</p>
+          <p v-if="Object.keys(statisticsFilters).length" class="break-all rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-sm leading-6 text-zinc-700">
+            当前报表筛选：<template v-for="(value, key, index) in statisticsFilters" :key="key">
+              <span v-if="index"> · </span>{{ statisticsFilterNames[key] }}：{{ value }}
+              <IpLocation v-if="key === 'ip'" :address="statisticsFilters.ip" :locations="statistics?.ip_locations" class="ml-1" />
+            </template>
+          </p>
           <template v-if="statistics">
             <div class="grid grid-cols-2 gap-3 sm:grid-cols-3"><div v-for="item in [{ label: '下载次数', value: statistics.total }, { label: '游客下载', value: statistics.guest }, { label: '登录用户下载', value: statistics.authenticated }, { label: '独立 IP', value: statistics.unique_ips }, { label: '登录用户数', value: statistics.unique_users }, { label: '不同 UA', value: statistics.unique_uas }]" :key="item.label" class="rounded-lg border border-zinc-200 bg-white p-4"><p class="text-xs text-zinc-500">{{ item.label }}</p><p class="mt-2 text-2xl font-semibold tracking-tight tabular-nums">{{ item.value.toLocaleString() }}</p></div></div>
-            <p class="text-xs leading-5 text-zinc-500">统计成功发起的文件下载，不代表下载完成。预览、HEAD、失败请求及非起始分段不计入；同一用户或匿名访问标识在每个 5 分钟时间段内下载同一文件计一次，IP 与 UA 取首次计数时的值。共享网络可能合并匿名计数。</p>
+            <p class="text-xs leading-5 text-zinc-500">统计成功发起的文件下载，不代表下载完成。预览、HEAD、失败请求及非起始分段不计入；同一用户或匿名访问标识在每个 5 分钟时间段内下载同一文件计一次，IP 与 UA 取首次计数时的值。共享网络可能合并匿名计数。归属地和运营商按 IP 估算，仅反映网络出口。</p>
             <p v-if="statistics.unknown_ip || statistics.unknown_ua || statistics.unknown_user" class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">未记录 IP：{{ statistics.unknown_ip }} 次；未记录 UA：{{ statistics.unknown_ua }} 次；未关联账号的登录下载：{{ statistics.unknown_user }} 次。历史缺失字段无法补填，不计入对应排行。</p>
             <section class="rounded-lg border border-zinc-200 p-4"><h4 class="text-sm font-medium">每日下载</h4><div class="mt-4 max-h-64 space-y-3 overflow-y-auto"><div v-for="item in daily" :key="item.date" class="flex items-center gap-3 text-xs"><span class="w-20 shrink-0 text-zinc-500">{{ item.date }}</span><div class="h-2 flex-1 overflow-hidden rounded-full bg-zinc-100"><div class="h-2 rounded-full bg-zinc-800" :style="{ width: `${item.count / maxDaily * 100}%` }" /></div><span class="w-12 text-right tabular-nums">{{ item.count }}</span></div></div></section>
             <section class="overflow-hidden rounded-lg border border-zinc-200"><h4 class="border-b border-zinc-200 px-4 py-3 text-sm font-medium">热门文件 · 前 50 项</h4><div class="overflow-x-auto"><table :class="tableClass"><thead><tr><th>下载时的文件路径</th><th class="whitespace-nowrap text-right">下载次数</th></tr></thead><tbody><tr v-for="item in statistics.files" :key="item.path"><td class="break-all">{{ item.path }}</td><td class="text-right tabular-nums">{{ item.count }}</td></tr></tbody></table><p v-if="!statistics.files.length" class="py-8 text-center text-sm text-zinc-500">此时间段暂无下载记录。</p></div></section>
             <div class="grid gap-5 xl:grid-cols-2">
-              <section class="min-w-0 overflow-hidden rounded-lg border border-zinc-200"><h4 class="border-b border-zinc-200 px-4 py-3 text-sm font-medium">IP 下载排行 · 前 50 项</h4><div class="max-h-80 overflow-auto"><table :class="tableClass"><thead><tr><th>IP 地址</th><th class="text-right">次数</th></tr></thead><tbody><tr v-for="item in statistics.ips" :key="item.ip_address"><td class="break-all"><button type="button" :class="linkClass" :aria-label="`筛选 IP ${item.ip_address}`" @click="filterDimension('ip', item.ip_address)">{{ item.ip_address }}</button></td><td class="text-right tabular-nums">{{ item.count }}</td></tr></tbody></table><p v-if="!statistics.ips.length" class="px-4 py-8 text-sm text-zinc-500">暂无已记录 IP。</p></div></section>
+              <section class="min-w-0 overflow-hidden rounded-lg border border-zinc-200"><h4 class="border-b border-zinc-200 px-4 py-3 text-sm font-medium">IP 下载排行 · 前 50 项</h4><div class="max-h-80 overflow-auto"><table :class="tableClass" class="table-fixed"><thead><tr><th>IP 地址</th><th class="w-20 text-right">次数</th></tr></thead><tbody>
+                <tr v-for="item in statistics.ips" :key="item.ip_address">
+                  <td class="break-all">
+                    <button type="button" :class="linkClass" :aria-label="`筛选 IP ${item.ip_address}`" @click="filterDimension('ip', item.ip_address)">{{ item.ip_address }}</button>
+                    <IpLocation :address="item.ip_address" :locations="statistics.ip_locations" class="mt-1 block" />
+                  </td>
+                  <td class="text-right tabular-nums">{{ item.count }}</td>
+                </tr>
+              </tbody></table><p v-if="!statistics.ips.length" class="px-4 py-8 text-sm text-zinc-500">暂无已记录 IP。</p></div></section>
               <section class="min-w-0 overflow-hidden rounded-lg border border-zinc-200"><h4 class="border-b border-zinc-200 px-4 py-3 text-sm font-medium">登录用户排行 · 前 50 项</h4><div class="max-h-80 overflow-auto"><table :class="tableClass"><thead><tr><th>用户名 / ID</th><th class="text-right">次数</th></tr></thead><tbody><tr v-for="item in statistics.users" :key="item.user_id"><td class="break-all"><button type="button" :class="linkClass" :aria-label="`筛选用户 ${item.user_id}`" @click="filterDimension('user_id', item.user_id)">{{ item.username }} <span class="text-zinc-400">#{{ item.user_id }}</span></button></td><td class="text-right tabular-nums">{{ item.count }}</td></tr></tbody></table><p v-if="!statistics.users.length" class="px-4 py-8 text-sm text-zinc-500">暂无已关联用户。</p></div></section>
             </div>
             <section class="overflow-hidden rounded-lg border border-zinc-200"><h4 class="border-b border-zinc-200 px-4 py-3 text-sm font-medium">User-Agent 下载排行 · 前 50 项</h4><div class="max-h-80 overflow-auto"><table :class="tableClass" class="table-fixed"><thead><tr><th>User-Agent</th><th class="w-16 text-right">次数</th></tr></thead><tbody><tr v-for="item in statistics.uas" :key="item.user_agent"><td class="break-all"><button type="button" :class="linkClass" class="text-xs" @click="filterDimension('ua', item.user_agent)">{{ item.user_agent }}</button></td><td class="text-right tabular-nums">{{ item.count }}</td></tr></tbody></table><p v-if="!statistics.uas.length" class="px-4 py-8 text-sm text-zinc-500">暂无已记录 UA。</p></div></section>
-            <section aria-label="下载记录明细" class="overflow-hidden rounded-lg border border-zinc-200"><div class="border-b border-zinc-200 px-4 py-3"><h4 class="text-sm font-medium">下载明细 · {{ statistics.events.count }} 条</h4><p class="mt-1 text-xs leading-5 text-zinc-500">用户名为下载时的记录；排行按用户 ID 合并。点击排行可进一步筛选。</p></div><ul class="divide-y divide-zinc-100"><li v-for="item in statistics.events.results" :key="item.id" class="space-y-2 px-4 py-4 text-sm"><div class="flex flex-wrap items-center justify-between gap-2"><span class="font-medium">{{ item.authenticated ? (item.user_id ? `${item.username} #${item.user_id}` : '登录用户（历史未关联）') : '游客' }}</span><time class="text-xs text-zinc-400">{{ date(item.created_at) }}</time></div><p class="break-all text-zinc-700">{{ item.path }}</p><p class="break-all text-xs text-zinc-500">IP：{{ item.ip_address || '未记录' }}</p><details class="text-xs text-zinc-500"><summary class="cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">User-Agent</summary><p class="mt-2 break-all">{{ item.user_agent || '未记录' }}</p></details></li></ul><p v-if="!statistics.events.count" class="py-8 text-center text-sm text-zinc-500">没有匹配的下载记录。</p><ReviewPagination v-if="statistics.events.count > statistics.events.page_size" class="border-t border-zinc-200 px-4 py-4" :page="statistics.events.page" :page-count="Math.ceil(statistics.events.count / statistics.events.page_size)" @update:page="loadStatisticsPage" /></section>
+            <section aria-label="下载记录明细" class="overflow-hidden rounded-lg border border-zinc-200"><div class="border-b border-zinc-200 px-4 py-3"><h4 class="text-sm font-medium">下载明细 · {{ statistics.events.count }} 条</h4><p class="mt-1 text-xs leading-5 text-zinc-500">用户名为下载时的记录；排行按用户 ID 合并。点击排行可进一步筛选。</p></div><ul class="divide-y divide-zinc-100"><li v-for="item in statistics.events.results" :key="item.id" class="space-y-2 px-4 py-4 text-sm"><div class="flex flex-wrap items-center justify-between gap-2"><span class="font-medium">{{ item.authenticated ? (item.user_id ? `${item.username} #${item.user_id}` : '登录用户（历史未关联）') : '游客' }}</span><time class="text-xs text-zinc-400">{{ date(item.created_at) }}</time></div><p class="break-all text-zinc-700">{{ item.path }}</p>
+              <p class="break-all text-xs leading-5 text-zinc-600">
+                IP：{{ item.ip_address || '未记录' }}
+                <IpLocation :address="item.ip_address" :locations="statistics.ip_locations" class="ml-1" />
+              </p>
+              <details class="text-xs text-zinc-500"><summary class="cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400">User-Agent</summary><p class="mt-2 break-all">{{ item.user_agent || '未记录' }}</p></details></li></ul><p v-if="!statistics.events.count" class="py-8 text-center text-sm text-zinc-500">没有匹配的下载记录。</p><ReviewPagination v-if="statistics.events.count > statistics.events.page_size" class="border-t border-zinc-200 px-4 py-4" :page="statistics.events.page" :page-count="Math.ceil(statistics.events.count / statistics.events.page_size)" @update:page="loadStatisticsPage" /></section>
           </template>
         </template>
         <DownloadMetricsPanel v-if="tab === 'metrics'" @session-expired="emit('session-expired')" />
@@ -88,6 +106,7 @@ import ShadcnSelect from '@/components/common/ShadcnSelect.vue'
 import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 import ResourceUploadBlacklist from '@/components/upload/ResourceUploadBlacklist.vue'
 import DownloadMetricsPanel from './DownloadMetricsPanel.vue'
+import IpLocation from './IpLocation.vue'
 import { api } from '@/lib/requests'
 import { formatResourceSize } from '@/lib/resourceBrowser'
 import type { AccessData, AccessMode, AuditData, IndexData, StatisticsData, StatisticsQuery } from '@/types/api/resourceTools'
@@ -121,7 +140,7 @@ const accessDirectories = ref<ManagedResourceFile[]>([])
 const mode = ref<AccessMode>('public'), search = ref(''), actionFilter = ref(''), days = ref(30)
 const statsIp = ref(''), statsUser = ref(''), statsUa = ref(''), statsPath = ref('')
 const statisticsFilters = ref<Omit<StatisticsQuery, 'days' | 'page'>>({})
-const statisticsFilterLabel = computed(() => Object.entries(statisticsFilters.value).map(([key, value]) => `${({ ip: 'IP', user_id: '用户 ID', ua: 'UA', search: '路径' } as Record<string, string>)[key]}：${value}`).join('；'))
+const statisticsFilterNames = { ip: 'IP', user_id: '用户 ID', ua: 'UA', search: '路径' }
 const modeLabels: Record<AccessMode, string> = { public: '公开 / 继承上级', login: '仅登录用户', admin: '仅资料管理员' }
 const effectiveModeLabels: Record<AccessMode, string> = { public: '公开', login: '仅登录用户', admin: '仅资料管理员' }
 const actionLabels: Record<string, string> = { upload: '上传', rename: '重命名', move: '移动', delete: '移入回收站', restore: '恢复', mkdir: '新建目录', readme: '编辑目录说明', access: '修改权限', reindex: '刷新索引', purge: '永久删除', purge_requested: '请求永久删除' }
@@ -204,18 +223,17 @@ async function reindex() {
 }
 async function fetchAudit(page: number, current = generation) { const r = await api.get({ url: '/api/management/resources/audit/', query: { page, action: actionFilter.value, search: search.value } }); check(r); if (current === generation) auditData.value = r.content }
 function loadAudit(page: number) { return run(() => fetchAudit(page)) }
-async function fetchStatistics(page: number, current = generation) {
-  const r = await api.get({ url: '/api/management/resources/statistics/', query: { days: days.value, ...statisticsFilters.value, ...(page > 1 ? { page } : {}) } }); check(r)
-  if (current === generation) statistics.value = r.content
+async function fetchStatistics(page: number, current = generation, filters = statisticsFilters.value) {
+  const r = await api.get({ url: '/api/management/resources/statistics/', query: { days: days.value, ...filters, ...(page > 1 ? { page } : {}) } }); check(r)
+  if (current === generation) {
+    statistics.value = r.content
+    statisticsFilters.value = filters
+  }
 }
 function loadStatisticsPage(page: number) { return run(() => fetchStatistics(page)) }
 async function applyStatisticsFilters() {
   const filters = { ...(statsIp.value.trim() ? { ip: statsIp.value.trim() } : {}), ...(statsUser.value ? { user_id: Number(statsUser.value) } : {}), ...(statsUa.value.trim() ? { ua: statsUa.value.trim() } : {}), ...(statsPath.value.trim() ? { search: statsPath.value.trim() } : {}) }
-  const previous = statisticsFilters.value
-  await run(async () => {
-    statisticsFilters.value = filters
-    try { await fetchStatistics(1) } catch (cause) { statisticsFilters.value = previous; throw cause }
-  })
+  await run(() => fetchStatistics(1, generation, filters))
 }
 function resetStatisticsFilters() { statsIp.value = ''; statsUser.value = ''; statsUa.value = ''; statsPath.value = ''; return applyStatisticsFilters() }
 function filterDimension(key: 'ip' | 'user_id' | 'ua', value: string | number) {

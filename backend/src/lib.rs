@@ -24,6 +24,7 @@ pub mod db;
 mod diagnostics;
 pub mod files;
 pub mod import;
+mod ip_location;
 mod monitoring;
 mod network;
 pub use network::refresh::start_routing_updates;
@@ -43,6 +44,7 @@ pub struct App {
     pub anonymous_avatar: Uuid,
     download_stats_retention_days: i32,
     network: Arc<network::Network>,
+    ip_locations: Arc<ip_location::Locations>,
     pub(crate) traffic: Arc<traffic::Guard>,
 }
 // Private object-store gateways and isolated HTTPS rehearsals can add their
@@ -97,6 +99,7 @@ impl App {
         Ok(Self {
             db,
             network,
+            ip_locations: Arc::default(),
             traffic: Arc::new(traffic::Guard::default()),
             download_stats_retention_days,
             client,

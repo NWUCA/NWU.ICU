@@ -427,7 +427,7 @@ pub(super) async fn dashboard(
             "请输入有效的 IP 地址或 CIDR 网段",
         ));
     }
-    let result: Value = sqlx::query_scalar(include_str!("metrics.query"))
+    let mut result: Value = sqlx::query_scalar(include_str!("metrics.query"))
         .bind(hours)
         .bind((!path.is_empty()).then(|| key(path)))
         .bind(network)
@@ -435,6 +435,7 @@ pub(super) async fn dashboard(
         .bind(app.download_stats_retention_days)
         .fetch_one(&app.db)
         .await?;
+    app.ip_locations.annotate(&mut result, network).await;
     Ok(ok(result))
 }
 

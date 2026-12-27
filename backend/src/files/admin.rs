@@ -534,7 +534,7 @@ pub async fn report(
     if ua.chars().count() > 2048 {
         return Err(invalid("ua"));
     }
-    let result: Value = sqlx::query_scalar(include_str!("statistics.query"))
+    let mut result: Value = sqlx::query_scalar(include_str!("statistics.query"))
         .bind(days)
         .bind(ip)
         .bind(user)
@@ -543,6 +543,7 @@ pub async fn report(
         .bind(page)
         .fetch_one(&app.db)
         .await?;
+    app.ip_locations.annotate(&mut result, ip).await;
     Ok(ok(result))
 }
 #[cfg(test)]
