@@ -61,14 +61,15 @@
 </template>
 
 <script lang="ts" setup>
-import { networkMessage } from '@/lib/requestSignal';
 import { ref, reactive, onMounted, onBeforeUnmount, computed, watch } from 'vue';
 import { Check, X, CircleAlert, LoaderCircle } from 'lucide-vue-next';
 import { debounce } from 'lodash-es';
 import CustomInput from './CustomInput.vue';
 import CaptchaInput from './CaptchaInput.vue';
 import { api } from '@/lib/requests';
+import { RequestNotSentError } from '@/lib/requestSignal';
 import { isRegistrationEmailBlocked } from '@/lib/siteConfig';
+import type { APIRegister } from '@/types/api/user/user';
 import { usernameSchema, basePasswordSchema } from '@/types/common/userBasicInfo';
 import { z } from 'zod';
 
@@ -80,7 +81,11 @@ const props = defineProps({
   }
 });
 
-const emit = defineEmits(['register-success', 'update:loading']);
+const emit = defineEmits<{
+  (e: 'register-success', result: APIRegister['response']): void
+  (e: 'register-unknown'): void
+  (e: 'update:loading', loading: boolean): void
+}>();
 
 const checkingUsername = ref(false);
 const submitting = ref(false);
@@ -283,7 +288,12 @@ const handleSignUp = async () => {
       },
     });
 
-    if (!status.toString().startsWith('2')) {
+    // Older backends used this specific mail error after committing the account.
+    if (status === 503 && apiErrors?.some(e => e.field === 'email' && e.err_code === 'send_reset_password_email_error')) {
+      emit('register-success', { activation_email_sent: false });
+    } else if (status === 408 || (status >= 500 && !apiErrors?.length)) {
+      emit('register-unknown');
+    } else if (!status.toString().startsWith('2')) {
       if (apiErrors?.length) {
         for (const error of apiErrors) {
           if (error.field === 'username') {
@@ -306,10 +316,13 @@ const handleSignUp = async () => {
     } else {
       emit('register-success', content);
     }
-  } catch (e) {
-    errors.general = networkMessage;
-    console.error(e);
-    await updateCaptcha();
+  } catch (error) {
+    if (error instanceof RequestNotSentError) {
+      errors.general = error.message;
+    } else {
+      // A lost response can follow a committed registration.
+      emit('register-unknown');
+    }
   } finally {
     submitting.value = false;
     emit('update:loading', false);

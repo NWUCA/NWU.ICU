@@ -1,7 +1,10 @@
 import { APIBase, MethodMap } from '@/types/api/base'
 import { RequestEndpoints } from '@/types/api'
 import { requestCaptchaProof } from '@/lib/captchaChallenge'
-import { networkMessage, networkErrorMessage, RequestSignals, UPLOAD_RESPONSE_TIMEOUT_MS, UPLOAD_TIMEOUT_MS } from './requestSignal'
+import {
+  ACTIVATION_EMAIL_TIMEOUT_MS, networkMessage, networkErrorMessage, RequestNotSentError,
+  RequestSignals, UPLOAD_RESPONSE_TIMEOUT_MS, UPLOAD_TIMEOUT_MS,
+} from './requestSignal'
 import { requestIdentity } from './requestIdentity'
 
 type APIResponse<T extends APIBase> = {
@@ -31,6 +34,22 @@ const parseResponseBody = <T extends APIBase>(body: string, statusText = ''): AP
       contents: {} as T['response'],
     }
   }
+}
+
+// The usual empty fallback would look like a legacy registration success.
+function parseRegistration<T extends APIBase>(body: string): APIResponse<T> {
+  let result: APIResponse<T>
+  try {
+    result = JSON.parse(body)
+  } catch {
+    throw new Error('无法确认注册结果')
+  }
+  const contents = result?.contents
+  if (!contents || typeof contents !== 'object' || Array.isArray(contents)
+    || ('activation_email_sent' in contents && typeof contents.activation_email_sent !== 'boolean')) {
+    throw new Error('无法确认注册结果')
+  }
+  return result
 }
 
 function requestFailure(error: unknown): never {
@@ -83,6 +102,7 @@ async function sendRequest<T extends APIBase>({
 }> {
   let fullUrl = `${url}`
   const writing = method !== MethodMap.GET
+  const registering = url === '/api/user/register/'
   // Downloads (including worker renewals), monitoring, search and email-link checks
   // can start before the first profile response. They do not edit an account.
   const bound = writing ? !url.startsWith('/api/resources/') && ![
@@ -95,12 +115,17 @@ async function sendRequest<T extends APIBase>({
   if (signal?.aborted) throw signal.reason
 
   if (writing && !getCsrfToken()) {
-    const csrf = await fetch('/api/user/csrf/', {
-      credentials: 'include', signal: signals.withTimeout(signal),
-      ...(options?.referrerPolicy && { referrerPolicy: options.referrerPolicy }),
-    }).catch(requestFailure)
-    if (signal?.aborted) throw signal.reason
-    if (!csrf.ok) throw new Error('暂时无法提交，请重试')
+    try {
+      const csrf = await fetch('/api/user/csrf/', {
+        credentials: 'include', signal: signals.withTimeout(signal),
+        ...(options?.referrerPolicy && { referrerPolicy: options.referrerPolicy }),
+      }).catch(requestFailure)
+      if (signal?.aborted) throw signal.reason
+      if (!csrf.ok) throw new Error('暂时无法提交，请重试')
+    } catch (cause) {
+      if (registering) throw new RequestNotSentError('注册请求尚未提交，请重试', { cause })
+      throw cause
+    }
   }
 
   const defaultOptions: RequestInit = {
@@ -209,9 +234,14 @@ async function sendRequest<T extends APIBase>({
   }
 
   try {
-    mergedOptions.signal = signals.withTimeout(signal, query instanceof FormData || query instanceof File ? UPLOAD_TIMEOUT_MS : undefined)
+    const sendsActivation = registering || url === '/api/user/active/'
+    const timeout = query instanceof FormData || query instanceof File
+      ? UPLOAD_TIMEOUT_MS
+      : sendsActivation ? ACTIVATION_EMAIL_TIMEOUT_MS : undefined
+    mergedOptions.signal = signals.withTimeout(signal, timeout)
     const response = await fetch(fullUrl, mergedOptions).catch(requestFailure)
-    const result = parseResponseBody<T>(await response.text().catch(requestFailure), response.statusText)
+    const body = await response.text().catch(requestFailure)
+    const result = registering && response.ok ? parseRegistration<T>(body) : parseResponseBody<T>(body, response.statusText)
     if (signal?.aborted) throw signal.reason
     checkAccount(response.status, result.errors)
 

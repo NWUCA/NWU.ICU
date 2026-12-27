@@ -1,6 +1,10 @@
 export const REQUEST_TIMEOUT_MS = 15_000
+// Registration and resend also wait for SMTP, which alone can take 15 seconds.
+export const ACTIVATION_EMAIL_TIMEOUT_MS = 30_000
 export const UPLOAD_TIMEOUT_MS = 60_000
 export const UPLOAD_RESPONSE_TIMEOUT_MS = 300_000
+
+export class RequestNotSentError extends Error {}
 
 // Some browsers support AbortSignal.timeout but not AbortSignal.any. Keep the
 // fallback listeners scoped to one request, especially on the long-lived account signal.

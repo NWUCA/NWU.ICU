@@ -9,6 +9,11 @@ use tokio::sync::Semaphore;
 const SENT: &str = "密码重置链接已经发送";
 static OUTBOUND: Semaphore = Semaphore::const_new(3);
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static FAIL_DELIVERY: ();
+}
+
 pub(crate) fn address(data: &Value, key: &str) -> Result<String> {
     let value = field(data, key).to_lowercase();
     let valid = value.len() <= 254
@@ -51,6 +56,10 @@ fn payload(
 }
 
 pub async fn send_mail(to: &str, subject: &str, text: &str, html: &str) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_DELIVERY.try_with(|_| ()).is_ok() {
+        return Err(ApiError::internal());
+    }
     if flag("DEBUG", false) {
         return Ok(());
     }
@@ -115,6 +124,17 @@ pub(super) async fn send_action(
     email: &str,
     username: &str,
 ) -> Result {
+    let (contents, message) = deliver_action(app, id, action, email, username).await?;
+    Ok(success(contents, message))
+}
+
+pub(super) async fn deliver_action(
+    app: &App,
+    id: i32,
+    action: Action,
+    email: &str,
+    username: &str,
+) -> Result<(Value, &'static str)> {
     let (_, frontend) = crate::config::site_origins()?;
     let value = token();
     let ttl = number("USER_ACTION_TOKEN_TIMEOUT", 86400).clamp(1, 604800) as i32;
@@ -133,20 +153,6 @@ pub(super) async fn send_action(
     }
     let (path, label) = action.message();
     let link = format!("{frontend}{path}#token={value}");
-    if flag("DEBUG", false) {
-        let mut result = json!({"token":value,"link":link});
-        if action != Action::Reset {
-            result["email"] = json!(email)
-        }
-        return Ok(success(
-            result,
-            if action == Action::Activate {
-                "已发送邮件"
-            } else {
-                "You are in debug mode, so do not send email"
-            },
-        ));
-    }
     let title = format!("[{}] {label}", env("WEBSITE_NAME", "本站"));
     let greeting = format!("你好，{username}！请打开以下链接完成{label}。");
     let text = format!("{greeting}\n{link}\n若非本人操作，请忽略本邮件。");
@@ -170,7 +176,21 @@ pub(super) async fn send_action(
             "邮件发送失败，请稍后重试。",
         ));
     }
-    Ok(success(
+    if flag("DEBUG", false) {
+        let mut result = json!({"token":value,"link":link});
+        if action != Action::Reset {
+            result["email"] = json!(email)
+        }
+        return Ok((
+            result,
+            if action == Action::Activate {
+                "已发送邮件"
+            } else {
+                "You are in debug mode, so do not send email"
+            },
+        ));
+    }
+    Ok((
         json!({}),
         if action == Action::Reset {
             SENT

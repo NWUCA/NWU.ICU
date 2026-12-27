@@ -26,7 +26,7 @@ export type APIRegister = {
   endpoint: '/api/user/register/'
   method: MethodMap.POST
   query: z.infer<typeof APIRegisterQuery>
-  response: {}
+  response: { activation_email_sent?: boolean }
   errors: ErrorFactory<'username' | 'email' | 'password' | 'captcha'>[]
 }
 

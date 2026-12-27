@@ -140,7 +140,20 @@ pub(super) async fn register(
         &format!("新用户注册\n用户 {name} (#{id})\n邮箱 {email}"),
     )
     .await;
-    mail::send_action(&app, id, mail::Action::Activate, &email, name).await
+    // The account is durable. Only the activation email can be retried now.
+    match mail::deliver_action(&app, id, mail::Action::Activate, &email, name).await {
+        Ok((mut contents, message)) => {
+            contents["activation_email_sent"] = json!(true);
+            Ok(success(contents, message))
+        }
+        Err(error) => {
+            tracing::warn!(user_id = id, status = %error.status, "registration activation email failed");
+            Ok(success(
+                json!({"activation_email_sent":false}),
+                "账号已创建，激活邮件发送失败。请尝试登录后重新发送，无需重复注册。",
+            ))
+        }
+    }
 }
 
 pub(super) async fn me(app: State<App>, actor: Extension<Actor>) -> Result {

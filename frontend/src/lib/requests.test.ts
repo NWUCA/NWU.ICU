@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from './requests'
 import { registerCaptchaChallengeHandler } from './captchaChallenge'
 import { requestIdentity, setRequestIdentity } from './requestIdentity'
+import { RequestNotSentError } from './requestSignal'
 
 afterEach(() => {
   setRequestIdentity(0)
@@ -146,6 +147,31 @@ describe('bounded requests', () => {
     deadline.abort(new DOMException('timeout', 'TimeoutError'))
     await assertion
     expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/api/user/csrf/', expect.anything())
+  })
+
+  it.each(['/api/user/register/', '/api/user/active/'] as const)('allows time for SMTP on %s', async (url) => {
+    document.cookie = 'csrftoken=test-token; path=/'
+    const timeout = vi.spyOn(AbortSignal, 'timeout')
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ contents: {} })))
+    await expect(api.post({ url, query: {} as never })).resolves.toMatchObject({ status: 200, content: {} })
+    expect(timeout).toHaveBeenCalledWith(30_000)
+  })
+
+  it('distinguishes a failed CSRF request from a lost registration response', async () => {
+    document.cookie = 'csrftoken=; Max-Age=0; path=/'
+    const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError('offline'))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(api.post({ url: '/api/user/register/', query: {} as never })).rejects.toBeInstanceOf(RequestNotSentError)
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/api/user/csrf/', expect.anything())
+  })
+
+  it.each(['', '<html>', '{}', '{"contents":null}', '{"contents":{"activation_email_sent":"false"}}'])('does not treat an invalid 200 registration response as success: %j', async body => {
+    document.cookie = 'csrftoken=test-token; path=/'
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const fetchMock = vi.fn().mockResolvedValue(new Response(body))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(api.post({ url: '/api/user/register/', query: {} as never })).rejects.toThrow('无法确认注册结果')
+    expect(fetchMock).toHaveBeenCalledOnce()
   })
 
   it('uses the longer upload deadline for file bodies', async () => {

@@ -182,6 +182,51 @@ async fn incomplete_requests_identify_all_missing_fields() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn registration_survives_activation_email_failure_and_allows_resend() -> Result<()> {
+    let app = test_app().await?;
+    let mut browser = Browser::new(&app);
+    browser.call("user/csrf/", None, 200).await?;
+    let name = username();
+    let password = format!("Auth9{}", &name[..8]);
+    let login = json!({"username":name,"password":password});
+    let register = json!({
+        "username":name, "password":password, "email":format!("{name}@example.org"),
+        "captcha_key":"test", "captcha_value":"test"
+    });
+    let (status, body) = mail::FAIL_DELIVERY
+        .scope((), browser.send("user/register/", Some(register.clone())))
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(body["errors"], json!([]));
+    assert_eq!(body["contents"], json!({"activation_email_sent":false}));
+    assert!(!browser.cookies.contains_key("sessionid"));
+    let (id, active): (i32, bool) =
+        sqlx::query_as("SELECT id,is_active FROM user_user WHERE username=$1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await?;
+    assert!(!active);
+
+    let (status, body) = browser.send("user/register/", Some(register)).await?;
+    assert_eq!(status, 400);
+    assert_eq!(body["errors"][0]["err_code"], "username_duplicate");
+    let (status, body) = browser.send("user/login/", Some(login.clone())).await?;
+    assert_eq!(status, 403);
+    assert_eq!(body["errors"][0]["err_code"], "not_active");
+
+    // Retrying delivery has no registration side effect to report as success.
+    mail::FAIL_DELIVERY
+        .scope((), browser.call("user/active/", login.clone(), 503))
+        .await?;
+    let resent = browser.call("user/active/", login.clone(), 200).await?;
+    browser.call("user/register/activate/", resent, 200).await?;
+    let user = browser.call("user/login/", login, 200).await?;
+    assert_eq!(user["id"], id);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn account_lifecycle() -> Result<()> {
     let app = test_app().await?;
     let mut browser = Browser::new(&app);
@@ -198,6 +243,8 @@ async fn account_lifecycle() -> Result<()> {
     let first = browser
         .call("user/register/", register.clone(), 200)
         .await?;
+    assert_eq!(first["activation_email_sent"], true);
+    assert!(first["token"].is_string());
     browser
         .call("user/username/", json!({"username":name}), 400)
         .await?;
