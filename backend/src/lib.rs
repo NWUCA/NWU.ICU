@@ -25,7 +25,7 @@ mod diagnostics;
 pub mod files;
 pub mod import;
 mod network;
-pub use network::refresh::start_crawler_updates;
+pub use network::refresh::start_routing_updates;
 pub mod ops;
 pub mod storage;
 pub use admin::{notify, send_telegram};

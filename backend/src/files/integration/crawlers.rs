@@ -38,6 +38,59 @@ pub(super) async fn opt_out(client: &Router, path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(super) async fn regional(app: &App, path: &str) -> anyhow::Result<()> {
+    // Simulate a user moving networks. Identity stays the same, but the
+    // eligibility of new grants and existing URLs follows the validated IP.
+    let base = Actor {
+        browser: random(),
+        ip: "127.0.0.1".into(),
+        ..Default::default()
+    };
+    let from = |address: Option<&str>| {
+        router(
+            app,
+            &Actor {
+                route_ip: address.map(|s| s.parse().unwrap()),
+                ..base.clone()
+            },
+        )
+    };
+    let local = from(Some("202.112.0.10"));
+    let v6 = from(Some("2001:da8::1"));
+    let overseas = from(Some("192.0.2.1"));
+    let unknown = from(None);
+    let bot = crawler(&local, "ClaudeBot/1.0");
+    for inline in [false, true] {
+        let input = json!({"path":path,"inline":inline});
+        let grant = post(&local, TRANSFER, input.clone(), 200).await?;
+        assert_eq!(grant["route"], "r2");
+        assert!(grant["resume"].is_string());
+        let v6grant = post(&v6, TRANSFER, input.clone(), 200).await?;
+        assert!(v6grant["resume"].is_string());
+        let resume = json!({"path":path,"inline":inline,"resume":grant["resume"]});
+        let handoff = post(&local, TRANSFER, resume.clone(), 200).await?;
+        assert_eq!(handoff["route"], "relay");
+        let url = text(&handoff["url"]);
+        let req = request(url)
+            .header(header::RANGE, "bytes=3-")
+            .body(Body::empty())?;
+        let response = local.clone().oneshot(req).await?;
+        assert_eq!(response.status(), 206);
+        assert_eq!(to_bytes(response.into_body(), 8).await?, "defgh");
+        for other in [&overseas, &unknown, &bot] {
+            let direct = post(other, TRANSFER, input.clone(), 200).await?;
+            assert_eq!(direct["route"], "r2");
+            assert!(direct["resume"].is_null());
+            post(other, TRANSFER, resume.clone(), 403).await?;
+            redirect(other, request(url).header(header::RANGE, "bytes=3-")).await?;
+            let native = post(other, AUTHORIZE, input.clone(), 200).await?;
+            redirect(other, request(text(&native["url"]))).await?;
+        }
+    }
+    metrics::drain().await;
+    Ok(())
+}
+
 async fn redirect(bot: &Router, req: axum::http::request::Builder) -> anyhow::Result<()> {
     let response = bot.clone().oneshot(req.body(Body::empty())?).await?;
     assert_eq!(response.status(), 307);

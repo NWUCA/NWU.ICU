@@ -427,7 +427,7 @@ pub async fn download(
                 }
                 delivery::limit_read(&app, &a).await?;
                 let object = format!("blobs/v1/{hash}");
-                if crate::network::is_crawler(a.route_ip, &h) {
+                if app.network.direct_only(a.route_ip, &h).await {
                     if !flag("R2_BROWSER_DIRECT_ENABLED", true) {
                         return Err(delivery::denied());
                     }
@@ -437,7 +437,7 @@ pub async fn download(
                         return Err(delivery::denied());
                     }
                     r2::usage(&app, 0, 0, 1).await;
-                    return Ok(crate::network::crawler_redirect(url.as_str()));
+                    return Ok(crate::network::direct_redirect(url.as_str()));
                 }
                 Body::from_stream(
                     r2::get(&app, &object, size, 0, size, false)
@@ -489,6 +489,7 @@ mod tests {
                     .env("R2_ENDPOINT", "")
                     .env("R2_BROWSER_DIRECT_ENABLED", enabled)
                     .env("R2_CRAWLER_DIRECT_ONLY", "true")
+                    .env("R2_MAINLAND_RELAY_ONLY", "false")
                     .status()?;
                 anyhow::ensure!(status.success(), "remote attachment test failed");
             }

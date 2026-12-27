@@ -113,10 +113,21 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
     // in a running test binary would affect concurrent tests.
     if !remote() {
         crate::testing::app().await?.db.close().await;
-        for (direct, opt_out) in [("true", false), ("false", false), ("true", true)] {
+        for (direct, opt_out, mainland) in [
+            ("true", false, false),
+            ("false", false, false),
+            ("true", true, false),
+            ("true", false, true),
+        ] {
             let mut command = std::process::Command::new(std::env::current_exe()?);
             // Exercise the default independently of the developer's environment.
             command.env_remove("R2_CRAWLER_DIRECT_ONLY");
+            command.env_remove("R2_MAINLAND_RELAY_ONLY");
+            command.env_remove("DOWNLOAD_CN_NETWORKS");
+            if !mainland {
+                command.env("R2_MAINLAND_RELAY_ONLY", "false");
+            }
+            command.env_remove("R2_ACCOUNT_ID");
             if opt_out {
                 command.env("R2_CRAWLER_DIRECT_ONLY", "false");
             }
@@ -189,6 +200,10 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         let tmp = tempfile::NamedTempFile::new()?;
         std::fs::write(tmp.path(), b"abcdefgh")?;
         r2::put(&app, &format!("blobs/v1/{hash}"), 8, tmp.path()).await?;
+        if std::env::var_os("R2_MAINLAND_RELAY_ONLY").is_none() {
+            assert!(crate::network::mainland_only());
+            return crawlers::regional(&app, path).await;
+        }
         if !flag("R2_CRAWLER_DIRECT_ONLY", true) {
             return crawlers::opt_out(&client, path).await;
         }

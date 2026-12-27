@@ -137,9 +137,21 @@ R2_CRAWLER_UPDATE_INTERVAL_SECONDS=86400
 
 - 默认只允许识别出的爬虫从 R2 获取已发布文件。单文件下载、预览和 ZIP 中的文件授权只给短期直链，不给中转凭据。原生下载、旧链接、已签发的接管链接、远端附件和节点取件会在发送正文前重新检查，命中后返回禁止缓存的 307。即使直连慢或失败也不接管。若关闭浏览器直连或正在使用本地模拟桶，命中的文件正文请求返回 403。设置 `R2_CRAWLER_DIRECT_ONLY=false` 恢复普通传输行为并停止更新。
 - 目录、页面、鉴权、HEAD、条件请求和数据库缩略图仍由站点处理。权限、验证码、版本检查及限流照常生效。该策略不改变本地文件、私有投稿或备份的访问方式。
-- 只用 [ipverse](https://github.com/ipverse/bot-ip-blocks) 标注为权威的爬虫 IPv4 和 IPv6 网段。反向代理应覆盖外来转发头，在服务端用 `DOWNLOAD_TRUSTED_PROXIES` 明确指定实际可信的代理。仅指定固定跳数时，转发地址不参与爬虫判定。User-Agent 同时匹配 ipverse、[Arcjet](https://github.com/arcjet/well-known-bots) 中的抓取规则及常见爬虫标识。通用 HTTP 库不单凭库名判定。客户端可以伪装身份，匹配结果仅用于选择传输路径。
+- [ipverse](https://github.com/ipverse/bot-ip-blocks) 中专用于已知爬虫的 IPv4 和 IPv6 网段可单独命中。Meta、Yandex 等共享网段，以及部分由用户触发的服务，需要同时匹配该服务自己的 User-Agent。明确的爬虫产品标识如 `meta-webindexer`、`ClaudeBot` 和 `Googlebot` 仍可独立命中。筛选 [Arcjet](https://github.com/arcjet/well-known-bots) 的爬虫产品规则时检查名称边界和排除条件。普通浏览器、品牌词、通用 HTTP 库和未收录的 `bot` 后缀都不足以独立判定。UA 可以伪装，结果仅用于选择传输路径。
+- 反向代理应覆盖外来转发头，在服务端用 `DOWNLOAD_TRUSTED_PROXIES` 明确指定实际可信的代理。仅指定固定跳数时，转发地址不参与爬虫或大陆出口判定。
 - 主站和下载节点先用内置规则，启动时在后台分别从 `raw.githubusercontent.com` 检查两个数据源，默认每 24 小时再检查一次。单位为秒，`21600` 为每 6 小时，正数最短 60 秒，`0` 只用内置规则。不会上传访客 IP、请求路径或 User-Agent。本地模拟不联网更新。
 - 更新携带 ETag，内容未变时不重复下载。每份数据最多 1 MiB，超时、格式错误、网段过宽或正则校验失败时保留该来源在内存中的上次有效版本，日志记录失败并在下个周期重试。规则更新即时生效。重启后先使用随包快照。维护内置快照时，从仓库根目录执行 `python3 backend/scripts/update_crawlers.py crawlers.json well-known-bots.json`，检查生成的变更并重新运行后端测试。
+
+### 按网络出口限制中转
+
+```dotenv
+R2_MAINLAND_RELAY_ONLY=true
+R2_MAINLAND_UPDATE_INTERVAL_SECONDS=86400
+```
+
+默认开启。上线前确认 `R2_BROWSER_DIRECT_ENABLED=true`，主站和独立节点均能从可信代理链获取客户端地址。已识别的爬虫优先遵循直连限制。仅对命中大陆网段的其他请求提供服务器接管。境外出口和无法确定来源的请求只有 R2 直链，失败时不能中转。原生链接、旧链接、远端附件和已签发的接管票据也会复核，下载节点按实际取件方的地址判断。关闭直连时，受限请求会返回 403。若要恢复普通用户的全球中转，设为 `false` 并重新加载主站和节点。使用 `R2_ACCOUNT_ID=local` 的本地模拟不启用区域限制。
+
+未设置 `DOWNLOAD_CN_NETWORKS` 时使用随包的 [中国运营商 IPv4/IPv6 路由表](https://github.com/gaoyifan/china-operator-ip/tree/ip-lists) 中的 `china46.txt`。启动和后台刷新策略同上，周期单独配置。设置 `DOWNLOAD_CN_NETWORKS` 后优先使用该文件并停用大陆列表远程更新。主站与节点需挂载一致的自管文件。代理、VPN、漫游会改变网络出口，IP 分类不能确认人的实际位置。启用后建议用真实大陆和海外网络分别检查预览、下载、断点续传以及旧链接的文件名和打开方式，直链由存储端提供响应头。
 
 ### 浏览器下载和批量打包
 

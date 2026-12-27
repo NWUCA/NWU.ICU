@@ -3,12 +3,12 @@ use crate::config::flag;
 use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderMap, header};
 use regex::{
-    Regex, RegexBuilder,
+    Regex,
     bytes::{RegexSet, RegexSetBuilder},
 };
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     ops::Range,
     sync::{Arc, LazyLock, RwLock},
@@ -62,6 +62,16 @@ const ORDINARY: &[&str] = &[
     "curl/8.1.2",
     "python-requests",
     "python-requests/2.32.0",
+    "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 MicroMessenger/8.0 WeChat/8.0",
+    "Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 WhatsApp/2.23 Instagram/367.0",
+    "Mozilla/5.0 (Linux; Android 14) QQBrowser/16.2 Weibo/14.3",
+    "Mozilla/5.0 (Linux; Android 15) YaBrowser/24.1 YandexSearch/1.0",
+    "Wget/1.21.4",
+    "aria2/1.37.0",
+    "IDM/6.42",
+    "okhttp/4.12.0",
+    "ReaderBot/1.0 CampusCrawler/1.0 ExampleSpider/1.0",
+    "mybot/1.0 mycrawler/1.0 myspider/1.0",
     "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 SogouMobileBrowser/6.4",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0 SogouMSE/1.0",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
@@ -70,54 +80,33 @@ const ORDINARY: &[&str] = &[
     "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
 ];
 
+// Exact products, including variants seen in the wild but missing from the
+// feeds. Neither a brand name nor an arbitrary "...bot" suffix is enough.
+static CRAWLER_PRODUCT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix-u)(?:^|[\s(;,])(?:
+        meta-webindexer|meta-externalagent|claudebot|claude-searchbot|
+        googlebot(?:-image|-video|-news|-mobile)?|googleother(?:-image|-video)?|
+        storebot-google|adsbot-google(?:-mobile)?|bingbot|adidxbot|
+        gptbot|oai-searchbot|oai-adsbot|perplexitybot|amazonbot|amzn-searchbot|
+        baiduspider(?:-image|-video|-news|-render|-ads|-favo|-cpro)?|bytespider|
+        sogou\s+(?:web|news|pic)\s+spider|petalbot|applebot|duckduckbot|ccbot|
+        ahrefsbot|semrushbot|kagibot|mojeekbot|sebot-wa|serankingbacklinksbot
+    )(?:$|[\s/);,])",
+    )
+    .expect("invalid crawler product list")
+});
+
+struct SharedService {
+    addresses: Subnets,
+    products: BTreeSet<String>,
+}
+
 struct Ipverse {
     addresses: Subnets,
-    agents: Regex,
+    shared: Vec<SharedService>,
 }
 impl Ipverse {
-    fn new<'a>(addresses: Subnets, agents: impl Iterator<Item = &'a str>) -> Result<Self> {
-        ensure!(
-            addresses.0.iter().any(|n| n.addr().is_ipv4())
-                && addresses.0.iter().any(|n| n.addr().is_ipv6()),
-            "missing crawler network family"
-        );
-        ensure!(
-            addresses
-                .0
-                .iter()
-                .all(|n| n.prefix_len() >= if n.addr().is_ipv4() { 12 } else { 32 }),
-            "overbroad crawler network"
-        );
-        let mut products = Vec::new();
-        for marker in agents {
-            ensure!(
-                (3..=96).contains(&marker.len())
-                    && products.len() < 2048
-                    && marker
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
-                "invalid crawler product"
-            );
-            products.push(regex::escape(marker));
-        }
-        ensure!(!products.is_empty(), "missing crawler products");
-        let markers = products.join("|");
-        // Delimit products and allow named variants such as GoogleOther-Image.
-        let pattern = format!(
-            r"(?i-u)(?:^|[\s(;,])({markers}|meta-webindexer|[a-z0-9_.-]*(?:bot|spider|crawler))(?:$|[\s/);,-])"
-        );
-        let agents = RegexBuilder::new(&pattern)
-            .size_limit(1 << 20)
-            .dfa_size_limit(256 << 10)
-            .build()?;
-        let rules = Self { addresses, agents };
-        ensure!(
-            !ORDINARY.iter().any(|ua| rules.matches(ua)),
-            "overbroad crawler product"
-        );
-        Ok(rules)
-    }
-
     fn parse(data: &[u8]) -> Result<Self> {
         #[derive(Deserialize)]
         struct Source {
@@ -138,19 +127,41 @@ impl Ipverse {
             .map(|s| s.ipv4.len() + s.ipv6.len())
             .sum();
         ensure!(count <= 32_768, "too many ipverse addresses");
+        ensure!(
+            source.services.len() <= 512
+                && source
+                    .services
+                    .values()
+                    .map(|s| s.user_agent_patterns.len())
+                    .sum::<usize>()
+                    <= 2048,
+            "too many ipverse services or products"
+        );
         let mut ranges = Vec::with_capacity(count);
-        let mut products = Vec::new();
-        for s in source.services.values() {
+        let mut shared = Vec::new();
+        let mut have_v4 = false;
+        let mut have_v6 = false;
+        for (name, s) in &source.services {
+            let mut products = BTreeSet::new();
             for pattern in &s.user_agent_patterns {
                 let product = pattern
                     .strip_prefix('*')
                     .and_then(|p| p.strip_suffix('*'))
                     .context("unsupported ipverse pattern")?;
-                products.push(product);
+                ensure!(
+                    (3..=96).contains(&product.len())
+                        && product
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+                        && !ORDINARY.iter().any(|ua| ua
+                            .split([' ', '/', '(', ')', ';', ','])
+                            .any(|p| p.eq_ignore_ascii_case(product))),
+                    "invalid crawler product"
+                );
+                products.insert(product.to_ascii_lowercase());
             }
-            if !s.ip_list_authoritative {
-                continue;
-            }
+            ensure!(!products.is_empty(), "missing crawler products");
+            let mut service_ranges = Vec::new();
             for (ipv4, nets) in [(true, &s.ipv4), (false, &s.ipv6)] {
                 for cidr in nets {
                     let network = super::network(cidr)?;
@@ -158,18 +169,63 @@ impl Ipverse {
                         network.addr().is_ipv4() == ipv4,
                         "wrong crawler address family"
                     );
-                    ranges.push(network);
+                    ensure!(
+                        network.prefix_len() >= if ipv4 { 12 } else { 24 },
+                        "overbroad crawler network"
+                    );
+                    have_v4 |= ipv4;
+                    have_v6 |= !ipv4;
+                    service_ranges.push(network);
                 }
             }
+            // Some official lists cover user-triggered fetchers, including
+            // cloud services. Their addresses alone do not identify a bot.
+            let dedicated = s.ip_list_authoritative
+                && !matches!(
+                    name.as_str(),
+                    "Amzn-User"
+                        | "ChatGPT-User"
+                        | "Google (user-triggered)"
+                        | "Google-Agent"
+                        | "MistralAI"
+                )
+                && products.iter().any(|p| CRAWLER_PRODUCT.is_match(p))
+                && service_ranges
+                    .iter()
+                    .all(|n| n.prefix_len() >= if n.addr().is_ipv4() { 20 } else { 48 });
+            if dedicated {
+                ranges.extend(service_ranges);
+            } else {
+                shared.push(SharedService {
+                    addresses: Subnets::from_ranges(service_ranges),
+                    products,
+                });
+            }
         }
-        Self::new(Subnets::from_ranges(ranges), products.into_iter())
+        ensure!(
+            have_v4 && have_v6 && !ranges.is_empty(),
+            "missing crawler networks"
+        );
+        Ok(Self {
+            addresses: Subnets::from_ranges(ranges),
+            shared,
+        })
     }
 
-    fn matches(&self, ua: &str) -> bool {
-        // CUBOT is an Android handset brand.
-        self.agents
-            .captures_iter(ua)
-            .any(|m| !m[1].eq_ignore_ascii_case("cubot"))
+    fn matches(&self, ip: Option<IpAddr>, ua: &str) -> bool {
+        if CRAWLER_PRODUCT.is_match(ua) {
+            return true;
+        }
+        let Some(ip) = ip else {
+            return false;
+        };
+        self.shared.iter().any(|service| {
+            service.addresses.contains(ip)
+                && ua.split([' ', '\t', '(', ')', ';', ',']).any(|word| {
+                    let product = word.split('/').next().unwrap_or_default();
+                    service.products.contains(&product.to_ascii_lowercase())
+                })
+        })
     }
 }
 
@@ -185,9 +241,8 @@ struct Patterns {
     forbidden: Vec<String>,
 }
 impl Bot {
-    fn selected(&self) -> bool {
-        // Keep dedicated crawling tools but exclude generic HTTP libraries.
-        if matches!(
+    fn crawler_tool(&self) -> bool {
+        matches!(
             self.id.as_str(),
             "python-scrapy"
                 | "php-phpcrawl"
@@ -195,32 +250,40 @@ impl Bot {
                 | "php-simple-scraper"
                 | "java-crawler4j"
                 | "gigablast-crawler-oss"
-                | "httrack"
                 | "nutch"
                 | "ia-archiver"
                 | "trafilatura"
                 | "dcrawl"
-        ) {
+        )
+    }
+
+    fn selected(&self) -> bool {
+        if self.crawler_tool() {
             return true;
         }
-        !self.categories.iter().any(|c| c == "programmatic")
-            && (self.id.contains("crawler")
-                || self.categories.iter().any(|c| {
-                    matches!(
-                        c.as_str(),
-                        "academic"
-                            | "advertising"
-                            | "ai"
-                            | "archive"
-                            | "feedfetcher"
-                            | "optimizer"
-                            | "preview"
-                            | "search-engine"
-                            | "social"
-                            | "meta"
-                            | "yahoo"
-                    )
-                }))
+        !self.categories.iter().any(|c| {
+            matches!(
+                c.as_str(),
+                "programmatic" | "ai-agent" | "social" | "preview"
+            )
+        }) && (self.id.contains("crawler")
+            || self.categories.iter().any(|c| {
+                matches!(
+                    c.as_str(),
+                    "academic" | "advertising" | "ai" | "archive" | "search-engine"
+                )
+            }))
+    }
+
+    fn explicit_pattern(pattern: &str) -> bool {
+        let name = pattern
+            .strip_suffix(r"\/")
+            .or_else(|| pattern.strip_suffix(r"\s"))
+            .unwrap_or(pattern)
+            .to_ascii_lowercase();
+        ["bot", "crawler", "spider"]
+            .iter()
+            .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
     }
 }
 
@@ -255,10 +318,13 @@ impl Arcjet {
         let mut forbidden = vec![];
         let mut exceptions = vec![];
         for mut bot in rules.into_iter().filter(Bot::selected) {
-            // Arcjet's bare vendor name also matches Sogou's browsers. The
-            // product matcher already covers its Web, News and Pic spiders.
-            if bot.id == "sogou-crawler" {
-                bot.pattern.accepted.retain(|p| p != "Sogou");
+            // Only listed crawler products, never an arbitrary UA with a
+            // crawler-like suffix. Drop bare brands and link-preview apps.
+            if !bot.crawler_tool() {
+                bot.pattern.accepted.retain(|p| Bot::explicit_pattern(p));
+            }
+            if bot.pattern.accepted.is_empty() {
+                continue;
             }
             ensure!(
                 accepted.len()
@@ -274,7 +340,14 @@ impl Arcjet {
                 start..forbidden.len(),
                 bot.pattern.accepted.len(),
             ));
-            accepted.extend(bot.pattern.accepted);
+            for pattern in bot.pattern.accepted {
+                let end = if pattern.ends_with(r"\/") || pattern.ends_with(r"\s") {
+                    ""
+                } else {
+                    r"(?:$|[\s/);,])"
+                };
+                accepted.push(format!(r"(?:^|[\s(;,])(?:{pattern}){end}"));
+            }
         }
         ensure!(!accepted.is_empty(), "missing Arcjet patterns");
         let accepted = Self::compile(&accepted)?;
@@ -321,7 +394,11 @@ fn matches_crawler(route_ip: Option<IpAddr>, headers: &HeaderMap) -> bool {
         .get_all(header::USER_AGENT)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .any(|ua| arcjet.verdict(ua).unwrap_or_else(|| ipverse.matches(ua)))
+        .any(|ua| {
+            arcjet
+                .verdict(ua)
+                .unwrap_or_else(|| ipverse.matches(route_ip, ua))
+        })
 }
 
 #[cfg(test)]
@@ -341,11 +418,10 @@ mod tests {
             "GoogleOther-Image/1.0",
             "GPTBot",
             "Baiduspider/2.0",
-            "ExampleCrawler/1.0",
+            "Mozilla/5.0 (compatible; Googlebot/2.1)",
             "Sogou web spider/4.0",
             "Sogou News Spider/4.0",
             "Sogou Pic Spider/3.0",
-            "Yeti/1.0",
             "Scrapy/2.12.0",
         ] {
             headers.insert(header::USER_AGENT, HeaderValue::from_static(ua));
@@ -361,6 +437,22 @@ mod tests {
             "curl/8.1.2",
             "python-requests/2.32.0",
             "yeti/1.0",
+            "Yeti/1.0",
+            "Mozilla/5.0 (Linux; Android 13; Yeti; Sonic) AppleWebKit/537.36",
+            "Mozilla/5.0 (iPhone; WhatsApp/2.23; Pinterest/1.2)",
+            "ExampleCrawler/1.0",
+            "OtherSpider/1.0",
+            "CampusBot/1.0",
+            "Viewer-Googlebot/1.0",
+            "Googlebot-Library/1.0",
+            "Mozilla/5.0 (+https://example.org/ClaudeBot/)",
+            "ScrapyReader/2.0",
+            "meta-externalfetcher/1.0",
+            "facebookexternalhit/1.1",
+            "YandexImages/3.0",
+            "ChatGPT-User/1.0",
+            "Mozilla/5.0 (compatible; NotebookLM/1.0)",
+            "Google-Agent/1.0",
         ] {
             headers.insert(header::USER_AGENT, HeaderValue::from_static(ua));
             assert!(!matches_crawler(None, &headers), "{ua}");
@@ -368,16 +460,65 @@ mod tests {
     }
 
     #[test]
-    fn ipverse_replaces_verified_ranges_and_keeps_non_authoritative_agent_names() -> Result<()> {
+    fn shared_networks_only_match_products_of_the_same_service() -> Result<()> {
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../assets/crawlers.json"))?;
+        let mut headers = HeaderMap::new();
+        for (service, ua) in [
+            ("Meta-ExternalAgent", "meta-externalfetcher/1.1"),
+            ("Meta-ExternalAgent", "facebookexternalhit/1.1"),
+            ("Yandex", "Mozilla/5.0 (compatible; YandexImages/3.0)"),
+            ("Google (user-triggered)", "Google-Apps-Script/1.0"),
+            ("ChatGPT-User", "ChatGPT-User/1.0"),
+            ("Amzn-User", "Amzn-User/1.0"),
+        ] {
+            for family in ["ipv4", "ipv6"] {
+                let Some(cidr) = snapshot["services"][service][family][0].as_str() else {
+                    continue;
+                };
+                let ip = Some(cidr.parse::<ipnet::IpNet>()?.network());
+                assert!(!matches_crawler(ip, &HeaderMap::new()), "{service}");
+                for normal in ORDINARY {
+                    headers.insert(header::USER_AGENT, HeaderValue::from_static(normal));
+                    assert!(!matches_crawler(ip, &headers), "{service}: {normal}");
+                }
+                let other = if service == "Meta-ExternalAgent" {
+                    "YandexImages/3.0"
+                } else {
+                    "facebookexternalhit/1.1"
+                };
+                headers.insert(header::USER_AGENT, HeaderValue::from_static(other));
+                assert!(!matches_crawler(ip, &headers), "{service}: {other}");
+                headers.insert(header::USER_AGENT, HeaderValue::from_static(ua));
+                assert!(matches_crawler(ip, &headers), "{service}: {ua}");
+                assert!(!matches_crawler(None, &headers), "{service}: {ua}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ipverse_updates_preserve_per_service_boundaries() -> Result<()> {
         let data = r#"{"services":{
-            "verified":{"user_agent_patterns":["*VerifiedIndex*"],"ip_list_authoritative":true,
+            "verified":{"user_agent_patterns":["*Googlebot*"],"ip_list_authoritative":true,
                 "ipv4":["192.0.2.0/24"],"ipv6":["2001:db8::/48"]},
+            "ChatGPT-User":{"user_agent_patterns":["*ChatGPT-User*"],"ip_list_authoritative":true,
+                "ipv4":["203.0.113.0/24"],"ipv6":[]},
             "shared":{"user_agent_patterns":["*SharedIndex*"],"ip_list_authoritative":false,
                 "ipv4":["198.51.100.0/24"],"ipv6":["2001:db8:1::/48"]}
         }}"#;
         let feed = Feed::new(Ipverse::parse(data.as_bytes())?);
         let first = feed.snapshot();
-        assert!(first.matches("sharedindex/2.0"));
+        let shared = Some("198.51.100.1".parse()?);
+        let user = "203.0.113.11".parse()?;
+        assert!(first.matches(shared, "sharedindex/2.0"));
+        assert!(first.matches(Some("2001:db8:1::1".parse()?), "SharedIndex"));
+        assert!(!first.matches(shared, "NotSharedIndex/1.0"));
+        assert!(!first.matches(None, "sharedindex/2.0"));
+        assert!(!first.matches(Some(user), "sharedindex/2.0"));
+        assert!(!first.matches(shared, "ChatGPT-User/1.0"));
+        assert!(first.matches(Some(user), "ChatGPT-User/1.0"));
+        assert!(!first.addresses.contains(user));
         assert!(first.addresses.contains("192.0.2.99".parse()?));
         assert!(first.addresses.contains("2001:db8::2".parse()?));
         assert!(!first.addresses.contains("198.51.100.1".parse()?));
@@ -390,54 +531,60 @@ mod tests {
         }
         assert!(
             feed.replace(Ipverse::parse(
-                data.replace("*VerifiedIndex*", "*curl*").as_bytes()
+                data.replace("*SharedIndex*", "*curl*").as_bytes()
             ))
             .is_err()
         );
         assert!(Arc::ptr_eq(&first, &feed.snapshot()));
         feed.replace(Ipverse::parse(
-            data.replace("VerifiedIndex", "NextIndex").as_bytes(),
+            data.replace("SharedIndex", "NextIndex").as_bytes(),
         ))?;
-        assert!(first.matches("VerifiedIndex") && !feed.snapshot().matches("VerifiedIndex"));
-        assert!(feed.snapshot().matches("NextIndex"));
+        assert!(
+            first.matches(shared, "SharedIndex") && !feed.snapshot().matches(shared, "SharedIndex")
+        );
+        assert!(feed.snapshot().matches(shared, "NextIndex"));
         Ok(())
     }
 
     #[test]
     fn arcjet_updates_match_case_and_exclude_forbidden_patterns_per_service() -> Result<()> {
         let data=br#"[
-          {"id":"example","categories":["ai"],"pattern":{"accepted":["Index[0-9]","Mirror"],"forbidden":["Desktop"]}},
-          {"id":"test-crawler","categories":[],"pattern":{"accepted":["OtherIndex"],"forbidden":[]}},
-          {"id":"test-crawler-client","categories":["ai","programmatic"],"pattern":{"accepted":["curl"],"forbidden":[]}},
+          {"id":"example","categories":["ai"],"pattern":{"accepted":["Index[0-9]Bot","MirrorCrawler"],"forbidden":["Desktop"]}},
+          {"id":"test-crawler","categories":[],"pattern":{"accepted":["OtherBot","Brand"],"forbidden":[]}},
+          {"id":"test-crawler-client","categories":["ai","programmatic"],"pattern":{"accepted":["CurlBot"],"forbidden":[]}},
           {"id":"other","categories":["monitor"],"pattern":{"accepted":["ping-tool"],"forbidden":[]}}
         ]"#;
         let feed = Feed::new(Arcjet::parse(data)?);
         let first = feed.snapshot();
-        assert_eq!(first.verdict("Index1"), Some(true));
-        assert_eq!(first.verdict("index1"), None);
-        assert_eq!(first.verdict("Mirror Desktop"), Some(false));
-        assert_eq!(first.verdict("Mirror Desktop OtherIndex"), Some(true));
-        assert_eq!(first.verdict("curl/8"), None);
+        assert_eq!(first.verdict("Index1Bot"), Some(true));
+        assert_eq!(first.verdict("index1Bot"), None);
+        assert_eq!(first.verdict("MirrorCrawler Desktop"), Some(false));
+        assert_eq!(first.verdict("MirrorCrawler Desktop OtherBot"), Some(true));
+        assert_eq!(first.verdict("CurlBot/8"), None);
+        assert_eq!(first.verdict("Brand/8"), None);
+        assert_eq!(first.verdict("ReaderOtherBot/1.0"), None);
+        assert_eq!(first.verdict("OtherBotApp/1.0"), None);
         assert_eq!(first.verdict("ping-tool"), None);
         let fixture = |pattern: &str| {
             serde_json::to_vec(&serde_json::json!([{
-                "id":"test","categories":["social"],"pattern":{"accepted":[pattern],"forbidden":[]}
+                "id":"test","categories":["academic"],"pattern":{"accepted":[pattern],"forbidden":[]}
             }]))
             .unwrap()
         };
         for bad in [
-            "foo(",
-            "^.*$",
-            "Mozilla",
+            "foo(Bot",
+            ".*|Bot",
+            ".*bot",
+            "Mozilla|TestBot",
             "python-requests",
-            "(abc){9999999}",
+            "(abc){9999999}Bot",
         ] {
             assert!(feed.replace(Arcjet::parse(&fixture(bad))).is_err(), "{bad}");
         }
         assert!(Arc::ptr_eq(&first, &feed.snapshot()));
-        feed.replace(Arcjet::parse(&fixture("NewIndex")))?;
-        assert_eq!(feed.snapshot().verdict("NewIndex/1.0"), Some(true));
-        assert_eq!(feed.snapshot().verdict("Mirror"), None);
+        feed.replace(Arcjet::parse(&fixture("NewIndexBot")))?;
+        assert_eq!(feed.snapshot().verdict("NewIndexBot/1.0"), Some(true));
+        assert_eq!(feed.snapshot().verdict("MirrorCrawler"), None);
         Ok(())
     }
 

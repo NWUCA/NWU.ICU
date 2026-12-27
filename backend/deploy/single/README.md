@@ -28,10 +28,14 @@ FILE_STORAGE_MODE=r2
 R2_BROWSER_DIRECT_ENABLED=true
 R2_CRAWLER_DIRECT_ONLY=true
 R2_CRAWLER_UPDATE_INTERVAL_SECONDS=86400
+R2_MAINLAND_RELAY_ONLY=true
+R2_MAINLAND_UPDATE_INTERVAL_SECONDS=86400
 DOWNLOAD_ACCELERATOR=local
 ```
 
 以下续传策略适用于普通客户端。已识别的爬虫默认只获 R2 直连，主站和可选节点都不会为其转发文件。详见[爬虫直连与规则更新](../recovery.md#爬虫直连与规则更新)。
+
+默认只为大陆出口提供中转。应核对主站和节点均能识别可信代理链，区域判定和关闭方式见[区域配置](../recovery.md#按网络出口限制中转)。
 
 启用浏览器直连后，单文件下载、ZIP 打包和资料页的「打开预览」共用传输 Worker，先用短期授权链接读取 R2。连接失败、传输中断、连续 3 秒没有数据或一个 5 秒窗口内所有直连分片合计的平均速度低于 500 KB/s 时，浏览器向同源 Rust 服务申请续传。已读 N 字节时，验证返回的 206、Content-Range、版本和实际字节，确认没有从头重下。每个文件只能接管一次。切换限于当前任务，关闭页面后不会恢复临时文件。原生下载仍使用同源入口。仅独立节点受 NODE_MAX_TRANSFERS 和 NODE_MAX_MBPS 控制，同源接管消耗主站带宽。
 

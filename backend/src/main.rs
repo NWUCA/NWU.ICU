@@ -25,6 +25,7 @@ async fn main() -> Result<()> {
             if flags == ["--crawler-sources"] {
                 print!("{}", include_str!("../assets/crawler-sources.txt"));
                 print!("{}", include_str!("../assets/crawler-patterns.LICENSE"));
+                print!("{}", include_str!("../assets/mainland.LICENSE"));
             }
             // Older binaries ignore this flag and print just the version.
             if flags == ["--capabilities"] {
@@ -38,7 +39,7 @@ async fn main() -> Result<()> {
             let addr: SocketAddr = env("NODE_LISTEN_ADDR", "127.0.0.1:18081").parse()?;
             ensure!(addr.port() == 18081, "node port must be 18081");
             let router = transfer::node_routes()?;
-            nwuicu::start_crawler_updates();
+            nwuicu::start_routing_updates();
             return serve(&addr.to_string(), router, None).await;
         }
         "node-healthcheck" => {
@@ -171,7 +172,7 @@ async fn main() -> Result<()> {
             let cleanup = tokio::spawn(files::metrics::prune(app.clone()));
             let storage = env("FILE_STORAGE_MODE", "local");
             if storage == "r2" || (storage == "mirror" && !env("R2_TRIAL_PATH", "").is_empty()) {
-                nwuicu::start_crawler_updates();
+                nwuicu::start_routing_updates();
             }
             let http = router(app.clone());
             serve(

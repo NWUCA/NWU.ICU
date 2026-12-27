@@ -113,6 +113,8 @@ struct Grant {
     #[serde(default)]
     direct_allowed: bool,
     crawler_direct_only: Option<bool>,
+    #[serde(default)]
+    mainland_relay_only: bool,
 }
 impl Node {
     fn authorize(&self, method: &Method, t: &str) -> reqwest::RequestBuilder {
@@ -250,14 +252,17 @@ async fn fetch(
     });
     // Tickets can outlive a routing change or be opened by a different agent.
     // Recheck at the last hop, after origin authorization and URL validation.
-    if g.crawler_direct_only.unwrap_or(true) && network::is_crawler(route_ip, &h) {
+    let mainland_only = g.mainland_relay_only || network::mainland_only();
+    if (g.crawler_direct_only.unwrap_or(true) && network::is_crawler(route_ip, &h))
+        || (mainland_only && !n.network.in_mainland(route_ip).await)
+    {
         if !g.direct_allowed || !crate::flag("R2_BROWSER_DIRECT_ENABLED", true) {
             return Err(fail(403));
         }
         if let Some(req) = ack {
             acknowledge(req);
         }
-        return Ok(network::crawler_redirect(&g.url));
+        return Ok(network::direct_redirect(&g.url));
     }
     let mut req = n
         .client
@@ -350,6 +355,7 @@ mod tests {
             if key != "old" {
                 grant["direct_allowed"] = (key != "blocked").into();
                 grant["crawler_direct_only"] = true.into();
+                grant["mainland_relay_only"] = (key == "regional").into();
             }
             Json(grant)
         };
@@ -391,6 +397,19 @@ mod tests {
             assert_eq!(res.status(), status);
             assert!(!res.headers().contains_key(header::LOCATION));
         }
+        let regional = client
+            .clone()
+            .oneshot(
+                Request::get("/fetch?t=regional")
+                    .header("x-forwarded-for", "202.112.0.10")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(
+            regional.status(),
+            307,
+            "an untrusted forwarding header must not enable relay"
+        );
         let res = client
             .oneshot(
                 get("ok")

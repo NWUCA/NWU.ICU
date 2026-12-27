@@ -5,11 +5,14 @@ use crate::{env, flag};
 use anyhow::{Result, ensure};
 use reqwest::{Client, StatusCode, header};
 use std::time::Duration;
+use tokio::time::{Instant, sleep_until};
 
 const IPVERSE: &str =
     "https://raw.githubusercontent.com/ipverse/bot-ip-blocks/master/crawlers.json";
 const ARCJET: &str =
     "https://raw.githubusercontent.com/arcjet/well-known-bots/main/well-known-bots.json";
+const MAINLAND: &str =
+    "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china46.txt";
 const MAX_BYTES: usize = 1024 * 1024;
 
 fn interval(value: &str) -> Option<Duration> {
@@ -21,9 +24,21 @@ struct Feed {
     url: String,
     apply: fn(&[u8]) -> Result<()>,
     etag: Option<header::HeaderValue>,
+    period: Duration,
+    next: Instant,
 }
 
 impl Feed {
+    fn new(url: &str, apply: fn(&[u8]) -> Result<()>, period: Duration) -> Self {
+        Self {
+            url: url.into(),
+            apply,
+            etag: None,
+            period,
+            next: Instant::now(),
+        }
+    }
+
     async fn update(&mut self, client: &Client) -> Result<()> {
         let mut request = client.get(&self.url);
         if let Some(etag) = &self.etag {
@@ -39,12 +54,12 @@ impl Feed {
             response.status()
         );
         let size = response.content_length().unwrap_or(0);
-        ensure!(size <= MAX_BYTES as u64, "crawler feed too large");
+        ensure!(size <= MAX_BYTES as u64, "routing feed too large");
         let mut data = Vec::with_capacity(size as usize);
         while let Some(chunk) = response.chunk().await? {
             ensure!(
                 data.len() + chunk.len() <= MAX_BYTES,
-                "crawler feed too large"
+                "routing feed too large"
             );
             data.extend_from_slice(&chunk);
         }
@@ -52,16 +67,48 @@ impl Feed {
         tokio::task::spawn_blocking(move || apply(&data)).await??;
         // A bad response must never prevent a retry on the next cycle.
         self.etag = response.headers().get(header::ETAG).cloned();
-        tracing::info!(source = self.url, "crawler rules refreshed");
+        tracing::info!(source = self.url, "routing rules refreshed");
         Ok(())
     }
 }
 
-pub fn start_crawler_updates() {
-    let Some(period) = interval(&env("R2_CRAWLER_UPDATE_INTERVAL_SECONDS", "86400")) else {
-        return;
-    };
-    if !flag("R2_CRAWLER_DIRECT_ONLY", true) || env("R2_ACCOUNT_ID", "") == "local" {
+fn feeds(
+    account: &str,
+    crawlers: bool,
+    crawler_seconds: &str,
+    mainland: bool,
+    mainland_seconds: &str,
+    networks: &str,
+) -> Vec<Feed> {
+    let mut feeds = Vec::new();
+    if account == "local" {
+        return feeds;
+    }
+    if crawlers && let Some(period) = interval(crawler_seconds) {
+        feeds.push(Feed::new(IPVERSE, replace_ipverse, period));
+        feeds.push(Feed::new(ARCJET, replace_arcjet, period));
+    }
+    // An explicit network file is maintained by the operator and reloaded
+    // locally. Never fetch or replace the bundled list in that mode.
+    if mainland
+        && networks.is_empty()
+        && let Some(period) = interval(mainland_seconds)
+    {
+        feeds.push(Feed::new(MAINLAND, super::replace_mainland, period));
+    }
+    feeds
+}
+
+pub fn start_routing_updates() {
+    let mut feeds = feeds(
+        &env("R2_ACCOUNT_ID", ""),
+        flag("R2_CRAWLER_DIRECT_ONLY", true),
+        &env("R2_CRAWLER_UPDATE_INTERVAL_SECONDS", "86400"),
+        super::mainland_only(),
+        &env("R2_MAINLAND_UPDATE_INTERVAL_SECONDS", "86400"),
+        &env("DOWNLOAD_CN_NETWORKS", ""),
+    );
+    if feeds.is_empty() {
         return;
     }
     tokio::spawn(async move {
@@ -72,29 +119,17 @@ pub fn start_crawler_updates() {
             .connect_timeout(Duration::from_secs(5))
             .build()
         else {
-            tracing::warn!("cannot start crawler updates, using bundled rules");
+            tracing::warn!("cannot start routing updates, using bundled rules");
             return;
         };
-        // Fetch sequentially to bound peak memory on small download nodes.
-        let mut feeds = [
-            Feed {
-                url: IPVERSE.into(),
-                apply: replace_ipverse,
-                etag: None,
-            },
-            Feed {
-                url: ARCJET.into(),
-                apply: replace_arcjet,
-                etag: None,
-            },
-        ];
-        loop {
-            for feed in &mut feeds {
-                if let Err(error) = feed.update(&client).await {
-                    tracing::warn!(source = feed.url, %error, "crawler update failed, keeping previous rules");
-                }
+        // Keep requests sequential on small nodes, but give every source its
+        // own deadline so the shorter interval never re-fetches slower feeds.
+        while let Some(feed) = feeds.iter_mut().min_by_key(|feed| feed.next) {
+            sleep_until(feed.next).await;
+            if let Err(error) = feed.update(&client).await {
+                tracing::warn!(source = feed.url, %error, "routing update failed, keeping previous rules");
             }
-            tokio::time::sleep(period).await;
+            feed.next = Instant::now() + feed.period;
         }
     });
 }
@@ -109,6 +144,31 @@ mod tests {
         assert_eq!(interval("15"), Some(Duration::from_secs(60)));
         assert_eq!(interval("21600"), Some(Duration::from_secs(21600)));
         assert_eq!(interval("bad"), Some(Duration::from_secs(86400)));
+    }
+
+    #[test]
+    fn mainland_refresh_is_independent_and_respects_local_configuration() {
+        let sources = |feeds: Vec<Feed>| {
+            feeds
+                .into_iter()
+                .map(|f| (f.url, f.period.as_secs()))
+                .collect::<Vec<_>>()
+        };
+        let bots = [(IPVERSE.to_owned(), 600), (ARCJET.to_owned(), 600)];
+        let cn = [(MAINLAND.to_owned(), 86400)];
+        assert_eq!(
+            sources(feeds("", true, "600", true, "86400", "")),
+            [bots.as_slice(), cn.as_slice()].concat()
+        );
+        assert_eq!(sources(feeds("", false, "600", true, "86400", "")), cn);
+        assert_eq!(sources(feeds("", true, "0", true, "86400", "")), cn);
+        assert_eq!(sources(feeds("", true, "600", false, "86400", "")), bots);
+        assert_eq!(sources(feeds("", true, "600", true, "0", "")), bots);
+        assert_eq!(
+            sources(feeds("", true, "600", true, "86400", "/networks")),
+            bots
+        );
+        assert!(feeds("local", true, "600", true, "86400", "").is_empty());
     }
 
     #[tokio::test]
@@ -133,16 +193,22 @@ mod tests {
         let base = format!("http://{}", listener.local_addr()?);
         let task = tokio::spawn(async move { axum::serve(listener, server).await });
         let client = Client::builder().no_proxy().build()?;
-        let mut feed = Feed {
-            url: format!("{base}/ok"),
-            apply: |data| {
+        let mut feed = Feed::new(
+            &format!("{base}/ok"),
+            |data| {
                 ensure!(data == b"valid", "invalid data");
                 Ok(())
             },
-            etag: None,
-        };
+            Duration::from_secs(86400),
+        );
         feed.update(&client).await?;
         assert_eq!(feed.etag.as_ref().unwrap(), "\"v1\"");
+        // The same HTTP client must not reuse another source's ETag or
+        // accept a 200 response that is not a valid network list.
+        let mut mainland = feeds("", false, "0", true, "86400", "").remove(0);
+        mainland.url.clone_from(&feed.url);
+        assert!(mainland.update(&client).await.is_err());
+        assert!(mainland.etag.is_none());
         feed.apply = |_| anyhow::bail!("304 should skip parsing");
         feed.update(&client).await?;
         for path in ["bad", "large", "missing"] {
