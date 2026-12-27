@@ -315,7 +315,7 @@ const Router = createRouter({
 
 })
 
-Router.beforeEach(async (to) => {
+Router.beforeEach(async (to, from) => {
   if (to.name === 'disk' && to.path.endsWith('/')) {
     return { path: to.path.replace(/\/+$/, ''), query: to.query, hash: to.hash, replace: true }
   }
@@ -328,7 +328,9 @@ Router.beforeEach(async (to) => {
   // Check for login required
   if (to.meta?.requiresAuth) {
     try {
-      if (!(await checkLoginStatus())) return { name: 'login', query: { redirect: to.fullPath } }
+      if (!(await checkLoginStatus({ initial: from === START_LOCATION }))) {
+        return { name: 'login', query: { redirect: to.fullPath } }
+      }
     } catch {
       return { name: 'connectionError', query: { redirect: to.fullPath } }
     }

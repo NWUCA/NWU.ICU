@@ -4,6 +4,7 @@ import ResourceUpload from './ResourceUpload.vue'
 import { api } from '@/lib/requests'
 import type { ResourceUploadRequest } from '@/types/api/resourceUpload'
 import { requestCaptchaProof } from '@/lib/captchaChallenge'
+import { setRequestIdentity } from '@/lib/requestIdentity'
 
 vi.mock('@/lib/captchaChallenge', () => ({ requestCaptchaProof: vi.fn() }))
 
@@ -172,6 +173,182 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+})
+
+const dropEntries = (...entries: unknown[]) => {
+  const drop = new Event('drop', { bubbles: true, cancelable: true })
+  const items = entries.map(entry => ({ kind: 'file', webkitGetAsEntry: () => entry }))
+  Object.defineProperty(drop, 'dataTransfer', { value: { items, files: [] } })
+  container.querySelector('[aria-label="选择要投稿的文件"]')!.dispatchEvent(drop)
+}
+const fileEntry = (name: string, read = (done: (item: File) => void) => done(file(name))) =>
+  ({ isFile: true, isDirectory: false, name, file: read })
+const directoryEntry = (name: string, readEntries: (...args: any[]) => void) =>
+  ({ isFile: false, isDirectory: true, name, createReader: () => ({ readEntries }) })
+
+describe('upload file selection and scanning', () => {
+  it('caps reads at four, preserves order and stops at the twentieth valid file without fetching another page', async () => {
+    mockApi()
+    await mount()
+    let active = 0, peak = 0, reads = 0
+    const entries = Array.from({ length: 1001 }, (_, i) => {
+      const name = i === 0 ? '跳过.exe' : (i - 1) + '.pdf'
+      return fileEntry(name, done => {
+        reads++
+        peak = Math.max(peak, ++active)
+        queueMicrotask(() => { active--; done(file(name)) })
+      })
+    })
+    const readEntries = vi.fn().mockImplementationOnce(done => done(entries))
+      .mockImplementation(done => done([]))
+    dropEntries(directoryEntry('试题', readEntries))
+    await flush()
+    await flush()
+    expect(reads).toBe(21)
+    expect(peak).toBe(4)
+    expect(readEntries).toHaveBeenCalledTimes(1)
+    const paths = [...container.querySelectorAll('[aria-label="已选择的文件"] p[title]')].map(item => item.getAttribute('title'))
+    expect(paths).toEqual(Array.from({ length: 20 }, (_, i) => '试题/' + i + '.pdf'))
+    const notice = container.querySelector('[role="dialog"] [role="alert"]')?.textContent
+    expect(notice).toContain('跳过.exe')
+    expect(notice).toContain('未继续扫描')
+  })
+
+  it('reads all batches and reports failed children without losing readable siblings', async () => {
+    mockApi()
+    await mount()
+    const broken = { name: '损坏.pdf', isFile: true, file: (_done: unknown, fail: () => void) => fail() }
+    const read = vi.fn().mockImplementationOnce(done => done([broken]))
+      .mockImplementationOnce(done => done([directoryEntry('子目录', vi.fn().mockImplementationOnce(cb => cb([fileEntry('正常.pdf')])).mockImplementation(cb => cb([])))]))
+      .mockImplementation((_done, fail) => fail())
+    dropEntries(directoryEntry('试卷', read))
+    await flush()
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(container.querySelector('[aria-label="已选择的文件"]')?.textContent).toContain('试卷/子目录/正常.pdf')
+    expect(container.textContent).toContain('读取失败：试卷/损坏.pdf 等 2 项')
+    expect(container.textContent).not.toContain('未继续扫描')
+  })
+
+  it('blocks submission and competing selections while scanning and discards cancelled results', async () => {
+    mockApi()
+    await mount()
+    const input = await selectCourseFile()
+    const pending = pendingResponse()
+    const late = vi.fn()
+    dropEntries(fileEntry('慢.pdf', done => { void pending.promise.then(done) }),
+      fileEntry('同批.pdf'), fileEntry('同批2.pdf'), fileEntry('同批3.pdf'), fileEntry('不再读取.pdf', late))
+    await flush()
+    expect(buttonWithText('提交审核').disabled).toBe(true)
+    expect(buttonWithText('选择文件').disabled).toBe(true)
+    expect(buttonWithText('清空全部').disabled).toBe(true)
+    setInputFiles(input, [file('并行.pdf')])
+    dropEntries(fileEntry('重复.pdf'))
+    buttonWithText('取消扫描').click()
+    await flush()
+    expect(buttonWithText('提交审核').disabled).toBe(false)
+    dropEntries(fileEntry('新文件.pdf'))
+    await flush()
+    pending.resolve(file('慢.pdf'))
+    await flush()
+    expect(late).not.toHaveBeenCalled()
+    expect([...container.querySelectorAll('[aria-label="已选择的文件"] p[title]')].map(item => item.textContent))
+      .toEqual(['资料.pdf', '新文件.pdf'])
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { max_file_count: 1 }, { max_file_size: 4 }, { allowed_extensions: ['.txt'] },
+  ])('abandons the staged batch only when refreshed file limits change (%j)', async change => {
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    mockApi()
+    await mount()
+    const pending = pendingResponse()
+    dropEntries(fileEntry('一.pdf'), fileEntry('二.pdf'), fileEntry('三.pdf'), fileEntry('四.pdf'),
+      fileEntry('五.pdf', done => { void pending.promise.then(done) }))
+    await flush()
+    window.dispatchEvent(new Event('focus'))
+    await flush()
+    expect(buttonWithText('取消扫描')).toBeDefined()
+
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 200, content: {
+      anonymous: false, max_file_count: 20, max_file_size: 100 * 1024 ** 2, allowed_extensions: ['.pdf'],
+      quota: { limit: 1024, used: 0, remaining: 1024 }, ...change,
+    } } as never)
+    window.dispatchEvent(new Event('focus'))
+    await flush()
+    expect(container.textContent).not.toContain('取消扫描')
+    expect(container.textContent).toContain('请重新选择文件')
+    pending.resolve(file('五.pdf'))
+    await flush()
+    expect(container.querySelector('[aria-label="已选择的文件"], [role="dialog"]')).toBeNull()
+  })
+
+  it.each(['account', 'unmount'])('abandons directory reads on %s changes', async change => {
+    setRequestIdentity(11)
+    mockApi()
+    await mount()
+    const pending = pendingResponse()
+    const late = vi.fn()
+    const read = vi.fn().mockImplementationOnce(done => { void pending.promise.then(done) }).mockImplementation(done => done([]))
+    dropEntries(directoryEntry('旧目录', read))
+    await flush()
+    expect(buttonWithText('取消扫描')).toBeDefined()
+    if (change === 'account') setRequestIdentity(12)
+    else { app!.unmount(); app = undefined }
+    pending.resolve([fileEntry('旧资料.pdf', late)])
+    await flush()
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(late).not.toHaveBeenCalled()
+    expect(container.textContent).not.toContain('旧资料.pdf')
+    expect(container.textContent).not.toContain('取消扫描')
+    setRequestIdentity(0)
+    await flush()
+  })
+
+  it('applies the configured size limit to both forms and counts retained files in edits', async () => {
+    mockApi([makeRequest(4, 'pending', '/课程资料', '2026-09-05')])
+    vi.mocked(api.get).mockResolvedValueOnce({ status: 200, content: {
+      max_file_count: 2, max_file_size: 4, allowed_extensions: ['.pdf'], quota: { limit: 4096, used: 1024, remaining: 3072 },
+    } } as never)
+    await mount()
+    setInputFiles(container.querySelector<HTMLInputElement>('input[type="file"]')!, [file('过大.pdf')])
+    await flush()
+    expect(container.textContent).toContain('过大.pdf 超过 4 B')
+    buttonWithText('编辑投稿').click()
+    await flush()
+    const input = container.querySelector<HTMLInputElement>('#edit-upload-title')!.closest('[aria-busy]')!.querySelector<HTMLInputElement>('input[type="file"]')!
+    setInputFiles(input, [file('编辑过大.pdf'), new File(['1'], '资料.PDF'), new File(['2'], '新.pdf'), new File(['3'], '多余.pdf')])
+    await flush()
+    expect(container.textContent).toContain('编辑过大.pdf 超过 4 B')
+    expect(container.textContent).toContain('资料.PDF 已经在投稿中')
+    expect(container.textContent).toContain('最多保留和上传 2 个文件')
+    expect(container.querySelector('p[title="新.pdf"]')).not.toBeNull()
+    expect(container.querySelector('p[title="多余.pdf"]')).toBeNull()
+  })
+
+  it('validates and submits the same trimmed folder name shown in the edit preview', async () => {
+    mockApi([makeRequest(4, 'pending', '/课程资料', '2026-09-05')])
+    await mount()
+    buttonWithText('编辑投稿').click()
+    await flush()
+    container.querySelector<HTMLInputElement>('#edit-upload-title')!.closest('[aria-busy]')!.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click()
+    await flush()
+    const input = container.querySelector<HTMLInputElement>('#edit-new-folder-name')!
+    for (const value of ['   ', '. ', '..  ', '新/资料']) {
+      input.value = value
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await flush()
+      expect(buttonWithText('保存修改').disabled).toBe(true)
+    }
+    input.value = '  复习资料  '
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    expect(container.textContent).toContain('/课程资料/复习资料')
+    vi.mocked(api.put).mockResolvedValueOnce({ status: 400 } as never)
+    buttonWithText('保存修改').click()
+    await flush()
+    expect((vi.mocked(api.put).mock.lastCall![0].query as FormData).get('new_folder_name')).toBe('复习资料')
+  })
 })
 
 describe('resource upload simplified flow', () => {

@@ -7,6 +7,7 @@
       </div>
       <button
         v-if="!userReviewed"
+        :disabled="loadingEditor"
         type="button"
         class="inline-flex min-h-10 items-center justify-center rounded-md bg-zinc-950 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 sm:w-auto"
         @click="openEditor"
@@ -15,6 +16,7 @@
       </button>
       <button
         v-else
+        :disabled="loadingEditor"
         type="button"
         class="inline-flex min-h-10 items-center justify-center rounded-md bg-zinc-950 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 sm:w-auto"
         @click="openEditor"
@@ -22,6 +24,7 @@
         编辑评价
       </button>
     </header>
+    <p v-if="loadingEditor" role="status" class="mb-4 text-sm text-zinc-500">正在加载评价编辑器…</p>
     <div class="flex flex-wrap items-center gap-2" role="group" aria-label="评价筛选与排序">
       <div class="grid w-full min-w-0 grid-cols-2 gap-2 sm:flex sm:w-auto">
         <div class="min-w-0 sm:w-40">
@@ -117,7 +120,7 @@
     </div>
   </section>
   <ReviewEditorModal
-    v-if="showEditor && userInfo"
+    v-if="ReviewEditorModal && showEditor && userInfo"
     ref="reviewEditor"
     v-model="showEditor"
     :course-data="props.courseData"
@@ -133,7 +136,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, shallowRef, watch, watchEffect } from 'vue'
+import { ref, computed, onScopeDispose, shallowRef, watch, watchEffect } from 'vue'
 import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import { ArrowDownUp, Check, ChevronDown } from 'lucide-vue-next'
 import { DropdownMenuContent, DropdownMenuItemIndicator, DropdownMenuPortal, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuRoot, DropdownMenuTrigger } from 'reka-ui'
@@ -144,7 +147,7 @@ import { api } from '@/lib/requests'
 import type { CourseData, ReviewDataBase } from '@/types/courseReview'
 import type { APICourseInfo } from '@/types/api/courseReview/course'
 import CourseReviewItem from '@/components/courseReview/course/courseReviews/CourseReviewItem.vue'
-import ReviewEditorModal from '@/components/courseReview/course/courseReviews/ReviewEditorModal.vue'
+import type EditorModal from './ReviewEditorModal.vue'
 import ReviewPagination from '@/components/courseReview/ReviewPagination.vue'
 
 const emit = defineEmits<{
@@ -281,18 +284,35 @@ const clearFilters = () => updateFilter({ semester: undefined, rating: undefined
 const handlePageChange = (page: number) => navigateReviews({ ...route.query, page: String(page) })
 
 const showEditor = ref(false)
+const loadingEditor = ref(false)
+const ReviewEditorModal = shallowRef<typeof EditorModal>()
 const isSubmittingReview = ref(false)
-const reviewEditor = ref<InstanceType<typeof ReviewEditorModal> | null>(null)
+const reviewEditor = ref<InstanceType<typeof EditorModal> | null>(null)
 // A background refresh must never change the target or revision of an open editor.
 const editing = ref<CourseData['request_user_review']>(null)
 const conflict = ref(false)
-const openEditor = () => {
+let disposed = false
+onScopeDispose(() => { disposed = true })
+const openEditor = async () => {
+  if (loadingEditor.value || showEditor.value) return
   if (!isLoggedIn.value) {
     message.error('请先登录')
     return
   }
   const source = props.courseData.request_user_review
   editing.value = source ? { ...source } : null
+  if (!ReviewEditorModal.value) {
+    loadingEditor.value = true
+    try {
+      ReviewEditorModal.value = (await import('./ReviewEditorModal.vue')).default
+    } catch {
+      if (!disposed) message.error('评价编辑器加载失败，请刷新页面后重试。')
+      return
+    } finally {
+      loadingEditor.value = false
+    }
+    if (disposed) return
+  }
   conflict.value = false
   showEditor.value = true
 }

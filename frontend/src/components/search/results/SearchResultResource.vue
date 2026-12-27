@@ -27,7 +27,7 @@ import { computed } from 'vue'
 import { RouterLink } from 'vue-router'
 import { File, Folder } from 'lucide-vue-next'
 import type { ResourceSearchResult } from '@/types/api/search/search'
-import { resourcePageUrl } from '@/lib/resourceBrowser'
+import { resourcePageUrl } from '@/lib/resourcePageUrl'
 
 const props = defineProps<{ resource: ResourceSearchResult }>()
 const emit = defineEmits<{ (event: 'close'): void }>()

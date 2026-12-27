@@ -217,16 +217,16 @@
           </div>
           <p v-if="telegramMessage" :role="telegramSucceeded ? 'status' : 'alert'" class="mt-4 flex items-start gap-2 rounded-lg border bg-white p-3 text-sm" :class="telegramSucceeded ? 'border-zinc-200 text-zinc-700' : 'border-red-200 text-red-700'"><component :is="telegramSucceeded ? CheckCircle2 : CircleAlert" class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />{{ telegramMessage }}</p>
           <LoadingSkeleton v-if="sectionLoading && !telegramLoaded" label="正在加载通知设置" variant="form" />
-          <div v-else class="mt-5 divide-y divide-zinc-200 rounded-xl border border-zinc-200">
+          <div v-else-if="telegramLoaded" class="mt-5 divide-y divide-zinc-200 rounded-xl border border-zinc-200">
             <div v-for="item in telegramSwitches" :key="item.key" class="flex items-center justify-between gap-4 p-4">
               <span><span class="block text-sm font-medium text-zinc-900">{{ item.label }}</span><span class="mt-1 block text-xs leading-5 text-zinc-500">{{ item.description }}</span></span>
-              <SwitchRoot v-model="telegramSettings[item.key]" :aria-label="item.label" :disabled="telegramBusy" class="inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-zinc-950 data-[state=unchecked]:bg-zinc-200">
+              <SwitchRoot v-model="telegramSettings[item.key]" :aria-label="item.label" :disabled="telegramBusy || sectionLoading || sectionLoadFailed" class="inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-zinc-950 data-[state=unchecked]:bg-zinc-200">
                 <SwitchThumb class="pointer-events-none block h-5 w-5 rounded-full bg-white shadow-sm transition-transform data-[state=checked]:translate-x-5 data-[state=unchecked]:translate-x-0" />
               </SwitchRoot>
             </div>
           </div>
           <div class="mt-5 flex justify-end">
-            <button :disabled="telegramBusy || sectionLoading" class="btn-primary px-5" @click="saveTelegramSettings">{{ telegramBusy ? '正在保存…' : '保存设置' }}</button>
+            <button :disabled="telegramBusy || sectionLoading || sectionLoadFailed || !telegramLoaded" class="btn-primary px-5" @click="saveTelegramSettings">{{ telegramBusy ? '正在保存…' : '保存设置' }}</button>
           </div>
         </section>
 
@@ -294,6 +294,7 @@ import ResourceFileManager from '@/components/manage/ResourceFileManager.vue'
 import { api } from '@/lib/requests'
 import { sanitizeAnnouncementHtml } from '@/lib/guestbook'
 import { toSafeExternalUrl } from '@/lib/security'
+import { useSectionLoader } from './useSectionLoader'
 import type { GuestbookEntry } from '@/types/api/guestbook'
 import type { ManagementReport, ManagementSession, TelegramNotificationSettings } from '@/types/api/management'
 import type { ResourceUploadRequest } from '@/types/api/resourceUpload'
@@ -319,12 +320,9 @@ const requestedTab = () => {
   return typeof value === 'string' && tabNames.includes(value as Tab) ? value as Tab : undefined
 }
 const tab = ref<Tab>(requestedTab() || 'uploads')
-const sectionLoading = ref(false)
-const sectionLoadFailed = ref(false)
 const sessionError = ref('')
 const aboutLoaded = ref(false)
 const telegramLoaded = ref(false)
-const sectionError = ref('')
 const hasPendingReports = ref(false)
 const hasPendingUploads = ref(false)
 type PendingKind = 'reports' | 'uploads'
@@ -508,12 +506,13 @@ const aboutContent = ref('')
 const aboutConflict = ref(false)
 let aboutVersion: string | null = null
 let savedAbout = ''
-const aboutLoading = ref(false)
+const section = useSectionLoader(loadSession)
+const { loading: sectionLoading, failed: sectionLoadFailed, error: sectionError } = section
+const about = useSectionLoader(loadSession)
+const { loading: aboutLoading, error: aboutError } = about
 const aboutBusy = ref(false)
-const aboutError = ref('')
 const aboutMessage = ref('')
 const aboutSucceeded = ref(false)
-let aboutRequestVersion = 0
 
 watch(aboutContent, content => {
   if (aboutSucceeded.value && content !== savedAbout) aboutMessage.value = ''
@@ -521,27 +520,16 @@ watch(aboutContent, content => {
 
 const loadAbout = async (discard = false) => {
   if (aboutBusy.value || (!discard && aboutLoaded.value && savedAbout !== aboutContent.value)) return
-  const requestVersion = ++aboutRequestVersion
-  aboutLoading.value = true
-  aboutError.value = ''
-  sectionError.value = ''
-  try {
-    const response = await api.get({ url: '/api/management/about/' })
-    if (requestVersion !== aboutRequestVersion) return
-    if (response.status === 403) { await loadSession(); return }
-    if (response.status !== 200) throw new Error(errorMessage(response.errors, '关于本站加载失败。'))
-    aboutVersion = response.content.about.update_time
-    savedAbout = response.content.about.content
-    aboutContent.value = savedAbout
-    aboutConflict.value = false
-    aboutMessage.value = ''
-    aboutLoaded.value = true
-  } catch (error) {
-    if (requestVersion !== aboutRequestVersion) return
-    aboutError.value = error instanceof Error ? error.message : '关于本站加载失败。'
-  } finally {
-    if (requestVersion === aboutRequestVersion) aboutLoading.value = false
-  }
+  return about.load('关于本站加载失败。',
+    signal => api.get({ url: '/api/management/about/', options: { signal } }),
+    data => {
+      aboutVersion = data.about.update_time
+      savedAbout = data.about.content
+      aboutContent.value = savedAbout
+      aboutConflict.value = false
+      aboutMessage.value = ''
+      aboutLoaded.value = true
+    })
 }
 
 const saveAbout = async () => {
@@ -582,46 +570,51 @@ const updateReportBoard = (value: string | number | null) => {
 const reportPage = ref(1)
 const reportMaxPage = ref(1)
 const reportNotes = reactive<Record<number, string>>({})
-let reportRequestVersion = 0
 let reportKey = ''
 let reportRetryPage = 1
 
 const loadReports = async (page = 1) => {
   reportRetryPage = page
-  const version = ++reportRequestVersion
   const key = JSON.stringify([page, reportStatus.value, reportBoard.value])
   if (key !== reportKey) reports.value = []
   reportKey = key
-  sectionLoading.value = true; sectionError.value = ''; sectionLoadFailed.value = false
-  try {
-    const response = await api.get({ url: '/api/management/reports/', query: { status: reportStatus.value, board: reportBoard.value || undefined, page, pageSize: 10 } })
-    if (version !== reportRequestVersion || tab.value !== 'reports') return
-    if (response.status === 403) { await loadSession(); return }
-    if (response.status !== 200) throw new Error(errorMessage(response.errors, '举报加载失败。'))
-    reports.value = response.content.results
-    reportPage.value = response.content.page
-    reportMaxPage.value = response.content.max_page
-  } catch (error) {
-    if (version === reportRequestVersion && tab.value === 'reports') sectionLoadFailed.value = true
-    if (version === reportRequestVersion && tab.value === 'reports') sectionError.value = error instanceof Error ? error.message : '举报加载失败。'
-  } finally {
-    if (version === reportRequestVersion && tab.value === 'reports') sectionLoading.value = false
-  }
+  return section.load('举报加载失败。',
+    signal => api.get({
+      url: '/api/management/reports/', options: { signal },
+      query: { status: reportStatus.value, board: reportBoard.value || undefined, page, pageSize: 10 },
+    }),
+    data => {
+      reports.value = data.results
+      reportPage.value = data.page
+      reportMaxPage.value = data.max_page
+    })
 }
 
 const resolveReport = async (id: number, decision: 'dismiss' | 'remove') => {
   const note = reportNotes[id]?.trim()
   if (!note) { sectionError.value = '请先填写处理说明。'; return }
+  const isVisible = () => tab.value === 'reports' && reports.value.some(report => report.id === id)
   if (decision === 'remove' && !(await dialog.confirm({ title: '移除举报内容', description: '确定移除该内容并处理它的全部待处理举报吗？', confirmText: '移除内容', destructive: true }))) return
-  const response = await api.post({ url: '/api/management/reports/:id/resolve/', params: { id }, query: { decision, note } })
-  if (response.status === 403) { await loadSession(); return }
-  if (response.status === 409 && tab.value === 'reports') {
-    await Promise.allSettled([loadReports(reportPage.value), refreshPendingIndicators(['reports'])])
-    if (tab.value === 'reports') message.info('该举报已被处理，列表已刷新。')
-    return
+  if (!isVisible()) return
+  try {
+    const response = await api.post({ url: '/api/management/reports/:id/resolve/', params: { id }, query: { decision, note } })
+    if (response.status === 403) { await loadSession(); return }
+    if (response.status !== 200 && response.status !== 409) {
+      if (isVisible()) sectionError.value = errorMessage(response.errors, '处理举报失败。')
+      return
+    }
+    const pending = refreshPendingIndicators(['reports'])
+    if (isVisible()) {
+      const page = reportPage.value
+      await loadReports(page)
+      if (response.status === 409 && tab.value === 'reports' && reportPage.value === page && !sectionLoading.value && !sectionLoadFailed.value) {
+        message.info('该举报已被处理，列表已刷新。')
+      }
+    }
+    await pending
+  } catch {
+    if (isVisible()) sectionError.value = '无法确认处理结果，请刷新列表后再试。'
   }
-  if (response.status !== 200) { sectionError.value = errorMessage(response.errors, '处理举报失败。'); return }
-  await Promise.allSettled([loadReports(reportPage.value), refreshPendingIndicators(['reports'])])
 }
 
 const announcementTitle = ref('')
@@ -648,7 +641,6 @@ const announcementActionId = ref<number | null>(null)
 const actionConflictId = ref<number | null>(null)
 const announcementLocked = computed(() => announcementBusy.value || announcementActionId.value !== null)
 let announcementSubmissionId = crypto.randomUUID()
-let announcementRequestVersion = 0
 let announcementKey = ''
 let announcementRetryPage = 1
 
@@ -739,28 +731,18 @@ const loadAnnouncements = async (page = 1) => {
   const key = JSON.stringify([page, announcementVisibility.value])
   if (key !== announcementKey) announcements.value = []
   announcementKey = key
-  const requestVersion = ++announcementRequestVersion
   const visibility = announcementVisibility.value
-  sectionLoading.value = true; sectionError.value = ''; sectionLoadFailed.value = false
-  try {
-    const response = await api.get({
-      url: '/api/management/announcements/',
+  return section.load('公告加载失败。',
+    signal => api.get({
+      url: '/api/management/announcements/', options: { signal },
       query: { visibility, page, pageSize: 10 },
+    }),
+    data => {
+      announcements.value = data.results
+      announcementPage.value = data.page
+      announcementMaxPage.value = data.max_page
+      return data.results
     })
-    if (requestVersion !== announcementRequestVersion) return
-    if (response.status === 403) { await loadSession(); return }
-    if (response.status !== 200) throw new Error(errorMessage(response.errors, '公告加载失败。'))
-    announcements.value = response.content.results
-    announcementPage.value = response.content.page
-    announcementMaxPage.value = response.content.max_page
-    return response.content.results
-  } catch (error) {
-    if (requestVersion !== announcementRequestVersion) return
-    sectionLoadFailed.value = true
-    sectionError.value = error instanceof Error ? error.message : '公告加载失败。'
-  } finally {
-    if (requestVersion === announcementRequestVersion) sectionLoading.value = false
-  }
 }
 
 const checkAnnouncementConflict = async (refreshList = false) => {
@@ -900,24 +882,31 @@ const telegramMessage = ref('')
 const telegramSucceeded = ref(false)
 
 const loadTelegramSettings = async () => {
-  sectionLoading.value = true; sectionError.value = ''; sectionLoadFailed.value = false; telegramMessage.value = ''
-  try {
-    const response = await api.get({ url: '/api/management/notifications/telegram/' })
-    if (response.status === 403) { await loadSession(); return }
-    if (response.status !== 200) throw new Error(errorMessage(response.errors, 'Telegram 通知设置加载失败。'))
-    Object.assign(telegramSettings, response.content)
-    telegramLoaded.value = true
-  } catch (error) { sectionLoadFailed.value = true; sectionError.value = error instanceof Error ? error.message : 'Telegram 通知设置加载失败。' } finally { sectionLoading.value = false }
+  if (telegramBusy.value) return
+  telegramMessage.value = ''
+  return section.load('Telegram 通知设置加载失败。',
+    signal => api.get({ url: '/api/management/notifications/telegram/', options: { signal } }),
+    data => {
+      applyTelegramSettings(data)
+      telegramLoaded.value = true
+    })
+}
+
+function applyTelegramSettings(data: TelegramNotificationSettings) {
+  if (!telegramSwitches.every(({ key }) => typeof data?.[key] === 'boolean')) {
+    throw new Error('通知设置响应不完整，请刷新后重试。')
+  }
+  for (const { key } of telegramSwitches) telegramSettings[key] = data[key]
 }
 
 const saveTelegramSettings = async () => {
+  if (telegramBusy.value || sectionLoading.value || sectionLoadFailed.value || !telegramLoaded.value) return
   telegramBusy.value = true; telegramMessage.value = ''
   try {
     const response = await api.post({ url: '/api/management/notifications/telegram/', query: { ...telegramSettings } })
     if (response.status === 403) { await loadSession(); return }
     if (response.status !== 200) throw new Error(errorMessage(response.errors, 'Telegram 通知设置保存失败。'))
-    Object.assign(telegramSettings, response.content)
-    telegramLoaded.value = true
+    applyTelegramSettings(response.content)
     telegramSucceeded.value = true; telegramMessage.value = '设置已保存。'
   } catch (error) { telegramSucceeded.value = false; telegramMessage.value = error instanceof Error ? error.message : 'Telegram 通知设置保存失败。' } finally { telegramBusy.value = false }
 }
@@ -933,38 +922,33 @@ const updateUploadStatus = (value: string | number | null) => {
 }
 const uploadPage = ref(1)
 const uploadMaxPage = ref(1)
-let uploadRequestVersion = 0
 let uploadKey = ''
 let uploadRetryPage = 1
 
 const loadUploads = async (page = 1) => {
   uploadRetryPage = page
-  const version = ++uploadRequestVersion
   const key = JSON.stringify([page, uploadStatus.value])
   if (key !== uploadKey) uploads.value = []
   uploadKey = key
-  sectionLoading.value = true; sectionError.value = ''; sectionLoadFailed.value = false
-  try {
-    const response = await api.get({ url: '/api/management/uploads/', query: { status: uploadStatus.value || undefined, page, pageSize: 10 } })
-    if (version !== uploadRequestVersion || tab.value !== 'uploads') return
-    if (response.status === 403) { await loadSession(); return }
-    if (response.status !== 200) throw new Error(errorMessage(response.errors, '投稿加载失败。'))
-    uploads.value = response.content.results.map(upload => {
-      const current = uploads.value.find(row => row.id === upload.id && row.revision === upload.revision && row.status === upload.status)
-      return current ? Object.assign(current, upload) : { ...upload, destination: upload.target_path, reason: '', saving: false }
+  return section.load('投稿加载失败。',
+    signal => api.get({
+      url: '/api/management/uploads/', options: { signal },
+      query: { status: uploadStatus.value || undefined, page, pageSize: 10 },
+    }),
+    data => {
+      uploads.value = data.results.map(upload => {
+        const current = uploads.value.find(row => row.id === upload.id && row.revision === upload.revision && row.status === upload.status)
+        return current ? Object.assign(current, upload) : { ...upload, destination: upload.target_path, reason: '', saving: false }
+      })
+      uploadPage.value = data.page
+      uploadMaxPage.value = data.max_page
     })
-    uploadPage.value = response.content.page; uploadMaxPage.value = response.content.max_page
-  } catch (error) {
-    if (version === uploadRequestVersion && tab.value === 'uploads') sectionLoadFailed.value = true
-    if (version === uploadRequestVersion && tab.value === 'uploads') sectionError.value = error instanceof Error ? error.message : '投稿加载失败。'
-  } finally {
-    if (version === uploadRequestVersion && tab.value === 'uploads') sectionLoading.value = false
-  }
 }
 
 const reviewUpload = async (upload: UploadRow, action: 'approve' | 'reject' | 'retry') => {
   if (upload.saving) return
   if (action === 'reject' && !upload.reason.trim()) { sectionError.value = '拒绝投稿时必须填写理由。'; return }
+  const isVisible = () => tab.value === 'uploads' && uploads.value.includes(upload)
   upload.saving = true
   try {
     const response = await api.post({
@@ -972,16 +956,19 @@ const reviewUpload = async (upload: UploadRow, action: 'approve' | 'reject' | 'r
       query: { action, expected_revision: upload.revision, target_path: upload.destination, reason: action === 'reject' ? upload.reason : undefined },
     })
     if (response.status === 403) { await loadSession(); return }
-    if (response.status !== 200) { sectionError.value = errorMessage(response.errors, '审核投稿失败。'); return }
+    if (response.status !== 200) {
+      if (isVisible()) sectionError.value = errorMessage(response.errors, '审核投稿失败。')
+      return
+    }
     if (action === 'approve') message.success('审核已通过，资料正在发布。')
-    if (tab.value === 'uploads' && uploads.value.includes(upload)) {
+    if (isVisible()) {
       uploads.value = uploads.value.filter(row => row !== upload)
       await Promise.allSettled([loadUploads(uploadPage.value), refreshPendingIndicators(['uploads'])])
     } else {
       await refreshPendingIndicators(['uploads'])
     }
   } catch {
-    sectionError.value = '无法确认审核结果，请刷新列表后再试。'
+    if (isVisible()) sectionError.value = '无法确认审核结果，请刷新列表后再试。'
   } finally {
     upload.saving = false
   }
@@ -1008,15 +995,10 @@ const retrySection = () => {
   if (tab.value === 'notifications') void loadTelegramSettings()
 }
 
-watch(tab, value => {
-  if (value !== 'reports') reportRequestVersion += 1
-  if (value !== 'uploads') uploadRequestVersion += 1
-  if (value !== 'about') {
-    aboutRequestVersion += 1
-    aboutLoading.value = false
-  }
-  if (value !== 'announcements') announcementRequestVersion += 1
-  if (!session.value?.elevated) return
+watch([tab, () => session.value?.elevated], ([value, elevated]) => {
+  section.reset()
+  about.reset()
+  if (!elevated || !availableTabs.value.includes(value)) return
   if (value === 'about') void loadAbout()
   if (value === 'reports') void loadReports()
   if (value === 'announcements') void loadAnnouncements()
@@ -1024,12 +1006,11 @@ watch(tab, value => {
   if (value === 'notifications') void loadTelegramSettings()
 })
 watch([() => route.params.section, () => route.query.tab], () => { void syncTabFromRoute() })
-watch(() => session.value?.elevated, elevated => { if (elevated && tab.value === 'about') void loadAbout(); if (elevated && tab.value === 'reports') void loadReports(); if (elevated && tab.value === 'announcements') void loadAnnouncements(); if (elevated && tab.value === 'uploads') void loadUploads(); if (elevated && tab.value === 'notifications') void loadTelegramSettings() })
 watch(session, () => {
   pendingRequestVersions.reports += 1; pendingRequestVersions.uploads += 1
   hasPendingReports.value = false; hasPendingUploads.value = false
   void refreshPendingIndicators()
 })
 onMounted(loadSession)
-onUnmounted(() => { reportRequestVersion += 1; uploadRequestVersion += 1; pendingRequestVersions.reports += 1; pendingRequestVersions.uploads += 1 })
+onUnmounted(() => { pendingRequestVersions.reports += 1; pendingRequestVersions.uploads += 1 })
 </script>

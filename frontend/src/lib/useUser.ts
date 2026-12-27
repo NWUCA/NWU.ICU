@@ -14,6 +14,8 @@ const profileError = ref('')
 let unreadRequestVersion = 0
 let sessionVersion = 0
 let profileRequestVersion = 0
+let pendingProfile: { session: number; promise: Promise<boolean | undefined> } | undefined
+let initialProfileSession: number | undefined
 let unreadPending = false
 let lastUnreadRefresh = -Infinity
 
@@ -71,8 +73,7 @@ export function useUnreadBadge(inMessageCenter: () => boolean) {
   }, 60_000, { immediate: false })
 }
 
-const fetchUserInfo = async (force = false) => {
-  if (isLoading.value && !force) return
+const refreshProfile = async () => {
   isLoading.value = true
   profileError.value = ''
   const session = sessionVersion
@@ -83,9 +84,11 @@ const fetchUserInfo = async (force = false) => {
     if (session !== sessionVersion || requestVersion !== profileRequestVersion) return
     if (profile.status === 401) {
       logout()
-      return
+      return false
     }
-    if (profile.status !== 200) throw new Error('profile unavailable')
+    if (profile.status !== 200 || !Number.isSafeInteger(profile.content?.id) || profile.content.id <= 0) {
+      throw new Error('profile unavailable')
+    }
     const sameUser = userInfo.value?.id === profile.content.id
     if (!sameUser) resetUnread()
     setRequestIdentity(profile.content.id)
@@ -98,12 +101,33 @@ const fetchUserInfo = async (force = false) => {
     if (!sameUser || unreadVersion === unreadRequestVersion) {
       void fetchUnreadCount({ background: true })
     }
+    return true
   } catch (error) {
     console.error('Error fetching user info:', error)
     if (session === sessionVersion && requestVersion === profileRequestVersion) profileError.value = '个人资料加载失败，请重试'
   } finally {
     if (requestVersion === profileRequestVersion) isLoading.value = false
   }
+}
+
+const fetchUserInfo = (force = false) => {
+  if (!force && pendingProfile?.session === sessionVersion) return pendingProfile.promise
+  initialProfileSession = undefined
+  const session = sessionVersion
+  const promise = refreshProfile().finally(() => {
+    if (pendingProfile?.promise === promise) pendingProfile = undefined
+  })
+  pendingProfile = { session, promise }
+  return promise
+}
+
+// Only a protected initial navigation can supply the profile for the first mount.
+// Later navigations, focus and account changes must still revalidate the session.
+export async function loadInitialProfile() {
+  const signedIn = await fetchUserInfo()
+  if (signedIn === undefined) throw new Error('暂时无法确认登录状态，请重试')
+  if (signedIn) initialProfileSession = sessionVersion
+  return signedIn
 }
 
 let setupConsumers = 0
@@ -119,7 +143,8 @@ export function useUser(setup: boolean = true) {
     onMounted(() => {
       setupConsumers += 1
       if (setupConsumers === 1) {
-        void fetchUserInfo()
+        if (initialProfileSession !== sessionVersion) void fetchUserInfo()
+        initialProfileSession = undefined
         window.addEventListener('focus', handleWindowFocus)
         window.addEventListener('account-changed', handleWindowFocus)
         document.addEventListener('visibilitychange', handleVisibilityChange)

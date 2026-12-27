@@ -23,6 +23,7 @@ import { useShadcnToast } from '@/lib/useShadcnToast'
 import EditorToolbar from './EditorToolbar.vue'
 import { prepareEditorImage } from './editorImage'
 import 'prosemirror-view/style/prosemirror.css'
+import '../richText.css'
 import TextAlign from '@tiptap/extension-text-align'
 import { TableKit } from '@tiptap/extension-table'
 import { sanitizeUserRichText } from '@/lib/richText'
@@ -187,31 +188,6 @@ const focusEditorFromBlankArea = (event: MouseEvent) => {
   min-height: 100%;
 }
 
-/* Table styles */
-.ProseMirror table {
-  border-collapse: collapse;
-  margin: 0;
-  overflow: hidden;
-  table-layout: fixed;
-  width: 100%;
-}
-
-.ProseMirror td,
-.ProseMirror th {
-  border: var(--ui-table-border-width) solid var(--ui-border-strong);
-  box-sizing: border-box;
-  min-width: 1em;
-  padding: 8px;
-  position: relative;
-  vertical-align: top;
-}
-
-.ProseMirror th {
-  background-color: var(--ui-background);
-  font-weight: var(--ui-table-heading-weight);
-  text-align: left;
-}
-
 .ProseMirror .selectedCell:after {
   background: var(--ui-table-selection);
   content: '';
@@ -232,11 +208,6 @@ const focusEditorFromBlankArea = (event: MouseEvent) => {
   pointer-events: none;
   top: 0;
   width: 4px;
-}
-
-.tableWrapper {
-  padding: 1rem 0;
-  overflow-x: auto;
 }
 
 .resize-cursor {

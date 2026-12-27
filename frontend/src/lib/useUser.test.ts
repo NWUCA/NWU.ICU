@@ -164,6 +164,20 @@ describe('shared unread counts', () => {
     expect(useUser(false).userInfo.value?.id).toBe(2)
   })
 
+  it('shares a pending profile only within the same session', async () => {
+    const old = deferred()
+    vi.mocked(api.get).mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ status: 200, content: { ...profile, id: 2, nickname: 'Updated' } } as never)
+    const user = useUser(false)
+    const first = user.fetchUserInfo()
+    expect(user.fetchUserInfo()).toBe(first)
+    user.login({ ...profile, id: 2 })
+    await user.fetchUserInfo()
+    old.resolve({ status: 401 } as never)
+    await first
+    expect(user.userInfo.value?.nickname).toBe('Updated')
+  })
+
   it('lets a login refresh supersede a pending focus check', async () => {
     const old = deferred()
     vi.mocked(api.get).mockReturnValueOnce(old.promise)

@@ -1,6 +1,9 @@
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
+import { resourcePageUrl } from './resourcePageUrl'
 import { siteConfig } from './siteConfig'
+
+export { resourcePageUrl }
 
 export type ResourceEntry = {
   name: string
@@ -18,7 +21,6 @@ export type ResourceContents = ResourceEntry & {
   download_gate_enabled?: boolean
   indexable?: boolean
 }
-export const resourcePageUrl = (path: string) => '/disk' + path.replace(/\/+$/, '').split('/').map(encodeURIComponent).join('/')
 export function resourceMetadata(data: ResourceContents) {
   const parent = data.path.split('/').slice(0, -1).filter(Boolean).at(-1)
   const title = data.path === '/' ? '资料下载' : data.type === 'file'

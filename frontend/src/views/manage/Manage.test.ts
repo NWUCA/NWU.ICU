@@ -245,6 +245,128 @@ describe('management list request ordering', () => {
     expect(container.textContent).toContain('approved投稿')
   })
 
+  it('cancels the notification read without clearing the next list or exposing a stale failure', async () => {
+    const old = deferred<{ status: number }>()
+    const latest = deferred<ReturnType<typeof uploads>>()
+    let signal: AbortSignal | null | undefined
+    vi.mocked(api.get).mockImplementation(async ({ url, options, query }) => {
+      if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
+      if (url === '/api/management/notifications/channels/') return { status: 200, content: { channels: notificationChannels } } as never
+      if (url === '/api/management/notifications/telegram/') {
+        signal = options?.signal
+        return old.promise as never
+      }
+      if ((query as { pageSize?: number } | undefined)?.pageSize === 10) return latest.promise as never
+      return { status: 200, content: { count: 0 } } as never
+    })
+    await mountManage('/notifications')
+    expect(signal?.aborted).toBe(false)
+    findExactButton('文件审核').click()
+    await flush()
+    expect(signal?.aborted).toBe(true)
+    old.resolve({ status: 500 })
+    await flush()
+    expect(container.textContent).not.toContain('通知设置加载失败')
+    expect(container.querySelector('[role="status"][aria-busy="true"]')).not.toBeNull()
+    latest.resolve(uploads('pending'))
+    await flush()
+    expect(container.textContent).toContain('pending投稿')
+  })
+
+  it('disables saving incomplete notification settings and only retries the current section', async () => {
+    const settings = { user_registration_enabled: true, guestbook_entry_enabled: true, course_review_enabled: false, reply_enabled: true }
+    let loaded = false
+    vi.mocked(api.get).mockImplementation(async ({ url }) => {
+      if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
+      if (url === '/api/management/notifications/telegram/') return { status: 200, content: loaded ? settings : {} } as never
+      return { status: 200, content: { channels: notificationChannels, count: 0 } } as never
+    })
+    await mountManage('/notifications')
+    expect(findExactButton('保存设置').disabled).toBe(true)
+    expect(container.textContent).toContain('通知设置响应不完整')
+    loaded = true
+    findExactButton('重试').click()
+    await flush()
+    expect(findExactButton('保存设置').disabled).toBe(false)
+    expect(container.querySelectorAll('[role="switch"]')).toHaveLength(4)
+    vi.mocked(api.post).mockResolvedValueOnce({ status: 200, content: {} } as never)
+    findExactButton('保存设置').click()
+    await flush()
+    expect(container.textContent).not.toContain('设置已保存')
+    expect(container.textContent).toContain('通知设置响应不完整')
+  })
+
+  it('does not let a late moderation write replace the active upload list or its error state', async () => {
+    const write = deferred<{ status: number }>()
+    vi.mocked(api.get).mockImplementation(async ({ url }) => {
+      if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
+      return (url === '/api/management/reports/' ? reports('pending') : uploads('pending')) as never
+    })
+    vi.mocked(api.post).mockReturnValueOnce(write.promise as never)
+    await mountManage('/reports')
+    const note = container.querySelector<HTMLInputElement>('input[aria-label="举报 1 的处理说明"]')!
+    note.value = '已检查'
+    note.dispatchEvent(new Event('input'))
+    await nextTick()
+    findExactButton('驳回举报').click()
+    expect(api.post).toHaveBeenCalledOnce()
+    findExactButton('文件审核').click()
+    await flush()
+    write.resolve({ status: 500 })
+    await flush()
+    expect(container.textContent).toContain('pending投稿')
+    expect(container.textContent).not.toContain('处理举报失败')
+  })
+
+  it('does not let an earlier decision interrupt pagination to another report page', async () => {
+    const decision = deferred<{ status: number }>()
+    const next = deferred<ReturnType<typeof reports>>()
+    const first = reports('pending')
+    first.content.max_page = 2
+    vi.mocked(api.get).mockImplementation(async ({ url, query }) => {
+      if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
+      if ((query as { page?: number } | undefined)?.page === 2) return next.promise as never
+      return first as never
+    })
+    vi.mocked(api.post).mockReturnValueOnce(decision.promise as never)
+    await mountManage('/reports')
+    const note = container.querySelector<HTMLInputElement>('input[aria-label="举报 1 的处理说明"]')!
+    note.value = '已检查'
+    note.dispatchEvent(new Event('input'))
+    await nextTick()
+    findExactButton('驳回举报').click()
+    container.querySelector<HTMLButtonElement>('button[aria-label="下一页"]')!.click()
+    await flush()
+    decision.resolve({ status: 200 })
+    await flush()
+    const second = reports('页面二')
+    second.content.page = 2
+    second.content.max_page = 2
+    next.resolve(second)
+    await flush()
+    expect(container.textContent).toContain('页面二举报')
+  })
+
+  it('keeps the error for a second upload when the first approval refreshes the same list', async () => {
+    const approvals = [deferred<{ status: number }>(), deferred<{ status: number }>()]
+    const items = [1, 2].map(id => ({ ...uploads('pending').content.results[0], id, revision: 1 }))
+    vi.mocked(api.get).mockImplementation(async ({ url }) => {
+      if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
+      return { status: 200, content: { page: 1, max_page: 1, count: items.length, results: [...items] } } as never
+    })
+    vi.mocked(api.post).mockReturnValueOnce(approvals[0].promise as never).mockReturnValueOnce(approvals[1].promise as never)
+    await mountManage('/uploads')
+    const buttons = [...container.querySelectorAll('article button')].filter(b => b.textContent?.trim() === '通过并发布')
+    for (const button of buttons) (button as HTMLButtonElement).click()
+    expect(api.post).toHaveBeenCalledTimes(2)
+    items.shift()
+    approvals[0].resolve({ status: 200 })
+    await flush()
+    approvals[1].resolve({ status: 500 })
+    await flush()
+    expect(container.textContent).toContain('审核投稿失败')
+  })
+
   it('preserves report filters through shared pagination and resets the page when a filter changes', async () => {
     vi.mocked(api.get).mockImplementation(async ({ url, query }) => {
       if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
@@ -258,11 +380,13 @@ describe('management list request ordering', () => {
     container.querySelector<HTMLButtonElement>('button[aria-label="下一页"]')!.click()
     await flush()
     expect(api.get).toHaveBeenLastCalledWith({
+      options: { signal: expect.any(AbortSignal) },
       url: '/api/management/reports/', query: { status: 'removed', board: 'announcement', page: 2, pageSize: 10 },
     })
     expect(container.querySelector('[aria-current="page"]')?.getAttribute('aria-label')).toBe('第 2 页')
     await selectFilter('举报状态', '待处理')
     expect(api.get).toHaveBeenLastCalledWith({
+      options: { signal: expect.any(AbortSignal) },
       url: '/api/management/reports/', query: { status: 'pending', board: 'announcement', page: 1, pageSize: 10 },
     })
     expect(container.querySelector('[aria-current="page"]')?.getAttribute('aria-label')).toBe('第 1 页')
@@ -603,6 +727,7 @@ describe('management section routes', () => {
     expect(router.currentRoute.value.path).toBe('/manage/reports')
     assertSection('reports', '举报处理')
     expect(api.get).toHaveBeenCalledWith({
+      options: { signal: expect.any(AbortSignal) },
       url: '/api/management/reports/', query: { status: 'pending', board: undefined, page: 1, pageSize: 10 },
     })
     expect(router.currentRoute.value.query).toEqual({ context: 'mail' })

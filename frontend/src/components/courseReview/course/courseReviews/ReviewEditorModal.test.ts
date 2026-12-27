@@ -106,8 +106,8 @@ describe('review semester initialization', () => {
     details.open = true
     details.dispatchEvent(new Event('toggle'))
     await flush()
-    expect(details.querySelector('.ProseMirror')?.textContent).toContain('暗室开放时间')
-    expect(details.querySelector('.ProseMirror')?.getAttribute('contenteditable')).toBe('false')
+    expect(details.querySelector('.viewer')?.textContent).toContain('暗室开放时间')
+    expect(details.querySelector('.ProseMirror, [contenteditable="true"]')).toBeNull()
     expect(details.querySelector('img')?.getAttribute('src')).toBe('/api/download/picture/')
     const write = vi.fn()
     vi.stubGlobal('ClipboardItem', class { constructor(readonly data: Record<string, Blob>) {} })

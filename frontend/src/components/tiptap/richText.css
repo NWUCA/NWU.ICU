@@ -1,0 +1,33 @@
+:where(.viewer, .editor-content) .tiptap { @apply ml-2; }
+:where(.viewer, .editor-content) .tiptap blockquote { quotes: none; font-style: normal; }
+:where(.viewer, .editor-content) .tiptap p { @apply text-base; }
+:where(.viewer, .editor-content) .tiptap * { margin-top: 0.5rem; margin-bottom: 0.5rem; }
+
+.tiptap .tableWrapper {
+  padding: 1rem 0;
+  overflow-x: auto;
+}
+
+.tiptap table {
+  border-collapse: collapse;
+  margin: 0;
+  overflow: hidden;
+  table-layout: fixed;
+  width: 100%;
+}
+
+.tiptap td,
+.tiptap th {
+  border: var(--ui-table-border-width) solid var(--ui-border-strong);
+  box-sizing: border-box;
+  min-width: 1em;
+  padding: 8px;
+  position: relative;
+  vertical-align: top;
+}
+
+.tiptap th {
+  background-color: var(--ui-background);
+  font-weight: var(--ui-table-heading-weight);
+  text-align: left;
+}

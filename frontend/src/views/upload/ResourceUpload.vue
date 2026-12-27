@@ -20,24 +20,28 @@
         </header>
 
         <div class="p-5 sm:p-6">
-          <input ref="fileInput" class="hidden" type="file" multiple :accept="acceptExtensions" :disabled="isSubmitting" @change="handleFileInput" />
-          <input ref="folderInput" class="hidden" type="file" multiple webkitdirectory :disabled="isSubmitting" @change="handleFileInput" />
+          <input ref="fileInput" class="hidden" type="file" multiple :accept="acceptExtensions" :disabled="selectionLocked" @change="handleFileInput" />
+          <input ref="folderInput" class="hidden" type="file" multiple webkitdirectory :disabled="selectionLocked" @change="handleFileInput" />
           <div
             class="flex min-h-60 flex-col items-center justify-center rounded-lg border border-dashed px-4 py-8 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2"
-            :class="[isDragging ? 'border-zinc-500 bg-zinc-100' : 'border-zinc-300 bg-zinc-50/50', isSubmitting ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:border-zinc-400 hover:bg-zinc-50']"
-            role="button" :tabindex="isSubmitting ? -1 : 0" :aria-disabled="isSubmitting" aria-label="选择要投稿的文件"
+            :class="[isDragging ? 'border-zinc-500 bg-zinc-100' : 'border-zinc-300 bg-zinc-50/50', selectionLocked ? 'cursor-not-allowed opacity-60' : 'cursor-pointer hover:border-zinc-400 hover:bg-zinc-50']"
+            role="button" :tabindex="selectionLocked ? -1 : 0" :aria-disabled="selectionLocked" aria-label="选择要投稿的文件"
             @click="chooseFiles()" @keydown.enter.self.prevent="chooseFiles()" @keydown.space.self.prevent="chooseFiles()"
-            @dragenter.prevent="isDragging = !isSubmitting" @dragover.prevent="isDragging = !isSubmitting" @dragleave.prevent="handleDragLeave" @drop.prevent="handleDrop"
+            @dragenter.prevent="isDragging = !selectionLocked" @dragover.prevent="isDragging = !selectionLocked" @dragleave.prevent="handleDragLeave" @drop.prevent="handleDrop"
           >
             <span class="inline-flex h-12 w-12 items-center justify-center rounded-lg border border-zinc-200 bg-white text-zinc-500 shadow-sm"><Upload class="h-5 w-5" aria-hidden="true" /></span>
             <p class="mt-4 text-sm font-medium text-zinc-950">拖放文件或文件夹到这里</p>
             <p class="mt-1.5 text-xs leading-5 text-zinc-500">图片、PDF、Office、文本与常见压缩文件</p>
             <div class="mt-5 flex flex-wrap justify-center gap-2">
-              <button type="button" :class="primaryButtonClass" :disabled="isSubmitting" @click.stop="chooseFiles()">选择文件</button>
-              <button type="button" :class="secondaryButtonClass" :disabled="isSubmitting" @click.stop="chooseFiles(true)"><Folder class="h-4 w-4" aria-hidden="true" />选择文件夹</button>
+              <button type="button" :class="primaryButtonClass" :disabled="selectionLocked" @click.stop="chooseFiles()">选择文件</button>
+              <button type="button" :class="secondaryButtonClass" :disabled="selectionLocked" @click.stop="chooseFiles(true)"><Folder class="h-4 w-4" aria-hidden="true" />选择文件夹</button>
             </div>
           </div>
           <p class="mt-3 text-xs leading-5 text-zinc-500">单个文件不超过 {{ formatBytes(maxFileSize) }}，每次最多 {{ maxFileCount }} 个文件。</p>
+          <div v-if="scanning" class="mt-3 flex items-center justify-between gap-3 text-sm text-zinc-700">
+            <span role="status" class="inline-flex items-center gap-2"><Loader2 class="h-4 w-4 animate-spin" aria-hidden="true" />正在扫描文件…</span>
+            <button type="button" :class="secondaryButtonClass" @click="cancelScan">取消扫描</button>
+          </div>
           <div v-if="fileError" role="alert" class="mt-4 flex items-start gap-2 rounded-md border border-red-200 bg-red-50/40 p-3 text-sm leading-5 text-red-600">
             <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" /><p class="min-w-0 break-words">{{ fileError }}</p>
           </div>
@@ -45,13 +49,13 @@
           <div v-if="selectedFiles.length" class="mt-6">
             <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
               <h3 class="text-sm font-medium">已选择的文件</h3>
-              <button type="button" class="inline-flex h-8 items-center justify-center rounded-md px-2 text-xs text-zinc-500 hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50" :disabled="isSubmitting" @click="clearFiles">清空全部</button>
+              <button type="button" class="inline-flex h-8 items-center justify-center rounded-md px-2 text-xs text-zinc-500 hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50" :disabled="selectionLocked" @click="clearFiles">清空全部</button>
             </div>
             <ul class="max-h-80 divide-y divide-zinc-100 overflow-y-auto overscroll-contain rounded-lg border border-zinc-200" aria-label="已选择的文件">
               <li v-for="item in selectedFiles" :key="item.id" class="flex items-center gap-3 px-3 py-3">
                 <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-zinc-100 text-zinc-500"><component :is="getFileIcon(item.file.name)" class="h-4 w-4" aria-hidden="true" /></span>
                 <div class="min-w-0 flex-1"><p class="truncate text-sm font-medium" :title="item.relativePath">{{ item.relativePath }}</p><p class="mt-0.5 text-xs tabular-nums text-zinc-500">{{ formatBytes(item.file.size) }}</p></div>
-                <button type="button" class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50" :disabled="isSubmitting" :aria-label="`移除 ${item.relativePath}`" @click="removeFile(item.id)"><X class="h-4 w-4" aria-hidden="true" /></button>
+                <button type="button" class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50" :disabled="selectionLocked" :aria-label="`移除 ${item.relativePath}`" @click="removeFile(item.id)"><X class="h-4 w-4" aria-hidden="true" /></button>
               </li>
             </ul>
           </div>
@@ -67,7 +71,7 @@
               <Folder class="mt-0.5 h-4 w-4 shrink-0 text-zinc-400" aria-hidden="true" />
               <p class="min-w-0 break-all text-sm" :class="targetConfirmed ? 'font-medium text-zinc-950' : 'text-zinc-500'">{{ targetConfirmed ? finalTargetPath : '尚未选择目录' }}</p>
             </div>
-            <button type="button" :class="[secondaryButtonClass, 'mt-2 w-full']" :disabled="isSubmitting || !selectedFiles.length" @click="openDirectoryModal">{{ targetConfirmed ? '更改目录' : '选择目录' }}</button>
+            <button type="button" :class="[secondaryButtonClass, 'mt-2 w-full']" :disabled="selectionLocked || !selectedFiles.length" @click="openDirectoryModal">{{ targetConfirmed ? '更改目录' : '选择目录' }}</button>
           </div>
           <dl class="mt-5 space-y-2.5 border-t border-zinc-100 pt-4 text-sm">
             <div class="flex items-baseline justify-between gap-3"><dt class="text-zinc-500">已选文件</dt><dd class="font-medium tabular-nums">{{ selectedFiles.length }} 个</dd></div>
@@ -142,6 +146,7 @@
           </div>
 
           <div class="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5">
+            <p v-if="fileError" role="alert" class="mb-3 break-all text-sm text-amber-800">{{ fileError }}</p>
             <ResourceDirectoryPicker
               v-model:path="directoryDraftPath"
               v-model:create-new-folder="directoryDraftCreateNewFolder"
@@ -423,6 +428,7 @@ import type { ResourceUploadRequest, ResourceUploadFile } from '@/types/api/reso
 import AppPageLayout from '@/components/layout/AppPageLayout.vue'
 import ResourceDirectoryPicker from '@/components/upload/ResourceDirectoryPicker.vue'
 import ResourceUploadHistory from '@/components/upload/ResourceUploadHistory.vue'
+import { conflictingPath, formatBytes, getExtension, uploadTarget, useUploadFiles } from './useUploadFiles'
 
 const message = useShadcnToast()
 const dialog = useShadcnDialog()
@@ -437,31 +443,11 @@ const DEFAULT_ALLOWED_EXTENSIONS = new Set([
   '.tiff', '.txt', '.webp', '.xls', '.xlsx', '.xz', '.zip',
 ])
 
-type SelectedFile = {
-  id: string
-  file: File
-  relativePath: string
-}
-
 type UploadStage = 'idle' | 'verifying' | 'uploading' | 'confirming'
 type UploadHistoryFilter = 'all' | 'processing' | 'approved' | 'issues'
 
-type FileSystemEntryLike = {
-  isFile: boolean
-  isDirectory: boolean
-  name: string
-  file?: (callback: (file: File) => void, error?: () => void) => void
-  createReader?: () => {
-    readEntries: (callback: (entries: FileSystemEntryLike[]) => void, error?: () => void) => void
-  }
-}
-
-const fileInput = ref<HTMLInputElement | null>(null)
-const folderInput = ref<HTMLInputElement | null>(null)
-const selectedFiles = ref<SelectedFile[]>([])
 const continueAfterLogin = ref(false)
 let formOwner = requestIdentity()
-const fileError = ref('')
 const isDragging = ref(false)
 const currentPath = ref('/')
 const createNewFolder = ref(false)
@@ -503,10 +489,6 @@ const keepEdits = () => {
   editConflict.value = undefined
 }
 const removedExistingFileIds = ref<number[]>([])
-const editSelectedFiles = ref<SelectedFile[]>([])
-const editFileError = ref('')
-const editFileInput = ref<HTMLInputElement | null>(null)
-const editFolderInput = ref<HTMLInputElement | null>(null)
 const editCurrentPath = ref('/')
 const editCreateNewFolder = ref(false)
 const editNewFolderName = ref('')
@@ -528,6 +510,26 @@ const maxBatchSize = ref(DEFAULT_MAX_FILE_SIZE)
 const serverFull = ref(false)
 let uploadHistoryRefreshTimer: ReturnType<typeof setInterval> | undefined
 let highlightTimer: ReturnType<typeof setTimeout> | undefined
+const limits = { maxFileCount, maxFileSize, allowedExtensions }
+const {
+  files: selectedFiles, error: fileError, chooseFiles, handleFileInput,
+  remove: removeSelected, clear: clearSelection, locked: selectionLocked,
+  scanning, cancelScan, handleDrop: scanDrop,
+} = useUploadFiles(limits, {
+  inputs: ['fileInput', 'folderInput'],
+  disabled: () => isSubmitting.value || !!editingRequest.value,
+  onAdded: () => { if (!targetConfirmed.value && !directoryModalOpen.value) openDirectoryModal() },
+})
+const {
+  files: editSelectedFiles, error: editFileError,
+  chooseFiles: chooseEditFiles, handleFileInput: handleEditFileInput, remove: removeEditFile, clear: clearEditFiles,
+} = useUploadFiles(limits, {
+  inputs: ['editFileInput', 'editFolderInput'],
+  disabled: () => !editingRequest.value || editSubmitting.value || !!editConflict.value,
+  retainedPaths: () => keptExistingFiles.value.map(file => file.relative_path),
+})
+watch(identityRevision, cancelScan, { flush: 'sync' })
+
 // A failed submission can be retried after switching back to its directory.
 // Replacing files invalidates all keys, even for the same name, size and timestamp.
 const requestIdsByTarget = new Map<string, string>()
@@ -537,7 +539,7 @@ watch(selectedFiles, () => {
 }, { flush: 'sync' })
 let editRequestId: string | undefined
 const editUnconfirmed = ref(false)
-watch([editingRequest, editSelectedFiles, removedExistingFileIds, editCurrentPath, editCreateNewFolder, editNewFolderName],
+watch([editingRequest, editSelectedFiles, removedExistingFileIds, editCurrentPath, editCreateNewFolder, () => editNewFolderName.value.trim()],
   () => {
     editRequestId = undefined
     editUnconfirmed.value = false
@@ -566,38 +568,20 @@ const guestLimit = computed(() => {
   return ''
 })
 const selectedRelativePaths = computed(() => selectedFiles.value.map((item) => item.relativePath))
-const finalTargetPath = computed(() => {
-  if (!createNewFolder.value || !newFolderName.value) return currentPath.value
-  return `${currentPath.value === '/' ? '' : currentPath.value}/${newFolderName.value}`
-})
-const rootUploadBlocked = computed(
-  () => currentPath.value === '/' && (!createNewFolder.value || !newFolderName.value),
-)
-const directoryDraftFolderNameInvalid = computed(() =>
-  directoryDraftCreateNewFolder.value
-  && (
-    !directoryDraftNewFolderName.value.trim()
-    || directoryDraftNewFolderName.value.trim() === '.'
-    || directoryDraftNewFolderName.value.trim() === '..'
-    || /[\\/]/.test(directoryDraftNewFolderName.value)
-  ),
-)
-const directoryDraftRootBlocked = computed(
-  () => directoryDraftPath.value === '/'
-    && (!directoryDraftCreateNewFolder.value || !directoryDraftNewFolderName.value.trim()),
-)
-const canConfirmDirectory = computed(
-  () => selectedFiles.value.length > 0
-    && !directoryDraftFolderNameInvalid.value
-    && !directoryDraftRootBlocked.value,
-)
+const target = computed(() => uploadTarget(currentPath.value, createNewFolder.value, newFolderName.value))
+const finalTargetPath = computed(() => target.value.path)
+const directoryDraft = computed(() => uploadTarget(
+  directoryDraftPath.value, directoryDraftCreateNewFolder.value, directoryDraftNewFolderName.value,
+))
+const canConfirmDirectory = computed(() => !scanning.value && selectedFiles.value.length > 0
+  && !directoryDraft.value.invalidName && !directoryDraft.value.rootBlocked)
 const canSubmit = computed(
-  () => !isSubmitting.value && !editSubmitting.value
+  () => !selectionLocked.value && !editSubmitting.value
     && configReady.value
     && !guestLimit.value
     && selectedFiles.value.length > 0
     && targetConfirmed.value
-    && !rootUploadBlocked.value
+    && !target.value.rootBlocked && !target.value.invalidName
     && totalSize.value <= quotaRemaining.value,
 )
 const submitButtonText = computed(() => {
@@ -606,10 +590,8 @@ const submitButtonText = computed(() => {
   if (uploadStage.value === 'confirming') return '文件已上传，正在创建投稿记录…'
   return `正在上传 ${uploadProgress.value}%`
 })
-const editFinalTargetPath = computed(() => {
-  if (!editCreateNewFolder.value || !editNewFolderName.value) return editCurrentPath.value
-  return `${editCurrentPath.value === '/' ? '' : editCurrentPath.value}/${editNewFolderName.value}`
-})
+const editTarget = computed(() => uploadTarget(editCurrentPath.value, editCreateNewFolder.value, editNewFolderName.value))
+const editFinalTargetPath = computed(() => editTarget.value.path)
 const keptExistingFiles = computed<ResourceUploadFile[]>(() =>
   editingRequest.value?.files.filter((file) => !removedExistingFileIds.value.includes(file.id)) || [],
 )
@@ -620,18 +602,6 @@ const editTotalSize = computed(() =>
   + editSelectedFiles.value.reduce((total, item) => total + item.file.size, 0),
 )
 const editQuotaRemaining = computed(() => quotaRemaining.value + (editingRequest.value?.total_size || 0))
-const editFolderNameInvalid = computed(() =>
-  editCreateNewFolder.value
-  && (
-    !editNewFolderName.value
-    || editNewFolderName.value === '.'
-    || editNewFolderName.value === '..'
-    || /[\\/]/.test(editNewFolderName.value)
-  ),
-)
-const editRootUploadBlocked = computed(
-  () => editCurrentPath.value === '/' && (!editCreateNewFolder.value || !editNewFolderName.value),
-)
 const editDirectoryChanged = computed(() => !!editingRequest.value && (
   editingRequest.value.target_path !== editFinalTargetPath.value
   || editingRequest.value.creates_new_folder !== editCreateNewFolder.value
@@ -642,8 +612,8 @@ const canSaveEdit = computed(
     && (editChanged.value || editingRequest.value?.status === 'rejected')
     && editResultFileCount.value > 0
     && editResultFileCount.value <= maxFileCount.value
-    && !editFolderNameInvalid.value
-    && !editRootUploadBlocked.value
+    && !editTarget.value.invalidName
+    && !editTarget.value.rootBlocked
     && editTotalSize.value <= editQuotaRemaining.value,
 )
 const editSubmitButtonText = computed(() => {
@@ -653,18 +623,7 @@ const editSubmitButtonText = computed(() => {
   return `正在上传 ${editUploadProgress.value}%`
 })
 
-const formatBytes = (bytes: number) => {
-  if (!bytes) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
-  return `${(bytes / 1024 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`
-}
 const editTotalSizeDisplay = computed(() => formatBytes(editTotalSize.value))
-
-const getExtension = (name: string) => {
-  const lastDot = name.lastIndexOf('.')
-  return lastDot >= 0 ? name.slice(lastDot).toLowerCase() : ''
-}
 
 const getFileIcon = (name: string) => {
   const extension = getExtension(name)
@@ -679,61 +638,8 @@ const getFileIcon = (name: string) => {
 const getErrorMessage = (errors: { err_msg: string }[] | undefined, fallback: string) =>
   errors?.map((error) => error.err_msg).filter(Boolean).join('；') || fallback
 
-// Match the publication rules for duplicate names, parent files and differently
-// spelled copies of the same directory. Exact shared directories are allowed.
-const folded = (part: string) => part.normalize('NFC').toLowerCase().replaceAll('ß', 'ss').replaceAll('ς', 'σ')
-const conflictingPath = (a: string, b: string) => {
-  const left = a.split('/')
-  const right = b.split('/')
-  for (let i = 0; i < Math.min(left.length, right.length); i++) {
-    if (left[i] !== right[i]) return folded(left[i]) === folded(right[i])
-  }
-  return true
-}
-
-const addFiles = (incoming: { file: File; relativePath?: string }[]) => {
-  if (isSubmitting.value) return 0
-  fileError.value = ''
-  const next = [...selectedFiles.value]
-  const initialCount = next.length
-  const rejected: string[] = []
-
-  for (const incomingItem of incoming) {
-    const file = incomingItem.file
-    const relativePath = (incomingItem.relativePath || file.name).replaceAll('\\', '/').replace(/^\/+/, '')
-    if (next.length >= maxFileCount.value) {
-      rejected.push(`每次最多选择 ${maxFileCount.value} 个文件`)
-      break
-    }
-    if (file.size > maxFileSize.value) {
-      rejected.push(`${file.name} 超过 100 MB`)
-      continue
-    }
-    if (!allowedExtensions.value.has(getExtension(file.name))) {
-      rejected.push(`${file.name} 的格式暂不支持`)
-      continue
-    }
-    if (next.some(item => conflictingPath(item.relativePath, relativePath))) {
-      rejected.push(`${relativePath} 已经在列表中`)
-      continue
-    }
-    next.push({
-      id: `${relativePath}-${file.size}-${file.lastModified}`,
-      file,
-      relativePath,
-    })
-  }
-
-  if (next.length !== initialCount) selectedFiles.value = next
-  if (rejected.length) {
-    const visible = rejected.slice(0, 2).join('；')
-    fileError.value = rejected.length > 2 ? `${visible}；另有 ${rejected.length - 2} 个文件未添加` : visible
-  }
-  return next.length - initialCount
-}
-
 const openDirectoryModal = () => {
-  if (!selectedFiles.value.length || isSubmitting.value) return
+  if (!selectedFiles.value.length || selectionLocked.value) return
   directoryDraftPath.value = currentPath.value
   directoryDraftCreateNewFolder.value = targetConfirmed.value ? createNewFolder.value : false
   directoryDraftNewFolderName.value = targetConfirmed.value ? newFolderName.value : ''
@@ -753,74 +659,15 @@ const confirmDirectorySelection = () => {
   if (!canConfirmDirectory.value || isSubmitting.value) return
   currentPath.value = directoryDraftPath.value
   createNewFolder.value = directoryDraftCreateNewFolder.value
-  newFolderName.value = createNewFolder.value ? directoryDraftNewFolderName.value.trim() : ''
+  newFolderName.value = directoryDraft.value.name
   targetConfirmed.value = true
   submitError.value = ''
   directoryModalOpen.value = false
 }
 
-const chooseFiles = (folder = false) => {
-  if (!isSubmitting.value) (folder ? folderInput : fileInput).value?.click()
-}
-
-const handleFileInput = (event: Event) => {
-  const input = event.target as HTMLInputElement
-  const files = Array.from(input.files || []).map((file) => ({
-    file,
-    relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
-  }))
-  const addedCount = addFiles(files)
-  input.value = ''
-  if (addedCount > 0 && !targetConfirmed.value) openDirectoryModal()
-}
-
-const readAllDirectoryEntries = async (entry: FileSystemEntryLike): Promise<FileSystemEntryLike[]> => {
-  const reader = entry.createReader?.()
-  if (!reader) return []
-  const allEntries: FileSystemEntryLike[] = []
-  while (true) {
-    const batch = await new Promise<FileSystemEntryLike[]>((resolve) => reader.readEntries(resolve, () => resolve([])))
-    if (!batch.length) break
-    allEntries.push(...batch)
-  }
-  return allEntries
-}
-
-const readEntry = async (entry: FileSystemEntryLike, parentPath = ''): Promise<{ file: File; relativePath: string }[]> => {
-  const path = parentPath ? `${parentPath}/${entry.name}` : entry.name
-  if (entry.isFile && entry.file) {
-    const file = await new Promise<File | null>((resolve) => entry.file?.(resolve, () => resolve(null)))
-    return file ? [{ file, relativePath: path }] : []
-  }
-  if (entry.isDirectory) {
-    const children = await readAllDirectoryEntries(entry)
-    const nested = await Promise.all(children.map((child) => readEntry(child, path)))
-    return nested.flat()
-  }
-  return []
-}
-
-const handleDrop = async (event: DragEvent) => {
+const handleDrop = (event: DragEvent) => {
   isDragging.value = false
-  if (isSubmitting.value) return
-  const items = Array.from(event.dataTransfer?.items || [])
-  const entries = items
-    .map((item) => {
-      const withEntry = item as unknown as { webkitGetAsEntry?: () => FileSystemEntryLike | null }
-      return withEntry.webkitGetAsEntry?.() || null
-    })
-    .filter((entry): entry is FileSystemEntryLike => entry !== null)
-
-  if (entries.length) {
-    const { signal } = requestIdentity()
-    const nested = await Promise.all(entries.map((entry) => readEntry(entry)))
-    if (signal.aborted) return
-    const addedCount = addFiles(nested.flat())
-    if (addedCount > 0 && !targetConfirmed.value) openDirectoryModal()
-    return
-  }
-  const addedCount = addFiles(Array.from(event.dataTransfer?.files || []).map((file) => ({ file, relativePath: file.name })))
-  if (addedCount > 0 && !targetConfirmed.value) openDirectoryModal()
+  if (!formOwner.signal.aborted) void scanDrop(event)
 }
 
 const handleDragLeave = (event: DragEvent) => {
@@ -829,30 +676,27 @@ const handleDragLeave = (event: DragEvent) => {
   if (!relatedTarget || !currentTarget.contains(relatedTarget)) isDragging.value = false
 }
 
-const removeFile = (id: string) => {
-  if (isSubmitting.value) return
-  selectedFiles.value = selectedFiles.value.filter((item) => item.id !== id)
-  if (!selectedFiles.value.length) {
-    targetConfirmed.value = false
-    createNewFolder.value = false
-    newFolderName.value = ''
-    directoryModalOpen.value = false
-  }
-  fileError.value = ''
-}
-
-const resetSelectedFiles = () => {
-  selectedFiles.value = []
-  fileError.value = ''
+const resetTarget = () => {
   targetConfirmed.value = false
   createNewFolder.value = false
   newFolderName.value = ''
   directoryModalOpen.value = false
 }
 
-const clearFiles = () => {
-  if (!isSubmitting.value) resetSelectedFiles()
+const removeFile = (id: string) => {
+  removeSelected(id)
+  if (!selectedFiles.value.length) resetTarget()
 }
+
+const resetSelectedFiles = () => {
+  clearSelection()
+  resetTarget()
+}
+
+const clearFiles = () => {
+  if (!selectionLocked.value) resetSelectedFiles()
+}
+
 
 const toggleRecordFiles = (requestId: number) => {
   expandedRecordIds.value = expandedRecordIds.value.includes(requestId)
@@ -864,8 +708,7 @@ const resetEditDialog = () => {
   editConflict.value = undefined
   editingRequest.value = null
   removedExistingFileIds.value = []
-  editSelectedFiles.value = []
-  editFileError.value = ''
+  clearEditFiles()
   editCreateNewFolder.value = false
   editNewFolderName.value = ''
   editSubmitError.value = ''
@@ -900,11 +743,14 @@ if (inject(matchedRouteKey, undefined)?.value) onBeforeRouteLeave(canLeaveEdit)
 
 const openEditDialog = (record: ResourceUploadRequest) => {
   if (editSubmitting.value) return
+  if (scanning.value) {
+    message.warning('请先等待扫描结束或取消扫描。')
+    return
+  }
   editConflict.value = undefined
   editingRequest.value = record
   removedExistingFileIds.value = []
-  editSelectedFiles.value = []
-  editFileError.value = ''
+  clearEditFiles()
   editSubmitError.value = ''
   editUploadProgress.value = 0
 
@@ -941,72 +787,6 @@ const toggleExistingFileRemoval = (fileId: number) => {
   editFileError.value = ''
 }
 
-const addEditFiles = (incoming: { file: File; relativePath?: string }[]) => {
-  if (editSubmitting.value) return
-  editFileError.value = ''
-  const next = [...editSelectedFiles.value]
-  const existingPaths = [
-    ...keptExistingFiles.value.map((file) => file.relative_path),
-    ...next.map((item) => item.relativePath),
-  ]
-  const rejected: string[] = []
-
-  for (const incomingItem of incoming) {
-    const file = incomingItem.file
-    const relativePath = (incomingItem.relativePath || file.name).replaceAll('\\', '/').replace(/^\/+/, '')
-    if (keptExistingFileCount.value + next.length >= maxFileCount.value) {
-      rejected.push(`每次最多保留和上传 ${maxFileCount.value} 个文件`)
-      break
-    }
-    if (file.size > maxFileSize.value) {
-      rejected.push(`${file.name} 超过 100 MB`)
-      continue
-    }
-    if (!allowedExtensions.value.has(getExtension(file.name))) {
-      rejected.push(`${file.name} 的格式暂不支持`)
-      continue
-    }
-    if (existingPaths.some(path => conflictingPath(path, relativePath))) {
-      rejected.push(`${relativePath} 已经在投稿中`)
-      continue
-    }
-    existingPaths.push(relativePath)
-    next.push({
-      id: `edit-${relativePath}-${file.size}-${file.lastModified}`,
-      file,
-      relativePath,
-    })
-  }
-
-  if (next.length !== editSelectedFiles.value.length) editSelectedFiles.value = next
-  if (rejected.length) {
-    const visible = rejected.slice(0, 2).join('；')
-    editFileError.value = rejected.length > 2
-      ? `${visible}；另有 ${rejected.length - 2} 个文件未添加`
-      : visible
-  }
-}
-
-const handleEditFileInput = (event: Event) => {
-  const input = event.target as HTMLInputElement
-  const files = Array.from(input.files || []).map((file) => ({
-    file,
-    relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
-  }))
-  addEditFiles(files)
-  input.value = ''
-}
-
-const chooseEditFiles = (folder = false) => {
-  if (!editSubmitting.value) (folder ? editFolderInput : editFileInput).value?.click()
-}
-
-const removeEditFile = (id: string) => {
-  if (editSubmitting.value) return
-  editSelectedFiles.value = editSelectedFiles.value.filter((item) => item.id !== id)
-  editFileError.value = ''
-}
-
 const loadUploadConfig = async () => {
   const { signal } = requestIdentity()
   const version = ++configVersion
@@ -1017,6 +797,7 @@ const loadUploadConfig = async () => {
     if (response.status !== 200) throw new Error('配置加载失败')
     const guest = Boolean(response.content.anonymous)
     if (anonymous.value !== undefined && anonymous.value !== guest) {
+      cancelScan()
       uploadHistory.value = []
       lastSubmittedId.value = undefined
       submitError.value = ''
@@ -1199,7 +980,7 @@ const submitOrRecoverUpload = async (formData: FormData, requestId: string) => {
 }
 
 const submitUpload = async () => {
-  if (isSubmitting.value || editSubmitting.value || formOwner.signal.aborted) return
+  if (selectionLocked.value || editSubmitting.value || formOwner.signal.aborted) return
   submitError.value = ''
   if (!selectedFiles.value.length) {
     submitError.value = '请先选择要投稿的文件'
@@ -1214,11 +995,11 @@ const submitUpload = async () => {
     submitError.value = '请输入新文件夹名称'
     return
   }
-  if (currentPath.value === '/' && !createNewFolder.value) {
+  if (target.value.rootBlocked) {
     submitError.value = '禁止直接投稿到根目录，请选择子目录或新建文件夹'
     return
   }
-  if (newFolderName.value === '.' || newFolderName.value === '..' || /[\\/]/.test(newFolderName.value)) {
+  if (target.value.invalidName) {
     submitError.value = '文件夹名称不能包含斜杠，也不能是 . 或 ..'
     return
   }
@@ -1327,11 +1108,11 @@ const saveEdit = async () => {
     editSubmitError.value = `每次最多保留和上传 ${maxFileCount.value} 个文件`
     return
   }
-  if (editFolderNameInvalid.value) {
+  if (editTarget.value.invalidName) {
     editSubmitError.value = '请输入合法的新文件夹名称，名称不能是 .、.. 或包含斜杠'
     return
   }
-  if (editRootUploadBlocked.value) {
+  if (editTarget.value.rootBlocked) {
     editSubmitError.value = '禁止直接投稿到根目录，请选择子目录或新建文件夹'
     return
   }
@@ -1352,7 +1133,7 @@ const saveEdit = async () => {
   formData.append('expected_revision', String(editingRequest.value.revision))
   formData.append('expected_status', editingRequest.value.status)
   formData.append('target_path', editCurrentPath.value)
-  if (editCreateNewFolder.value) formData.append('new_folder_name', editNewFolderName.value)
+  if (editCreateNewFolder.value) formData.append('new_folder_name', editTarget.value.name)
   removedExistingFileIds.value.forEach((fileId) => {
     formData.append('remove_file_ids', String(fileId))
   })

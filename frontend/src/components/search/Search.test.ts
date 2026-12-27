@@ -3,12 +3,18 @@ import { createApp, h, nextTick, type App } from 'vue'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import SearchComponent from './Search.vue'
 import { api } from '@/lib/requests'
-import { resourcePageUrl } from '@/lib/resourceBrowser'
+import { resourcePageUrl } from '@/lib/resourcePageUrl'
 import { setRequestIdentity } from '@/lib/requestIdentity'
 
 vi.mock('@/lib/requests', () => ({ api: { get: vi.fn(), post: vi.fn() } }))
-vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ error: vi.fn() }) }))
-vi.mock('../courseReview/course/AddCourseModal.vue', () => ({ default: { render: () => null } }))
+vi.mock('marked', () => { throw new Error('Global search must not load the Markdown renderer') })
+const form = vi.hoisted(() => ({ login: vi.fn(), error: vi.fn(), load: vi.fn() }))
+vi.mock('@/lib/logins', () => ({ checkLoginStatus: form.login }))
+vi.mock('@/lib/useShadcnToast', () => ({ useShadcnToast: () => ({ error: form.error }) }))
+vi.mock('../courseReview/course/AddCourseModal.vue', () => {
+  form.load()
+  throw new Error('Course form chunk unavailable')
+})
 let app: App, host: HTMLDivElement, router: Router
 const close = vi.fn()
 const flush = async () => { for (let i = 0; i < 15; i++) { await Promise.resolve(); await nextTick() } }
@@ -42,7 +48,7 @@ describe('navbar resource search', () => {
       host.querySelectorAll<HTMLButtonElement>('[aria-label="资源类型"] button')[1].click(); await flush()
     }
     await submit()
-    expect(api.get).toHaveBeenCalledWith({ url: '/api/resources/search/', query: { q: '资料', path: '/课程', page: 1, type } })
+    expect(api.get).toHaveBeenCalledWith({ options: { signal: expect.any(AbortSignal) }, url: '/api/resources/search/', query: { q: '资料', path: '/课程', page: 1, type } })
     expect(api.post).not.toHaveBeenCalled()
     const link = host.querySelector<HTMLAnchorElement>(`a[href="${resourcePageUrl(path)}"]`)!
     expect(link).not.toBeNull(); expect(link.hasAttribute('target')).toBe(false)
@@ -58,17 +64,17 @@ describe('navbar resource search', () => {
       { name: '其他文件', path: '/其他文件', type: 'file', size: 1 },
     ], page: 1, page_size: 100, total_count: 2 } } as never)
     await mount('/disk/课程/文件.docx'); await submit()
-    expect(api.get).toHaveBeenLastCalledWith({ url: '/api/resources/search/', query: { q: '资料', path: '/课程/文件.docx', page: 1, type: 'file' } })
+    expect(api.get).toHaveBeenLastCalledWith({ options: { signal: expect.any(AbortSignal) }, url: '/api/resources/search/', query: { q: '资料', path: '/课程/文件.docx', page: 1, type: 'file' } })
     expect([...host.querySelectorAll('a')].map(link => link.getAttribute('href'))).toEqual([resourcePageUrl('/课程/本目录文件'), resourcePageUrl('/其他文件')])
   })
   it('keeps other search categories and uses root context outside resource pages', async () => {
     await mount('/'); await submit('高数')
     expect(host.querySelector('[aria-label="资源类型"]')).toBeNull()
-    expect(api.post).toHaveBeenCalledWith({ url: '/api/search/', query: { keyword: '高数', type: 'course', current_page: 1, page_size: 10 } })
+    expect(api.post).toHaveBeenCalledWith({ options: { signal: expect.any(AbortSignal) }, url: '/api/search/', query: { keyword: '高数', type: 'course', current_page: 1, page_size: 10 } })
     vi.mocked(api.get).mockResolvedValue({ status: 200, content: { entries: [], page: 1, page_size: 100, total_count: 0 } } as never)
     const resourceTab = [...host.querySelectorAll('button')].find(button => button.textContent?.trim() === '资源')!
     resourceTab.click(); await flush()
-    expect(api.get).toHaveBeenLastCalledWith({ url: '/api/resources/search/', query: { q: '高数', path: '/', page: 1, type: 'file' } })
+    expect(api.get).toHaveBeenLastCalledWith({ options: { signal: expect.any(AbortSignal) }, url: '/api/resources/search/', query: { q: '高数', path: '/', page: 1, type: 'file' } })
   })
   it('switches resource types with the same keyword and ignores late results from the previous type', async () => {
     let finishFiles!: (value: never) => void
@@ -78,7 +84,8 @@ describe('navbar resource search', () => {
     const kinds = host.querySelectorAll<HTMLButtonElement>('[aria-label="资源类型"] button')
     expect(kinds[0].getAttribute('aria-pressed')).toBe('true')
     kinds[1].click(); await flush()
-    expect(api.get).toHaveBeenLastCalledWith({ url: '/api/resources/search/', query: { q: '课程', path: '/课程', page: 1, type: 'directory' } })
+    expect(vi.mocked(api.get).mock.calls[0][0].options?.signal?.aborted).toBe(true)
+    expect(api.get).toHaveBeenLastCalledWith({ options: { signal: expect.any(AbortSignal) }, url: '/api/resources/search/', query: { q: '课程', path: '/课程', page: 1, type: 'directory' } })
     expect(kinds[1].getAttribute('aria-pressed')).toBe('true')
     finishFiles({ status: 200, content: { entries: [{ name: '课程旧文件', path: '/课程旧文件', type: 'file' }], page: 1, page_size: 100, total_count: 1 } } as never)
     await flush()
@@ -104,7 +111,7 @@ const input = async (value: string) => {
 }
 const scrollToEnd = async () => {
   const region = host.querySelector<HTMLElement>('[aria-label="搜索结果"]')!
-  Object.defineProperties(region, { scrollTop: { configurable: true, value: 80 }, scrollHeight: { configurable: true, value: 100 }, clientHeight: { configurable: true, value: 20 } })
+  Object.defineProperties(region, { scrollTop: { configurable: true, writable: true, value: 80 }, scrollHeight: { configurable: true, value: 100 }, clientHeight: { configurable: true, value: 20 } })
   region.dispatchEvent(new Event('scroll'))
   await flush()
 }
@@ -118,6 +125,25 @@ describe('global search interactions', () => {
     await flush()
     return host.querySelector('input')?.value
   }
+
+  it('loads the creation form only after login and keeps search usable if the chunk fails', async () => {
+    await mount('/')
+    await submit('数学')
+    form.login.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    button('添加新课程').click()
+    await flush()
+    await vi.dynamicImportSettled()
+    expect(form.load).not.toHaveBeenCalled()
+    expect(form.error).toHaveBeenCalledWith('请先登录后再添加课程')
+    button('添加新课程').click()
+    await flush()
+    await vi.dynamicImportSettled()
+    expect(form.load).toHaveBeenCalledOnce()
+    expect(form.error).toHaveBeenCalledWith('课程表单加载失败，请重试')
+    expect(button('添加新课程').disabled).toBe(false)
+    expect(host.querySelector('input')?.disabled).toBe(false)
+    expect(host.querySelector('input')?.value).toBe('数学')
+  })
 
   it('keeps independent searches when briefly opening the dialog elsewhere and clears only the edited source', async () => {
     vi.mocked(api.post).mockResolvedValue(searchResponse([course]) as never)
@@ -167,6 +193,179 @@ describe('global search interactions', () => {
     await flush()
     expect(host.querySelector('input')?.value).toBe('数学')
     expect(host.textContent).toContain('更新后的标题')
+  })
+
+  it('refreshes only the selected page, preserves the selected row offset and can load both neighbors', async () => {
+    const pageResponse = (page: number, title: string) => searchResponse(
+      Array.from({ length: 10 }, (_, index) => ({ ...course, id: (page - 1) * 10 + index + 1, name: title })), 12, page,
+    )
+    for (let page = 1; page <= 8; page++) {
+      vi.mocked(api.post).mockResolvedValueOnce(pageResponse(page, '旧标题') as never)
+    }
+    vi.mocked(api.post)
+      .mockResolvedValueOnce(pageResponse(6, '新标题') as never)
+      .mockResolvedValueOnce(pageResponse(5, '前一页') as never)
+      .mockResolvedValueOnce(pageResponse(7, '后一页') as never)
+    await mount('/')
+    await submit('数学')
+    for (let page = 2; page <= 8; page++) await scrollToEnd()
+    const panel = () => host.querySelector<HTMLElement>('[aria-label="搜索结果"]')!
+    const selected = () => host.querySelector<HTMLAnchorElement>('a[href="/review/course/56"]')!
+    const geometry = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.tagName !== 'ARTICLE') return new DOMRect()
+      const index = [...panel().querySelectorAll('article')].indexOf(this)
+      const header = panel().firstElementChild?.tagName === 'BUTTON' ? 40 : 0
+      return new DOMRect(0, header + index * 100 - panel().scrollTop, 100, 100)
+    })
+    try {
+      panel().scrollTop = 5460
+      expect(selected().closest('article')!.getBoundingClientRect().top).toBe(40)
+      selected().click()
+      await flush()
+      expect(await reopen('/')).toBe('数学')
+      panel().dispatchEvent(new Event('scroll'))
+      await flush()
+      expect(api.post).toHaveBeenCalledTimes(9)
+      expect(selected().textContent).toContain('新标题')
+      expect(host.textContent).not.toContain('旧标题')
+      expect(selected().closest('article')!.getBoundingClientRect().top).toBe(40)
+      button('加载上一页').click()
+      await flush()
+      expect(selected().closest('article')!.getBoundingClientRect().top).toBe(40)
+      await scrollToEnd()
+      expect(vi.mocked(api.post).mock.calls.slice(8).map(([arg]) => arg.query))
+        .toEqual([6, 5, 7].map(current_page => expect.objectContaining({ current_page })))
+      const links = host.querySelectorAll('article a')
+      expect(links).toHaveLength(30)
+      expect(links[0].textContent).toContain('前一页')
+      expect(links[29].textContent).toContain('后一页')
+    } finally {
+      geometry.mockRestore()
+    }
+  })
+
+  it('restores the target resource page with server clamping when the old page disappears', async () => {
+    const response = (name: string, page: number, total_count: number) => ({ status: 200, content: {
+      entries: [{ name, path: '/' + name, type: 'file', size: 10 }], page, page_size: 100, total_count,
+    } })
+    vi.mocked(api.get)
+      .mockResolvedValueOnce(response('资料一', 1, 101) as never)
+      .mockResolvedValueOnce(response('资料二', 2, 101) as never)
+      .mockResolvedValueOnce(response('新资料', 1, 1) as never)
+    await mount('/disk')
+    await submit()
+    await scrollToEnd()
+    host.querySelectorAll('a')[1].click()
+    await flush()
+    await reopen('/disk')
+    expect(api.get).toHaveBeenCalledTimes(3)
+    expect(vi.mocked(api.get).mock.calls[2][0].query).toMatchObject({ page: 2, clamp_page: true })
+    expect(host.querySelector('a')?.textContent).toContain('新资料')
+    expect(host.textContent).not.toContain('加载上一页')
+  })
+
+  it('keeps fresh rows and their new page when prepending, dropping pages that no longer exist', async () => {
+    const row = (id: number, name: string) => ({ ...course, id, name })
+    const middle = searchResponse([row(2, '旧标题'), row(3, '保留')], 3, 2)
+    const updated = searchResponse([row(2, '已更新'), row(4, '相邻')], 2, 1)
+    vi.mocked(api.post)
+      .mockResolvedValueOnce(searchResponse([row(1, '第一页')], 3) as never)
+      .mockResolvedValueOnce(middle as never).mockResolvedValueOnce(middle as never)
+      .mockResolvedValueOnce(searchResponse([row(5, '已删除')], 3, 3) as never)
+      .mockResolvedValueOnce(updated as never).mockResolvedValueOnce(updated as never)
+    await mount('/')
+    await submit('数学')
+    await scrollToEnd()
+    host.querySelectorAll('a')[1].click()
+    await flush()
+    await reopen('/')
+    const arrow = (key: string) => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+    const links = () => host.querySelectorAll('a')
+    const previous = button('加载上一页')
+    previous.focus()
+    arrow('ArrowUp')
+    expect(document.activeElement).toBe(host.querySelector('input'))
+    previous.focus()
+    arrow('ArrowDown')
+    expect(document.activeElement).toBe(links()[0])
+    const next = button('加载下一页')
+    next.focus()
+    arrow('ArrowDown')
+    expect(document.activeElement).toBe(next)
+    arrow('ArrowUp')
+    expect(document.activeElement).toBe(links()[1])
+    arrow('ArrowDown')
+    next.click()
+    await flush()
+    expect(document.activeElement).toBe(links()[2])
+    previous.focus()
+    previous.click()
+    await flush()
+    expect([...links()].map(link => link.textContent)).toEqual(['已更新', '相邻', '保留'])
+    expect(document.activeElement).toBe(links()[1])
+    expect(host.textContent).not.toContain('加载下一页')
+    links()[0].click()
+    await flush()
+    await reopen('/')
+    expect(vi.mocked(api.post).mock.calls.at(-1)?.[0].query).toMatchObject({ current_page: 1 })
+  })
+
+  it('does not steal focus if the user moves away before the next page arrives', async () => {
+    let finish!: (result: never) => void
+    vi.mocked(api.post).mockResolvedValueOnce(searchResponse([course], 2) as never)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await mount('/')
+    await submit('数学')
+    const next = button('加载下一页')
+    next.focus()
+    next.click()
+    await flush()
+    expect(document.activeElement).toBe(next)
+    const field = host.querySelector('input')!
+    field.focus()
+    finish(searchResponse([{ ...course, id: 43 }], 2, 2) as never)
+    await flush()
+    expect(host.querySelectorAll('a')).toHaveLength(2)
+    expect(document.activeElement).toBe(field)
+  })
+
+  it('aborts changing and closing searches, even when their responses arrive out of order', async () => {
+    let finishCourse!: (value: never) => void
+    let finishFiles!: (value: never) => void
+    vi.mocked(api.post).mockImplementationOnce(() => new Promise(resolve => { finishCourse = resolve }))
+    vi.mocked(api.get).mockImplementationOnce(() => new Promise(resolve => { finishFiles = resolve }))
+    await mount('/')
+    await submit('数学')
+    const initial = vi.mocked(api.post).mock.calls[0][0].options?.signal
+    expect(initial?.aborted).toBe(false)
+    button('资源').click()
+    await flush()
+    expect(initial?.aborted).toBe(true)
+    const files = vi.mocked(api.get).mock.calls[0][0].options?.signal
+    expect(files?.aborted).toBe(false)
+    host.querySelector<HTMLButtonElement>('[aria-label="关闭搜索"]')!.click()
+    expect(files?.aborted).toBe(true)
+    finishFiles({ status: 500 } as never)
+    finishCourse(searchResponse([course]) as never)
+    await flush()
+    expect(close).toHaveBeenCalledOnce()
+    expect(host.querySelector('a, [role="alert"]')).toBeNull()
+  })
+
+  it('aborts an open request on an identity change or unmount', async () => {
+    setRequestIdentity(0)
+    vi.mocked(api.post).mockImplementation(() => new Promise(() => {}))
+    await mount('/')
+    await submit('数学')
+    setRequestIdentity(7)
+    expect(vi.mocked(api.post).mock.calls[0][0].options?.signal?.aborted).toBe(true)
+    await reopen('/')
+    await submit('数学')
+    const second = vi.mocked(api.post).mock.calls[1][0].options?.signal
+    expect(second?.aborted).toBe(false)
+    await reopen('/')
+    expect(second?.aborted).toBe(true)
+    setRequestIdentity(0)
   })
 
   it('refocuses an already open review after a second search', async () => {
@@ -222,8 +421,9 @@ describe('global search interactions', () => {
     expect(api.post).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
     await flush()
-    expect(api.post).toHaveBeenCalledWith({ url: '/api/search/', query: { keyword: '数学', type: 'course', current_page: 1, page_size: 10 } })
+    expect(api.post).toHaveBeenCalledWith({ options: { signal: expect.any(AbortSignal) }, url: '/api/search/', query: { keyword: '数学', type: 'course', current_page: 1, page_size: 10 } })
     await input('线性代数')
+    expect(vi.mocked(api.post).mock.calls[0][0].options?.signal?.aborted).toBe(true)
     await input('   ')
     await vi.advanceTimersByTimeAsync(700)
     finishOld(searchResponse([course]) as never)
@@ -262,11 +462,11 @@ describe('global search interactions', () => {
 
     if (category === '课程') {
       expect(api.post).toHaveBeenCalledOnce()
-      expect(api.post).toHaveBeenCalledWith({ url: '/api/search/', query: { keyword: '数学', type: 'course', current_page: 1, page_size: 10 } })
+      expect(api.post).toHaveBeenCalledWith({ options: { signal: expect.any(AbortSignal) }, url: '/api/search/', query: { keyword: '数学', type: 'course', current_page: 1, page_size: 10 } })
       expect(api.get).not.toHaveBeenCalled()
     } else {
       expect(api.get).toHaveBeenCalledOnce()
-      expect(api.get).toHaveBeenCalledWith({ url: '/api/resources/search/', query: { q: '数学', path: '/课程', page: 1, type: 'file' } })
+      expect(api.get).toHaveBeenCalledWith({ options: { signal: expect.any(AbortSignal) }, url: '/api/resources/search/', query: { q: '数学', path: '/课程', page: 1, type: 'file' } })
       expect(api.post).not.toHaveBeenCalled()
     }
   })

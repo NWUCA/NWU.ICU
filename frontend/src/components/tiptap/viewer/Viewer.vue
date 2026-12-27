@@ -1,11 +1,9 @@
-<!-- TODO: Remove tiptap dependency for viewer -->
 <template>
   <div class="relative">
     <div class="flow-root" :class="{ 'max-h-60 overflow-hidden': !expanded && needExpand }">
-      <div ref="editorContainer">
-        <div class="max-w-none viewer">
-          <editor-content :editor="editor" />
-        </div>
+      <div ref="container" class="max-w-none viewer">
+        <div ref="content" class="tiptap prose prose-sm sm:prose-base lg:prose-lg xl:prose-2xl m-5"
+          @click="handleLink" @auxclick="handleLink" />
       </div>
     </div>
     <div
@@ -33,6 +31,7 @@
       />
     </div>
     <LinkConfirmModal
+      v-if="showModal"
       :show="showModal"
       :url="currentUrl"
       :label="currentLabel"
@@ -43,17 +42,12 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, nextTick, onUnmounted, watch } from 'vue'
-import { useEditor, EditorContent } from '@tiptap/vue-3'
-import StarterKit from '@tiptap/starter-kit'
-import Image from '@tiptap/extension-image'
+import { ref, watchPostEffect } from 'vue'
 import ExpandButton from './ExpandButton.vue'
-import 'prosemirror-view/style/prosemirror.css'
-import TextAlign from '@tiptap/extension-text-align'
-import { TableKit } from '@tiptap/extension-table'
 import LinkConfirmModal from './LinkConfirmModal.vue'
 import { openSafeExternalUrl, toSafeExternalUrl } from '@/lib/security'
-import { sanitizeUserRichText } from '@/lib/richText'
+import { readOnlyRichText } from '@/lib/richText'
+import '../richText.css'
 
 const {
   value = '',
@@ -73,94 +67,30 @@ const emit = defineEmits<{
   (e: 'toggle'): void
 }>()
 
-const editor = useEditor({
-  extensions: [
-    StarterKit.configure({
-      trailingNode: false,
-      link: {
-        openOnClick: false,
-        defaultProtocol: 'https',
-        autolink: false,
-        HTMLAttributes: {
-          class: 'text-zinc-950 underline underline-offset-4 hover:text-zinc-700',
-        },
-      },
-    }),
-    // TODO: Mathematics
-    // TODO: CodeBlockLowlight
-    Image,
-    TextAlign.configure({
-      types: ['heading', 'paragraph'],
-    }),
-    TableKit.configure({ table: { resizable: true } }),
-  ],
-  editorProps: {
-    attributes: {
-      class:
-        'prose prose-sm sm:prose-base lg:prose-lg xl:prose-2xl m-5 focus:outline-none',
-    },
-    handleClick: (_view, _pos, event) => {
-      const link = (event.target as HTMLElement).closest('a')
-      if (link) {
-        event.preventDefault()
-        const href = link.getAttribute('href')
-        const safeUrl = href ? toSafeExternalUrl(href) : null
-        if (safeUrl) showLinkConfirm(safeUrl, link.textContent?.trim() ?? '')
-        return true
-      }
-      return false
-    },
-  },
-  injectCSS: true,
-  editable: false,
-  content: sanitizeUserRichText(value),
-})
-
-watch(
-  () => value,
-  (newValue) => {
-    const safeContent = sanitizeUserRichText(newValue)
-    if (editor.value && editor.value.getHTML() !== safeContent) {
-      editor.value.commands.setContent(safeContent, { emitUpdate: false })
-    }
-  },
-)
-
-const editorContainer = ref<HTMLElement | null>()
-let resizeObserver: ResizeObserver | null = null
-
-onMounted(async () => {
-  await nextTick()
-  if (editorContainer.value) {
-    checkContentOverflow(editorContainer.value.scrollHeight)
-
-    // Create and start the ResizeObserver
-    resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        checkContentOverflow(entry.target.scrollHeight)
-      }
-    })
-    resizeObserver.observe(editorContainer.value)
-  }
-})
-
-onUnmounted(() => {
-  if (resizeObserver) {
-    resizeObserver.disconnect()
-    resizeObserver = null
-  }
-})
-
+const container = ref<HTMLElement>()
+const content = ref<HTMLElement>()
 const expanded = ref(false)
 const isContentOverflowing = ref(false)
+const showModal = ref(false)
+const currentUrl = ref('')
+const currentLabel = ref('')
 
-const checkContentOverflow = (contentHeight: number) => {
-  if (needExpand) {
-    isContentOverflowing.value = contentHeight > 240 // 60px * 4 lines
-  } else {
-    isContentOverflowing.value = false
-  }
-}
+watchPostEffect(() => {
+  content.value?.replaceChildren(readOnlyRichText(value))
+  expanded.value = false
+  showModal.value = false
+})
+
+watchPostEffect((onCleanup) => {
+  const element = container.value
+  if (!element || !needExpand) return
+  // The initial observation also covers late image loads and width changes.
+  const observer = new ResizeObserver(() => {
+    isContentOverflowing.value = element.scrollHeight > 240
+  })
+  observer.observe(element)
+  onCleanup(() => observer.disconnect())
+})
 
 const handleToggleExpand = () => {
   if (emitToggle) {
@@ -170,13 +100,15 @@ const handleToggleExpand = () => {
   }
 }
 
-const showModal = ref(false)
-const currentUrl = ref('')
-const currentLabel = ref('')
-
-const showLinkConfirm = (url: string, label: string) => {
+const handleLink = (event: MouseEvent) => {
+  if (!(event.target instanceof Element) || event.button > 1) return
+  const link = event.target.closest('a')
+  if (!link) return
+  event.preventDefault()
+  const url = toSafeExternalUrl(link.getAttribute('href'))
+  if (!url) return
   currentUrl.value = url
-  currentLabel.value = label
+  currentLabel.value = link.textContent?.trim() ?? ''
   showModal.value = true
 }
 
@@ -191,26 +123,8 @@ const handleCancel = () => {
 </script>
 
 <style>
-.tiptap {
-  blockquote {
-    quotes: none;
-    font-style: normal;
-  }
-
-  p {
-    @apply text-base;
-  }
-
-  @apply ml-2;
-}
-
-/* TODO: Not sure if this is a good fix */
-.tiptap * {
-  margin-top: 0.5rem;
-  margin-bottom: 0.5rem;
-}
-/*
-.viewer > * > .ProseMirror-selectednode {
-  outline: none !important;
-} */
+.viewer .tiptap { white-space: pre-wrap; overflow-wrap: anywhere; }
+.viewer .tiptap p:empty::after { content: '\00a0'; }
+.viewer .tiptap a { color: var(--ui-link); text-decoration: underline; text-underline-offset: 0.25rem; }
+.viewer .tiptap pre { white-space: pre; overflow-x: auto; }
 </style>
