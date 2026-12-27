@@ -1,5 +1,6 @@
 import { loadSiteConfig } from './siteConfig'
 import { loadResourceStyles } from './resourceDocument'
+import { isManagementPath } from './managementRoute'
 
 // Retry in this document: reloading would discard captured email-link tokens.
 export async function loadSiteConfigWithRetry(root: Element | null) {
@@ -15,7 +16,7 @@ export async function loadSiteConfigWithRetry(root: Element | null) {
   const loading = root.querySelector<HTMLElement>('[data-site-loading]')
   if (loading) {
     const path = window.location.pathname
-    loading.dataset.layout = /^\/manage(?:\/|$)/.test(path) ? 'management'
+    loading.dataset.layout = isManagementPath(path) ? 'management'
       : /^\/(?:login|user\/(?:login|forget-password|activate|bind-college-email|bind-college-mail))\/?$/.test(path) ? 'auth'
         : /^\/(?:home\/?)?$/.test(path) ? 'home' : 'content'
   }

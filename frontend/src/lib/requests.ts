@@ -1,7 +1,7 @@
 import { APIBase, MethodMap } from '@/types/api/base'
 import { RequestEndpoints } from '@/types/api'
 import { requestCaptchaProof } from '@/lib/captchaChallenge'
-import { networkMessage, networkErrorMessage, requestSignal, UPLOAD_RESPONSE_TIMEOUT_MS, UPLOAD_TIMEOUT_MS } from './requestSignal'
+import { networkMessage, networkErrorMessage, RequestSignals, UPLOAD_RESPONSE_TIMEOUT_MS, UPLOAD_TIMEOUT_MS } from './requestSignal'
 import { requestIdentity } from './requestIdentity'
 
 type APIResponse<T extends APIBase> = {
@@ -48,16 +48,7 @@ function checkAccount(status: number, errors: APIBase['errors']) {
   }
 }
 
-async function request<T extends APIBase>({
-  method,
-  url,
-  query,
-  options,
-  onUploadProgress,
-  background = false,
-  captchaRetry = true,
-  identity = requestIdentity(),
-}: {
+type RequestOptions<T extends APIBase> = {
   method: MethodMap
   url: string
   query?: T['query']
@@ -67,7 +58,23 @@ async function request<T extends APIBase>({
   background?: boolean
   captchaRetry?: boolean
   identity?: ReturnType<typeof requestIdentity>
-}): Promise<{
+}
+
+function request<T extends APIBase>(options: RequestOptions<T>) {
+  const signals = new RequestSignals()
+  return sendRequest<T>(options, signals).finally(() => signals.dispose())
+}
+
+async function sendRequest<T extends APIBase>({
+  method,
+  url,
+  query,
+  options,
+  onUploadProgress,
+  background = false,
+  captchaRetry = true,
+  identity = requestIdentity(),
+}: RequestOptions<T>, signals: RequestSignals): Promise<{
   status: number
   data: APIResponse<T>
   content: T['response']
@@ -83,13 +90,13 @@ async function request<T extends APIBase>({
     '/api/user/mail-reset/verify/', '/api/user/register/activate/', '/api/user/username/',
   ].includes(url) : options?.credentials !== 'omit' && /^\/api\/(management|upload|message|guestbook|announcements|user\/private|user\/profile\/\d+|assessment\/course\/\d+|assessment\/user\/activities)\//.test(url)
   const signal = !bound ? options?.signal : options?.signal
-    ? AbortSignal.any([options.signal, identity.signal])
+    ? signals.combine(options.signal, identity.signal)
     : identity.signal
   if (signal?.aborted) throw signal.reason
 
   if (writing && !getCsrfToken()) {
     const csrf = await fetch('/api/user/csrf/', {
-      credentials: 'include', signal: requestSignal(signal),
+      credentials: 'include', signal: signals.withTimeout(signal),
       ...(options?.referrerPolicy && { referrerPolicy: options.referrerPolicy }),
     }).catch(requestFailure)
     if (signal?.aborted) throw signal.reason
@@ -202,7 +209,7 @@ async function request<T extends APIBase>({
   }
 
   try {
-    mergedOptions.signal = requestSignal(signal, query instanceof FormData || query instanceof File ? UPLOAD_TIMEOUT_MS : undefined)
+    mergedOptions.signal = signals.withTimeout(signal, query instanceof FormData || query instanceof File ? UPLOAD_TIMEOUT_MS : undefined)
     const response = await fetch(fullUrl, mergedOptions).catch(requestFailure)
     const result = parseResponseBody<T>(await response.text().catch(requestFailure), response.statusText)
     if (signal?.aborted) throw signal.reason

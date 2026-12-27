@@ -196,6 +196,14 @@ describe('management list request ordering', () => {
     const label = filter('举报状态') ? '举报状态' : '审核状态'
     await selectFilter(label, statusLabels[status])
   }
+  const dismissFirstReport = async () => {
+    const note = container.querySelector<HTMLInputElement>('input[aria-label="举报 1 的处理说明"]')!
+    note.value = '已检查'
+    note.dispatchEvent(new Event('input'))
+    await nextTick()
+    findExactButton('驳回举报').click()
+    expect(api.post).toHaveBeenCalledOnce()
+  }
   for (const [tab, response, first, second] of [
     ['reports', reports, 'dismissed', 'removed'], ['uploads', uploads, 'rejected', 'approved'],
   ] as const) {
@@ -320,12 +328,7 @@ describe('management list request ordering', () => {
     })
     vi.mocked(api.post).mockReturnValueOnce(write.promise as never)
     await mountManage('/reports')
-    const note = container.querySelector<HTMLInputElement>('input[aria-label="举报 1 的处理说明"]')!
-    note.value = '已检查'
-    note.dispatchEvent(new Event('input'))
-    await nextTick()
-    findExactButton('驳回举报').click()
-    expect(api.post).toHaveBeenCalledOnce()
+    await dismissFirstReport()
     findExactButton('文件审核').click()
     await flush()
     write.resolve({ status: 500 })
@@ -334,33 +337,60 @@ describe('management list request ordering', () => {
     expect(container.textContent).not.toContain('处理举报失败')
   })
 
+  it.each([200, 409])('refreshes the current filter when a report decision finishes with %i after the read', async status => {
+    const decision = deferred<{ status: number }>()
+    let resolved = false
+    vi.mocked(api.get).mockImplementation(async ({ url, query }) => {
+      if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
+      const filters = query as { status?: string; board?: string } | undefined
+      if (filters?.status !== 'dismissed') return reports('pending') as never
+      const list = reports('dismissed')
+      if (!resolved || filters.board !== 'guestbook') list.content.results = []
+      return list as never
+    })
+    vi.mocked(api.post).mockReturnValueOnce(decision.promise as never)
+    await mountManage('/reports')
+    await dismissFirstReport()
+    await selectFilter('举报来源', '留言板')
+    await selectStatus('dismissed')
+    expect(container.textContent).toContain('没有符合条件的举报')
+
+    resolved = true
+    decision.resolve({ status })
+    await flush()
+    expect(filter('举报状态').textContent).toContain('已驳回')
+    expect(container.textContent).toContain('dismissed举报')
+  })
+
   it('does not let an earlier decision interrupt pagination to another report page', async () => {
     const decision = deferred<{ status: number }>()
     const next = deferred<ReturnType<typeof reports>>()
     const first = reports('pending')
     first.content.max_page = 2
+    let resolved = false
     vi.mocked(api.get).mockImplementation(async ({ url, query }) => {
       if (url === '/api/management/session/') return { status: 200, content: { ...baseSession, elevated: true } } as never
-      if ((query as { page?: number } | undefined)?.page === 2) return next.promise as never
+      if ((query as { page?: number } | undefined)?.page === 2) {
+        if (!resolved) return next.promise as never
+        const second = reports('页面二')
+        second.content.page = 2
+        second.content.max_page = 2
+        return second as never
+      }
       return first as never
     })
     vi.mocked(api.post).mockReturnValueOnce(decision.promise as never)
     await mountManage('/reports')
-    const note = container.querySelector<HTMLInputElement>('input[aria-label="举报 1 的处理说明"]')!
-    note.value = '已检查'
-    note.dispatchEvent(new Event('input'))
-    await nextTick()
-    findExactButton('驳回举报').click()
+    await dismissFirstReport()
     container.querySelector<HTMLButtonElement>('button[aria-label="下一页"]')!.click()
     await flush()
+    resolved = true
     decision.resolve({ status: 200 })
     await flush()
-    const second = reports('页面二')
-    second.content.page = 2
-    second.content.max_page = 2
-    next.resolve(second)
+    next.resolve(reports('过期'))
     await flush()
     expect(container.textContent).toContain('页面二举报')
+    expect(container.textContent).not.toContain('过期举报')
   })
 
   it('keeps the error for a second upload when the first approval refreshes the same list', async () => {

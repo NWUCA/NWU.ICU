@@ -30,7 +30,7 @@
     <p v-if="!sectionLoading && !sectionError && !reports.length" class="py-16 text-center text-zinc-500">没有符合条件的举报。</p>
     <div v-if="reportMaxPage > 1" class="flex justify-center pt-2"><ReviewPagination :page="reportPage" :page-count="reportMaxPage" @update:page="loadReports" /></div>
   </section>
-  <SectionError v-if="active" :state="section" @retry="loadReports(reportRetryPage)" />
+  <SectionError v-if="active" :state="section" @retry="loadReports(requestedPage)" />
 </template>
 
 <script setup lang="ts">
@@ -53,7 +53,7 @@ const { active, loadSession, refreshPending } = defineProps<{
 const message = useShadcnToast()
 const dialog = useShadcnDialog()
 const section = useSectionLoader(loadSession)
-const { loading: sectionLoading, failed: sectionLoadFailed, error: sectionError } = section
+const { loading: sectionLoading, error: sectionError } = section
 const reasonLabel = (value: ManagementReport['reason']) => ({ spam: '垃圾广告', abuse: '攻击辱骂', privacy: '泄露隐私', other: '其他' })[value]
 const formatDate = (value: string) => new Date(value).toLocaleString('zh-CN')
 
@@ -76,10 +76,10 @@ const reportPage = ref(1)
 const reportMaxPage = ref(1)
 const reportNotes = reactive<Record<number, string>>({})
 let reportKey = ''
-let reportRetryPage = 1
+let requestedPage = 1
 
 const loadReports = async (page = 1) => {
-  reportRetryPage = page
+  requestedPage = page
   const key = JSON.stringify([page, reportStatus.value, reportBoard.value])
   if (key !== reportKey) reports.value = []
   reportKey = key
@@ -90,8 +90,10 @@ const loadReports = async (page = 1) => {
     }),
     data => {
       reports.value = data.results
+      requestedPage = data.page
       reportPage.value = data.page
       reportMaxPage.value = data.max_page
+      return true
     })
 }
 
@@ -109,10 +111,12 @@ const resolveReport = async (id: number, decision: 'dismiss' | 'remove') => {
       return
     }
     const pending = refreshPending()
-    if (isVisible()) {
-      const page = reportPage.value
-      await loadReports(page)
-      if (response.status === 409 && active && reportPage.value === page && !sectionLoading.value && !sectionLoadFailed.value) {
+    // A decision can affect other pages and filters. Supersede any read
+    // started before the decision, keeping the latest requested page.
+    if (active) {
+      const showConflict = response.status === 409 && isVisible()
+      const refreshed = await loadReports(requestedPage)
+      if (showConflict && refreshed && active) {
         message.info('该举报已被处理，列表已刷新。')
       }
     }

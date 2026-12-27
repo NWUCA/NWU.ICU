@@ -62,6 +62,7 @@ describe('site startup recovery', () => {
   it.each([
     ['/', 'home'], ['/home', 'home'], ['/review/course', 'content'],
     ['/user/forget-password', 'auth'], ['/login', 'auth'], ['/manage/files', 'management'],
+    ['/Manage/monitoring', 'management'],
   ])('uses the matching shell for %s', async (path, layout) => {
     window.history.replaceState({}, '', path)
     const root = mountStartupShell()

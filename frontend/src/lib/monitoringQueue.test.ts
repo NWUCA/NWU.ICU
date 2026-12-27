@@ -30,6 +30,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const queue of tabs.splice(0)) queue.stop()
+  history.replaceState({}, '', '/')
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -97,6 +98,20 @@ it('respects Retry-After in memory when storage is unavailable and drops a rejec
   await queue.push(next)
   await vi.advanceTimersByTimeAsync(5000)
   expect(await waitForPost(2)).toEqual([next])
+})
+
+it('keeps a queued public event private during management navigation and reconnect', async () => {
+  const event = sample(42)
+  await tab().push(event)
+  history.replaceState({}, '', '/MANAGE/monitoring')
+  await vi.advanceTimersByTimeAsync(5000)
+  window.dispatchEvent(new Event('online'))
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(fetchMock).not.toHaveBeenCalled()
+  history.replaceState({}, '', '/home')
+  window.dispatchEvent(new Event('online'))
+  await vi.advanceTimersByTimeAsync(1)
+  expect(await waitForPost(0)).toEqual([event])
 })
 
 it('does not post from a stopped queue on reconnect', async () => {

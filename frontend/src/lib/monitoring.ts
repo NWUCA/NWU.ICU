@@ -63,21 +63,32 @@ export function initializeMonitoring(app: App, router: Router) {
     } catch { /* Diagnostics must never throw into the app. */ }
   }
 
-  function capture(reason: unknown, event?: ErrorEvent, fallback = 'Error') {
+  // A navigation failure can also reach Vue and the browser as a rejected
+  // promise. Match the same object across handlers only, never a stack/message.
+  type Source = 'router' | 'vue' | 'window' | 'rejection'
+  const seen = new WeakMap<object, { at: number; source: Source }>()
+  function capture(reason: unknown, source: Source, event?: ErrorEvent) {
     try {
+      if (reason !== null && typeof reason === 'object') {
+        const at = performance.now()
+        const last = seen.get(reason)
+        if (last && last.source !== source && at - last.at < 1000) return
+        seen.set(reason, { at, source })
+      }
+      const fallback = source === 'rejection' ? 'UnhandledRejection' : 'Error'
       const name = reason instanceof Error ? reason.name : fallback
       const error_type = errorTypes.has(name) ? name : fallback
       record({ kind: 'error', error_type, ...coordinates(reason, event) })
     } catch { /* A rejection may itself have throwing getters. */ }
   }
-  const onError = (event: ErrorEvent) => capture(event.error, event)
-  const onReject = (event: PromiseRejectionEvent) => capture(event.reason, undefined, 'UnhandledRejection')
+  const onError = (event: ErrorEvent) => capture(event.error, 'window', event)
+  const onReject = (event: PromiseRejectionEvent) => capture(event.reason, 'rejection')
   window.addEventListener('error', onError)
   window.addEventListener('unhandledrejection', onReject)
-  const removeRouterError = router.onError(error => capture(error))
+  const removeRouterError = router.onError(error => capture(error, 'router'))
   const previous = app.config.errorHandler
   app.config.errorHandler = (error, vm, info) => {
-    capture(error)
+    capture(error, 'vue')
     if (previous) previous(error, vm, info)
     else console.error(error)
   }

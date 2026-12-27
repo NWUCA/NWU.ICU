@@ -130,6 +130,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, wat
 import { useRoute, useRouter, type Router } from 'vue-router'
 import { CircleAlert, LoaderCircle, Search, Plus, X } from 'lucide-vue-next'
 import { requestIdentity } from '@/lib/requestIdentity'
+import { RequestSignals } from '@/lib/requestSignal'
 import { useCreationLogin } from '@/lib/useCreationLogin'
 import { useShadcnToast } from '@/lib/useShadcnToast'
 import { searchEnums, searchTabs, type SearchType, searchTypeTooltip } from './enums'
@@ -285,10 +286,11 @@ const handleSearch = async ({ direction, saved, event }: { direction?: Paging; s
   }
   const requestId = searchRequestId
   const keyboardTrigger = event?.detail === 0 && event.currentTarget === document.activeElement ? event.currentTarget : null
-  searchController = new AbortController()
-  const signal = AbortSignal.any([searchController.signal, identity])
-  const isCurrent = () => !signal.aborted && requestId === searchRequestId
+  const signals = new RequestSignals()
+  const isCurrent = () => !identity.aborted && requestId === searchRequestId
   try {
+    searchController = new AbortController()
+    const signal = signals.combine(searchController.signal, identity)
     const content = await fetchSearchPage(
       { keyword, tab: activeTab.value, kind: resourceKind.value }, resourceContextPath.value, page, signal,
     )
@@ -316,7 +318,8 @@ const handleSearch = async ({ direction, saved, event }: { direction?: Paging; s
   } catch (error) {
     if (isCurrent()) searchError.value = error instanceof Error ? error.message : '搜索失败，请重试。'
   } finally {
-    if (isCurrent()) {
+    signals.dispose()
+    if (requestId === searchRequestId) {
       searchController = undefined
       searchLoading.value = false
       scrollLoading.value = false

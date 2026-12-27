@@ -21,7 +21,7 @@ const response = (data: ResourceContents) => ({ ok: true, json: async () => ({ c
 const searchResponse = (entries: ResourceEntry[], total_count = entries.length) => ({ ok: true, json: async () => ({ contents: { entries, total_count } }) })
 const flush = async () => {
   for (let i = 0; i < 20; i++) { await Promise.resolve(); await nextTick() }
-  if (host?.textContent?.includes('正在加载资料')) {
+  if (host?.querySelector('#resource-readme-content[aria-busy="true"]')) {
     await vi.dynamicImportSettled()
     await nextTick()
   }
@@ -269,6 +269,32 @@ describe('server-paged directories', () => {
     expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining('/b'))
   })
 
+  it.each([1, 2])('keeps only unchanged local files when clearing a search started on directory page %i', async initial => {
+    vi.useFakeTimers()
+    const first = data(1, ['a.pdf', 'b.pdf'])
+    first.entries![0].revision = 'changed'
+    const second = data(2, ['c.pdf', 'd.pdf'])
+    addBootstrap('resource-bootstrap', initial === 1 ? first : second)
+    await mount('/disk?page=' + initial)
+    const matches = data(1, ['a.pdf', 'c.pdf']).entries!
+    matches.push({ ...matches[1], path: '/other/c.pdf' })
+    fetchMock.mockResolvedValueOnce(searchResponse(matches))
+    await editQuery('pdf')
+    await vi.advanceTimersByTimeAsync(600); await flush()
+    await startBatch()
+    selectPage().click(); await flush()
+    expect(host.textContent).toContain('已选 3 个')
+    if (initial !== 1) fetchMock.mockResolvedValueOnce(response(first))
+    await editQuery('')
+    expect(host.textContent).toContain('已选 1 个')
+    expect(host.textContent).toContain('含其他页 1 个')
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining('/a.pdf'))
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining('/other/c.pdf'))
+    fetchMock.mockResolvedValueOnce(response(second))
+    await router.push('/disk?page=2'); await flush()
+    expect(host.querySelector<HTMLInputElement>('[aria-label="选择 c.pdf"]')!.checked).toBe(true)
+  })
+
   it('cancels a page request when a search begins and restores the correct page after clearing it', async () => {
     vi.useFakeTimers()
     addBootstrap('resource-bootstrap', data(2, ['b', 'c']))
@@ -296,10 +322,34 @@ describe('server-paged directories', () => {
     const authorize = holdAuthorization()
     await mount()
     expect(fetchMock).not.toHaveBeenCalled()
+    expect(host.querySelector('.resource-readme img')).toBeNull()
     button('展开').click(); await flush()
     expect(fetchMock).toHaveBeenCalledTimes(1)
     authorize('/api/resources/file/?access=signed'); await flush()
     expect(host.querySelector('.resource-readme img')?.getAttribute('src')).toContain('thumbnail=1')
+  })
+
+  it('allows downloads before the README finishes and ignores late markup from a previous directory', async () => {
+    let finish!: (html: string) => void
+    const render = vi.fn().mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve }))
+      .mockResolvedValueOnce('<h1>新说明</h1>')
+    vi.doMock('@/lib/resourceReadme', () => ({ renderResourceReadme: render }))
+    const post = vi.fn()
+    vi.stubGlobal('Worker', class { postMessage = post })
+    try {
+      addBootstrap('resource-bootstrap', folder())
+      await mount()
+      expect(render).toHaveBeenCalledOnce()
+      expect(host.querySelectorAll('.resource-entry')).toHaveLength(2)
+      host.querySelector<HTMLButtonElement>('[aria-label="下载 试卷 #1%.pdf"]')!.click(); await flush()
+      expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'start' }))
+      document.querySelector<HTMLButtonElement>('[aria-label="关闭下载窗口"]')!.click(); await flush()
+      fetchMock.mockResolvedValueOnce(response(folder('/new', '# 新说明')))
+      await router.push('/disk/new'); await flush()
+      expect(host.querySelector('.resource-readme h1')?.textContent).toBe('新说明')
+      finish('<h1>旧说明</h1>'); await flush()
+      expect(host.querySelector('.resource-readme h1')?.textContent).toBe('新说明')
+    } finally { vi.doUnmock('@/lib/resourceReadme') }
   })
 
   it('keeps downloads available if the Markdown chunk fails and retries on refresh', async () => {

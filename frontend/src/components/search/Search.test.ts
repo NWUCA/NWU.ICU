@@ -38,7 +38,7 @@ beforeEach(() => {
   vi.useFakeTimers(); vi.resetAllMocks(); host = document.createElement('div'); document.body.append(host)
   vi.mocked(api.post).mockResolvedValue({ status: 200, content: { search_result: [], total_pages: 0 } } as never)
 })
-afterEach(() => { app?.unmount(); host.remove(); vi.clearAllTimers(); vi.useRealTimers() })
+afterEach(() => { app?.unmount(); host.remove(); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 describe('navbar resource search', () => {
   it.each(['file', 'directory'] as const)('opens a %s in the current tab and closes the search modal', async (type) => {
     const path = '/其他/资料 #1%.docx'
@@ -327,6 +327,33 @@ describe('global search interactions', () => {
     await flush()
     expect(host.querySelectorAll('a')).toHaveLength(2)
     expect(document.activeElement).toBe(field)
+  })
+
+  it('searches and cancels superseded requests without AbortSignal.any', async () => {
+    vi.stubGlobal('AbortSignal', { timeout: AbortSignal.timeout })
+    vi.mocked(api.post).mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce(searchResponse([course]) as never)
+    await mount('/')
+    await submit('线性代数')
+    const initial = vi.mocked(api.post).mock.calls[0][0].options?.signal
+    expect(initial?.aborted).toBe(false)
+    await submit('数学')
+    expect(initial?.aborted).toBe(true)
+    expect(host.querySelector('a[href="/review/course/42"]')).not.toBeNull()
+    expect(host.textContent).not.toContain('搜索中')
+  })
+
+  it('clears the loading state and allows retry when signal setup throws', async () => {
+    vi.spyOn(AbortSignal, 'any').mockImplementationOnce(() => { throw new Error('请求初始化失败') })
+    vi.mocked(api.post).mockResolvedValueOnce(searchResponse([course]) as never)
+    await mount('/')
+    await submit('数学')
+    expect(api.post).not.toHaveBeenCalled()
+    expect(host.textContent).not.toContain('搜索中')
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('请求初始化失败')
+    button('重新搜索').click()
+    await flush()
+    expect(host.querySelector('a[href="/review/course/42"]')).not.toBeNull()
   })
 
   it('aborts changing and closing searches, even when their responses arrive out of order', async () => {

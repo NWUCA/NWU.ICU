@@ -3,13 +3,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useReadmeImages } from './useReadmeImages'
 
 const ticket = '/api/resources/file/?access=test'
-const authorize = vi.fn(async (_path: string, _inline: boolean, _signal: AbortSignal) => ticket)
-const settle = async () => { await nextTick(); await nextTick(); await nextTick() }
+const grant = (url: string) => ({ url, expires_in: 60, gate_enabled: true })
+const authorize = vi.fn(async (_path: string, _inline: boolean, _signal: AbortSignal) => grant(ticket))
+const settle = async () => { for (let i = 0; i < 6; i++) await nextTick() }
 let scope = effectScope()
 afterEach(() => {
   scope.stop()
   scope = effectScope()
   authorize.mockReset()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
 })
 
@@ -51,9 +53,9 @@ function observe() {
 }
 
 function delayTicket() {
-  let release!: (value: string) => void
+  let release!: (value: ReturnType<typeof grant>) => void
   authorize.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
-  return release
+  return (url: string) => release(grant(url))
 }
 
 describe('gated README images', () => {
@@ -85,6 +87,28 @@ describe('gated README images', () => {
     hidden.value = false
     await settle()
     expect(observers).toHaveLength(1)
+  })
+
+  it('retries a repeated path after a failed grant and renews it once its ticket expires', async () => {
+    vi.useFakeTimers()
+    const observers = observe()
+    const { root, images } = readme('/a.png', '/a.png', '/a.png')
+    authorize.mockRejectedValueOnce(new Error('offline'))
+    setup(root)
+    await settle()
+    observers[0].visible(images[0])
+    await settle()
+    expect(images[0].hasAttribute('src')).toBe(false)
+    observers[0].visible(images[1])
+    await settle()
+    expect(images[1].getAttribute('src')).toBe(ticket + '&thumbnail=1')
+    vi.advanceTimersByTime(60_000)
+    const renewed = '/api/resources/file/?access=renewed'
+    authorize.mockResolvedValueOnce(grant(renewed))
+    observers[0].visible(images[2])
+    await settle()
+    expect(images[2].getAttribute('src')).toBe(renewed + '&thumbnail=1')
+    expect(authorize).toHaveBeenCalledTimes(3)
   })
 
   it.each(['collapse', 'navigate', 'disable', 'unmount'])('cancels pending and queued grants on %s', async action => {

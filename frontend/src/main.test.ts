@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const startup = vi.hoisted(() => ({
   isReady: vi.fn(),
   mount: vi.fn(),
+  statistics: vi.fn(),
   init: vi.fn(),
   record: vi.fn(),
 }))
@@ -13,7 +14,7 @@ vi.mock('vue', async importOriginal => ({
 }))
 vi.mock('@/router/Router', () => ({ default: { isReady: startup.isReady } }))
 vi.mock('@/lib/siteStartup', () => ({ loadSiteConfigWithRetry: vi.fn() }))
-vi.mock('@/lib/analytics', () => ({ initializeStatistics: vi.fn() }))
+vi.mock('@/lib/analytics', () => ({ initializeStatistics: startup.statistics }))
 vi.mock('@/lib/monitoring', () => ({ initializeMonitoring: startup.init }))
 
 beforeEach(() => {
@@ -28,13 +29,14 @@ afterEach(() => {
   history.replaceState({}, '', '/')
 })
 
-it.each([['/', false], ['/manage', true], ['/manage/uploads', true]] as const)(
-  'skips monitoring on %s with PROD=%s', async (path, prod) => {
+it.each([['/', false], ['/manage', true], ['/manage/uploads', true], ['/Manage/monitoring', true]] as const)(
+  'skips monitoring and statistics on %s with PROD=%s', async (path, prod) => {
     history.replaceState({}, '', path)
     vi.stubEnv('PROD', prod)
     await vi.importActual('./main.js')
     await vi.waitFor(() => expect(startup.mount).toHaveBeenCalledOnce())
     expect(startup.init).not.toHaveBeenCalled()
+    expect(startup.statistics).not.toHaveBeenCalled()
   },
 )
 

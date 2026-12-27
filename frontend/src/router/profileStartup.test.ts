@@ -8,11 +8,11 @@ import router from './Router'
 // Resolve the real lazy views once during collection. This imports components
 // without navigating, so guards, requests and mounting still run in each test.
 const protectedPaths = ['/message', '/user/settings']
-await Promise.all([...protectedPaths, '/login', '/connection-error'].map(path => loadRouteLocation(router.resolve(path))))
+await Promise.all([...protectedPaths, '/user/settings/email', '/login', '/connection-error'].map(path => loadRouteLocation(router.resolve(path))))
 
 const profileUrl = '/api/user/profile/'
 const unreadUrl = '/api/message/unread/'
-const profile = (id: number) => Response.json({ contents: { id, username: 'tester', nickname: 'Tester' } })
+const profile = (id: number) => Response.json({ contents: { id, username: 'tester', nickname: 'Tester', email: `user${id}@example.com` } })
 const fetch = vi.fn(async (url: string) => {
   if (url === profileUrl) return profile(1)
   if (url === unreadUrl) return Response.json({ contents: { unread: { user: 0, reply: 0, like: 0, system: 0 }, total: 0 } })
@@ -64,6 +64,24 @@ describe('protected page startup', () => {
     window.dispatchEvent(new Event('focus'))
     document.dispatchEvent(new Event('visibilitychange'))
     await vi.waitFor(() => expect(user.userInfo.value?.id).toBe(2))
+    expect(requests(profileUrl)).toBe(2)
+  })
+
+  it.each(['focus', 'visibilitychange', 'account-changed'])('invalidates the guard profile on %s before first render', async event => {
+    await router.push('/user/settings/email')
+    expect(requests(profileUrl)).toBe(1)
+    const user = useUser(false)
+    let finish!: (response: Response) => void
+    fetch.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const target = event === 'visibilitychange' ? document : window
+    target.dispatchEvent(new Event(event))
+    app = createApp(Root).use(router)
+    app.mount(host)
+    expect(requests(profileUrl)).toBe(2)
+    expect(user.userInfo.value).toBeNull()
+    expect(host.querySelector('input[type=email]')).toBeNull()
+    finish(profile(2))
+    await vi.waitFor(() => expect(host.querySelector<HTMLInputElement>('input[type=email]')?.value).toBe('user2@example.com'))
     expect(requests(profileUrl)).toBe(2)
   })
 

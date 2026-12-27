@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from './requests'
 import { registerCaptchaChallengeHandler } from './captchaChallenge'
-import { setRequestIdentity } from './requestIdentity'
+import { requestIdentity, setRequestIdentity } from './requestIdentity'
 
 afterEach(() => {
   setRequestIdentity(0)
@@ -79,6 +79,32 @@ describe('bounded requests', () => {
   const waitForAbort = (signal: AbortSignal) => new Promise<never>((_resolve, reject) => {
     if (signal.aborted) reject(signal.reason)
     else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+  })
+
+  it.each(['caller', 'account', 'deadline'])('preserves %s cancellation without AbortSignal.any', async source => {
+    const caller = new AbortController()
+    const deadline = new AbortController()
+    vi.stubGlobal('AbortSignal', { timeout: () => deadline.signal })
+    vi.stubGlobal('fetch', vi.fn((_url, options) => waitForAbort(options.signal)))
+    setRequestIdentity(7)
+    const pending = api.get({ url: '/api/message/unread/', options: { signal: caller.signal } })
+    const assertion = expect(pending).rejects.toMatchObject({ name: source === 'deadline' ? 'TimeoutError' : 'AbortError' })
+    if (source === 'caller') caller.abort()
+    else if (source === 'account') setRequestIdentity(8)
+    else deadline.abort(new DOMException('timeout', 'TimeoutError'))
+    await assertion
+  })
+
+  it('releases fallback abort listeners when the response succeeds', async () => {
+    vi.stubGlobal('AbortSignal', { timeout: AbortSignal.timeout })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ contents: {} })))
+    const account = requestIdentity().signal
+    const add = vi.spyOn(account, 'addEventListener')
+    const remove = vi.spyOn(account, 'removeEventListener')
+    const controller = new AbortController()
+    await api.get({ url: '/api/message/unread/', options: { signal: controller.signal } })
+    expect(add).toHaveBeenCalledOnce()
+    expect(remove).toHaveBeenCalledWith('abort', add.mock.calls[0][1])
   })
 
   it('times out while reading the response body without repeating a write', async () => {

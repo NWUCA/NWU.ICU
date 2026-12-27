@@ -15,7 +15,7 @@ let unreadRequestVersion = 0
 let sessionVersion = 0
 let profileRequestVersion = 0
 let pendingProfile: { session: number; promise: Promise<boolean | undefined> } | undefined
-let initialProfileSession: number | undefined
+let initialProfile: { session: number; invalidated: boolean } | undefined
 let unreadPending = false
 let lastUnreadRefresh = -Infinity
 
@@ -112,7 +112,7 @@ const refreshProfile = async () => {
 
 const fetchUserInfo = (force = false) => {
   if (!force && pendingProfile?.session === sessionVersion) return pendingProfile.promise
-  initialProfileSession = undefined
+  initialProfile = undefined
   const session = sessionVersion
   const promise = refreshProfile().finally(() => {
     if (pendingProfile?.promise === promise) pendingProfile = undefined
@@ -121,43 +121,61 @@ const fetchUserInfo = (force = false) => {
   return promise
 }
 
-// Only a protected initial navigation can supply the profile for the first mount.
-// Later navigations, focus and account changes must still revalidate the session.
-export async function loadInitialProfile() {
-  const signedIn = await fetchUserInfo()
-  if (signedIn === undefined) throw new Error('暂时无法确认登录状态，请重试')
-  if (signedIn) initialProfileSession = sessionVersion
-  return signedIn
-}
-
 let setupConsumers = 0
 const handleWindowFocus = () => {
+  if (initialProfile) {
+    initialProfile.invalidated = true
+    return
+  }
   void fetchUserInfo()
 }
 const handleVisibilityChange = () => {
   if (!document.hidden) handleWindowFocus()
 }
 
+function watchSession() {
+  window.addEventListener('focus', handleWindowFocus)
+  window.addEventListener('account-changed', handleWindowFocus)
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+}
+
+function unwatchSession() {
+  window.removeEventListener('focus', handleWindowFocus)
+  window.removeEventListener('account-changed', handleWindowFocus)
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+}
+
+// Another tab can switch accounts while the guard or the lazy route is loading.
+// Keep listening through the handoff to the first mounted consumer.
+export async function loadInitialProfile() {
+  const pending = fetchUserInfo()
+  initialProfile = { session: sessionVersion, invalidated: false }
+  watchSession()
+  const signedIn = await pending
+  if (!signedIn) {
+    initialProfile = undefined
+    if (!setupConsumers) unwatchSession()
+  }
+  if (signedIn === undefined) throw new Error('暂时无法确认登录状态，请重试')
+  return signedIn
+}
+
 export function useUser(setup: boolean = true) {
   if (setup) {
+    // Discard the stale account before the first render, even if revalidation fails.
+    if (initialProfile?.invalidated && initialProfile.session === sessionVersion) logout()
     onMounted(() => {
       setupConsumers += 1
       if (setupConsumers === 1) {
-        if (initialProfileSession !== sessionVersion) void fetchUserInfo()
-        initialProfileSession = undefined
-        window.addEventListener('focus', handleWindowFocus)
-        window.addEventListener('account-changed', handleWindowFocus)
-        document.addEventListener('visibilitychange', handleVisibilityChange)
+        if (initialProfile?.session !== sessionVersion) void fetchUserInfo()
+        initialProfile = undefined
+        watchSession()
       }
     })
 
     onUnmounted(() => {
       setupConsumers = Math.max(0, setupConsumers - 1)
-      if (setupConsumers === 0) {
-        window.removeEventListener('focus', handleWindowFocus)
-        window.removeEventListener('account-changed', handleWindowFocus)
-        document.removeEventListener('visibilitychange', handleVisibilityChange)
-      }
+      if (setupConsumers === 0) unwatchSession()
     })
   }
 

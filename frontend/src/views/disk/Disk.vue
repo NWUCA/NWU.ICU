@@ -44,7 +44,7 @@
         <p v-if="!canPreview" class="mt-5 text-sm text-zinc-400">此格式请下载后使用相应软件打开。</p>
         <img v-if="isImage && imagePreviewUrl" :key="imagePreviewUrl" :src="imagePreviewUrl" :alt="contents.name" class="mx-auto mt-8 max-h-[70vh] max-w-full rounded-md object-contain" @error="previewUnavailable" />
       </section>
-      <section v-if="readmeHtml" aria-label="目录说明" class="mb-6 rounded-xl border border-zinc-200 bg-white px-5 py-4 shadow-sm sm:px-7 sm:py-5">
+      <section v-if="contents.readme && readmeHtml !== ''" aria-label="目录说明" class="mb-6 rounded-xl border border-zinc-200 bg-white px-5 py-4 shadow-sm sm:px-7 sm:py-5">
         <div class="flex items-center justify-between gap-3">
           <h2 class="inline-flex items-center gap-2 text-sm font-medium text-zinc-900"><BookOpen class="h-4 w-4 text-zinc-500" aria-hidden="true" />目录说明</h2>
           <button type="button" :aria-expanded="!readmeCollapsed" aria-controls="resource-readme-content" class="inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-medium text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400" @click="toggleReadme">
@@ -52,7 +52,7 @@
             <ChevronDown aria-hidden="true" class="h-4 w-4 transition-transform" :class="{ 'rotate-180': !readmeCollapsed }" />
           </button>
         </div>
-        <div v-show="!readmeCollapsed" id="resource-readme-content" :key="readmeHtml" ref="readmeContent" class="resource-readme prose prose-sm prose-zinc mt-4 max-w-none prose-headings:font-semibold prose-a:text-zinc-900 prose-a:underline-offset-4" v-html="readmeHtml" @click="followReadmeLink" @error.capture="readmeImageUnavailable" />
+        <div v-show="!readmeCollapsed" id="resource-readme-content" :key="readmeHtml" ref="readmeContent" :aria-busy="!readmeCollapsed && readmeHtml === undefined" class="resource-readme prose prose-sm prose-zinc mt-4 max-w-none prose-headings:font-semibold prose-a:text-zinc-900 prose-a:underline-offset-4" v-html="readmeHtml" @click="followReadmeLink" @error.capture="readmeImageUnavailable" />
       </section>
       <p v-if="contents.readme_warning || readmeError" role="status" class="mb-4 rounded-md border border-amber-200 bg-amber-50/50 px-4 py-3 text-sm text-amber-700">{{ contents.readme_warning || readmeError }}</p>
       <section v-if="contents.type === 'directory'" ref="listing" aria-label="文件列表" class="scroll-mt-20 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm">
@@ -173,12 +173,34 @@ async function restoreEntry() {
   row?.focus({ preventScroll: true })
   row?.scrollIntoView?.({ block: 'center' })
 }
-const readmeHtml = ref('')
+const readmeHtml = ref<string>()
 const readmeError = ref('')
 const readmeContent = ref<HTMLElement>()
 const initialDocument = inject(resourceDocumentKey, undefined)
 const readmeCollapsed = ref(readReadmePreference())
-useReadmeImages(readmeContent, readmeCollapsed, computed(() => !!contents.value?.download_gate_enabled), authorizedResourceUrl)
+// The listing and downloads are usable while the optional renderer loads.
+// Preserve a rendered README on pagination, but discard late work on navigation.
+watch([contents, readmeCollapsed], async ([data, collapsed], [previous], onCleanup) => {
+  if (!data || !previous || data.path !== previous.path || data.type !== previous.type ||
+      data.readme !== previous.readme || data.download_gate_enabled !== previous.download_gate_enabled) {
+    readmeHtml.value = undefined
+    readmeError.value = ''
+  }
+  if (!data?.readme || collapsed || readmeHtml.value !== undefined) return
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  try {
+    const { renderResourceReadme } = await import('@/lib/resourceReadme')
+    if (cancelled) return
+    const html = await renderResourceReadme(data.readme, data.type === 'directory' ? data.path : parentPath.value, data.download_gate_enabled)
+    if (!cancelled) readmeHtml.value = html
+  } catch {
+    if (cancelled) return
+    readmeHtml.value = ''
+    readmeError.value = '目录说明暂时无法显示，请刷新目录重试。'
+  }
+}, { flush: 'sync' })
+useReadmeImages(readmeContent, readmeCollapsed, computed(() => !!contents.value?.download_gate_enabled), authorizeResource)
 function toggleReadme() {
   readmeCollapsed.value = !readmeCollapsed.value
   saveReadmePreference(readmeCollapsed.value)
@@ -294,7 +316,6 @@ async function loadContents(keepListing = false) {
   error.value = ''
   loginRequired.value = false
   if (!keepListing) {
-    readmeHtml.value = ''
     previewError.value = ''
     imagePreviewUrl.value = ''
     contents.value = null
@@ -313,23 +334,6 @@ async function loadContents(keepListing = false) {
       data = (await response.json()).contents as ResourceContents
     }
     if (signal.aborted) return
-    const reuseReadme = keepListing && !readmeError.value && contents.value?.readme === data.readme
-      && contents.value.download_gate_enabled === data.download_gate_enabled && contents.value.type === data.type
-    if (!reuseReadme) {
-      let html = '', warning = ''
-      if (data.readme) {
-        try {
-          const { renderResourceReadme } = await import('@/lib/resourceReadme')
-          if (signal.aborted) return
-          html = await renderResourceReadme(data.readme, data.type === 'directory' ? data.path : parentPath.value, data.download_gate_enabled)
-        } catch {
-          warning = '目录说明暂时无法显示，请刷新目录重试。'
-        }
-      }
-      if (signal.aborted) return
-      readmeHtml.value = html
-      readmeError.value = warning
-    }
     loadedUrl = url
     contents.value = data
     if (data.type === 'directory') {
@@ -403,10 +407,10 @@ function formatDate(date: string | null) {
   return resourceDate.format(new Date(date))
 }
 
-async function authorizedResourceUrl(path: string, inline: boolean, signal?: AbortSignal) {
+async function authorizeResource(path: string, inline: boolean, signal?: AbortSignal) {
   const response = await api.post({ url: '/api/resources/file/authorize/', query: { path, inline }, options: { signal } })
   if (response.status !== 200) throw new Error(response.errors?.[0]?.err_msg || '暂时无法打开资料')
-  return response.content.url
+  return response.content
 }
 
 function previewUnavailable() {
@@ -428,7 +432,7 @@ function readmeImageUnavailable(event: Event) {
 
 async function authorizeImagePreview(path: string, signal: AbortSignal) {
   try {
-    const url = await authorizedResourceUrl(path, true, signal)
+    const { url } = await authorizeResource(path, true, signal)
     if (!signal.aborted) imagePreviewUrl.value = resourceThumbnailUrl(path, url)
   } catch {
     if (!signal.aborted) previewError.value = '图片预览暂不可用，可点击打开预览重试。'
@@ -440,7 +444,7 @@ async function openPreview(path: string) {
   if (previewWindow) previewWindow.opener = null
   try {
     const url = contents.value?.download_gate_enabled
-      ? await authorizedResourceUrl(path, true)
+      ? (await authorizeResource(path, true)).url
       : newResourceTransferUrl(path, true)
     if (previewWindow) previewWindow.location.href = url
     else window.location.assign(url)

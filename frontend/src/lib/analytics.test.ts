@@ -24,12 +24,13 @@ describe('visit statistics privacy', () => {
 
   it('never sends management visits, even from an earlier public-page callback', () => {
     expect(beforeStatisticsSend('event', { url: '/manage/passkeys' })).toBe(false)
-    window.history.replaceState({}, '', '/manage')
+    expect(beforeStatisticsSend('event', { url: '/MANAGE/uploads' })).toBe(false)
+    window.history.replaceState({}, '', '/Manage/monitoring')
     expect(beforeStatisticsSend('event', { url: '/review/course/3040' })).toBe(false)
   })
 
   it('removes management referrers and rejects user identification payloads', () => {
-    expect(beforeStatisticsSend('event', { url: '/', referrer: '/manage/users' }))
+    expect(beforeStatisticsSend('event', { url: '/', referrer: '/MaNaGe/users' }))
       .toMatchObject({ referrer: '' })
     expect(beforeStatisticsSend('identify', { url: '/', id: 'user-id' })).toBe(false)
   })

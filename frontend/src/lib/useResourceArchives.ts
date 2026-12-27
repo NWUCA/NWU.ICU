@@ -79,19 +79,23 @@ export function useResourceArchives(entries: Ref<ResourceEntry[]>, directory: Re
     if (allowed(next)) state.selected = next
   }
 
-  // Keep off-page selections only within the same successful search. Pending
-  // searches, errors and file details don't establish a new set of results.
+  // A partial search only identifies matches on its own pages. On clearing it,
+  // the parent path tells us which other selections belong to this directory.
   let lastKeyword = ''
   function reconcile(listing: ResourceEntry[], complete: boolean, keyword = lastKeyword) {
     const keywordChanged = keyword !== lastKeyword
-    const keepOffPage = !complete && !keywordChanged
     lastKeyword = keyword
     if (!state.selected.length) return
     const byPath = new Map(listing.map(entry => [entry.path, entry]))
     const stale: string[] = []
     state.selected = state.selected.filter(old => {
       const entry = byPath.get(old.path)
-      if (entry ? entry.type === 'file' && entry.size === old.size && entry.modified_at === old.modified_at && entry.revision === old.revision : keepOffPage) return true
+      if (entry) {
+        if (entry.type === 'file' && entry.size === old.size && entry.modified_at === old.modified_at && entry.revision === old.revision) return true
+      } else if (!complete) {
+        const parent = old.path.slice(0, old.path.lastIndexOf('/')) || '/'
+        if (!keywordChanged || (!keyword && parent === directory.value)) return true
+      }
       stale.push(old.path)
       return false
     })

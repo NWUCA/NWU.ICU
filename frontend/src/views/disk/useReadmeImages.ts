@@ -1,7 +1,9 @@
 import { nextTick, watch, type ComputedRef, type Ref } from 'vue'
 import { isResourceImage, resourceThumbnailUrl } from '@/lib/resourceBrowser'
+import type { APIResourceFileAuthorize } from '@/types/api/resourceAccess'
 
-type Authorize = (path: string, inline: boolean, signal: AbortSignal) => Promise<string>
+type Authorize = (path: string, inline: boolean, signal: AbortSignal) => Promise<APIResourceFileAuthorize['response']>
+type Ticket = { src: Promise<string | undefined>; expiresAt: number }
 
 function thumbnail(path: string, ticket: string) {
   const url = new URL(ticket, window.location.origin)
@@ -35,7 +37,27 @@ export function useReadmeImages(
 
     // Each expansion owns its tickets. Repeated images share authorization but
     // receive a src only when their own placeholder approaches the viewport.
-    const tickets = new Map<string, Promise<string>>()
+    const tickets = new Map<string, Ticket>()
+    function imageSource(path: string) {
+      const now = Date.now()
+      const cached = tickets.get(path)
+      if (cached && cached.expiresAt > now) return cached.src
+      const ticket: Ticket = {
+        expiresAt: Infinity,
+        src: authorize(path, true, signal).then(({ url, expires_in }) => {
+          // Account for the request time and leave a second to start the image.
+          ticket.expiresAt = now + ((expires_in ?? 0) - 1) * 1000
+          const src = thumbnail(path, url)
+          if (!src) tickets.delete(path)
+          return src
+        }).catch(() => {
+          tickets.delete(path)
+          return undefined
+        }),
+      }
+      tickets.set(path, ticket)
+      return ticket.src
+    }
     const pending = new Set<HTMLImageElement>()
     const limit = typeof IntersectionObserver === 'function' ? 2 : 1
     let active = 0
@@ -49,9 +71,7 @@ export function useReadmeImages(
         if (path.split('/').slice(1).some(part => !part || part.startsWith('.') || part.toLowerCase() === 'readme.md')) continue
         active++
         try {
-          const ticket = tickets.get(path) ?? authorize(path, true, signal)
-          tickets.set(path, ticket)
-          const src = thumbnail(path, await ticket)
+          const src = await imageSource(path)
           if (src && !signal.aborted && root.contains(image) && image.dataset.resourcePath === path) image.src = src
         } catch { /* Keep the alt text when a thumbnail is unavailable. */ }
         finally { active-- }
