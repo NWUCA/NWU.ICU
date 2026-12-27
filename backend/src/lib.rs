@@ -28,6 +28,7 @@ mod network;
 pub use network::refresh::start_routing_updates;
 pub mod ops;
 pub mod storage;
+pub mod traffic;
 pub use admin::{notify, send_telegram};
 pub use config::*;
 mod console;
@@ -41,6 +42,7 @@ pub struct App {
     pub anonymous_avatar: Uuid,
     download_stats_retention_days: i32,
     network: Arc<network::Network>,
+    pub(crate) traffic: Arc<traffic::Guard>,
 }
 // Private object-store gateways and isolated HTTPS rehearsals can add their
 // own issuer. Keep the public trust roots and normal hostname checks.
@@ -94,6 +96,7 @@ impl App {
         Ok(Self {
             db,
             network,
+            traffic: Arc::new(traffic::Guard::default()),
             download_stats_retention_days,
             client,
             secret: secret.into(),

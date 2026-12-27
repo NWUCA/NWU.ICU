@@ -427,7 +427,9 @@ pub async fn download(
                 }
                 delivery::limit_read(&app, &a).await?;
                 let object = format!("blobs/v1/{hash}");
-                if app.network.direct_only(a.route_ip, &h).await {
+                if !app.traffic.stage().allows_raw()
+                    || app.network.direct_only(a.route_ip, &h).await
+                {
                     if !flag("R2_BROWSER_DIRECT_ENABLED", true) {
                         return Err(delivery::denied());
                     }
@@ -542,6 +544,17 @@ mod tests {
             assert_eq!(url.scheme(), "https");
             assert_eq!(url.path(), format!("/fixture/blobs/v1/{hash}"));
             assert!(url.query_pairs().any(|(name, _)| name == "X-Amz-Signature"));
+        } else {
+            assert_eq!(res.status(), 403);
+            assert!(!res.headers().contains_key(header::LOCATION));
+        }
+        app.traffic.set_enabled(true);
+        app.traffic.set_stage(crate::traffic::Stage::FailureOnly);
+        let req = Request::get(format!("/api/download/{id}/")).body(Body::empty())?;
+        let res = client.clone().oneshot(req).await?;
+        if flag("R2_BROWSER_DIRECT_ENABLED", true) {
+            assert_eq!(res.status(), 307);
+            assert!(res.headers()[header::LOCATION].is_sensitive());
         } else {
             assert_eq!(res.status(), 403);
             assert!(!res.headers().contains_key(header::LOCATION));

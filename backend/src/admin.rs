@@ -103,10 +103,26 @@ async fn enqueue(app: &App, kind: &str, content: &str) -> Result<()> {
     if settings(app).await?[&key] == false {
         return Ok(());
     }
+    enqueue_operator(
+        app,
+        &format!("operator:{}", uuid::Uuid::new_v4()),
+        kind,
+        content,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn enqueue_operator(
+    app: &App,
+    key: &str,
+    kind: &str,
+    content: &str,
+) -> sqlx::Result<()> {
     let msg: String = content.chars().take(4000).collect();
     sqlx::query("INSERT INTO common_resourcenotificationoutbox(event_key,channel,subject,body,status,attempts,available_at,last_error,created_at,updated_at,aggregation_key,result_snapshot)
-          VALUES($1,'telegram',$2,$3,$4,0,now(),'',now(),now(),'','{}')")
-        .bind(format!("operator:{}",uuid::Uuid::new_v4())).bind(kind).bind(msg).bind(crate::files::status::NoticeStatus::Pending.as_str()).execute(&app.db).await?;
+          VALUES($1,'telegram',$2,$3,$4,0,now(),'',now(),now(),'','{}') ON CONFLICT (event_key) DO NOTHING")
+        .bind(key).bind(kind).bind(msg).bind(crate::files::status::NoticeStatus::Pending.as_str()).execute(&app.db).await?;
     Ok(())
 }
 

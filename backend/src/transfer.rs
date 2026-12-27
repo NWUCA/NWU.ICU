@@ -115,6 +115,7 @@ struct Grant {
     crawler_direct_only: Option<bool>,
     #[serde(default)]
     mainland_relay_only: bool,
+    relay_region: Option<crate::files::delivery::Region>,
 }
 impl Node {
     fn authorize(&self, method: &Method, t: &str) -> reqwest::RequestBuilder {
@@ -253,8 +254,15 @@ async fn fetch(
     // Tickets can outlive a routing change or be opened by a different agent.
     // Recheck at the last hop, after origin authorization and URL validation.
     let mainland_only = g.mainland_relay_only || network::mainland_only();
+    let region = if mainland_only || g.relay_region.is_some() {
+        n.network.mainland_region(route_ip).await
+    } else {
+        None
+    };
     if (g.crawler_direct_only.unwrap_or(true) && network::is_crawler(route_ip, &h))
-        || (mainland_only && !n.network.in_mainland(route_ip).await)
+        || (mainland_only && region != Some(true))
+        || g.relay_region
+            .is_some_and(|expected| expected != region.into())
     {
         if !g.direct_allowed || !crate::flag("R2_BROWSER_DIRECT_ENABLED", true) {
             return Err(fail(403));
@@ -356,6 +364,9 @@ mod tests {
                 grant["direct_allowed"] = (key != "blocked").into();
                 grant["crawler_direct_only"] = true.into();
                 grant["mainland_relay_only"] = (key == "regional").into();
+                if key == "mobile" {
+                    grant["relay_region"] = "Overseas".into();
+                }
             }
             Json(grant)
         };
@@ -409,6 +420,22 @@ mod tests {
             regional.status(),
             307,
             "an untrusted forwarding header must not enable relay"
+        );
+        let mobile = client
+            .clone()
+            .oneshot(
+                Request::get("/fetch?t=mobile")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [202, 112, 0, 10],
+                        8000,
+                    ))))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(
+            mobile.status(),
+            307,
+            "a handoff is bound to its original region"
         );
         let res = client
             .oneshot(

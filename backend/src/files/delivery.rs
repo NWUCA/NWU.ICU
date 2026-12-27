@@ -1,4 +1,6 @@
 use super::*;
+use crate::traffic::Stage;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use std::time::UNIX_EPOCH;
 use subtle::ConstantTimeEq;
@@ -132,6 +134,145 @@ fn resume_claim(e: &Entry) -> String {
     format!("{}\n{}\n{}\n{}", gate_enabled(), e.hash, e.ns, e.path)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Purpose {
+    Preview,
+    Single,
+    Batch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Region {
+    Mainland,
+    Overseas,
+    Unknown,
+}
+
+impl From<Option<bool>> for Region {
+    fn from(value: Option<bool>) -> Self {
+        match value {
+            Some(true) => Self::Mainland,
+            Some(false) => Self::Overseas,
+            None => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum Trigger {
+    // Pre-budget clients did not always send a reason when metrics were off.
+    Legacy,
+    Slow(u64),
+    Stall,
+    Interrupted,
+    ConnectError,
+}
+
+impl Trigger {
+    fn allowed_at(self, limit: u64) -> bool {
+        match self {
+            Self::Legacy => limit == Stage::Normal.minimum_bps(),
+            Self::Slow(rate) => rate < limit,
+            Self::Stall | Self::Interrupted | Self::ConnectError => true,
+        }
+    }
+
+    // The observations come from the client. Check their consistency even
+    // when statistics are disabled. The window includes prefetched bytes,
+    // whereas trigger_at only counts the prefix already sent to the writer.
+    fn parse(data: &Value, size: i64) -> Result<Self> {
+        if data.get("reason").is_none() {
+            return Ok(Self::Legacy);
+        }
+        let at = data["trigger_at"]
+            .as_i64()
+            .filter(|n| (0..size).contains(n))
+            .ok_or_else(denied)?;
+        let ms = data["trigger_ms"]
+            .as_u64()
+            .filter(|n| (1..=86_400_000).contains(n))
+            .ok_or_else(denied)?;
+        match text(&data["reason"]) {
+            "connect_error" if at == 0 => Ok(Self::ConnectError),
+            "interrupted" if at > 0 => Ok(Self::Interrupted),
+            "stall" if ms >= 3000 => Ok(Self::Stall),
+            "slow" if data.get("window_ms").is_none() && data.get("window_bytes").is_none() => {
+                Ok(Self::Legacy)
+            }
+            "slow" => {
+                let window = data["window_ms"]
+                    .as_u64()
+                    .filter(|n| (5000..=ms).contains(n))
+                    .ok_or_else(denied)?;
+                let bytes = data["window_bytes"]
+                    .as_u64()
+                    .filter(|&n| n <= size as u64 && (ms >= 10_000 || n >= at as u64))
+                    .ok_or_else(denied)?;
+                Ok(Self::Slow(bytes.saturating_mul(1000) / window))
+            }
+            _ => Err(denied()),
+        }
+    }
+}
+
+// A long-lived grant has no trigger. An actual handoff carries the validated
+// trigger and the original purpose and region through to the final GET.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Permit {
+    purpose: Purpose,
+    region: Region,
+    trigger: Option<Trigger>,
+}
+
+impl Permit {
+    // None disables takeover. Zero allows failures only.
+    fn limit(self, app: &App) -> Option<u64> {
+        let stage = app.traffic.stage();
+        if stage.allows_raw() {
+            if !crate::network::mainland_only() || self.region == Region::Mainland {
+                return Some(stage.minimum_bps());
+            }
+            return (app.traffic.enabled()
+                && self.region == Region::Overseas
+                && self.purpose == Purpose::Single)
+                .then_some(0);
+        }
+        (self.region == Region::Mainland
+            && match stage {
+                Stage::FailureOnly => true,
+                Stage::DownloadOnly => self.purpose == Purpose::Single,
+                _ => false,
+            })
+        .then_some(0)
+    }
+
+    fn allows(self, app: &App) -> bool {
+        self.trigger
+            .zip(self.limit(app))
+            .is_some_and(|(cause, limit)| cause.allowed_at(limit))
+    }
+
+    fn issue(self, app: &App, a: &Actor, e: &Entry, domain: &str, until: i64) -> Result<String> {
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&self)?);
+        let claim = format!("{}\n{encoded}", resume_claim(e));
+        Ok(format!(
+            "{encoded}.{}",
+            sign(app, a, domain, &claim, until)?
+        ))
+    }
+
+    fn read(app: &App, a: &Actor, e: &Entry, domain: &str, raw: &str) -> Result<Self> {
+        let (encoded, proof) = raw
+            .split_once('.')
+            .filter(|(s, _)| s.len() <= 256)
+            .ok_or_else(denied)?;
+        let claim = format!("{}\n{encoded}", resume_claim(e));
+        verify(app, a, domain, &claim, proof).map_err(|_| denied())?;
+        let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| denied())?;
+        serde_json::from_slice(&bytes).map_err(|_| denied())
+    }
+}
+
 // The signed URL is valid for any Range of this immutable blob. Estimate
 // class B operations once at grant time, even when the URL is refreshed.
 fn direct_plan(size: i64) -> (i64, i64) {
@@ -209,29 +350,64 @@ pub async fn authorize(
     result["version"] = json!(version);
     result["resume"] = Value::Null;
     let direct = remote() && flag("R2_BROWSER_DIRECT_ENABLED", true);
-    let direct_only = remote() && app.network.direct_only(a.route_ip, &h).await;
-    if direct_only && !direct_allowed() {
+    if remote()
+        && !direct_allowed()
+        && (!app.traffic.stage().allows_raw() || app.network.direct_only(a.route_ip, &h).await)
+    {
         return Err(denied());
     }
+    result["relay_min_bps"] = json!(0);
+    result["relay_failure_only"] = json!(false);
     if direct {
-        let claim = resume_claim(&e);
-        // An existing proof may still refresh a signed R2 URL. Never exchange
-        // it for a relay URL when the current request is direct-only.
-        let purpose = if inline { "preview-resume" } else { "resume" };
-        let target = if direct_only {
+        let purpose = if inline {
+            Purpose::Preview
+        } else if data["single"] == true {
+            Purpose::Single
+        } else {
+            Purpose::Batch
+        };
+        let region = Region::from(app.network.mainland_region(a.route_ip).await);
+        let permit = if let Some(t) = resume {
+            let grant = Permit::read(&app, &a, &e, "resume", text(t))?;
+            if grant.purpose != purpose {
+                return Err(denied());
+            }
+            grant
+        } else {
+            Permit {
+                purpose,
+                region,
+                trigger: None,
+            }
+        };
+        let target = if region != permit.region || crate::network::is_crawler(a.route_ip, &h) {
             None
-        } else if inline {
+        } else if inline || (region == Region::Overseas && crate::network::mainland_only()) {
             Some(Accelerator::Local)
         } else {
             accelerator()
         };
-        if let Some(t) = resume {
-            verify(&app, &a, purpose, &claim, text(t)).map_err(|_| denied())?;
+        let target = target.filter(|_| {
+            let Some(limit) = permit.limit(&app) else {
+                return false;
+            };
+            result["relay_min_bps"] = json!(limit);
+            result["relay_failure_only"] = json!(limit == 0);
+            true
+        });
+        if resume.is_some() {
             if refresh {
                 // The original proof already binds the actor, ACL gate and file
                 // version. Renew only the short GET URL, never the proof or job.
                 sign_direct(&app, &a, &e, &mut result).await?;
                 return Ok(ok(result));
+            }
+            let permit = Permit {
+                trigger: Some(Trigger::parse(&data, e.size)?),
+                ..permit
+            };
+            if !permit.allows(&app) {
+                return Err(denied());
             }
             let same_origin = matches!(&target, Some(Accelerator::Local));
             let (url, ttl) = match target.ok_or_else(denied)? {
@@ -241,11 +417,11 @@ pub async fn authorize(
                     let (url, ttl) = local_url(&app, &a, p, inline)?;
                     let ttl = ttl.unwrap_or(HANDOFF_TTL).min(HANDOFF_TTL);
                     let until = Utc::now().timestamp() + ttl;
-                    let proof = sign(&app, &a, handoff_purpose(inline), &claim, until)?;
+                    let proof = permit.issue(&app, &a, &e, "handoff", until)?;
                     (format!("{url}&v={version}&handoff={proof}"), ttl)
                 }
                 Accelerator::Node(node) => (
-                    ticket(&app, &a, &e, &node, TicketKind::Resume, &h).await?,
+                    ticket(&app, &a, &e, &node, TicketKind::Resume(permit), &h).await?,
                     HANDOFF_TTL,
                 ),
             };
@@ -256,11 +432,11 @@ pub async fn authorize(
             gate(&app, &a, p).await?;
             sign_direct(&app, &a, &e, &mut result).await?;
             if target.is_some() {
-                result["resume"] = json!(sign(
+                result["resume"] = json!(permit.issue(
                     &app,
                     &a,
-                    purpose,
-                    &claim,
+                    &e,
+                    "resume",
                     Utc::now().timestamp() + number("DOWNLOAD_RESUME_TTL", 86400)
                 )?)
             }
@@ -284,9 +460,6 @@ pub async fn authorize(
         metrics::begin(&app, &a, &e, direct, inline, &mut result).await;
     }
     Ok(ok(result))
-}
-fn handoff_purpose(inline: bool) -> &'static str {
-    if inline { "preview-handoff" } else { "handoff" }
 }
 fn client(app: &App, a: &Actor) -> Result<String> {
     client_key(app, a, "r2-download")
@@ -533,8 +706,7 @@ pub async fn serve(
     if q.get("v").is_some_and(|v| *v != version) {
         return Ok(StatusCode::PRECONDITION_FAILED.into_response());
     }
-    let handoff = q.get("handoff");
-    if let Some(proof) = handoff {
+    let handoff = if let Some(proof) = q.get("handoff") {
         if !remote()
             || requested != inline
             || !q.contains_key("v")
@@ -542,9 +714,14 @@ pub async fn serve(
         {
             return Err(denied());
         }
-        verify(&app, &a, handoff_purpose(inline), &resume_claim(&e), proof)
-            .map_err(|_| denied())?;
-    }
+        let permit = Permit::read(&app, &a, &e, "handoff", proof)?;
+        if (permit.purpose == Purpose::Preview) != inline {
+            return Err(denied());
+        }
+        Some(permit)
+    } else {
+        None
+    };
     let etag = format!("\"{version}\"");
     let changed = modified(&e);
     let public = handoff.is_none()
@@ -600,8 +777,17 @@ pub async fn serve(
     } else {
         None
     };
-    let direct_only =
-        !auto && (remote() || trial.is_some()) && app.network.direct_only(a.route_ip, &h).await;
+    let direct_only = if auto || !(remote() || trial.is_some()) {
+        false
+    } else if let Some(permit) = handoff {
+        // Check the live budget and validated client again. A handoff can
+        // outlive a stage change, and a URL can move across networks.
+        crate::network::is_crawler(a.route_ip, &h)
+            || permit.region != Region::from(app.network.mainland_region(a.route_ip).await)
+            || !permit.allows(&app)
+    } else {
+        !app.traffic.stage().allows_raw() || app.network.direct_only(a.route_ip, &h).await
+    };
     if direct_only && method == Method::GET {
         if !direct_allowed() {
             return Err(denied());
@@ -760,11 +946,13 @@ struct Grant {
     gate: bool,
     inline: bool,
     resume: bool,
+    #[serde(default)]
+    permit: Option<Permit>,
     issued: i64,
     track: bool,
 }
 enum TicketKind {
-    Resume,
+    Resume(Permit),
     Public { track: bool, inline: bool },
 }
 pub(super) fn denied() -> ApiError {
@@ -779,10 +967,11 @@ async fn ticket(
     h: &HeaderMap,
 ) -> Result<String> {
     let (host, _) = node_config(node).ok_or_else(denied)?;
-    let (resume, inline, track) = match kind {
-        TicketKind::Resume => (true, false, false),
-        TicketKind::Public { track, inline } => (false, inline, track),
+    let (permit, inline, track) = match kind {
+        TicketKind::Resume(permit) => (Some(permit), false, false),
+        TicketKind::Public { track, inline } => (None, inline, track),
     };
+    let resume = permit.is_some();
     let token = format!("stream.{}", random());
     let grant = Grant {
         node: node.to_owned(),
@@ -795,6 +984,7 @@ async fn ticket(
         gate: gate_enabled(),
         inline,
         resume,
+        permit,
         issued: Utc::now().timestamp(),
         track,
     };
@@ -891,6 +1081,21 @@ pub async fn redeem(State(app): State<App>, h: HeaderMap, raw: bytes::Bytes) -> 
         if !g.resume && !g.inline && age > 300 && (!ranged || len < 0) {
             return Err(denied());
         }
+        // The node cannot tell which budget stage is active. Re-evaluate
+        // on redemption, before signing. Pre-upgrade resume tickets have
+        // no evidence of a failed transfer and cannot authorize a relay.
+        let allowed = match g.permit {
+            Some(permit) => {
+                g.resume
+                    && permit.purpose != Purpose::Preview
+                    && (permit.region == Region::Mainland || !crate::network::mainland_only())
+                    && permit.allows(&app)
+            }
+            None => !g.resume && app.traffic.stage().allows_raw(),
+        };
+        if !allowed {
+            return Err(denied());
+        }
         limit(&app, &g.client, len).await?;
         url = r2::signed(&format!("blobs/v1/{}", e.hash), 45)?.into();
         r2::usage(&app, 0, 0, 1).await;
@@ -904,7 +1109,8 @@ pub async fn redeem(State(app): State<App>, h: HeaderMap, raw: bytes::Bytes) -> 
         "url": url, "type": mime, "disposition": disposition(name(&e.path),g.inline),
         "etag": etag, "size": e.size, "modified": stamp, "trace": g.trace, "track": track,
         "crawler_direct_only": flag("R2_CRAWLER_DIRECT_ONLY", true),
-        "mainland_relay_only": crate::network::mainland_only(),
+        "mainland_relay_only": crate::network::mainland_only() || !app.traffic.stage().allows_raw(),
+        "relay_region": g.permit.map(|p| p.region),
         "direct_allowed": direct_allowed(),
     }))
     .into_response())
@@ -912,6 +1118,24 @@ pub async fn redeem(State(app): State<App>, h: HeaderMap, raw: bytes::Bytes) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reduced_stage_rechecks_the_last_window_instead_of_the_overall_average() -> Result<()> {
+        let mut input = json!({
+            "reason":"slow", "trigger_at":7_000_000, "trigger_ms":10_000,
+            "window_bytes":1_000_000, "window_ms":5_000
+        });
+        let slow = Trigger::parse(&input, 10_000_000)?;
+        assert!(slow.allowed_at(Stage::Normal.minimum_bps()));
+        assert!(!slow.allowed_at(Stage::Reduced.minimum_bps()));
+        input["window_bytes"] = json!(999_999);
+        let slow = Trigger::parse(&input, 10_000_000)?;
+        assert!(slow.allowed_at(Stage::Reduced.minimum_bps()));
+        assert!(!slow.allowed_at(0));
+        input["trigger_ms"] = json!(5000);
+        assert!(Trigger::parse(&input, 10_000_000).is_err());
+        Ok(())
+    }
+
     #[test]
     fn trial_paths_require_a_full_component() {
         assert!(trial_match("/试卷/", "/试卷/讲义.pdf"));

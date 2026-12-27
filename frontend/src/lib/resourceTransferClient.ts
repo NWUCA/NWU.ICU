@@ -63,11 +63,16 @@ export function startResourceTransfer(
     }
     if (data.type === 'authorize') {
       if (signal.aborted) return
-      const { id, index, resume, refresh, stats_token, reason, trigger_at, trigger_ms } = data
+      const { id, index, resume, refresh, stats_token, reason, trigger_at, trigger_ms, window_bytes, window_ms } = data
+      const { path, revision } = task.files[index]
+      const single = !inline && !task.zip && task.files.length === 1 ? true : undefined
       try {
         const response = await api.post({
           url: '/api/resources/file/transfer/',
-          query: { path: task.files[index].path, revision: task.files[index].revision, inline, resume, refresh, stats_token, reason, trigger_at, trigger_ms },
+          query: {
+            path, revision, inline, single, resume, refresh, stats_token, reason,
+            trigger_at, trigger_ms, window_bytes, window_ms,
+          },
           options: { signal },
         })
         if (signal.aborted) return

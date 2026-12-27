@@ -13,9 +13,16 @@ const incomplete = '文件传输中断，请重试。'
 const stallMs = 3000
 const sampleMs = 5000
 const handoffMs = 10_000
-const minimumBytes = 500_000 * sampleMs / 1000
 const mib = 1024 ** 2
 const parallelism = 3
+
+// A zero rate with explicit failure_only=false disables even failure handoffs.
+// Older grants omit both fields and use the original 500 KB/s threshold.
+function relayThreshold({ relay_min_bps, relay_failure_only }: TransferGrant) {
+  if (relay_failure_only) return 0
+  if (relay_min_bps === 0 && relay_failure_only === false) return null
+  return relay_min_bps ?? 500_000
+}
 
 function checkGrant(file: DownloadFile, grant: TransferGrant) {
   if (file.path !== grant.path || file.name !== grant.name || file.size !== grant.size ||
@@ -243,10 +250,13 @@ export async function* fileBytes(
   function stop() { direct.abort(); node.abort() }
   signal.addEventListener('abort', stop, { once: true })
   const proof = grant.resume
+  let minBps = relayThreshold(grant)
   const refresh = proof ? async () => {
     const next = await accelerate(proof, { refresh: true })
     checkGrant(grant, next)
     if (next.version !== grant.version || next.route !== 'r2') throw new ResourceChanged()
+    // Refresh renews only the URL, retaining the original proof and stats token.
+    minBps = relayThreshold(next)
     return next
   } : undefined
   const partSize = rangeBytes(grant)
@@ -268,9 +278,10 @@ export async function* fileBytes(
   let resumeAt: number | null = null
   let directEnd: number | undefined
   let complete = false
-  let sampleEnd = lastByte + sampleMs
+  let sampleStart = started
   let sampleOffset = 0
   let deadline = 0
+  let retryFailure = false
   let offer: ReturnType<typeof connect> | undefined
 
   async function nextChunk(candidate: typeof source, position: number) {
@@ -279,12 +290,13 @@ export async function* fileBytes(
     return { candidate, end: position + chunk.value.length, bytes: chunk.value }
   }
 
-  async function connect(proof: string, cause: TransferReason) {
-    const next = grant.stats_token ? await accelerate(proof, {
-      stats_token: grant.stats_token, reason: cause, trigger_at: offset,
-      trigger_ms: Math.max(1, Math.round(performance.now() - started)),
-    }) : await accelerate(proof)
+  async function connect(proof: string, trigger: TransferTrigger) {
+    const next = await accelerate(proof, trigger).catch((error: unknown) => {
+      if (trigger.reason === 'slow' && !(error instanceof ResourceChanged)) return null
+      throw error
+    })
     node.signal.throwIfAborted()
+    if (!next) return 'denied' as const
     checkGrant(grant, next)
     if (next.version !== grant.version) throw new ResourceChanged()
     statsToken ??= next.stats_token
@@ -315,6 +327,13 @@ export async function* fileBytes(
         failed = true
         continue
       }
+      if (result === 'denied') {
+        // A tighter budget may still permit one failure handoff. The node
+        // has never opened a body, so its controller can serve that attempt.
+        offer = undefined
+        retryFailure = true
+        return
+      }
       if ('part' in result) return result.part
       const unread = result.end - offset
       if (unread <= 0) {
@@ -336,40 +355,57 @@ export async function* fileBytes(
       signal.throwIfAborted()
       const pending = source.next()
       let part
-      if (grant.resume && !relay && !reason && offset < grant.size) {
+      // Keep the same pending read even if it failed during authorization.
+      while (!part && !signal.aborted) {
+        if (offer) {
+          part = await raceNode(pending)
+          continue
+        }
+        if (!proof || minBps === null || relay || (reason && !retryFailure) || offset >= grant.size) break
         const readable = pending.catch(() => null)
+        let slowWindow
         while (!part && !signal.aborted) {
           const now = performance.now()
           if (now >= lastByte + stallMs) {
             reason = 'stall'
             break
           }
+          const sampleEnd = retryFailure ? Infinity : sampleStart + sampleMs
           if (now >= sampleEnd) {
             // A fast start must not mask a subsequent slow window.
             const received = receivedBytes(ranges, offset)
-            if (received - sampleOffset < minimumBytes) {
+            const bytes = Math.max(0, received - sampleOffset)
+            const ms = Math.round(now - sampleStart)
+            if (bytes * 1000 < minBps * ms) {
+              slowWindow = { window_bytes: bytes, window_ms: ms }
               reason = 'slow'
               break
             }
             sampleOffset = received
-            sampleEnd = now + sampleMs
+            sampleStart = now
+            continue
           }
           // Keep the same read in flight when only the sample timer expires.
           const remaining = Math.min(lastByte + stallMs, sampleEnd) - now
           const result = await within(readable, Math.ceil(remaining))
           signal.throwIfAborted()
+          if (minBps === null) break
           if (result === null) {
             reason = offset ? 'interrupted' : 'connect_error'
             break
           }
           part = result
         }
-        if (reason && !signal.aborted) {
+        if (!part && reason && minBps !== null && !signal.aborted) {
+          retryFailure = false
           deadline = performance.now() + handoffMs
-          offer = connect(grant.resume, reason)
+          offer = connect(proof, {
+            stats_token: grant.stats_token, reason, trigger_at: offset,
+            trigger_ms: Math.max(1, Math.round(performance.now() - started)),
+            ...slowWindow,
+          })
         }
       }
-      if (offer) part = await raceNode(pending)
       part ??= await within(pending, 45_000)
       signal.throwIfAborted()
       if (!part) throw new Error(incomplete)

@@ -6,6 +6,7 @@ use axum::{body::to_bytes, http::Request};
 use tower::ServiceExt;
 
 mod avatars;
+mod budget;
 mod crawlers;
 mod directories;
 mod edits;
@@ -113,11 +114,12 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
     // in a running test binary would affect concurrent tests.
     if !remote() {
         crate::testing::app().await?.db.close().await;
-        for (direct, opt_out, mainland) in [
-            ("true", false, false),
-            ("false", false, false),
-            ("true", true, false),
-            ("true", false, true),
+        for (direct, opt_out, mainland, accelerator) in [
+            ("true", false, false, "local"),
+            ("false", false, false, "local"),
+            ("true", true, false, "local"),
+            ("true", false, true, "local"),
+            ("true", false, true, "hk"),
         ] {
             let mut command = std::process::Command::new(std::env::current_exe()?);
             // Exercise the default independently of the developer's environment.
@@ -141,7 +143,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
                 .env("R2_BROWSER_DIRECT_ENABLED", direct)
                 .env("DOWNLOAD_STATS_ENABLED", "true")
                 .env("DOWNLOAD_STATS_RETENTION_DAYS", "10")
-                .env("DOWNLOAD_ACCELERATOR", "local")
+                .env("DOWNLOAD_ACCELERATOR", accelerator)
                 .env("DOWNLOAD_HK_HOST", "node.invalid")
                 .env("DOWNLOAD_HK_TOKEN", random())
                 .status()?;
@@ -166,6 +168,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
          CREATE TEMP TABLE common_resourcedownloadevent (LIKE public.common_resourcedownloadevent INCLUDING ALL);
          CREATE TEMP TABLE common_r2downloadwindow (LIKE public.common_r2downloadwindow INCLUDING ALL);
          CREATE TEMP TABLE common_r2dailyusage (LIKE public.common_r2dailyusage INCLUDING ALL);
+         CREATE TEMP TABLE resource_capability (LIKE public.resource_capability INCLUDING ALL);
          CREATE TEMP TABLE common_storagestate AS SELECT 1 AS id, 'r2'::text AS authority;",
     )
     .execute(&app.db)
@@ -202,9 +205,14 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         r2::put(&app, &format!("blobs/v1/{hash}"), 8, tmp.path()).await?;
         if std::env::var_os("R2_MAINLAND_RELAY_ONLY").is_none() {
             assert!(crate::network::mainland_only());
-            return crawlers::regional(&app, path).await;
+            if env("DOWNLOAD_ACCELERATOR", "") == "hk" {
+                return budget::node(&app, path).await;
+            }
+            crawlers::regional(&app, path).await?;
+            return budget::local(&app, path).await;
         }
         if !flag("R2_CRAWLER_DIRECT_ONLY", true) {
+            budget::global(&app, path).await?;
             return crawlers::opt_out(&client, path).await;
         }
         let endpoint = "/api/resources/file/transfer/";
@@ -224,6 +232,12 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
             let stats = metrics::stats(&app,&[]).await?;
             assert_eq!(stats["preview_bytes"], 8);
             assert_eq!(stats["grants"], 0);
+            app.traffic.set_enabled(true);
+            app.traffic.set_stage(crate::traffic::Stage::FailureOnly);
+            post(&client,endpoint,json!({"path":path,"inline":true}),403).await?;
+            call(&client,request(url).body(Body::empty())?,403).await?;
+            app.traffic.set_stage(crate::traffic::Stage::Normal);
+            app.traffic.set_enabled(false);
             return crawlers::check(&app, &client).await;
         }
         let mut old = current.clone();

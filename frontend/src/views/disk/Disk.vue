@@ -449,15 +449,17 @@ async function authorizeReadmeImages(root: HTMLElement, signal: AbortSignal) {
 async function openPreview(path: string) {
   const previewWindow = window.open('', '_blank')
   if (previewWindow) previewWindow.opener = null
-  try {
-    // Use a full navigation so the preview document has its own scoped CSP.
-    const url = supportsResourceTransfer()
-      ? resourcePageUrl(path) + '?preview=1'
-      : contents.value?.download_gate_enabled
-        ? await authorizedResourceUrl(path, true)
-        : newResourceTransferUrl(path, true)
+  function navigate(url: string) {
     if (previewWindow) previewWindow.location.href = url
     else window.location.assign(url)
+  }
+  try {
+    // Use a full navigation so the preview document has its own scoped CSP.
+    if (supportsResourceTransfer()) return navigate(resourcePageUrl(path) + '?preview=1')
+    const url = contents.value?.download_gate_enabled
+      ? await authorizedResourceUrl(path, true)
+      : newResourceTransferUrl(path, true)
+    navigate(url)
   } catch (cause) {
     previewWindow?.close()
     toast.error(requestErrorMessage(cause, '资料访问失败，请稍后重试'))

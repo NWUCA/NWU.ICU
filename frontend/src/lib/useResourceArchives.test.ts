@@ -214,6 +214,22 @@ describe('mobile archive flow', () => {
     expect(document.body.textContent).not.toContain('下载时记录 IP')
     expect(document.body.textContent).not.toContain('private-token')
   })
+  it('marks an explicit single-file download on initial, refresh and handoff requests', async () => {
+    mount()
+    control.submit(file('a'))
+    const worker = TestWorker.current
+    const policy = { relay_min_bps: 200_000, relay_failure_only: false }
+    mocks.post.mockResolvedValue(ok(policy))
+    const handoff = {
+      resume: 'proof', reason: 'slow', trigger_at: 2, trigger_ms: 5000, window_bytes: 2, window_ms: 5000,
+    }
+    for (const [id, extra] of [{}, { resume: 'proof', refresh: true }, handoff].entries()) {
+      worker.emit({ type: 'authorize', id, index: 0, ...extra })
+      await flush()
+      expect(mocks.post.mock.lastCall![0].query).toEqual({ path: '/a', single: true, ...extra })
+      expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'grant', id, data: policy })
+    }
+  })
   it('allows manual saving if the automatic download fails', async () => {
     mount(true)
     control.submit(file('a'))
@@ -240,7 +256,7 @@ describe('mobile archive flow', () => {
     expect(worker.postMessage).toHaveBeenLastCalledWith({ type: 'grant', id: 1, data: { route: 'r2', url: 'renewed' } })
     expect(description()).toBe(directMessage)
     mocks.post.mockClear()
-    const trigger = { stats_token: 'one-file', reason: 'slow', trigger_at: 6, trigger_ms: 5000 }
+    const trigger = { stats_token: 'one-file', reason: 'slow', trigger_at: 6, trigger_ms: 5000, window_bytes: 6, window_ms: 5000 }
     mocks.post.mockResolvedValue(ok({ route: 'relay' }))
     worker.emit({ type: 'authorize', id: 2, index: 0, resume: 'proof', ...trigger })
     await flush()

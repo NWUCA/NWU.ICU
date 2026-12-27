@@ -45,13 +45,14 @@ describe('resource preview', () => {
   it('uses one download worker for initial, renewed and resumed preview grants and reports', async () => {
     const worker = mount()
     expect(worker.postMessage.mock.calls[0][0]).toMatchObject({ type: 'start', job: { zip: false, files: [{ path: '/a.pdf' }] } })
-    const trigger = { resume: 'proof', stats_token: 'token', reason: 'slow', trigger_ms: 5000, trigger_at: 2 }
+    const trigger = {
+      resume: 'proof', stats_token: 'token', reason: 'slow', trigger_ms: 5000, trigger_at: 2,
+      window_bytes: 2, window_ms: 5000,
+    }
     for (const [id, extra] of [{}, { resume: 'proof', refresh: true }, trigger].entries()) {
       await worker.emit({ type: 'authorize', id, index: 0, ...extra })
-      expect(post.mock.lastCall![0]).toMatchObject({
-        url: '/api/resources/file/transfer/',
-        query: { path: '/a.pdf', inline: true, revision: 'current', ...extra },
-      })
+      expect(post.mock.lastCall![0].url).toBe('/api/resources/file/transfer/')
+      expect(post.mock.lastCall![0].query).toEqual({ path: '/a.pdf', inline: true, revision: 'current', ...extra })
     }
     await worker.emit({ type: 'progress', data: { received: 2 } })
     expect(host.querySelector('progress')?.value).toBe(2)

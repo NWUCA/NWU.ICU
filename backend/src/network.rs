@@ -187,30 +187,34 @@ impl Network {
     }
 
     pub async fn in_mainland(&self, client: Option<IpAddr>) -> bool {
-        let Some(ip) = client else {
-            return false;
-        };
+        self.mainland_region(client).await == Some(true)
+    }
+
+    pub async fn mainland_region(&self, client: Option<IpAddr>) -> Option<bool> {
+        let ip = client?;
         if self.mainland.as_os_str().is_empty() {
-            return MAINLAND
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(ip);
+            return Some(
+                MAINLAND
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(ip),
+            );
         }
         {
             let cache = self.cache.read().await;
             if cache.fresh() {
-                return cache.subnets.contains(ip);
+                return cache.stamp.map(|_| cache.subnets.contains(ip));
             }
         }
         let mut cache = self.cache.write().await;
         if !cache.fresh() {
             if cache.reload(&self.mainland).await.is_err() {
-                tracing::warn!("cannot load DOWNLOAD_CN_NETWORKS, using origin");
+                tracing::warn!("cannot load DOWNLOAD_CN_NETWORKS, client region unknown");
                 *cache = Regions::default();
             }
             cache.checked = Some(Instant::now());
         }
-        cache.subnets.contains(ip)
+        cache.stamp.map(|_| cache.subnets.contains(ip))
     }
 }
 
@@ -239,6 +243,7 @@ impl Regions {
                 Subnets::parse(&std::fs::read_to_string(path)?)
             })
             .await??;
+            ensure!(!self.subnets.0.is_empty(), "empty networks file");
             self.stamp = Some(stamp);
         }
         Ok(())
@@ -384,11 +389,20 @@ mod tests {
         assert!(cfg.mainland(ip).await);
         assert!(cfg.mainland(Some("2001:db8::1".parse()?)).await);
         assert!(!cfg.mainland(Some("192.0.3.1".parse()?)).await);
+        assert_eq!(
+            cfg.mainland_region(Some("192.0.3.1".parse()?)).await,
+            Some(false)
+        );
+        assert_eq!(cfg.mainland_region(None).await, None);
         assert!(!cfg.mainland(None).await);
         std::fs::write(&file, "192.0.2.0/24\ninvalid")?;
         assert!(cfg.mainland(ip).await);
         cfg.cache.write().await.checked = None;
         assert!(!cfg.mainland(ip).await);
+        assert_eq!(cfg.mainland_region(ip).await, None);
+        std::fs::write(&file, "# empty")?;
+        cfg.cache.write().await.checked = None;
+        assert_eq!(cfg.mainland_region(ip).await, None);
         std::fs::write(&file, "192.0.2.0/24")?;
         cfg.cache.write().await.checked = None;
         assert!(cfg.mainland(ip).await);

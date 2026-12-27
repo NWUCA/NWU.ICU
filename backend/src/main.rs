@@ -42,6 +42,9 @@ async fn main() -> Result<()> {
             nwuicu::start_routing_updates();
             return serve(&addr.to_string(), router, None).await;
         }
+        "traffic-status" if flags.is_empty() => {
+            return nwuicu::traffic::status();
+        }
         "node-healthcheck" => {
             return ops::health("http://127.0.0.1:18081/healthz", None).await;
         }
@@ -94,6 +97,7 @@ async fn main() -> Result<()> {
         }
         "check" => {
             validate_site()?;
+            nwuicu::traffic::validate()?;
         }
         "queue-probe" => ops::queues(&app, flags).await?,
         "download-stats" => println!(
@@ -169,6 +173,7 @@ async fn main() -> Result<()> {
                 let _ =
                     tokio::fs::read_dir(env("RESOURCE_STORAGE_ROOT", "/resource-storage")).await?;
             }
+            let monitor = nwuicu::traffic::start(&app)?;
             let cleanup = tokio::spawn(files::metrics::prune(app.clone()));
             let storage = env("FILE_STORAGE_MODE", "local");
             if storage == "r2" || (storage == "mirror" && !env("R2_TRIAL_PATH", "").is_empty()) {
@@ -182,6 +187,9 @@ async fn main() -> Result<()> {
             )
             .await?;
             cleanup.abort();
+            if let Some(monitor) = monitor {
+                monitor.abort();
+            }
             files::metrics::drain().await;
         }
         _ => anyhow::bail!("unknown command, see backend/README.md"),
