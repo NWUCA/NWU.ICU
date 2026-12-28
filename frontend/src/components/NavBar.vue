@@ -72,7 +72,8 @@
 
 <script setup lang="ts">
 import { siteConfig } from '@/lib/siteConfig'
-import { computed, defineAsyncComponent, ref } from 'vue'
+import { computed, ref } from 'vue'
+import { retryableComponent } from '@/lib/assetRetry'
 import { useRoute } from 'vue-router'
 import { useUser } from '@/lib/useUser'
 import { useShadcnToast } from '@/lib/useShadcnToast'
@@ -86,8 +87,8 @@ import ActionButtons from '@/components/navbar/ActionButtons.vue'
 import UserMenu from '@/components/navbar/UserMenu.vue'
 import MobileMenu from '@/components/navbar/MobileMenu.vue'
 
-const LoginModal = defineAsyncComponent(() => import('@/components/navbar/LoginModal.vue'))
-const SearchModal = defineAsyncComponent(() => import('@/components/search/SearchModal.vue'))
+const LoginModal = retryableComponent(() => import('@/components/navbar/LoginModal.vue'), () => { showLoginPopup.value = false })
+const SearchModal = retryableComponent(() => import('@/components/search/SearchModal.vue'), () => { showSearchModal.value = false })
 
 type UserProfile = APILogin['response']
 const route = useRoute()

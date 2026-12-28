@@ -7,7 +7,7 @@ export type Progress = { index: number; received: number; totalReceived: number 
 export type WorkerRequest =
   | { type: 'start'; job: DownloadJob }
   | { type: 'cancel' }
-  | { type: 'grant'; id: number; data?: TransferGrant; error?: string; changed?: boolean }
+  | { type: 'grant'; id: number; data?: TransferGrant; error?: string; changed?: boolean; throttled?: boolean }
 export type WorkerReply =
   | ({ type: 'authorize'; id: number; index: number; resume?: string } & TransferTrigger)
   | TransferEvent

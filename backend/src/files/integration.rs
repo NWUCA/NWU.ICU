@@ -290,7 +290,17 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
             403,
         )
         .await?;
-        let range = request(url)
+        // A retry may follow a grant whose response never reached the
+        // browser. Use its fresh ticket but preserve the first trigger.
+        let mut retry = resume.clone();
+        retry["reason"] = json!("stall");
+        retry["trigger_at"] = json!(4);
+        retry["trigger_ms"] = json!(3000);
+        let reissued = post(&client, endpoint, retry, 200).await?;
+        assert_eq!(reissued["metric_reason"], "interrupted");
+        let retry_url = text(&reissued["url"]);
+        assert!(retry_url.contains("&meter="));
+        let range = request(retry_url)
             .header("Range", "bytes=3-")
             .body(Body::empty())?;
         let part = client.clone().oneshot(range).await?;
@@ -308,6 +318,7 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         let report_api = "/api/resources/file/report/";
         let report = json!({
             "stats_token":token, "status":"complete", "reason":"interrupted",
+            "diagnostics":["part_failed","relay_interrupted"],
             "direct_bytes":3, "relay_bytes":5, "direct_ms":120, "relay_ms":10,
             "range_start":3, "resume_at":3
         });
@@ -319,6 +330,8 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
             ("stats_token", json!(format!("{token}x")), 403),
             ("server_bytes", json!(0), 400),
             ("client_ip", json!("192.0.2.1"), 400),
+            ("diagnostics", json!(["unknown"]), 400),
+            ("diagnostics", json!(["local_write_failed"]), 400),
             ("resume_at", json!(4), 400),
             ("resume_at", json!(2), 400),
         ] {

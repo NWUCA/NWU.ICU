@@ -23,9 +23,12 @@ export interface TransferGrant {
   range_bytes?: number
   route?: 'r2' | 'relay' | 'local'
   stats_token?: string
+  metric_reason?: TransferReason
 }
 
 export type TransferReason = 'slow' | 'stall' | 'connect_error' | 'interrupted'
+export type TransferDiagnostic = 'refresh_failed' | 'part_failed' | 'handoff_timeout'
+  | 'relay_connect_failed' | 'relay_interrupted' | 'local_write_failed'
 
 export type TransferTrigger = {
   refresh?: true
@@ -41,6 +44,7 @@ export type TransferReport = {
   stats_token: string
   status: 'complete' | 'failed' | 'cancelled'
   reason: TransferReason | null
+  diagnostics?: TransferDiagnostic[]
   direct_bytes: number
   relay_bytes: number
   direct_ms: number

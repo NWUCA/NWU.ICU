@@ -64,6 +64,64 @@ afterEach(() => {
 })
 
 describe('private frontend monitoring', () => {
+  it('retains only safe module identifiers, stage and route groups, once per preload failure', async () => {
+    history.replaceState({}, '', '/disk/private-file?q=secret')
+    await mount()
+    const failure = new TypeError('Failed to fetch dynamically imported module: ' + location.origin + '/assets/Course-Abcd1234.js?token=secret')
+    const preload = (payload: Error) => window.dispatchEvent(Object.assign(new Event('vite:preloadError'), { payload }))
+    router.beforeEach(() => { preload(failure); throw failure })
+    await expect(router.push('/review/course/555?private=secret')).rejects.toBe(failure)
+    window.dispatchEvent(Object.assign(new Event('unhandledrejection'), { reason: failure }))
+    preload(new TypeError('Failed to fetch dynamically imported module: https://private.invalid/assets/foo-sensitive.js'))
+    const style = new Error('Unable to preload CSS for /assets/private-Xyz123_1.css')
+    preload(style)
+    await vi.advanceTimersByTimeAsync(1500)
+    // Closing an async component after a delay also forwards its original error.
+    window.dispatchEvent(new ErrorEvent('error', { error: style }))
+    await vi.advanceTimersByTimeAsync(3500)
+    const events = await sent()
+    expect(events).toHaveLength(3)
+    expect(events[0]).toMatchObject({
+      page: '/disk', error_type: 'TypeError',
+      context: { source: 'router', category: 'module', mounted: true, target_page: '/review/course', asset: 'Abcd1234' },
+    })
+    expect(events[1]).toMatchObject({ context: { source: 'preload', category: 'module', mounted: true } })
+    expect(events[1]).not.toHaveProperty('context.asset')
+    expect(events[2]).toMatchObject({ context: { source: 'preload', category: 'style', asset: 'Xyz123_1' } })
+    expect(JSON.stringify(events)).not.toMatch(/secret|private|sensitive|555\?/)
+  })
+  it('classifies opaque browser events without retaining URLs, messages or extension identifiers', async () => {
+    await mount()
+    window.dispatchEvent(new ErrorEvent('error', { message: 'ResizeObserver loop completed with undelivered notifications.' }))
+    window.dispatchEvent(new ErrorEvent('error', { filename: location.origin + '/_site/client.js?secret=1' }))
+    window.dispatchEvent(new ErrorEvent('error', { filename: 'chrome-extension://private/runtime.js' }))
+    window.dispatchEvent(Object.assign(new Event('unhandledrejection'), { reason: new Error('secret') }))
+    await vi.advanceTimersByTimeAsync(5000)
+    const events = await sent()
+    expect(events.map(e => e.kind === 'error' && e.context)).toEqual([
+      { source: 'window', category: 'resize', mounted: true },
+      { source: 'window', category: 'analytics', mounted: true },
+      { source: 'window', category: 'other_script', mounted: true },
+      { source: 'rejection', category: 'runtime', mounted: true },
+    ])
+    expect(JSON.stringify(events)).not.toMatch(/secret|private|extension|ResizeObserver/)
+  })
+  it('excludes management destinations and cancels deferred preload events on teardown', async () => {
+    await mount()
+    router.beforeEach(() => {
+      const error = new TypeError('Importing a module script failed.')
+      window.dispatchEvent(Object.assign(new Event('vite:preloadError'), { payload: error }))
+      throw error
+    })
+    await expect(router.push('/Manage/files')).rejects.toThrow()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(fetchMock).not.toHaveBeenCalled()
+    window.dispatchEvent(Object.assign(new Event('vite:preloadError'), { payload: new Error() }))
+    app.unmount()
+    await mount()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
   it('captures Vue errors, window errors and rejected promises without props, paths or messages', async () => {
     history.replaceState({}, '', '/disk/secret.pdf?q=secret#secret')
     document.cookie = 'csrftoken=; Max-Age=0; path=/'

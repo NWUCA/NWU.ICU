@@ -100,7 +100,7 @@ describe('mobile archive flow', () => {
     expect(control.state.panel).toBe(false)
   })
 
-  it.each([404, 412, 503])('handles HTTP %i from the second file grant through the ZIP worker', async status => {
+  it.each([404, 412, 429, 503])('handles HTTP %i from the second file grant through the ZIP worker', async status => {
     mount(true)
     await control.startSelection()
     control.selectPage()
@@ -130,7 +130,8 @@ describe('mobile archive flow', () => {
     await vi.waitFor(() => expect(control.state.busy).toBe(false))
     expect(mocks.post.mock.calls.map(([request]) => request.query.path)).toEqual(['/a', '/b'])
     const panel = document.querySelector('[role="dialog"]')!
-    if (status === 503) {
+    if (status === 503 || status === 429) {
+      if (status === 429) expect(panel.textContent).toContain('下载请求过于频繁')
       expect(control.state.changedPath).toBe('')
       expect(control.state.selected.map(entry => entry.path)).toEqual(['/a', '/b'])
       expect(panel.textContent).toContain('重试')

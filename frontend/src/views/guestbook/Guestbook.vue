@@ -41,7 +41,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { retryableComponent } from '@/lib/assetRetry'
 import { useRoute, useRouter } from 'vue-router'
 import GuestbookListSkeleton from '@/components/guestbook/GuestbookListSkeleton.vue'
 import GuestbookThreadNode from '@/components/guestbook/GuestbookThreadNode.vue'
@@ -54,7 +55,7 @@ import { useGuestbookActions } from '@/lib/useGuestbookActions'
 import { createGuestbookThread } from '@/lib/useGuestbookThread'
 import type { DiscussionBoard, GuestbookEntry } from '@/types/api/guestbook'
 
-const GuestbookComposerModal = defineAsyncComponent(() => import('@/components/guestbook/GuestbookComposerModal.vue'))
+const GuestbookComposerModal = retryableComponent(() => import('@/components/guestbook/GuestbookComposerModal.vue'), () => { composerOpen.value = false })
 const route = useRoute()
 const router = useRouter()
 const isAnnouncements = computed(() => route.name === 'announcements')

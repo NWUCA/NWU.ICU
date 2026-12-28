@@ -5,6 +5,9 @@ use image::{DynamicImage, ImageFormat, ImageReader};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use std::io::{BufReader, Cursor};
 
+mod download;
+pub(super) use download::stream_download;
+
 #[cfg(test)]
 mod fixture;
 #[cfg(test)]
@@ -136,14 +139,14 @@ pub async fn head(app: &App, key: &str) -> Result<Option<i64>> {
         _ => Err(unavailable()),
     }
 }
-pub async fn get(
+fn get_request(
     app: &App,
     key: &str,
     size: i64,
     start: i64,
     len: i64,
     ranged: bool,
-) -> Result<reqwest::Response> {
+) -> Result<reqwest::RequestBuilder> {
     if start < 0 || len < 0 || size < 0 || start > size - len || (ranged && len == 0) {
         return Err(unavailable());
     }
@@ -152,8 +155,17 @@ pub async fn get(
     if ranged {
         req = req.header(header::RANGE, format!("bytes={start}-{end}"))
     }
-    usage(app, 0, 1, 0).await;
-    let resp = send(req).await?;
+    Ok(req)
+}
+
+fn checked_get(
+    resp: reqwest::Response,
+    size: i64,
+    start: i64,
+    len: i64,
+    ranged: bool,
+) -> Result<reqwest::Response> {
+    let end = start + len - 1;
     if resp.content_length() != Some(len as u64)
         || if ranged {
             resp.status() != StatusCode::PARTIAL_CONTENT
@@ -166,6 +178,18 @@ pub async fn get(
         return Err(unavailable());
     }
     Ok(resp)
+}
+pub async fn get(
+    app: &App,
+    key: &str,
+    size: i64,
+    start: i64,
+    len: i64,
+    ranged: bool,
+) -> Result<reqwest::Response> {
+    let req = get_request(app, key, size, start, len, ranged)?;
+    usage(app, 0, 1, 0).await;
+    checked_get(send(req).await?, size, start, len, ranged)
 }
 pub async fn delete_pending(app: &App, key: &str) -> Result<()> {
     if !pending(key) {

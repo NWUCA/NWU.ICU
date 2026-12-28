@@ -77,6 +77,7 @@ export function startResourceTransfer(
         })
         if (signal.aborted) return
         if (staleGrant(response.status, resume)) return send({ type: 'grant', id, changed: true })
+        if (response.status === 429) return send({ type: 'grant', id, throttled: true })
         send(response.status === 200
           ? { type: 'grant', id, data: response.content }
           : { type: 'grant', id, error: response.errors?.[0]?.err_msg || '无法读取资料，请刷新后重试。' })

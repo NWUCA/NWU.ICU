@@ -3,13 +3,13 @@ WITH events AS NOT MATERIALIZED (
       FROM nwu_frontend_events
      WHERE occurred_at >= now() - interval '30 days'
 ), errors AS (
-    SELECT release, page, error_type, chunk, line, col,
+    SELECT release, page, error_type, chunk, line, col, error_context AS context,
            (array_agg(browser ORDER BY occurred_at DESC, id DESC))[1] AS browser,
            count(*) AS count, max(occurred_at) AS last_at
       FROM events
      WHERE kind = 'error'
-     GROUP BY release, page, error_type, chunk, line, col
-     ORDER BY last_at DESC, release, page, error_type, chunk, line, col
+     GROUP BY release, page, error_type, chunk, line, col, error_context
+     ORDER BY last_at DESC, release, page, error_type, chunk, line, col, error_context
      LIMIT 50
 ), releases AS (
     SELECT release, max(occurred_at) AS last_at,

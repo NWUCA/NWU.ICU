@@ -441,10 +441,9 @@ pub async fn download(
                     r2::usage(&app, 0, 0, 1).await;
                     return Ok(crate::network::direct_redirect(url.as_str()));
                 }
+                let key = delivery::client(&app, &a)?;
                 Body::from_stream(
-                    r2::get(&app, &object, size, 0, size, false)
-                        .await?
-                        .bytes_stream(),
+                    r2::stream_download(&app, key, &hash, size, 0, size, false).await?,
                 )
             };
             return delivery::media_response(body, title, size);

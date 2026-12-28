@@ -39,6 +39,40 @@ struct Event {
     line: Option<i32>,
     col: Option<i32>,
     ms: Option<i32>,
+    context: Option<ErrorContext>,
+}
+
+// Re-serialize only validated fields. No client-supplied free-form JSON is stored.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ErrorContext {
+    source: String,
+    category: String,
+    mounted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_page: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset: Option<String>,
+}
+
+impl ErrorContext {
+    fn valid(&self) -> bool {
+        matches!(
+            self.source.as_str(),
+            "router" | "vue" | "window" | "rejection" | "preload"
+        ) && matches!(
+            self.category.as_str(),
+            "module" | "style" | "preload" | "resize" | "analytics" | "other_script" | "runtime"
+        ) && self
+            .target_page
+            .as_deref()
+            .is_none_or(|target| self.source == "router" && page(target))
+            && self.asset.as_deref().is_none_or(|asset| {
+                matches!(self.category.as_str(), "module" | "style")
+                    && asset != "unknown"
+                    && chunk(asset)
+            })
+    }
 }
 
 fn browser(value: &str) -> bool {
@@ -124,6 +158,7 @@ impl Event {
         match self.kind.as_str() {
             "error" => {
                 self.ms.is_none()
+                    && self.context.as_ref().is_none_or(ErrorContext::valid)
                     && self.error_type.as_deref().is_some_and(error_type)
                     && self.chunk.as_deref().is_some_and(chunk)
                     && matches!(self.line, Some(0..=10_000_000))
@@ -131,6 +166,7 @@ impl Event {
             }
             "load" | "route" | "directory" => {
                 matches!(self.ms, Some(0..=600_000))
+                    && self.context.is_none()
                     && self.error_type.is_none()
                     && self.chunk.is_none()
                     && self.line.is_none()
@@ -182,7 +218,7 @@ async fn collect(
     fresh.sort_unstable_by_key(|(event, _)| event.id);
     let mut query = sqlx::QueryBuilder::new(
         "INSERT INTO nwu_frontend_events
-          (id, occurred_at, release, page, browser, kind, error_type, chunk, line, col, ms) ",
+          (id, occurred_at, release, page, browser, kind, error_type, chunk, line, col, ms, error_context) ",
     );
     query.push_values(fresh, |mut row, (e, at)| {
         row.push_bind(e.id)
@@ -195,7 +231,8 @@ async fn collect(
             .push_bind(&e.chunk)
             .push_bind(e.line)
             .push_bind(e.col)
-            .push_bind(e.ms);
+            .push_bind(e.ms)
+            .push_bind(e.context.as_ref().map(sqlx::types::Json));
     });
     query.push(" ON CONFLICT (id) DO NOTHING");
     let mut tx = app.db.begin().await?;

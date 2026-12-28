@@ -1,8 +1,8 @@
 /// <reference lib="webworker" />
 /// <reference lib="webworker.asynciterable" />
 import { downloadBytes, temporaryDirectory, type DownloadJob, type Progress, type WorkerReply, type WorkerRequest } from './resourceDownload'
-import type { TransferGrant, TransferTrigger } from '@/types/api/resourceAccess'
-import { ResourceChanged } from './resourceTransfer'
+import type { TransferGrant, TransferReport, TransferTrigger } from '@/types/api/resourceAccess'
+import { ResourceChanged, TransferThrottled, type TransferEvent } from './resourceTransfer'
 
 const worker = self as unknown as DedicatedWorkerGlobalScope
 const send = (message: WorkerReply) => worker.postMessage(message)
@@ -54,6 +54,23 @@ async function run(job: DownloadJob) {
   const temp = await openTemporary(bytes)
   let closed = false
   let exported = false
+  // A completed input stream can still fail at flush or getFile(). Hold at
+  // most one terminal report until the next ZIP member or the final write.
+  let pending: TransferReport | undefined
+  let writing = false
+  function report() {
+    if (!pending) return
+    if (writing && !signal.aborted) {
+      pending.status = 'failed'
+      pending.diagnostics = [...(pending.diagnostics ?? []), 'local_write_failed']
+    }
+    send({ type: 'report', data: pending })
+    pending = undefined
+  }
+  function notify(event: TransferEvent) {
+    if (event.type === 'report') pending = event.data
+    else send(event)
+  }
   try {
     signal.throwIfAborted()
     if (!temp && bytes > memoryLimit) {
@@ -61,21 +78,26 @@ async function run(job: DownloadJob) {
       throw new Error('浏览器临时空间不足或不可用，请分批打包或单独下载。')
     }
     const chunks: Uint8Array<ArrayBuffer>[] = []
-    const progress = (data: Progress) => send({ type: 'progress', data })
-    let written = 0
-    for await (const chunk of downloadBytes(job, authorize, progress, signal, send)) {
-      signal.throwIfAborted()
-      if (!temp) {
-        chunks.push(chunk.slice())
-        continue
-      }
-      for (let offset = 0; offset < chunk.length;) {
-        const size = temp.handle.write(chunk.subarray(offset), { at: written })
-        if (!size) throw new Error('无法写入临时文件，请检查剩余存储空间。')
-        written += size
-        offset += size
-      }
+    const progress = (data: Progress) => {
+      if (data.received === 0) report()
+      send({ type: 'progress', data })
     }
+    let written = 0
+    for await (const chunk of downloadBytes(job, authorize, progress, signal, notify)) {
+      signal.throwIfAborted()
+      writing = true
+      if (!temp) chunks.push(chunk.slice())
+      else {
+        for (let offset = 0; offset < chunk.length;) {
+          const size = temp.handle.write(chunk.subarray(offset), { at: written })
+          if (!size) throw new Error('无法写入临时文件，请检查剩余存储空间。')
+          written += size
+          offset += size
+        }
+      }
+      writing = false
+    }
+    writing = true
     let blob: Blob
     if (temp) {
       temp.handle.flush()
@@ -86,10 +108,13 @@ async function run(job: DownloadJob) {
     } else {
       blob = new Blob(chunks)
     }
+    writing = false
     signal.throwIfAborted()
+    report()
     send({ type: 'ready', blob, temporary: temp?.name })
     exported = true
   } finally {
+    report()
     if (temp && !exported) {
       if (!closed) temp.handle.close()
       await temp.directory.removeEntry(temp.name).catch(() => {})
@@ -106,7 +131,7 @@ worker.onmessage = ({ data }: MessageEvent<WorkerRequest>) => {
         type: 'failed', error: error.message, changed: true,
         index: error instanceof ChangedGrant ? error.index : undefined,
       })
-      const message = error instanceof Error && error.constructor === Error
+      const message = error instanceof Error && (error.constructor === Error || error instanceof TransferThrottled)
         ? error.message : '下载中断，请检查网络和剩余存储空间后重试。'
       send({ type: 'failed', error: message })
     })
@@ -118,6 +143,7 @@ worker.onmessage = ({ data }: MessageEvent<WorkerRequest>) => {
     const grant = grants.get(data.id)
     grants.delete(data.id)
     if (data.data) grant?.resolve(data.data)
+    else if (data.throttled) grant?.reject(new TransferThrottled())
     else if (grant) grant.reject(data.changed ? new ChangedGrant(grant.index) : new Error(data.error || '文件授权失败，请重试。'))
   }
 }

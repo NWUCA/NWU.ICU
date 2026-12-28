@@ -12,7 +12,7 @@ vi.mock('vue', async importOriginal => ({
   ...await importOriginal<typeof import('vue')>(),
   createApp: () => ({ use: vi.fn(), mount: startup.mount }),
 }))
-vi.mock('@/router/Router', () => ({ default: { isReady: startup.isReady } }))
+vi.mock('@/router/Router', () => ({ default: { isReady: startup.isReady, onError: vi.fn(), afterEach: vi.fn() } }))
 vi.mock('@/lib/siteStartup', () => ({ loadSiteConfigWithRetry: vi.fn() }))
 vi.mock('@/lib/analytics', () => ({ initializeStatistics: startup.statistics }))
 vi.mock('@/lib/monitoring', () => ({ initializeMonitoring: startup.init }))

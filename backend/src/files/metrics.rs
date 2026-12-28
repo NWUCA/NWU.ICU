@@ -167,14 +167,30 @@ pub(super) async fn attempt(
     if !reason(why) || !(0..=e.size).contains(&at) || !(0..=MAX_MS).contains(&ms) {
         return;
     }
-    let update = sqlx::query(
-        "UPDATE nwu_download_metrics SET reason=$2,trigger_at=$3,trigger_ms=$4
-        WHERE id=$1 AND resource_key=$5 AND size=$6 AND initial=$7 AND reason IS NULL AND status IS NULL
-        AND started_at > now()-interval '1 day'")
-        .bind(id).bind(why).bind(at).bind(ms).bind(key(&e.path)).bind(e.size)
-        .bind(if preview { "preview" } else { "r2" });
-    if recorded(update.execute(&app.db)).await && same_origin {
-        attach(app, actor, id, e, preview, result);
+    // A fresh handoff can follow a lost authorization response or a broken
+    // relay. Keep the original trigger and use the same server meter.
+    let update = sqlx::query_scalar::<_, String>(
+        "UPDATE nwu_download_metrics SET reason=coalesce(reason,$2),
+         trigger_at=coalesce(trigger_at,$3),trigger_ms=coalesce(trigger_ms,$4)
+        WHERE id=$1 AND resource_key=$5 AND size=$6 AND initial=$7 AND status IS NULL
+        AND started_at > now()-interval '1 day' RETURNING reason",
+    )
+    .bind(id)
+    .bind(why)
+    .bind(at)
+    .bind(ms)
+    .bind(key(&e.path))
+    .bind(e.size)
+    .bind(if preview { "preview" } else { "r2" });
+    match tokio::time::timeout(Duration::from_millis(250), update.fetch_optional(&app.db)).await {
+        Ok(Ok(Some(first))) => {
+            result["metric_reason"] = json!(first);
+            if same_origin {
+                attach(app, actor, id, e, preview, result);
+            }
+        }
+        Ok(Ok(None)) => {}
+        _ => tracing::warn!("download metric write skipped"),
     }
 }
 
@@ -184,6 +200,8 @@ struct Report {
     stats_token: String,
     status: String,
     reason: Option<String>,
+    #[serde(default)]
+    diagnostics: Vec<String>,
     direct_bytes: i64,
     relay_bytes: i64,
     direct_ms: i64,
@@ -192,9 +210,28 @@ struct Report {
     resume_at: Option<i64>,
 }
 impl Report {
+    // Closed vocabulary only. Do not accept arbitrary browser errors, URLs,
+    // duplicate events or client-supplied labels in the service log.
+    fn valid_diagnostics(&self) -> bool {
+        self.diagnostics.iter().enumerate().all(|(i, event)| {
+            self.status != "cancelled"
+                && !self.diagnostics[..i].contains(event)
+                && match event.as_str() {
+                    "refresh_failed"
+                    | "part_failed"
+                    | "handoff_timeout"
+                    | "relay_connect_failed"
+                    | "relay_interrupted" => true,
+                    "local_write_failed" => self.status == "failed",
+                    _ => false,
+                }
+        })
+    }
+
     fn valid(&self) -> bool {
         let bounded = |v: i64| (0..=MAX_MS).contains(&v);
         matches!(self.status.as_str(), "complete" | "failed" | "cancelled")
+            && self.valid_diagnostics()
             && self.reason.as_deref().is_none_or(reason)
             && self.direct_bytes >= 0
             && self.relay_bytes >= 0
@@ -241,7 +278,7 @@ pub(super) async fn report(
           OR (initial='relay' AND $4=0 AND $3 IS NULL))",
         )
         .bind(id)
-        .bind(r.status)
+        .bind(&r.status)
         .bind(r.reason)
         .bind(r.direct_bytes)
         .bind(r.direct_ms)
@@ -253,6 +290,9 @@ pub(super) async fn report(
         .execute(&app.db),
     )
     .await;
+    if accepted && !r.diagnostics.is_empty() {
+        tracing::warn!(status = %r.status, diagnostics = ?r.diagnostics, "download client diagnostics");
+    }
     Ok(ok(json!({"accepted":accepted})))
 }
 
@@ -305,9 +345,8 @@ pub(super) fn body(
     e: &Entry,
     q: &Params,
     span: (i64, i64),
-    response: reqwest::Response,
+    stream: impl futures_util::Stream<Item = io::Result<bytes::Bytes>> + Send + 'static,
 ) -> Body {
-    let stream = response.bytes_stream();
     if !enabled() {
         return Body::from_stream(stream);
     }
@@ -517,6 +556,34 @@ pub async fn stats(app: &App, args: &[String]) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_are_distinct_closed_labels_and_never_trace_cancellation() {
+        let valid = |status: &str, diagnostics: Value| {
+            serde_json::from_value::<Report>(json!({
+                "stats_token":"test", "status":status, "diagnostics":diagnostics,
+                "direct_bytes":0, "relay_bytes":0, "direct_ms":1, "relay_ms":0
+            }))
+            .is_ok_and(|report| report.valid())
+        };
+        assert!(valid("failed", json!(["local_write_failed"])));
+        assert!(valid(
+            "complete",
+            json!([
+                "handoff_timeout",
+                "refresh_failed",
+                "part_failed",
+                "relay_connect_failed",
+                "relay_interrupted"
+            ])
+        ));
+        assert!(valid("cancelled", json!([])));
+        assert!(!valid("cancelled", json!(["part_failed"])));
+        assert!(!valid("complete", json!(["local_write_failed"])));
+        assert!(!valid("failed", json!(["part_failed", "part_failed"])));
+        assert!(!valid("failed", json!(["part_failed\nprivate"])));
+        assert!(!valid("failed", json!([{"part_failed":null}])));
+    }
 
     #[test]
     fn retention_requires_whole_positive_days() {

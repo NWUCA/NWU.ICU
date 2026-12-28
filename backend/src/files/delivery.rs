@@ -461,14 +461,14 @@ pub async fn authorize(
     }
     Ok(ok(result))
 }
-fn client(app: &App, a: &Actor) -> Result<String> {
+pub(super) fn client(app: &App, a: &Actor) -> Result<String> {
     client_key(app, a, "r2-download")
 }
 fn client_key(app: &App, a: &Actor, purpose: &str) -> Result<String> {
     let ip = crate::network::quota_address(&a.ip);
     mac(app, purpose, &ip)
 }
-async fn limit(app: &App, client: &str, length: i64) -> Result<()> {
+pub(super) async fn limit(app: &App, client: &str, length: i64) -> Result<()> {
     let now = Utc::now().timestamp();
     let small = (0..number("R2_SMALL_RANGE_BYTES", 16384)).contains(&length);
     let count=sqlx::query("INSERT INTO common_r2downloadwindow AS w(minute,client,requests,small_ranges)
@@ -859,10 +859,11 @@ pub async fn serve(
     } else if let Some(data) = thumb {
         Body::from(data.slice(start as usize..(start + len) as usize))
     } else if remote() || trial.is_some() {
-        limit(&app, &client(&app, &a)?, if ranged { len } else { -1 }).await?;
+        let key = client(&app, &a)?;
+        limit(&app, &key, if ranged { len } else { -1 }).await?;
         let hash = trial.as_deref().unwrap_or(&e.hash);
-        let response = r2::get(&app, &format!("blobs/v1/{hash}"), size, start, len, ranged).await?;
-        metrics::body(&app, &a, &e, &q, (start, len), response)
+        let stream = r2::stream_download(&app, key, hash, size, start, len, ranged).await?;
+        metrics::body(&app, &a, &e, &q, (start, len), stream)
     } else {
         let mut f = source.local.ok_or_else(unavailable)?;
         if start > 0 {

@@ -58,6 +58,10 @@ async fn anonymous_collection_validates_csrf_and_quotas_per_event() -> Result<()
         ("page", json!("/manage")),
         ("message", json!("secret")),
         ("kind", json!("input")),
+        (
+            "context",
+            json!({"source":"vue","category":"runtime","mounted":true}),
+        ),
     ] {
         let mut item = event();
         item[key] = bad;
@@ -146,6 +150,26 @@ async fn restricted_dashboard_merges_replays_and_reports_release_percentiles() -
     error["chunk"] = json!("Abcd-_12");
     error["line"] = json!(12);
     error["col"] = json!(340);
+    let context = json!({
+        "source":"router","category":"module","target_page":"/review/course",
+        "mounted":false,"asset":"Abcd-_12"
+    });
+    for (key, bad) in [
+        ("source", json!("private")),
+        ("category", json!("failed at /secret")),
+        ("target_page", json!("/disk/secret")),
+        ("target_page", json!("/manage")),
+        ("asset", json!("/a.js?token=1234")),
+        ("mounted", json!("yes")),
+        ("stack", json!("sensitive")),
+    ] {
+        let mut malformed = error.clone();
+        malformed["context"] = context.clone();
+        malformed["context"][key] = bad;
+        staff
+            .request("POST", COLLECT, Some(json!({"events":[malformed]})), 400)
+            .await?;
+    }
     for (key, value) in [
         ("error_type", json!("private")),
         ("chunk", json!("a/file.js")),
@@ -168,13 +192,16 @@ async fn restricted_dashboard_merges_replays_and_reports_release_percentiles() -
     previous["release"] = json!("unknown");
     previous["kind"] = json!("directory");
     previous["at"] = older["at"].clone();
-    let mut items = vec![error, older, expired, previous];
+    let mut contextual = error.clone();
+    contextual["id"] = json!(Uuid::new_v4());
+    contextual["context"] = context.clone();
+    let mut items = vec![error, older, expired, previous, contextual];
     for ms in [100, 200, 300, 600] {
         let mut load = event();
         load["ms"] = json!(ms);
         items.push(load);
     }
-    for accepted in [7, 0] {
+    for accepted in [8, 0] {
         let result = staff
             .api("POST", COLLECT, Some(json!({"events":items})))
             .await?;
@@ -184,11 +211,18 @@ async fn restricted_dashboard_merges_replays_and_reports_release_percentiles() -
     let today: i64 = query_scalar("SELECT count(*) FROM nwu_frontend_events WHERE kind='error' AND occurred_at::date=current_date")
         .fetch_one(&app.db).await?;
     assert_eq!(stats["today_errors"], today);
-    assert_eq!(stats["errors"].as_array().unwrap().len(), 1);
-    assert_eq!(stats["errors"][0]["count"], 2);
-    assert_eq!(stats["errors"][0]["browser"], "Firefox/122");
+    let groups = stats["errors"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    let legacy = groups.iter().find(|row| row["context"].is_null()).unwrap();
+    assert_eq!(legacy["count"], 2);
+    assert_eq!(legacy["browser"], "Firefox/122");
+    assert!(
+        groups
+            .iter()
+            .any(|row| row["context"] == context && row["count"] == 1)
+    );
     chrono::DateTime::parse_from_rfc3339(stats["errors"][0]["last_at"].as_str().unwrap())?;
-    assert_eq!(stats["releases"][0]["errors"], 2);
+    assert_eq!(stats["releases"][0]["errors"], 3);
     assert_eq!(
         stats["releases"][0]["load"],
         json!({"samples":4,"p75_ms":300})

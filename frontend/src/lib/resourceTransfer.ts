@@ -1,4 +1,4 @@
-import type { TransferGrant, TransferReason, TransferReport, TransferTrigger } from '@/types/api/resourceAccess'
+import type { TransferDiagnostic, TransferGrant, TransferReason, TransferReport, TransferTrigger } from '@/types/api/resourceAccess'
 import type { ResourceEntry } from './resourceBrowser'
 
 export type DownloadFile = Pick<ResourceEntry, 'name' | 'path' | 'modified_at' | 'revision'> & { size: number }
@@ -9,7 +9,13 @@ export const changed = '资料已更新，请刷新页面后重新选择。'
 export class ResourceChanged extends Error {
   constructor() { super(changed) }
 }
+export class TransferThrottled extends Error {
+  constructor() { super('下载请求过于频繁，请稍后重试。') }
+}
 const incomplete = '文件传输中断，请重试。'
+class InvalidResponse extends Error {
+  constructor() { super(incomplete) }
+}
 const stallMs = 3000
 const sampleMs = 5000
 const handoffMs = 10_000
@@ -31,16 +37,18 @@ function checkGrant(file: DownloadFile, grant: TransferGrant) {
   }
 }
 
-function request(url: string, signal: AbortSignal, range?: string) {
-  return fetch(url, {
+async function request(url: string, signal: AbortSignal, range?: string) {
+  const response = await fetch(url, {
     signal, redirect: 'error', referrerPolicy: 'no-referrer', credentials: 'same-origin',
     headers: range ? { Range: range } : {},
   })
+  if (response.status === 429) throw new TransferThrottled()
+  return response
 }
 
 function checkedBody(response: Response, expected: number) {
   const length = response.headers.get('Content-Length')
-  if (!response.body || (length !== null && length !== String(expected))) throw new Error(incomplete)
+  if (!response.body || (length !== null && length !== String(expected))) throw new InvalidResponse()
   return response.body
 }
 
@@ -56,7 +64,7 @@ async function* readBody(body: ReadableStream<Uint8Array>, remaining: number, si
       if (done) break
       if (!value.length) continue
       remaining -= value.length
-      if (remaining < 0) throw new Error(incomplete)
+      if (remaining < 0) throw new InvalidResponse()
       yield value
     }
     if (remaining) throw new Error(incomplete)
@@ -70,10 +78,11 @@ async function* readBody(body: ReadableStream<Uint8Array>, remaining: number, si
 async function* readSource(grant: TransferGrant, offset: number, node: boolean, signal: AbortSignal, end = grant.size) {
   const range = end < grant.size ? `bytes=${offset}-${end - 1}` : offset ? `bytes=${offset}-` : undefined
   const response = await request(grant.url, signal, range)
+  if (response.status === 408 || response.status >= 500) throw new Error(incomplete)
   if (response.status !== (range ? 206 : 200) ||
       (range && response.headers.get('Content-Range') !== `bytes ${offset}-${end - 1}/${grant.size}`) ||
       (node && response.headers.get('ETag') !== `"${grant.version}"`)) {
-    throw response.status === 412 ? new ResourceChanged() : new Error(incomplete)
+    throw response.status === 412 ? new ResourceChanged() : new InvalidResponse()
   }
   const length = end - offset
   yield* readBody(checkedBody(response, length), length, signal)
@@ -86,7 +95,7 @@ type BufferedPart = {
   received: number
   complete: boolean
 }
-type Ranges = { etag?: string; byEnd: Map<number, BufferedPart> }
+type Ranges = { etag?: string; byEnd: Map<number, BufferedPart>; renewalFrom?: number }
 
 // Drain later responses concurrently, but bound each queue by one part.
 // Reserve a pull for EOF even when the queue holds exactly one full part.
@@ -159,9 +168,13 @@ async function* readRanges(
 
   async function open(start: number, end: number, abort: AbortSignal) {
     if (refresh && performance.now() >= renewAt) {
+      // A pending renewal may belong to later speculative lanes. Attribute
+      // it only if reading the file actually reaches the affected part.
+      ranges.renewalFrom ??= start
       renewal ??= refresh().then(next => {
         url = next.url
         renewAt = deadline(next.expires_in)
+        ranges.renewalFrom = undefined
         renewal = undefined
       })
       await renewal
@@ -229,15 +242,23 @@ async function* readRanges(
   }
 }
 
-async function within<T>(request: Promise<T>, ms: number) {
+async function within<T>(request: Promise<T>, ms: number, signal?: AbortSignal) {
   let timer: ReturnType<typeof setTimeout> | undefined
+  let cancel: (() => void) | undefined
   try {
     return await Promise.race([
       request,
-      new Promise<undefined>(resolve => { timer = setTimeout(resolve, ms) }),
+      new Promise<undefined>((resolve, reject) => {
+        timer = setTimeout(resolve, ms)
+        if (!signal) return
+        cancel = () => reject(signal.reason)
+        if (signal.aborted) cancel()
+        else signal.addEventListener('abort', cancel, { once: true })
+      }),
     ])
   } finally {
     clearTimeout(timer)
+    if (cancel) signal?.removeEventListener('abort', cancel)
   }
 }
 
@@ -246,7 +267,7 @@ export async function* fileBytes(
   signal: AbortSignal, notify?: (event: TransferEvent) => void, file?: DownloadFile,
 ) {
   const direct = new AbortController()
-  const node = new AbortController()
+  let node = new AbortController()
   function stop() { direct.abort(); node.abort() }
   signal.addEventListener('abort', stop, { once: true })
   const proof = grant.resume
@@ -267,6 +288,7 @@ export async function* fileBytes(
   const started = performance.now()
   let lastByte = started
   let reason: TransferReason | null = null
+  let metricReason: TransferReason | undefined
   let statsToken = grant.stats_token
   let relay = grant.route === 'relay'
   let relayStarted = started
@@ -282,30 +304,51 @@ export async function* fileBytes(
   let sampleOffset = 0
   let deadline = 0
   let retryFailure = false
+  let handoffs = 0
+  let retryAfterReadError = false
   let offer: ReturnType<typeof connect> | undefined
+  const diagnostics = new Set<TransferDiagnostic>()
+
+  function readFailed() {
+    if (relay) diagnostics.add(resumeAt === null ? 'relay_connect_failed' : 'relay_interrupted')
+    else if (partSize) diagnostics.add(offset >= (ranges.renewalFrom ?? Infinity) ? 'refresh_failed' : 'part_failed')
+  }
 
   async function nextChunk(candidate: typeof source, position: number) {
-    const chunk = await candidate.next()
-    if (chunk.done) throw new Error(incomplete)
-    return { candidate, end: position + chunk.value.length, bytes: chunk.value }
+    const attempt = node.signal
+    try {
+      const chunk = await candidate.next()
+      if (chunk.done) throw new Error(incomplete)
+      return { candidate, end: position + chunk.value.length, bytes: chunk.value }
+    } catch (error) {
+      if (!attempt.aborted && retryable(error)) diagnostics.add('relay_connect_failed')
+      throw error
+    }
   }
 
   async function connect(proof: string, trigger: TransferTrigger) {
+    handoffs++
+    // A late grant from an expired attempt must not open a second body
+    // or change the cursor of its replacement.
+    const attempt = node.signal
     const next = await accelerate(proof, trigger).catch((error: unknown) => {
-      if (trigger.reason === 'slow' && !(error instanceof ResourceChanged)) return null
+      if (trigger.reason === 'slow' && !(error instanceof ResourceChanged || error instanceof TransferThrottled)) return null
       throw error
     })
-    node.signal.throwIfAborted()
+    attempt.throwIfAborted()
     if (!next) return 'denied' as const
     checkGrant(grant, next)
-    if (next.version !== grant.version) throw new ResourceChanged()
+    if (next.version !== grant.version || (next.route && next.route !== 'relay')) throw new ResourceChanged()
     statsToken ??= next.stats_token
-    suffix = cachedSuffix(ranges, offset, grant.size)
-    relayEnd = suffix[0]?.start ?? grant.size
-    if (relayEnd === offset) return
-    rangeStart = offset
-    relayStarted = performance.now()
-    return nextChunk(readSource(next, offset, true, node.signal, relayEnd), offset)
+    metricReason = next.metric_reason ?? metricReason
+    if (!relay) {
+      suffix = cachedSuffix(ranges, offset, grant.size)
+      relayEnd = suffix[0]?.start ?? grant.size
+      if (relayEnd === offset) return 'covered' as const
+      rangeStart = offset
+      relayStarted = performance.now()
+    }
+    return nextChunk(readSource(next, offset, true, attempt, relayEnd), offset)
   }
 
   // The original stream can recover during authorization or the Range read.
@@ -316,9 +359,16 @@ export async function* fileBytes(
     while (offer) {
       const remaining = deadline - performance.now()
       const race = failed ? offer : Promise.race([original, offer])
-      const result = await within(race, Math.max(0, remaining)).catch(() => undefined)
+      const result = await within(race, Math.max(0, remaining), signal).catch((error: unknown) => {
+        // Authorization already completed. A reset before the first relay
+        // byte is recoverable, unlike a policy denial or inconsistent data.
+        if (rangeStart !== null && retryable(error)) return 'interrupted' as const
+        return 'failed' as const
+      })
       signal.throwIfAborted()
-      if (result === undefined || remaining <= 0) {
+      if (result === 'failed' || result === 'interrupted' || result === 'covered' || result === undefined || remaining <= 0) {
+        if (result === undefined || remaining <= 0) diagnostics.add('handoff_timeout')
+        retryAfterReadError = result === 'interrupted' || (result !== 'failed' && performance.now() >= deadline)
         node.abort()
         offer = undefined
         return
@@ -349,11 +399,51 @@ export async function* fileBytes(
     }
   }
 
+  function retryable(error: unknown) {
+    return !(error instanceof ResourceChanged || error instanceof TransferThrottled || error instanceof InvalidResponse)
+  }
+
+  // If the first race failed, a healthy direct stream still wins. Only
+  // after an actual read failure may we ask again. A broken relay shares
+  // this one retry, including when it was filling a gap before cached parts.
+  async function readRemaining(pending: ReturnType<typeof source.next>) {
+    let stalled = false
+    try {
+      const part = await within(pending, 45_000)
+      if (part) return part
+      stalled = true
+      readFailed()
+      throw new Error(incomplete)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!proof || minBps === null || handoffs !== 1 || (!relay && !retryAfterReadError)
+        || offset >= (relay ? relayEnd : grant.size) || !retryable(error)) throw error
+    }
+    direct.abort()
+    node.abort()
+    node = new AbortController()
+    const recovery = await within(connect(proof, {
+      stats_token: statsToken, reason: stalled ? 'stall' : offset ? 'interrupted' : 'connect_error',
+      trigger_at: offset, trigger_ms: Math.max(1, Math.round(performance.now() - started)),
+    }), 45_000, signal)
+    signal.throwIfAborted()
+    if (!recovery) diagnostics.add('handoff_timeout')
+    if (!recovery || recovery === 'denied' || recovery === 'covered') throw new Error(incomplete)
+    ranges.byEnd.clear()
+    source = recovery.candidate
+    relay = true
+    return { done: false, value: recovery.bytes }
+  }
+
   try {
     if (file) checkGrant(file, grant)
     while (true) {
       signal.throwIfAborted()
-      const pending = source.next()
+      const reading = relay ? node.signal : direct.signal
+      const pending = source.next().catch(error => {
+        if (!reading.aborted) readFailed()
+        throw error
+      })
       let part
       // Keep the same pending read even if it failed during authorization.
       while (!part && !signal.aborted) {
@@ -362,7 +452,7 @@ export async function* fileBytes(
           continue
         }
         if (!proof || minBps === null || relay || (reason && !retryFailure) || offset >= grant.size) break
-        const readable = pending.catch(() => null)
+        const readable = pending.catch(error => error instanceof TransferThrottled ? error : null)
         let slowWindow
         while (!part && !signal.aborted) {
           const now = performance.now()
@@ -389,6 +479,7 @@ export async function* fileBytes(
           const remaining = Math.min(lastByte + stallMs, sampleEnd) - now
           const result = await within(readable, Math.ceil(remaining))
           signal.throwIfAborted()
+          if (result instanceof TransferThrottled) throw result
           if (minBps === null) break
           if (result === null) {
             reason = offset ? 'interrupted' : 'connect_error'
@@ -406,9 +497,8 @@ export async function* fileBytes(
           })
         }
       }
-      part ??= await within(pending, 45_000)
+      part ??= await readRemaining(pending)
       signal.throwIfAborted()
-      if (!part) throw new Error(incomplete)
       if (part.done) {
         if (relay && suffix.length) {
           relayFinished = performance.now()
@@ -448,7 +538,8 @@ export async function* fileBytes(
       notify({ type: 'report', data: {
         stats_token: statsToken,
         status: complete ? 'complete' : signal.aborted ? 'cancelled' : 'failed',
-        reason,
+        reason: metricReason ?? reason,
+        ...(diagnostics.size && !signal.aborted ? { diagnostics: [...diagnostics] } : {}),
         direct_bytes: directBytes,
         relay_bytes: offset - directBytes,
         direct_ms: grant.route === 'relay' ? 0 : Math.max(directBytes ? 1 : 0, Math.round((directEnd ?? end) - started)),

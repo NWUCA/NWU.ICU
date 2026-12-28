@@ -129,6 +129,7 @@ export type MonitoringReport = {
     page: string
     browser: string
     error_type: string
+    context?: import('./monitorEvents').ErrorContext | null
     chunk: string
     line: number
     col: number

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { downloadBytes } from './resourceDownload'
-import { fileBytes } from './resourceTransfer'
+import { downloadBytes, type WorkerReply, type WorkerRequest } from './resourceDownload'
+import { fileBytes, TransferThrottled } from './resourceTransfer'
 
 const direct = {
   path: '/资料/a', name: 'a', size: 6, version: 'same', modified_at: '2026-01-01T00:00:00Z',
@@ -40,6 +40,62 @@ beforeEach(() => {
   accelerate.mockReset().mockResolvedValue(node)
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
+
+describe('worker write diagnostics', () => {
+  it.each(['write', 'flush', 'getFile', 'ZIP write', 'ZIP flush', 'success'])('waits for the temporary file before reporting %s', async fault => {
+    const error = new DOMException('private storage detail')
+    let entries = 0
+    const handle = {
+      write: (data: Uint8Array) => {
+        if (new TextDecoder().decode(data) === 'abcdef') entries++
+        return fault === 'write' || (fault === 'ZIP write' && entries === 2) ? 0 : data.length
+      },
+      flush() { if (fault.endsWith('flush')) throw error },
+      close: vi.fn(),
+    }
+    const file = {
+      createSyncAccessHandle: async () => handle,
+      getFile: async () => {
+        if (fault === 'getFile') throw error
+        return new Blob(['abcdef'])
+      },
+    }
+    const directory = { keys: () => [], getFileHandle: async () => file, removeEntry: vi.fn(async () => {}) }
+    vi.stubGlobal('navigator', { storage: { getDirectory: async () => ({ getDirectoryHandle: async () => directory }) } })
+    vi.stubGlobal('crypto', { randomUUID: () => 'test' })
+    const zip = fault.startsWith('ZIP')
+    const files = zip ? [tracked, { ...tracked, name: 'b', path: '/b', stats_token: 'last' }] : [tracked]
+    const messages: WorkerReply[] = []
+    const scope = {
+      onmessage: (_event: { data: WorkerRequest }) => {},
+      postMessage(message: WorkerReply) {
+        messages.push(message)
+        if (message.type === 'authorize') {
+          scope.onmessage({ data: { type: 'grant', id: message.id, data: files[message.index] } })
+        }
+      },
+    }
+    vi.stubGlobal('self', scope)
+    vi.resetModules()
+    await import('./resourceDownload.worker')
+    fetchFile.mockImplementation(async () => new Response('abcdef'))
+    scope.onmessage({ data: { type: 'start', job: { files, zip } } })
+    await vi.waitFor(() => expect(messages.at(-1)?.type).toBe(fault === 'success' ? 'ready' : 'failed'))
+    const reports = messages.flatMap(message => message.type === 'report' ? [message.data] : [])
+    expect(reports).toHaveLength(files.length)
+    if (zip) expect(reports[0]).toMatchObject({ stats_token: 'ticket', status: 'complete' })
+    if (fault === 'success') {
+      expect(reports[0].status).toBe('complete')
+      expect(reports[0]).not.toHaveProperty('diagnostics')
+    } else {
+      expect(reports.at(-1)).toMatchObject({
+        stats_token: zip ? 'last' : 'ticket', status: 'failed', reason: null, diagnostics: ['local_write_failed'],
+      })
+      expect(directory.removeEntry).toHaveBeenCalledOnce()
+    }
+    expect(JSON.stringify(reports)).not.toContain(error.message)
+  })
+})
 
 describe('resource streaming', () => {
   it('starts directly without a probe and ignores the provider ETag', async () => {
@@ -247,7 +303,7 @@ describe('resource streaming', () => {
     ['bad length', () => new Response('x', { status: 206, headers: {
       ETag: '"same"', 'Content-Range': 'bytes 2-5/6', 'Content-Length': '1',
     } })],
-  ] as const)('keeps the direct stream on %s', async (_, response) => {
+  ] as const)('keeps the direct stream on %s', async (fault, response) => {
     const writer = stalled()
     fetchFile.mockResolvedValueOnce(response())
     writer.enqueue(encode('ab'))
@@ -262,6 +318,7 @@ describe('resource streaming', () => {
     expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'report', data: {
       stats_token: 'ticket', reason: 'stall', status: 'complete', direct_bytes: 6, relay_bytes: 0,
       direct_ms: 3100, relay_ms: 0, range_start: 2, resume_at: null,
+      ...(fault === 'truncated before first chunk' ? { diagnostics: ['relay_connect_failed'] } : {}),
     } })
   })
   it('waits for the first valid accelerated bytes before cancelling the original request', async () => {
@@ -378,6 +435,143 @@ describe('resource streaming', () => {
     expect(await result).toBe('abcdef')
     expect(accelerate).toHaveBeenCalledOnce()
   })
+  it('reauthorizes at the current cursor after a slow handoff expires and the direct stream subsequently fails', async () => {
+    const writer = stalled()
+    let expired!: (grant: typeof node) => void
+    let fresh!: (grant: typeof node & { metric_reason: 'slow' }) => void
+    accelerate.mockReturnValueOnce(new Promise(resolve => { expired = resolve }))
+      .mockReturnValueOnce(new Promise(resolve => { fresh = resolve }))
+    fetchFile.mockResolvedValueOnce(resumed(4, '"same"', 206, 'ef'))
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
+    await slowPrefix(writer)
+    await vi.advanceTimersByTimeAsync(11_100)
+    expect(accelerate).toHaveBeenCalledOnce()
+    writer.enqueue(encode('cd'))
+    await vi.advanceTimersByTimeAsync(10)
+    writer.error(new TypeError('range failed'))
+    await vi.advanceTimersByTimeAsync(10)
+    expect(accelerate).toHaveBeenNthCalledWith(2, 'proof', expect.objectContaining({
+      stats_token: 'ticket', reason: 'interrupted', trigger_at: 4,
+    }))
+    // The original response may arrive after the replacement request starts.
+    expired(node)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchFile).toHaveBeenCalledOnce()
+    fresh({ ...node, metric_reason: 'slow', url: '/reissued' })
+    expect(await result).toBe('abcdef')
+    expect(fetchFile).toHaveBeenLastCalledWith('/reissued', expect.objectContaining({ headers: { Range: 'bytes=4-' } }))
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: expect.objectContaining({
+      status: 'complete', reason: 'slow', direct_bytes: 4, relay_bytes: 2, range_start: 4, resume_at: 4,
+      diagnostics: ['handoff_timeout'],
+    }) })
+  })
+  it('resumes an adopted relay once without double-counting overlap or replacing the original report token', async () => {
+    const writer = stalled()
+    writer.enqueue(encode('ab'))
+    fetchFile.mockResolvedValueOnce(resumed(2, '"same"', 206, 'cd'))
+      .mockResolvedValueOnce(resumed(4, '"same"', 206, 'ef'))
+    accelerate.mockResolvedValueOnce(node).mockResolvedValueOnce({ ...node, stats_token: 'new', url: '/fresh' })
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(await result).toBe('abcdef')
+    expect(accelerate).toHaveBeenCalledTimes(2)
+    expect(fetchFile.mock.calls[1][1].signal.aborted).toBe(true)
+    expect(fetchFile).toHaveBeenLastCalledWith('/fresh', expect.objectContaining({ headers: { Range: 'bytes=4-' } }))
+    expect(notify.mock.calls).toEqual([
+      [{ type: 'relayed' }],
+      [{ type: 'report', data: expect.objectContaining({
+        stats_token: 'ticket', reason: 'stall', status: 'complete', direct_bytes: 2, relay_bytes: 4, range_start: 2, resume_at: 2,
+        diagnostics: ['relay_interrupted'],
+      }) }],
+    ])
+  })
+  it.each(['short retry', 'changed version', 'wrong ETag', 'wrong range', 'HTTP 429', 'denied'])(
+    'does not publish bad data or retry indefinitely after a broken relay and %s', async fault => {
+      const writer = stalled()
+      writer.enqueue(encode('ab'))
+      fetchFile.mockResolvedValueOnce(resumed(2, '"same"', 206, 'cd'))
+      accelerate.mockResolvedValueOnce(node)
+      switch (fault) {
+        case 'short retry': fetchFile.mockResolvedValueOnce(resumed(4, '"same"', 206, 'e')); break
+        case 'changed version': accelerate.mockResolvedValueOnce({ ...node, version: 'new' }); break
+        case 'wrong ETag': fetchFile.mockResolvedValueOnce(resumed(4, '"other"', 206, 'xy')); break
+        case 'wrong range': fetchFile.mockResolvedValueOnce(resumed(3, '"same"', 206, 'xyz')); break
+        case 'HTTP 429': fetchFile.mockResolvedValueOnce(new Response(null, { status: 429 })); break
+        case 'denied': accelerate.mockRejectedValueOnce(new Error('denied')); break
+      }
+      const notify = vi.fn()
+      const result = expect(read(fileBytes(tracked, accelerate, controller.signal, notify))).rejects.toThrow()
+      await vi.advanceTimersByTimeAsync(3100)
+      await result
+      expect(accelerate).toHaveBeenCalledTimes(2)
+      expect(fetchFile).toHaveBeenCalledTimes(['changed version', 'denied'].includes(fault) ? 2 : 3)
+      expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: expect.objectContaining({
+        status: 'failed', direct_bytes: 2, relay_bytes: fault === 'short retry' ? 3 : 2,
+        diagnostics: ['relay_interrupted'],
+      }) })
+    },
+  )
+  it('cancels while a retry is waiting for authorization and ignores its late grant', async () => {
+    const writer = stalled()
+    writer.enqueue(encode('ab'))
+    fetchFile.mockResolvedValueOnce(resumed(2, '"same"', 206, 'cd'))
+    let resolve!: (grant: typeof node) => void
+    accelerate.mockResolvedValueOnce(node).mockReturnValueOnce(new Promise(done => { resolve = done }))
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(accelerate).toHaveBeenCalledTimes(2)
+    controller.abort()
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+    resolve(node)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchFile).toHaveBeenCalledTimes(2)
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: expect.objectContaining({ status: 'cancelled' }) })
+    expect(notify.mock.lastCall?.[0].data).not.toHaveProperty('diagnostics')
+  })
+  it('does not retry a throttled handoff if the direct stream later fails', async () => {
+    const writer = stalled()
+    accelerate.mockRejectedValueOnce(new TransferThrottled())
+    const result = read()
+    await slowPrefix(writer)
+    await vi.advanceTimersByTimeAsync(1100)
+    writer.error(new TypeError('direct failure'))
+    await expect(result).rejects.toThrow('direct failure')
+    expect(accelerate).toHaveBeenCalledOnce()
+    expect(fetchFile).toHaveBeenCalledOnce()
+  })
+  it.each(['reset', 'HTTP 502', 'empty body'])('can recover a relay %s before its first byte if direct then fails', async fault => {
+    const writer = stalled()
+    writer.enqueue(encode('ab'))
+    if (fault === 'reset') fetchFile.mockRejectedValueOnce(new TypeError('network down'))
+    else if (fault === 'HTTP 502') fetchFile.mockResolvedValueOnce(new Response(null, { status: 502 }))
+    else fetchFile.mockResolvedValueOnce(resumed(2, '"same"', 206, ''))
+    fetchFile.mockResolvedValueOnce(resumed(4, '"same"', 206, 'ef'))
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
+    await vi.advanceTimersByTimeAsync(3100)
+    writer.enqueue(encode('cd'))
+    await vi.advanceTimersByTimeAsync(10)
+    expect(accelerate).toHaveBeenCalledOnce()
+    writer.error(new TypeError('direct reset'))
+    expect(await result).toBe('abcdef')
+    expect(accelerate).toHaveBeenCalledTimes(2)
+    expect(fetchFile.mock.calls[2][1].headers).toEqual({ Range: 'bytes=4-' })
+    expect(notify.mock.lastCall?.[0].data.diagnostics).toEqual(['relay_connect_failed'])
+  })
+  it.each([403, 412, 429, 'bad metadata'])('never retries a rejected or invalid relay (%s)', async status => {
+    const writer = stalled()
+    writer.enqueue(encode('ab'))
+    fetchFile.mockResolvedValueOnce(typeof status === 'number' ? new Response(null, { status }) : resumed(2, '"wrong"'))
+    const result = read()
+    await vi.advanceTimersByTimeAsync(3100)
+    writer.error(new TypeError('direct reset'))
+    await expect(result).rejects.toThrow('direct reset')
+    expect(accelerate).toHaveBeenCalledOnce()
+    expect(fetchFile).toHaveBeenCalledTimes(2)
+  })
   it.each(['reset', 'early EOF'])('resumes after a direct stream %s at the last received byte', async reason => {
     const writer = stalled()
     writer.enqueue(encode('ab'))
@@ -431,6 +625,7 @@ describe('resource streaming', () => {
     await expect(result).rejects.toThrow('传输中断')
     expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: {
       stats_token: 'ticket', status: 'failed', reason: null, direct_bytes: 0, relay_bytes: 2,
+      diagnostics: ['relay_interrupted'],
       direct_ms: 0, relay_ms: 60, range_start: null, resume_at: 0,
     } })
   })

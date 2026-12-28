@@ -584,7 +584,11 @@ describe('frontend monitoring', () => {
       { release, last_at, errors: 8, load: { samples: 23, p75_ms: 713 }, route: { samples: 15, p75_ms: 0 }, directory: { samples: 0, p75_ms: null } },
       { release: 'unknown', last_at, errors: 0, load: { samples: 0, p75_ms: null }, route: { samples: 0, p75_ms: null }, directory: { samples: 11, p75_ms: 42 } },
     ],
-    errors: [{ release, last_at, page: '/disk', browser: 'Firefox/130', error_type: 'TypeError', chunk: 'xY123456', line: 12, col: 219, count: 7 }],
+    errors: [
+      { release, last_at, page: '/disk', browser: 'Firefox/130', error_type: 'TypeError', chunk: 'xY123456', line: 12, col: 219, count: 7 },
+      { release, last_at, page: '/', browser: 'Chrome/159', error_type: 'TypeError', chunk: 'unknown', line: 0, col: 0, count: 1,
+        context: { source: 'router', category: 'module', target_page: '/review/course', asset: 'A1b2c3_X', mounted: true } },
+    ],
   }
   const monitorReads = () => vi.mocked(api.get).mock.calls.filter(([arg]) => arg.url === '/api/management/monitoring/')
   beforeEach(() => {
@@ -613,6 +617,10 @@ describe('frontend monitoring', () => {
     }
     expect(issue.querySelector('time')?.dateTime).toBe(last_at)
     expect(issue.querySelector('time')?.textContent).toContain('02:24:10')
+    const navigation = container.querySelector('[aria-label="错误详情"] li:last-child')!
+    for (const value of ['模块加载失败', 'A1b2c3_X', '路由', '挂载后', '/review/course']) {
+      expect(navigation.textContent).toContain(value)
+    }
   })
 
   it('retries a failed load, shows empty data and cancels refresh after switching sections', async () => {

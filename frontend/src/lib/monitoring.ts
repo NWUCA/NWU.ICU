@@ -1,6 +1,7 @@
 import { nextTick, type App } from 'vue'
 import type { Router, RouteLocationNormalized } from 'vue-router'
-import type { Measurement } from '@/types/api/monitorEvents'
+import type { ErrorContext, Measurement } from '@/types/api/monitorEvents'
+import { loadFailure } from './assetRetry'
 import { isManagementPath } from './managementRoute'
 import { monitoringQueue } from './monitoringQueue'
 import { observeDirectoryRender } from './pagePerformance'
@@ -43,6 +44,23 @@ function coordinates(error: unknown, event?: ErrorEvent) {
   return { chunk: 'unknown', line: 0, col: 0 }
 }
 
+function classify(reason: unknown, preloading: boolean, event?: ErrorEvent): Pick<ErrorContext, 'category' | 'asset'> {
+  if (/^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications\.?)$/i.test(event?.message ?? '')) {
+    return { category: 'resize' }
+  }
+  const failure = loadFailure(reason)
+  if (failure) return failure
+  if (preloading) return { category: 'preload' }
+  if (event?.filename) {
+    try {
+      const url = new URL(event.filename)
+      if (url.origin === location.origin && url.pathname === '/_site/client.js') return { category: 'analytics' }
+      if (url.origin !== location.origin || !url.pathname.startsWith('/assets/')) return { category: 'other_script' }
+    } catch { /* A missing or invalid source alone does not identify a script. */ }
+  }
+  return { category: 'runtime' }
+}
+
 export function initializeMonitoring(app: App, router: Router) {
   if (isManagementPath(location.pathname)) return
   const browser = browserFamily(navigator.userAgent)
@@ -50,6 +68,8 @@ export function initializeMonitoring(app: App, router: Router) {
   let reset = 0
   let errors = 0
   let timings = 0
+  let mounted = false
+  let stopped = false
   function record(data: Measurement) {
     if (isManagementPath(location.pathname)) return
     const at = Date.now()
@@ -65,27 +85,43 @@ export function initializeMonitoring(app: App, router: Router) {
 
   // A navigation failure can also reach Vue and the browser as a rejected
   // promise. Match the same object across handlers only, never a stack/message.
-  type Source = 'router' | 'vue' | 'window' | 'rejection'
+  type Source = ErrorContext['source']
   const seen = new WeakMap<object, { at: number; source: Source }>()
-  function capture(reason: unknown, source: Source, event?: ErrorEvent) {
+  const preloads = new WeakSet<object>()
+  function capture(reason: unknown, source: Source, event?: ErrorEvent, target?: string) {
     try {
+      const preloading = source === 'preload' || (reason instanceof Error && preloads.has(reason))
       if (reason !== null && typeof reason === 'object') {
         const at = performance.now()
         const last = seen.get(reason)
-        if (last && last.source !== source && at - last.at < 1000) return
+        if (last && last.source !== source && (last.source === 'preload' || at - last.at < 1000)) return
         seen.set(reason, { at, source })
       }
+      if (target && isManagementPath(target)) return
       const fallback = source === 'rejection' ? 'UnhandledRejection' : 'Error'
       const name = reason instanceof Error ? reason.name : fallback
       const error_type = errorTypes.has(name) ? name : fallback
-      record({ kind: 'error', error_type, ...coordinates(reason, event) })
+      const context: ErrorContext = { source, mounted, ...classify(reason, preloading, event) }
+      if (target) context.target_page = pageGroup(target)
+      record({ kind: 'error', error_type, context, ...coordinates(reason, event) })
     } catch { /* A rejection may itself have throwing getters. */ }
   }
   const onError = (event: ErrorEvent) => capture(event.error, 'window', event)
   const onReject = (event: PromiseRejectionEvent) => capture(event.reason, 'rejection')
+  // Wait one turn so the router can supply the destination. A lazy component
+  // awaiting a manual retry may not propagate the rejection to Vue at all.
+  const onPreload = (event: Event) => {
+    const error = (event as Event & { payload?: unknown }).payload
+    if (!(error instanceof Error) || isManagementPath(location.pathname)) return
+    preloads.add(error)
+    window.setTimeout(() => {
+      if (!stopped && !seen.has(error)) capture(error, 'preload')
+    }, 0)
+  }
+  window.addEventListener('vite:preloadError', onPreload)
   window.addEventListener('error', onError)
   window.addEventListener('unhandledrejection', onReject)
-  const removeRouterError = router.onError(error => capture(error, 'router'))
+  const removeRouterError = router.onError((error, to) => capture(error, 'router', undefined, to.path))
   const previous = app.config.errorHandler
   app.config.errorHandler = (error, vm, info) => {
     capture(error, 'vue')
@@ -93,14 +129,16 @@ export function initializeMonitoring(app: App, router: Router) {
     else console.error(error)
   }
   app.onUnmount(() => {
+    stopped = true
     app.config.errorHandler = previous
     removeRouterError()
     window.removeEventListener('error', onError)
     window.removeEventListener('unhandledrejection', onReject)
+    window.removeEventListener('vite:preloadError', onPreload)
     queue.stop()
   })
 
-  if (Math.random() >= 0.1) return
+  if (Math.random() >= 0.1) return () => { mounted = true }
   function measure(kind: 'load' | 'route' | 'directory', elapsed: number) {
     if (!document.hidden && elapsed >= 0 && elapsed <= 600_000) record({ kind, ms: Math.round(elapsed) })
   }
@@ -123,5 +161,5 @@ export function initializeMonitoring(app: App, router: Router) {
     }
   })
   app.onUnmount(() => { removeStart(); removeFinish(); removeDirectory() })
-  return () => measure('load', performance.now())
+  return () => { mounted = true; measure('load', performance.now()) }
 }

@@ -79,6 +79,50 @@ function checkContents(actual: Uint8Array, size = grant.size) {
 }
 
 describe('parallel R2 ranges', () => {
+  it.each(['refresh_failed', 'part_failed'])('separates %s after a handoff timeout without exposing error text', async diagnostic => {
+    const size = 4 * mib
+    const first = delayedResponse()
+    const file = { ...grant, size, expires_in: 61 }
+    const fault = new Error('private response text')
+    fetchFile.mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(part(1, size)).mockResolvedValueOnce(part(2, size))
+    accelerate.mockReturnValueOnce(new Promise(() => {}))
+    if (diagnostic === 'refresh_failed') accelerate.mockRejectedValueOnce(fault)
+    else {
+      accelerate.mockResolvedValueOnce({ ...file, expires_in: 300 })
+      fetchFile.mockRejectedValueOnce(fault)
+    }
+    accelerate.mockResolvedValueOnce({ ...relay, size, metric_reason: 'stall' })
+    fetchFile.mockResolvedValueOnce(new Response(bytes.subarray(3 * mib, size), {
+      status: 206, headers: { ETag: '"version"', 'Content-Range': 'bytes 3145728-4194303/4194304' },
+    }))
+    const result = collect(fileBytes(file, accelerate, controller.signal, notify))
+    await vi.advanceTimersByTimeAsync(13_100)
+    first.resolve(part(0, size))
+    checkContents(await result, size)
+    expect(accelerate).toHaveBeenCalledTimes(3)
+    expect(notify.mock.lastCall?.[0].data).toMatchObject({
+      status: 'complete', reason: 'stall', diagnostics: ['handoff_timeout', diagnostic],
+      direct_bytes: 3 * mib, relay_bytes: mib,
+    })
+    expect(JSON.stringify(notify.mock.calls)).not.toContain(fault.message)
+  })
+
+  it('reauthorizes only the missing part of a broken relay while preserving both preloaded tail ranges', async () => {
+    const first = streamingPart(0)
+    first.writer.enqueue(bytes.subarray(0, 123))
+    fetchFile.mockResolvedValueOnce(first.response).mockResolvedValueOnce(part(1)).mockResolvedValueOnce(part(2))
+      .mockResolvedValueOnce(relayRange(123, mib, bytes.subarray(123, 447)))
+      .mockResolvedValueOnce(relayRange(447, mib))
+    const result = collect()
+    await vi.advanceTimersByTimeAsync(3100)
+    checkContents(await result)
+    expect(ranges().slice(3)).toEqual(['bytes=123-1048575', 'bytes=447-1048575'])
+    expect(accelerate).toHaveBeenCalledTimes(2)
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: expect.objectContaining({
+      status: 'complete', direct_bytes: 2 * mib + 123, relay_bytes: mib - 123, range_start: 123, resume_at: 123,
+    }) })
+  })
   it('bounds prefetch to three parts while two successive heads stall and commits out-of-order results in order', async () => {
     const first = delayedResponse()
     const fourth = delayedResponse()

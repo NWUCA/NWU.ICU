@@ -54,18 +54,30 @@
       <section aria-label="错误详情" class="surface-card overflow-hidden">
         <div class="p-4">
           <h3 class="font-semibold">错误详情</h3>
-          <p class="mt-1 text-xs leading-5 text-zinc-600">同一版本、页面和代码位置的同类错误合并计数。显示近 30 天最近发生的 50 组，浏览器取每组最后一次记录。</p>
+          <p class="mt-1 text-xs leading-5 text-zinc-600">按版本、页面、代码位置和异常来源合并同类错误。显示近 30 天最近发生的 50 组，浏览器取每组最后一次记录。</p>
         </div>
         <ul v-if="report.errors.length" class="divide-y divide-zinc-100 border-t border-zinc-100">
           <li v-for="(issue, index) in report.errors" :key="index"
             class="grid grid-cols-[1fr_auto] items-baseline gap-x-3 gap-y-2 p-4 md:grid-cols-[1.2fr_1.4fr_1fr_auto]">
             <div class="min-w-0 break-all">
               <strong class="font-semibold">{{ issue.error_type }}</strong>
-              <code class="mt-1 block text-xs text-zinc-600">{{ issue.page }}</code>
+              <p class="mt-1 text-xs text-zinc-600">
+                <code>{{ issue.page }}</code>
+                <template v-if="issue.context?.target_page && issue.context.target_page !== issue.page">
+                  → <code>{{ issue.context.target_page }}</code>
+                </template>
+              </p>
+              <p v-if="issue.context" class="mt-1 text-xs leading-5 text-zinc-600">
+                {{ sources[issue.context.source] }} · {{ issue.context.mounted ? '挂载后' : '挂载前' }}
+              </p>
             </div>
             <span class="text-right font-medium tabular-nums text-red-700 md:order-last">{{ issue.count.toLocaleString() }} 次</span>
             <div class="col-span-2 min-w-0 break-all text-xs text-zinc-600 md:col-span-1">
               <p>版本 <code :title="issue.release">{{ shortVersion(issue.release) }}</code></p>
+              <p v-if="issue.context" class="mt-1">
+                {{ categories[issue.context.category] }}
+                <code v-if="issue.context.asset">{{ issue.context.asset }}</code>
+              </p>
               <p class="mt-1">
                 {{ issue.chunk === 'unknown' ? '未知脚本' : '脚本 ' + issue.chunk }}
                 <template v-if="issue.line"> · 第 {{ issue.line }} 行<span v-if="issue.col">，第 {{ issue.col }} 列</span></template>
@@ -89,11 +101,19 @@ import { RefreshCw } from 'lucide-vue-next'
 import LoadingSkeleton from '@/components/common/LoadingSkeleton.vue'
 import { api } from '@/lib/requests'
 import type { MonitoringReport } from '@/types/api/management'
+import type { ErrorContext } from '@/types/api/monitorEvents'
 import SectionError from './SectionError.vue'
 import { useSectionLoader } from './useSectionLoader'
 
 const { loadSession } = defineProps<{ loadSession: () => Promise<void> }>()
 const report = shallowRef<MonitoringReport>()
+const sources: Record<ErrorContext['source'], string> = {
+  router: '路由', vue: 'Vue 组件', window: '浏览器', rejection: '未处理的 Promise', preload: '资源预加载',
+}
+const categories: Record<ErrorContext['category'], string> = {
+  module: '模块加载失败', style: '样式加载失败', preload: '预加载异常', resize: '布局观察器循环',
+  analytics: '统计脚本异常', other_script: '其他脚本异常', runtime: '运行时异常',
+}
 const section = useSectionLoader(async () => {
   report.value = undefined
   await loadSession()
