@@ -32,6 +32,7 @@ enum Change {
     CourseClassification,
     CourseIndexes,
     ResourceIndex,
+    FrontendDiagnostics,
 }
 
 enum Action {
@@ -104,7 +105,14 @@ const MIGRATIONS: &[Migration] = &[
             ddl: include_str!("../../migrations/frontend_monitoring.ddl"),
         },
     },
+    Migration {
+        version: 10,
+        name: "frontend diagnostics",
+        requires_metrics: false,
+        change: FrontendDiagnostics,
+    },
 ];
+const DIAGNOSTICS: &str = include_str!("../../migrations/frontend_diagnostics.ddl");
 const CLASSIFICATION: &str = include_str!("../../migrations/course_classification.ddl");
 const INDEXES: &str = include_str!("../../migrations/course_indexes.ddl");
 const RESOURCE: &str = include_str!("../../migrations/resource_index.ddl");
@@ -117,6 +125,7 @@ impl Change {
             CourseClassification => &[CLASSIFICATION],
             CourseIndexes => &[INDEXES],
             ResourceIndex => &[RESOURCE],
+            FrontendDiagnostics => &[DIAGNOSTICS],
         }
     }
 
@@ -187,6 +196,20 @@ impl Change {
                 .fetch_one(c)
                 .await?;
                 ensure!(seeded, "missing resource index revision");
+            }
+            FrontendDiagnostics => {
+                // A plan for a pre-v9 site can also lack the entire table.
+                let present: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_attribute
+                     WHERE attrelid=to_regclass('public.nwu_frontend_events')
+                     AND attname='error_context' AND NOT attisdropped)",
+                )
+                .fetch_one(&mut *c)
+                .await?;
+                if !present {
+                    return Ok(Some(ApplySql(DIAGNOSTICS)));
+                }
+                schema::FRONTEND_DIAGNOSTICS.present(c).await?;
             }
             ReviewSearch => return Ok(review_search::pending(c).await?.map(RepairSearch)),
         }

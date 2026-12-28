@@ -25,12 +25,14 @@ class CatalogTests(unittest.TestCase):
         edit = b"[ ] upload edit receipts"
         index = b"[ ] resource index changes"
         monitoring = b"[ ] frontend monitoring"
+        diagnostics = b"[ ] frontend diagnostics"
         for pending in ([edit], [index], [edit, index], [edit, b"[ ] course classification", index],
-                        [monitoring], [index, monitoring, b"[ ] migration ledger"]):
+                        [monitoring], [diagnostics], [monitoring, diagnostics],
+                        [index, monitoring, diagnostics, b"[ ] migration ledger"]):
             with self.subTest(pending=pending):
                 self.assertEqual(a._migration_steps(b"[X] 001\n" + b"\n".join(pending)), pending)
         for pending in ([edit, edit], [index, edit], [edit, b"[ ] unknown"], [index, b"[ ] course indexes"],
-                        [monitoring, index], [monitoring, monitoring]):
+                        [monitoring, index], [monitoring, monitoring], [diagnostics, monitoring]):
             with self.subTest(pending=pending), self.assertRaisesRegex(ValueError, "Unsupported migration plan"):
                 a._migration_steps(b"[X] 001\n" + b"\n".join(pending))
 

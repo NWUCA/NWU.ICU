@@ -173,6 +173,12 @@ pub(super) const FRONTEND_EVENTS: Table = Table {
     ],
 };
 
+pub(super) const FRONTEND_DIAGNOSTICS: Table = Table {
+    name: "public.nwu_frontend_events",
+    columns: &["error_context jsonb"],
+    constraints: &[],
+};
+
 pub(super) const METRICS: Table = Table {
     name: "public.nwu_download_metrics",
     columns: &[

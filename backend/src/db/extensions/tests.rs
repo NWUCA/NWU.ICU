@@ -48,7 +48,7 @@ async fn adopts_legacy_extensions_once_and_leaves_v1_readable() -> Result<()> {
     let before: Vec<(i32, String, String)> = sqlx::query_as(rows).fetch_all(&mut *tx).await?;
     assert_eq!(
         before.iter().map(|r| r.0).collect::<Vec<_>>(),
-        [3, 4, 5, 6, 7, 8, 9]
+        [3, 4, 5, 6, 7, 8, 9, 10]
     );
     assert!(migrate(&mut tx, Mode::Check, false, true).await.is_err());
     migrate(&mut tx, Mode::Apply, false, true).await?;
@@ -73,7 +73,7 @@ async fn monitoring_upgrades_v8_without_rewriting_prior_steps_or_events() -> Res
     let app = crate::testing::app().await?;
     let mut tx = app.db.begin().await?;
     tx.execute(
-        "DELETE FROM public.nwu_rust_migrations WHERE version=9;
+        "DELETE FROM public.nwu_rust_migrations WHERE version>=9;
          DROP TABLE public.nwu_frontend_events",
     )
     .await?;
@@ -83,7 +83,7 @@ async fn monitoring_upgrades_v8_without_rewriting_prior_steps_or_events() -> Res
     assert!(!schema::FRONTEND_EVENTS.present(&mut tx).await?);
     run(&mut tx, Mode::Apply, false).await?;
     let installed = ledger(&mut tx).await?;
-    assert_eq!(installed.len(), old.len() + 1);
+    assert_eq!(installed.len(), old.len() + 2);
     assert!(installed.starts_with(&old));
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO public.nwu_frontend_events (id, occurred_at, release, page, browser, kind, ms)
@@ -104,6 +104,46 @@ async fn monitoring_upgrades_v8_without_rewriting_prior_steps_or_events() -> Res
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
+async fn frontend_diagnostics_upgrades_v9_and_rejects_missing_recorded_column() -> Result<()> {
+    let app = crate::testing::app().await?;
+    let mut tx = app.db.begin().await?;
+    tx.execute(
+        "DELETE FROM public.nwu_rust_migrations WHERE version=10;
+         ALTER TABLE public.nwu_frontend_events DROP COLUMN error_context",
+    )
+    .await?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO public.nwu_frontend_events
+         (id, occurred_at, release, page, browser, kind, error_type, chunk, line, col)
+         VALUES (gen_random_uuid(), now(), 'unknown', '/', 'Other', 'error',
+                 'Error', 'unknown', 0, 0) RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let old = ledger(&mut tx).await?;
+    run(&mut tx, Mode::Plan, false).await?;
+    assert!(run(&mut tx, Mode::Check, false).await.is_err());
+    run(&mut tx, Mode::Apply, false).await?;
+    run(&mut tx, Mode::Apply, false).await?;
+    run(&mut tx, Mode::Check, false).await?;
+    let new = ledger(&mut tx).await?;
+    assert!(new.starts_with(&old) && new.len() == old.len() + 1);
+    sqlx::query("SELECT id FROM public.nwu_frontend_events WHERE id=$1 AND error_context IS NULL")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.execute("ALTER TABLE public.nwu_frontend_events DROP COLUMN error_context")
+        .await?;
+    for mode in [Mode::Plan, Mode::Check, Mode::Apply] {
+        let err = run(&mut tx, mode, false).await.unwrap_err();
+        assert!(err.to_string().contains("recorded migration 10"));
+    }
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL via bash scripts/test.sh"]
 async fn rejects_changed_unknown_or_gapped_history_before_ddl() -> Result<()> {
     let app = crate::testing::app().await?;
     for change in [
@@ -111,6 +151,7 @@ async fn rejects_changed_unknown_or_gapped_history_before_ddl() -> Result<()> {
         "INSERT INTO public.nwu_rust_migrations(version,name,digest) VALUES(999,'unknown',repeat('a',64))",
         "DELETE FROM public.nwu_rust_migrations WHERE version=4",
         "DELETE FROM public.nwu_rust_migrations WHERE version=8",
+        "DELETE FROM public.nwu_rust_migrations WHERE version=9",
         "DELETE FROM public.nwu_rust_migrations WHERE version>=6",
     ] {
         let mut tx = app.db.begin().await?;
@@ -267,6 +308,10 @@ async fn malformed_tables_fail_before_and_after_adoption() -> Result<()> {
         (
             "ALTER TABLE public.nwu_frontend_events DROP CONSTRAINT nwu_frontend_events_pkey",
             "PRIMARY KEY (id)",
+        ),
+        (
+            "ALTER TABLE public.nwu_frontend_events ALTER COLUMN error_context TYPE text",
+            "error_context jsonb",
         ),
     ] {
         let mut tx = app.db.begin().await?;

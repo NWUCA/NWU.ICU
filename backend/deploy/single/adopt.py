@@ -26,7 +26,7 @@ INDEX_STEP = b"[ ] resource index changes"
 ADDITIVE = (
     b"[ ] download metrics", b"[ ] review search", b"[ ] submission receipts",
     b"[ ] upload edit receipts", b"[ ] course classification", b"[ ] course indexes", INDEX_STEP,
-    b"[ ] frontend monitoring", b"[ ] migration ledger",
+    b"[ ] frontend monitoring", b"[ ] frontend diagnostics", b"[ ] migration ledger",
 )
 
 
