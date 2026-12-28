@@ -17,19 +17,37 @@ WITH grants AS NOT MATERIALIZED (
     SELECT * FROM filtered ORDER BY started_at DESC, id DESC LIMIT 20 OFFSET ($4::bigint-1)*20
 ), detail AS (
     SELECT p.started_at, host(p.client_ip) AS client_ip, left(encode(p.resource_key,'hex'),12) AS file_key,
-           substr(e.name, length('resources')+1) AS path, p.size, p.kind, p.initial, p.status, p.reason,
+           substr(e.name, length('resources')+1) AS path, p.size, p.kind, p.initial,
+           coalesce(p.status,CASE WHEN p.direct_ms IS NOT NULL THEN 'progress' END) AS status, p.reason,
            p.direct_bytes, p.direct_ms, round(1000.0*p.direct_bytes/nullif(p.direct_ms,0)) AS direct_bytes_per_sec,
            p.relay_bytes, p.relay_ms, round(1000.0*p.relay_bytes/nullif(p.relay_ms,0)) AS relay_bytes_per_sec
     FROM page p LEFT JOIN common_storageentry e
       ON e.token=encode(p.resource_key,'hex') AND NOT e.directory AND e.name LIKE 'resources/%'
     ORDER BY p.started_at DESC, p.id DESC
+), summary AS (
+    -- One observation per timed leg of each grant, including zero-byte
+    -- waits. Interpolate before rounding, across the full filtered window.
+    SELECT count(*) AS grants, count(status) AS reports,
+           count(*) FILTER (WHERE status IS NULL AND direct_ms IS NOT NULL) AS partial,
+           count(*) FILTER (WHERE status='complete') AS completed,
+           count(*) FILTER (WHERE initial IN ('r2','preview') AND relay_bytes>0) AS switched,
+           round(1000.0*sum(direct_bytes)/nullif(sum(direct_ms),0)) AS direct_mean,
+           round(1000.0*sum(relay_bytes)/nullif(sum(relay_ms),0)) AS relay_mean,
+           count(*) FILTER (WHERE direct_ms>0) AS direct_samples,
+           count(*) FILTER (WHERE relay_ms>0) AS relay_samples,
+           percentile_cont(ARRAY[0.1,0.5,0.9]) WITHIN GROUP (
+               ORDER BY 1000.0*direct_bytes/nullif(direct_ms,0)) AS direct,
+           percentile_cont(ARRAY[0.1,0.5,0.9]) WITHIN GROUP (
+               ORDER BY 1000.0*relay_bytes/nullif(relay_ms,0)) AS relay
+    FROM filtered
 )
 SELECT jsonb_build_object(
     'enabled',true, 'retention_days',$5::int, 'hours',$1, 'page',$4, 'page_size',20,
-    'grants',count(*), 'reports',count(status),
-    'completed',count(*) FILTER (WHERE status='complete'),
-    'switched',count(*) FILTER (WHERE initial IN ('r2','preview') AND relay_bytes>0),
-    'direct_bytes_per_sec',round(1000.0*sum(direct_bytes)/nullif(sum(direct_ms),0)),
-    'relay_bytes_per_sec',round(1000.0*sum(relay_bytes)/nullif(sum(relay_ms),0)),
+    'grants',grants, 'reports',reports, 'partial',partial, 'completed',completed, 'switched',switched,
+    'direct_bytes_per_sec',direct_mean, 'relay_bytes_per_sec',relay_mean,
+    'direct_stats',jsonb_build_object('samples',direct_samples, 'p10',round(direct[1]::numeric),
+        'p50',round(direct[2]::numeric), 'p90',round(direct[3]::numeric)),
+    'relay_stats',jsonb_build_object('samples',relay_samples, 'p10',round(relay[1]::numeric),
+        'p50',round(relay[2]::numeric), 'p90',round(relay[3]::numeric)),
     'results',(SELECT coalesce(jsonb_agg(d),'[]') FROM detail d)
-) FROM filtered
+) FROM summary

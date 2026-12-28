@@ -42,7 +42,7 @@ export type TransferTrigger = {
 
 export type TransferReport = {
   stats_token: string
-  status: 'complete' | 'failed' | 'cancelled'
+  status: 'progress' | 'complete' | 'failed' | 'cancelled'
   reason: TransferReason | null
   diagnostics?: TransferDiagnostic[]
   direct_bytes: number

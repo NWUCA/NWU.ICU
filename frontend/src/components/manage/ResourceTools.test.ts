@@ -262,7 +262,9 @@ describe('download metrics', () => {
     relay_bytes: 1048576, relay_ms: 500, relay_bytes_per_sec: 2097152,
   }
   const report: DownloadMetrics = {
-    enabled: true, retention_days: 30, hours: 24, page: 1, page_size: 20, grants: 21, reports: 20, completed: 19, switched: 1,
+    enabled: true, retention_days: 30, hours: 24, page: 1, page_size: 20, grants: 21, reports: 20, partial: 0, completed: 19, switched: 1,
+    direct_stats: { samples: 20, p10: 0, p50: 2048, p90: 4096 },
+    relay_stats: { samples: 1, p10: 2097152, p50: 2097152, p90: 2097152 },
     direct_bytes_per_sec: 1024, relay_bytes_per_sec: 2097152, results: [record],
   }
   const result = (content: DownloadMetrics) => ({ status: 200, content }) as never
@@ -290,6 +292,23 @@ describe('download metrics', () => {
     expect(rows[1]).not.toContain('0 B/s')
     for (const label of ['192.0.2.1', '0 B/s', '尝试切换', '连接失败']) expect(rows[2]).toContain(label)
     expect(rows[2]).not.toContain('直连转中继')
+  })
+  it('highlights per-route medians, distinguishes means and counts progress only once', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce(result({ ...report, grants: 22, partial: 1, results: [
+      { ...record, size: 4 * 1024, direct_bytes: 1024, relay_bytes: 2048, status: 'progress' },
+    ] }))
+    await mount(); await click('下载测速')
+    const summary = (route: string) => [...host.querySelectorAll(`dl[aria-label="${route}"] > div`)]
+      .map(item => [item.querySelector('dt')?.textContent, item.querySelector('dd')?.textContent])
+    expect(summary('R2 直连')).toEqual([
+      ['R2 直连 P50', '2 KB/s'], ['样本数', '20'], ['P10', '0 B/s'], ['P90', '4 KB/s'], ['均速', '1 KB/s'],
+    ])
+    expect(summary('中继')).toEqual([
+      ['中继 P50', '2 MB/s'], ['样本数', '1'], ['P10', '2 MB/s'], ['P90', '2 MB/s'], ['均速', '2 MB/s'],
+    ])
+    expect(metricRows()[0]).toContain('仅有进度 · 75%')
+    expect(host.textContent).toContain('最终上报 20 次 · 仅有进度 1 次 · 未上报 1 次')
+    expect(host.textContent).toContain('已完成 19 次 · 直连转中继 1 次')
   })
   it('labels previews and downloads and keeps the selected kind across other filters and pages', async () => {
     const preview: DownloadMetric = { ...record, initial: 'preview', kind: 'preview' }
@@ -400,9 +419,12 @@ describe('download metrics', () => {
     expect(lastRequest()?.query).toEqual({ hours: days * 24, page: 1 })
   })
   it('separates an empty window from disabled collection', async () => {
+    const empty = { samples: 0, p10: null, p50: null, p90: null }
     vi.mocked(api.get).mockResolvedValueOnce(result({ ...report, grants: 0, reports: 0, switched: 0, completed: 0,
+      direct_stats: empty, relay_stats: empty,
       direct_bytes_per_sec: null, relay_bytes_per_sec: null, results: [] }))
     await mount(); await click('下载测速')
+    expect([...host.querySelectorAll('dl dd')].map(el => el.textContent)).toEqual(['—', '0', '—', '—', '—', '—', '0', '—', '—', '—'])
     expect(host.textContent).toContain('没有匹配的下载测速记录')
     vi.mocked(api.get).mockResolvedValueOnce(result({ enabled: false }))
     await click('刷新')

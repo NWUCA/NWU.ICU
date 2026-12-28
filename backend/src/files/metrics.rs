@@ -46,7 +46,7 @@ fn key(path: &str) -> Vec<u8> {
     Sha256::digest(store::key(path)).to_vec()
 }
 
-// Sign separate capabilities for submitting the terminal report and
+// Sign separate capabilities for submitting browser measurements and
 // associating a same-origin response. Never put the report token in a URL.
 fn proof(app: &App, actor: &Actor, id: Uuid, purpose: &str) -> Result<String> {
     let tag = delivery::mac(app, purpose, &format!("{id}\n{}", actor.id()))?;
@@ -214,7 +214,7 @@ impl Report {
     // duplicate events or client-supplied labels in the service log.
     fn valid_diagnostics(&self) -> bool {
         self.diagnostics.iter().enumerate().all(|(i, event)| {
-            self.status != "cancelled"
+            matches!(self.status.as_str(), "complete" | "failed")
                 && !self.diagnostics[..i].contains(event)
                 && match event.as_str() {
                     "refresh_failed"
@@ -230,7 +230,10 @@ impl Report {
 
     fn valid(&self) -> bool {
         let bounded = |v: i64| (0..=MAX_MS).contains(&v);
-        matches!(self.status.as_str(), "complete" | "failed" | "cancelled")
+        matches!(
+            self.status.as_str(),
+            "progress" | "complete" | "failed" | "cancelled"
+        )
             && self.valid_diagnostics()
             && self.reason.as_deref().is_none_or(reason)
             && self.direct_bytes >= 0
@@ -265,14 +268,20 @@ pub(super) async fn report(
         return Err(invalid("report"));
     }
     let total = r.direct_bytes + r.relay_bytes;
-    // An untrusted client cannot set server counters, create rows or overwrite
-    // a previous report. A failed request for a handoff may have no grant.
+    // Progress replaces cumulative counters on the grant. Leave status NULL
+    // so a later handoff or terminal report can still claim it. Only an
+    // authorized handoff can set the reason before the terminal report.
+    // PostgreSQL rechecks the predicate after any concurrent writer.
     let accepted = recorded(
         sqlx::query(
-            "UPDATE nwu_download_metrics SET status=$2,reason=coalesce(reason,$3),
+            "UPDATE nwu_download_metrics SET status=nullif($2,'progress'),
+        reason=CASE WHEN $2='progress' THEN reason ELSE coalesce(reason,$3) END,
         direct_bytes=$4,direct_ms=$5,relay_bytes=$6,relay_ms=$7,range_start=$8,resume_at=$9
         WHERE id=$1 AND status IS NULL AND started_at > now()-interval '1 day'
         AND ($10 <= size AND ($2 <> 'complete' OR $10=size))
+        AND ($2 <> 'progress' OR direct_ms IS NULL OR (
+            direct_bytes<=$4 AND direct_ms<=$5 AND relay_bytes<=$6 AND relay_ms<=$7
+            AND (direct_ms+relay_ms < $5+$7 OR direct_bytes+relay_bytes < $10)))
         AND (reason IS NULL OR reason=$3)
         AND ((initial IN ('r2','preview') AND ($6=0 OR (reason IS NOT NULL AND $8 IS NOT NULL)))
           OR (initial='relay' AND $4=0 AND $3 IS NULL))",
@@ -525,7 +534,8 @@ pub async fn stats(app: &App, args: &[String]) -> anyhow::Result<Value> {
             SELECT started_at, left(encode(resource_key,'hex'),12) file_key, size, initial,
                 CASE WHEN resume_at IS NOT NULL THEN direct_bytes-resume_at END AS reused_tail_bytes,
                 CASE WHEN $5 THEN host(client_ip) END AS client_ip,
-                reason, status, trigger_at, trigger_ms, range_start, resume_at,
+                reason, coalesce(status,CASE WHEN direct_ms IS NOT NULL THEN 'progress' END) AS status,
+                trigger_at, trigger_ms, range_start, resume_at,
                 direct_bytes,direct_ms,round(1000.0*direct_bytes/nullif(direct_ms,0)) AS direct_bytes_per_sec,
                 relay_bytes,relay_ms,round(1000.0*relay_bytes/nullif(relay_ms,0)) AS relay_bytes_per_sec,
                 server_start,server_bytes,server_ms,server_requests,server_incomplete
@@ -533,7 +543,9 @@ pub async fn stats(app: &App, args: &[String]) -> anyhow::Result<Value> {
         )
         SELECT jsonb_build_object(
             'hours',$1,'grants',count(*) FILTER (WHERE download),
-            'reports',count(status) FILTER (WHERE download),'r2_completed',count(*) FILTER (WHERE initial='r2' AND status='complete' AND relay_bytes=0),
+            'reports',count(status) FILTER (WHERE download),
+            'partial',count(*) FILTER (WHERE download AND status IS NULL AND direct_ms IS NOT NULL),
+            'r2_completed',count(*) FILTER (WHERE initial='r2' AND status='complete' AND relay_bytes=0),
             'attempted',count(reason) FILTER (WHERE download),'switched',count(*) FILTER (WHERE initial='r2' AND relay_bytes>0),
             'relay_completed',count(*) FILTER (WHERE download AND relay_bytes>0 AND status='complete'),
             'reasons',(SELECT coalesce(jsonb_object_agg(reason,n),'{}') FROM
@@ -578,6 +590,9 @@ mod tests {
             ])
         ));
         assert!(valid("cancelled", json!([])));
+        assert!(valid("progress", json!([])));
+        assert!(!valid("progress", json!(["relay_interrupted"])));
+        assert!(!valid("pending", json!([])));
         assert!(!valid("cancelled", json!(["part_failed"])));
         assert!(!valid("complete", json!(["local_write_failed"])));
         assert!(!valid("failed", json!(["part_failed", "part_failed"])));

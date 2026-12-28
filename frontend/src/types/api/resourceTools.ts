@@ -38,6 +38,7 @@ export type APIAudit = API<'audit', MethodMap.GET, AuditData, { page: number; ac
 export type APIStatistics = API<'statistics', MethodMap.GET, StatisticsData, StatisticsQuery>
 
 type TransferSpeeds = { direct_bytes_per_sec: number | null; relay_bytes_per_sec: number | null }
+type SpeedDistribution = { samples: number; p10: number | null; p50: number | null; p90: number | null }
 export type MetricKind = 'download' | 'preview'
 export type DownloadMetric = TransferSpeeds & {
   started_at: string; client_ip: string | null; path: string | null; file_key: string; size: number
@@ -47,7 +48,8 @@ export type DownloadMetric = TransferSpeeds & {
 export type DownloadMetrics = { enabled: false } | (TransferSpeeds & {
   ip_locations?: IpLocations
   enabled: true; retention_days: number; hours: number; page: number; page_size: number
-  grants: number; reports: number; completed: number; switched: number; results: DownloadMetric[]
+  direct_stats: SpeedDistribution; relay_stats: SpeedDistribution
+  grants: number; reports: number; partial: number; completed: number; switched: number; results: DownloadMetric[]
 })
 export type APIDownloadMetrics = API<'download-metrics', MethodMap.GET, DownloadMetrics,
   { hours: number; page: number; kind?: 'all' | MetricKind; network?: string; path?: string }>

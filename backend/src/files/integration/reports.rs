@@ -172,10 +172,19 @@ pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> 
     assert_eq!(result, get(&staff, &format!("{METRICS}?kind=all")).await?);
     assert_eq!(result["grants"], 4);
     assert_eq!(result["reports"], 4);
+    assert_eq!(result["partial"], 0);
     assert_eq!(result["switched"], 3);
     assert_eq!(result["completed"], 4);
     assert_eq!(result["direct_bytes_per_sec"], 43);
     assert_eq!(result["relay_bytes_per_sec"], 400);
+    assert_eq!(
+        result["direct_stats"],
+        json!({"samples":4, "p10":25, "p50":38, "p90":71})
+    );
+    assert_eq!(
+        result["relay_stats"],
+        json!({"samples":3, "p10":260, "p50":500, "p90":500})
+    );
 
     let previews = get(&staff, &format!("{METRICS}?kind=preview")).await?;
     assert_eq!(previews["grants"], 2);
@@ -184,6 +193,10 @@ pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> 
     assert_eq!(previews["switched"], 1);
     assert_eq!(previews["direct_bytes_per_sec"], 50);
     assert_eq!(previews["relay_bytes_per_sec"], 500);
+    assert_eq!(
+        previews["relay_stats"],
+        json!({"samples":1, "p10":500, "p50":500, "p90":500})
+    );
     assert_eq!(previews["ip_locations"]["127.0.0.1"]["region"], "本机回环");
     let direct = &previews["results"][0];
     assert_eq!(direct["kind"], "preview");
@@ -240,6 +253,9 @@ pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> 
     assert_eq!(pending["switched"], 0);
     assert!(pending["direct_bytes_per_sec"].is_null());
     assert!(pending["relay_bytes_per_sec"].is_null());
+    let no_samples = json!({"samples":0, "p10":null, "p50":null, "p90":null});
+    assert_eq!(pending["direct_stats"], no_samples);
+    assert_eq!(pending["relay_stats"], no_samples);
     let pending_rows = pending["results"].as_array().context("preview grants")?;
     assert_eq!(pending_rows.len(), 2);
     assert!(pending_rows.iter().any(|row| row["reason"] == "slow"));
@@ -274,6 +290,32 @@ pub(super) async fn check_download_metrics(app: &App, path: &str) -> Result<()> 
     let missing = &last["results"][3];
     assert!(missing["path"].is_null() && missing["client_ip"].is_null());
     assert_eq!(text(&missing["file_key"]).len(), 12);
+
+    // Only the last page has a progress report. It contributes exactly
+    // once to both pages, even with a timed wait and zero bytes.
+    sqlx::query(
+        "UPDATE nwu_download_metrics SET direct_ms=0,direct_bytes=0,relay_ms=15000,relay_bytes=0
+         WHERE id=(SELECT id FROM nwu_download_metrics
+                   WHERE initial='relay' AND client_ip='2001:db8::1'
+                   ORDER BY started_at,id LIMIT 1)",
+    )
+    .execute(&app.db)
+    .await?;
+    for n in [1, 2] {
+        let metrics = get(&staff, &format!("{query}&kind=download&page={n}")).await?;
+        assert_eq!(metrics["grants"], 21);
+        assert_eq!(metrics["reports"], 0);
+        assert_eq!(metrics["partial"], 1);
+        assert_eq!(metrics["direct_stats"], no_samples);
+        assert_eq!(
+            metrics["relay_stats"],
+            json!({"samples":1, "p10":0, "p50":0, "p90":0})
+        );
+        assert_eq!(metrics["relay_bytes_per_sec"], 0);
+        if n == 2 {
+            assert_eq!(metrics["results"][0]["status"], "progress");
+        }
+    }
 
     // The R2 subprocess uses ten days. Both readers must exclude the old
     // grant even before the periodic cleanup runs.

@@ -19,6 +19,7 @@ class InvalidResponse extends Error {
 const stallMs = 3000
 const sampleMs = 5000
 const handoffMs = 10_000
+const reportIntervalMs = 15_000
 const mib = 1024 ** 2
 const parallelism = 3
 
@@ -309,6 +310,27 @@ export async function* fileBytes(
   let offer: ReturnType<typeof connect> | undefined
   const diagnostics = new Set<TransferDiagnostic>()
 
+  // Cumulative per-file counters survive lost ticks and handoffs. Only
+  // adopted bytes count, including any reused direct tail after the relay.
+  function report(status: TransferReport['status']) {
+    if (!statsToken || !notify) return
+    const end = performance.now()
+    const directBytes = resumeAt === null ? offset : resumeAt + reused
+    const initialRelay = grant.route === 'relay'
+    notify({ type: 'report', data: {
+      stats_token: statsToken,
+      status,
+      reason: metricReason ?? reason,
+      ...(diagnostics.size && status !== 'progress' && !signal.aborted ? { diagnostics: [...diagnostics] } : {}),
+      direct_bytes: directBytes,
+      relay_bytes: offset - directBytes,
+      direct_ms: initialRelay ? 0 : Math.max(directBytes ? 1 : 0, Math.round((directEnd ?? end) - started)),
+      relay_ms: !initialRelay && resumeAt === null ? 0 : Math.max(1, Math.round((relayFinished ?? end) - relayStarted)),
+      range_start: rangeStart,
+      resume_at: resumeAt,
+    } })
+  }
+
   function readFailed() {
     if (relay) diagnostics.add(resumeAt === null ? 'relay_connect_failed' : 'relay_interrupted')
     else if (partSize) diagnostics.add(offset >= (ranges.renewalFrom ?? Infinity) ? 'refresh_failed' : 'part_failed')
@@ -435,6 +457,9 @@ export async function* fileBytes(
     return { done: false, value: recovery.bytes }
   }
 
+  const timer = statsToken && notify ? setInterval(() => {
+    if (!signal.aborted) report('progress')
+  }, reportIntervalMs) : undefined
   try {
     if (file) checkGrant(file, grant)
     while (true) {
@@ -530,23 +555,9 @@ export async function* fileBytes(
       yield part.value
     }
   } finally {
+    clearInterval(timer)
     stop()
     signal.removeEventListener('abort', stop)
-    if (statsToken && notify) {
-      const end = performance.now()
-      const directBytes = resumeAt === null ? offset : resumeAt + reused
-      notify({ type: 'report', data: {
-        stats_token: statsToken,
-        status: complete ? 'complete' : signal.aborted ? 'cancelled' : 'failed',
-        reason: metricReason ?? reason,
-        ...(diagnostics.size && !signal.aborted ? { diagnostics: [...diagnostics] } : {}),
-        direct_bytes: directBytes,
-        relay_bytes: offset - directBytes,
-        direct_ms: grant.route === 'relay' ? 0 : Math.max(directBytes ? 1 : 0, Math.round((directEnd ?? end) - started)),
-        relay_ms: resumeAt === null ? 0 : Math.max(1, Math.round((relayFinished ?? end) - relayStarted)),
-        range_start: rangeStart,
-        resume_at: resumeAt,
-      } })
-    }
+    report(complete ? 'complete' : signal.aborted ? 'cancelled' : 'failed')
   }
 }

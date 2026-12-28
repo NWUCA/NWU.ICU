@@ -339,10 +339,36 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
             forged[field] = value;
             post(&client, report_api, forged, status).await?;
         }
+        // A later snapshot includes all earlier bytes, and retries or
+        // reordered requests must never rewind an observation.
+        let mut progress = report.clone();
+        progress["status"] = json!("progress");
+        progress["diagnostics"] = json!([]);
+        progress["relay_bytes"] = json!(2);
+        progress["relay_ms"] = json!(5);
+        post(&guest(), report_api, progress.clone(), 403).await?;
+        for accepted in [true, false] {
+            let result = post(&client, report_api, progress.clone(), 200).await?;
+            assert_eq!(result["accepted"], accepted);
+        }
+        let mut newer = progress.clone();
+        newer["relay_ms"] = json!(8);
+        assert_eq!(post(&client, report_api, newer.clone(), 200).await?["accepted"], true);
+        newer["relay_bytes"] = json!(4);
+        assert_eq!(post(&client, report_api, newer, 200).await?["accepted"], true);
+        assert_eq!(post(&client, report_api, progress.clone(), 200).await?["accepted"], false);
+        let snapshot = metrics::stats(&app, &[]).await?;
+        assert_eq!(snapshot["grants"], 1);
+        assert_eq!(snapshot["partial"], 1);
+        assert_eq!(snapshot["reports"], 0);
+        assert_eq!(snapshot["recent"][0]["status"], "progress");
+        assert_eq!(snapshot["client_relay_bytes"], 4);
+        assert_eq!(snapshot["recent"][0]["relay_ms"], 8);
         for accepted in [true, false] {
             let result = post(&client, report_api, report.clone(), 200).await?;
             assert_eq!(result["accepted"], accepted);
         }
+        assert_eq!(post(&client, report_api, progress, 200).await?["accepted"], false);
 
         // Change user-agent so the five-minute deduplication cannot mask a double count.
         let full = request(url)
@@ -398,10 +424,23 @@ async fn direct_r2_handoff_to_local_range() -> anyhow::Result<()> {
         assert_eq!(incomplete["server_bytes"],13);
         // A complete R2 suffix is retained when the proxy only fills a gap.
         let second = post(&client, endpoint, json!({"path":path}), 200).await?;
+        // Reporting while the handoff is pending can't authorize relay
+        // bytes or reserve a different reason from the actual handoff.
+        let mut pending = json!({
+            "stats_token":second["stats_token"], "status":"progress", "reason":"slow",
+            "direct_bytes":2, "relay_bytes":0, "direct_ms":90, "relay_ms":0
+        });
+        assert_eq!(post(&client,report_api,pending.clone(),200).await?["accepted"],true);
+        pending["relay_bytes"]=json!(1);
+        pending["relay_ms"]=json!(1);
+        pending["range_start"]=json!(2);
+        pending["resume_at"]=json!(2);
+        assert_eq!(post(&client,report_api,pending,200).await?["accepted"],false);
         let mut gap = resume.clone();
         gap["stats_token"] = second["stats_token"].clone();
         gap["resume"] = second["resume"].clone();
         let grant = post(&client, endpoint, gap, 200).await?;
+        assert_eq!(grant["metric_reason"],"interrupted");
         let req=request(text(&grant["url"])).header("Range","bytes=3-4").body(Body::empty())?;
         let proxy=client.clone().oneshot(req).await?;
         assert_eq!(proxy.status(),206);

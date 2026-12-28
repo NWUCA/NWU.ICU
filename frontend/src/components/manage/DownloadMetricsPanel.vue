@@ -43,19 +43,34 @@
           <IpLocation :address="applied.network" :locations="report.ip_locations" class="ml-1" />
           · {{ applied.path || '全部文件' }}
         </p>
-        <dl class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <div v-for="item in summary" :key="item.label" class="rounded-lg border border-zinc-200 p-3 sm:p-4">
-            <dt class="text-xs text-zinc-600">{{ item.label }}</dt>
-            <dd class="mt-2 text-lg font-semibold tracking-tight tabular-nums sm:text-xl">{{ item.value }}</dd>
-          </div>
-        </dl>
+        <div class="grid gap-3 md:grid-cols-2">
+          <dl v-for="item in summary" :key="item.label" :aria-label="item.label"
+            class="grid grid-cols-3 gap-x-2 gap-y-3 rounded-lg border border-zinc-200 p-3 tabular-nums sm:p-4">
+            <div class="col-span-2">
+              <dt class="font-medium text-zinc-700">{{ item.label }} P50</dt>
+              <dd class="mt-1 text-xl font-semibold tracking-tight sm:text-2xl">{{ speed(item.stats.p50) }}</dd>
+            </div>
+            <div class="text-right text-zinc-600">
+              <dt class="text-xs">样本数</dt>
+              <dd class="mt-1 font-medium">{{ item.stats.samples.toLocaleString() }}</dd>
+            </div>
+            <div v-for="(value, label) in { P10: item.stats.p10, P90: item.stats.p90, 均速: item.mean }" :key="label"
+              class="border-t border-zinc-100 pt-2 text-xs sm:text-sm">
+              <dt class="text-xs text-zinc-500">{{ label }}</dt>
+              <dd class="mt-1 font-medium">{{ speed(value) }}</dd>
+            </div>
+          </dl>
+        </div>
         <p class="text-xs leading-5 text-zinc-500">
-          测速记录保留 {{ report.retention_days }} 天。均速按筛选范围内各线路的总字节数除以对应总耗时计算。未上报的记录不计入均速。原生预览没有浏览器测速数据。用户 IP 取自首次授权，归属地和运营商可能对应代理或 CDN 出口。
+          P50 为中位数。每次授权在有耗时的线路上各计一个样本，均速为总字节数除以总耗时。浏览器每 15 秒更新进度，结束时上报最终结果。仅有进度的记录按最近一次上报统计。未上报和原生预览不计入测速。
         </p>
         <section aria-label="测速明细" class="overflow-hidden rounded-lg border border-zinc-200">
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 px-4 py-3">
-            <h4 class="font-medium">测速明细 · {{ report.grants.toLocaleString() }} 次授权</h4>
-            <span class="text-xs text-zinc-500">已上报 {{ report.reports.toLocaleString() }} 次 · 未上报 {{ (report.grants - report.reports).toLocaleString() }} 次</span>
+            <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+              <h4 class="font-medium">测速明细 · {{ report.grants.toLocaleString() }} 次授权</h4>
+              <span class="text-xs text-zinc-600">已完成 {{ report.completed.toLocaleString() }} 次 · 直连转中继 {{ report.switched.toLocaleString() }} 次</span>
+            </div>
+            <span class="text-xs text-zinc-500">最终上报 {{ report.reports.toLocaleString() }} 次 · 仅有进度 {{ report.partial.toLocaleString() }} 次 · 未上报 {{ (report.grants - report.reports - report.partial).toLocaleString() }} 次</span>
           </div>
           <template v-if="report.results.length">
             <div class="hidden bg-zinc-50 py-2 text-xs font-medium text-zinc-600 lg:grid" :class="rowClass" aria-hidden="true">
@@ -87,7 +102,7 @@
                   </p>
                 </div>
                 <div class="col-span-2 flex flex-wrap items-baseline gap-2 lg:col-span-1 lg:block">
-                  <span :class="statusColor(row.status)">{{ row.status ? statuses[row.status] : '未上报' }}</span>
+                  <span :class="statusColor(row.status)">{{ row.status ? statuses[row.status] : '未上报' }}<template v-if="row.status === 'progress' && row.size"> · {{ progressPercent(row) }}%</template></span>
                   <p class="text-xs leading-5 text-zinc-500 lg:mt-1">{{ routeLabel(row) }}<template v-if="row.reason"> · {{ reasons[row.reason] }}</template></p>
                 </div>
               </li>
@@ -97,6 +112,9 @@
           <ReviewPagination v-if="report.grants > report.page_size" class="border-t border-zinc-200 p-4"
             :page="report.page" :page-count="Math.ceil(report.grants / report.page_size)" @update:page="load(applied, $event)" />
         </section>
+        <p class="text-xs leading-5 text-zinc-500">
+          测速记录保留 {{ report.retention_days }} 天。用户 IP 取自首次授权，归属地和运营商可能对应代理或 CDN 出口。
+        </p>
       </template>
     </template>
   </section>
@@ -120,7 +138,8 @@ const legs = (row: DownloadMetric) => [
   { label: 'R2 直连', rate: row.direct_bytes_per_sec, bytes: row.direct_bytes, ms: row.direct_ms },
   { label: '中继', rate: row.relay_bytes_per_sec, bytes: row.relay_bytes, ms: row.relay_ms },
 ]
-const statuses = { complete: '已完成', failed: '失败', cancelled: '已取消' }
+const statuses = { progress: '仅有进度', complete: '已完成', failed: '失败', cancelled: '已取消' }
+const progressPercent = (row: DownloadMetric) => Math.floor(((row.direct_bytes ?? 0) + (row.relay_bytes ?? 0)) * 100 / row.size)
 const reasons = { slow: '低速', stall: '停滞', connect_error: '连接失败', interrupted: '中断' }
 const statusColor = (status: DownloadMetric['status']) => status === 'complete' ? 'text-emerald-700' : status === 'failed' ? 'text-red-700' : 'text-zinc-500'
 const speed = (rate: number | null) => rate === null ? '—' : `${formatResourceSize(rate)}/s`
@@ -151,10 +170,8 @@ const ranges = computed(() => {
 const summary = computed(() => {
   const data = report.value
   return data?.enabled ? [
-    { label: 'R2 直连均速', value: speed(data.direct_bytes_per_sec) },
-    { label: '中继均速', value: speed(data.relay_bytes_per_sec) },
-    { label: '已完成', value: data.completed.toLocaleString() },
-    { label: '直连转中继', value: data.switched.toLocaleString() },
+    { label: 'R2 直连', stats: data.direct_stats, mean: data.direct_bytes_per_sec },
+    { label: '中继', stats: data.relay_stats, mean: data.relay_bytes_per_sec },
   ] : []
 })
 

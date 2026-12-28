@@ -68,7 +68,7 @@ async function run(job: DownloadJob) {
     pending = undefined
   }
   function notify(event: TransferEvent) {
-    if (event.type === 'report') pending = event.data
+    if (event.type === 'report' && event.data.status !== 'progress') pending = event.data
     else send(event)
   }
   try {

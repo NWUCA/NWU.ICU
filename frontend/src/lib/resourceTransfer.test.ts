@@ -42,6 +42,44 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('worker write diagnostics', () => {
+  it('forwards cumulative snapshots every 15 seconds and sends the final report before ready', async () => {
+    const messages: WorkerReply[] = []
+    const scope = {
+      onmessage: (_event: { data: WorkerRequest }) => {},
+      postMessage(message: WorkerReply) {
+        messages.push(message)
+        if (message.type === 'authorize') {
+          scope.onmessage({ data: { type: 'grant', id: message.id, data: { ...tracked, resume: null } } })
+        }
+      },
+    }
+    vi.stubGlobal('navigator', {})
+    vi.stubGlobal('self', scope)
+    vi.resetModules()
+    await import('./resourceDownload.worker')
+    const writer = stalled()
+    writer.enqueue(encode('ab'))
+    scope.onmessage({ data: { type: 'start', job: { files: [tracked], zip: false } } })
+    const reports = () => messages.flatMap(message => message.type === 'report' ? [message.data] : [])
+    await vi.advanceTimersByTimeAsync(14_999)
+    expect(reports()).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    const first = {
+      stats_token: 'ticket', status: 'progress', reason: null, direct_bytes: 2, direct_ms: 15_000,
+      relay_bytes: 0, relay_ms: 0, range_start: null, resume_at: null,
+    }
+    expect(reports()).toEqual([first])
+    writer.enqueue(encode('cd'))
+    await vi.advanceTimersByTimeAsync(15_000)
+    const second = { ...first, direct_bytes: 4, direct_ms: 30_000 }
+    expect(reports()).toEqual([first, second])
+    await vi.advanceTimersByTimeAsync(250)
+    writer.enqueue(encode('ef'))
+    writer.close()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(reports()).toEqual([first, second, { ...first, status: 'complete', direct_bytes: 6, direct_ms: 30_250 }])
+    expect(messages.slice(-2).map(message => message.type)).toEqual(['report', 'ready'])
+  })
   it.each(['write', 'flush', 'getFile', 'ZIP write', 'ZIP flush', 'success'])('waits for the temporary file before reporting %s', async fault => {
     const error = new DOMException('private storage detail')
     let entries = 0
@@ -98,6 +136,46 @@ describe('worker write diagnostics', () => {
 })
 
 describe('resource streaming', () => {
+  it('keeps one clock across a handoff, reports stalls and stops after cancellation', async () => {
+    const writer = stalled()
+    writer.enqueue(encode('ab'))
+    const body = new ReadableStream({ start(c) { c.enqueue(encode('c')) } })
+    fetchFile.mockResolvedValueOnce(new Response(body, {
+      status: 206, headers: { ETag: '"same"', 'Content-Range': 'bytes 2-5/6' },
+    }))
+    const notify = vi.fn()
+    const result = read(fileBytes(tracked, accelerate, controller.signal, notify))
+    await vi.advanceTimersByTimeAsync(15_000)
+    const snapshot = {
+      stats_token: 'ticket', status: 'progress', reason: 'stall', direct_bytes: 2, relay_bytes: 1,
+      direct_ms: 3000, relay_ms: 12_000, range_start: 2, resume_at: 2,
+    }
+    expect(notify.mock.calls).toEqual([[{ type: 'relayed' }], [{ type: 'report', data: snapshot }]])
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: { ...snapshot, relay_ms: 27_000 } })
+    controller.abort()
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(notify).toHaveBeenCalledTimes(4)
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: { ...snapshot, status: 'cancelled', relay_ms: 27_000 } })
+  })
+  it('reports an initial relay wait and only includes diagnostics in the final failure', async () => {
+    const writer = stalled()
+    const notify = vi.fn()
+    const result = read(fileBytes({ ...tracked, route: 'relay', resume: null }, accelerate, controller.signal, notify))
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'report', data: {
+      stats_token: 'ticket', status: 'progress', reason: null, direct_bytes: 0, relay_bytes: 0,
+      direct_ms: 0, relay_ms: 15_000, range_start: null, resume_at: null,
+    } })
+    writer.error(new Error('offline'))
+    await expect(result).rejects.toThrow('offline')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(notify).toHaveBeenCalledTimes(2)
+    expect(notify).toHaveBeenLastCalledWith({ type: 'report', data: expect.objectContaining({
+      status: 'failed', diagnostics: ['relay_connect_failed'], relay_ms: 15_000,
+    }) })
+  })
   it('starts directly without a probe and ignores the provider ETag', async () => {
     fetchFile.mockResolvedValueOnce(new Response('abcdef', { headers: { ETag: 'multipart' } }))
     const notify = vi.fn()
